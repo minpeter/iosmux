@@ -4230,11 +4230,9 @@ echo '{"ok":true}'
     async fn call_daemon_rpc_handles_success_error_and_unreachable() {
         use tokio::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "iosmux-usb-uds-{}-{}",
-            std::process::id(),
-            unique_screenshot_filename()
-        ));
+        // Keep the Unix socket path short (< 104 bytes) so macOS SUN_LEN never rejects it.
+        let dir = PathBuf::from("/tmp").join(format!("im-uds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("missing.sock");
         assert!(matches!(

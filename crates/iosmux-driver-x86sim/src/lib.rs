@@ -3518,11 +3518,11 @@ device bench-ocr · 402x874 pt · front com.apple.Preferences
 
     #[tokio::test]
     async fn secret_type_text_never_leaks_value_on_error() {
-        let drv = X86SimDriver::new(test_device_config("/bin/false"));
+        let drv = X86SimDriver::new(test_device_config("false"));
         let err = drv
             .type_text("top-secret-password-999", true)
             .await
-            .expect_err("/bin/false should fail");
+            .expect_err("false should fail");
         let msg = err.to_string();
         assert!(!msg.contains("top-secret-password-999"));
         assert!(msg.contains("[REDACTED]"));

@@ -1992,7 +1992,7 @@ mod tests {
 
     #[tokio::test]
     async fn type_text_secret_never_leaks_in_errors() {
-        let drv = VphoneDriver::new(test_device_cfg(None, Some("/bin/false".into())));
+        let drv = VphoneDriver::new(test_device_cfg(None, Some("false".into())));
         let secret = "ultra-secret-password-999";
         let err = drv.type_text(secret, true).await.unwrap_err();
         let msg = err.to_string();
@@ -2187,7 +2187,7 @@ mod tests {
 
     #[tokio::test]
     async fn driver_validates_uninstall_location_and_hardware_action() {
-        let drv = VphoneDriver::new(test_device_cfg(None, Some("/bin/false".into())));
+        let drv = VphoneDriver::new(test_device_cfg(None, Some("false".into())));
 
         assert!(matches!(
             drv.uninstall("bad; rm -rf /").await,
@@ -2295,7 +2295,7 @@ mod tests {
 
         let drv = VphoneDriver::new(test_device_cfg(
             Some(sock.to_string_lossy().to_string()),
-            Some("/bin/false".into()),
+            Some("false".into()),
         ));
         let frame = drv
             .screenshot_rgb()

@@ -480,193 +480,860 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <title>iosmux Mission Control</title>
 <style>
   :root {
-    --bg: #0b0e14; --panel: #121722; --panel2: #171e2d; --border: #253047;
-    --text: #e6edf7; --muted: #8ea0bd; --accent: #38bdf8; --ok: #34d399;
-    --warn: #fbbf24; --err: #f87171; --violet: #a78bfa;
+    --bg: #0c1421;
+    --surface: #121d2e;
+    --surface-alt: #17253a;
+    --stage: #080e19;
+    --border: rgba(176, 206, 238, 0.20);
+    --border-strong: rgba(176, 206, 238, 0.36);
+    --text: #f1f6fc;
+    --muted: #9eb7d4;
+    --accent: #7cb6f2;
+    --accent-bg: rgba(45, 96, 158, 0.28);
+    --ok: #46d9a3;
+    --warn: #f0b84c;
+    --err: #f27474;
+    --mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+    --sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+    --serif: Georgia, 'DejaVu Serif', serif;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
-  header { display:flex; align-items:center; justify-content:space-between; padding:14px 22px; border-bottom:1px solid var(--border); background:var(--panel); position:sticky; top:0; z-index:10; }
-  .brand { display:flex; align-items:center; gap:10px; font-weight:700; letter-spacing:-0.01em; }
-  .pill { font-size:11px; padding:2px 8px; border-radius:999px; background:#1d2a42; color:var(--accent); border:1px solid #2b3e61; }
-  .actions { display:flex; gap:8px; align-items:center; }
-  button { background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:6px 12px; cursor:pointer; font-size:12px; font-weight:600; }
-  button:hover { border-color:var(--accent); color:var(--accent); }
-  button.primary { background:#13324a; border-color:var(--accent); color:#bfeaff; }
-  button.danger { background:#3b1820; border-color:#7f2a37; color:#fca5a5; }
-  main { max-width:1440px; margin:0 auto; padding:20px; display:grid; gap:18px; }
-  .stats { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:12px; }
-  .stat { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:14px 16px; }
-  .stat .k { font-size:11px; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); }
-  .stat .v { font-size:24px; font-weight:700; margin-top:4px; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:14px; }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:14px; display:flex; flex-direction:column; gap:10px; }
-  .card-head { display:flex; justify-content:space-between; align-items:center; gap:8px; }
-  .badge { font-size:11px; font-weight:700; padding:2px 8px; border-radius:999px; }
-  .b-ready { background:#10392c; color:var(--ok); }
-  .b-parked { background:#3b2f12; color:var(--warn); }
-  .b-err { background:#3d1820; color:var(--err); }
-  .b-muted { background:#1e2636; color:var(--muted); }
-  .meta { font-size:12px; color:var(--muted); line-height:1.45; }
-  .screen-wrap { background:#06080d; border:1px solid var(--border); border-radius:8px; min-height:160px; display:flex; align-items:center; justify-content:center; overflow:hidden; position:relative; }
-  .screen-wrap img { max-width:100%; max-height:360px; display:block; cursor:crosshair; }
-  .row { display:flex; gap:6px; flex-wrap:wrap; }
-  section h2 { margin:0 0 10px 0; font-size:14px; text-transform:uppercase; letter-spacing:0.07em; color:var(--muted); display:flex; align-items:center; justify-content:space-between; }
-  table { width:100%; border-collapse:collapse; font-size:12px; background:var(--panel); border:1px solid var(--border); border-radius:10px; overflow:hidden; }
-  th, td { padding:9px 12px; text-align:left; border-bottom:1px solid var(--border); }
-  th { color:var(--muted); font-weight:600; background:var(--panel2); }
-  pre { background:#070a10; border:1px solid var(--border); border-radius:8px; padding:12px; font-size:11px; overflow:auto; max-height:340px; color:#cbd5e1; }
-  .eco-grid { display:flex; flex-wrap:wrap; gap:6px; }
-  .eco-chip { font-size:11px; padding:4px 9px; border-radius:8px; border:1px solid var(--border); background:var(--panel); }
-  .eco-local { border-color:#1f6f54; color:var(--ok); }
-  .eco-remote { border-color:#3a4b82; color:var(--accent); }
-  .eco-miss { opacity:0.45; }
-  dialog { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:12px; max-width:820px; width:92vw; }
-  dialog::backdrop { background:rgba(0,0,0,0.68); }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  /* Header */
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px 20px;
+    padding: 14px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    min-width: 0;
+  }
+  .brand h1 {
+    margin: 0;
+    font-family: var(--serif);
+    font-size: 28px;
+    font-weight: 400;
+    letter-spacing: -0.03em;
+    line-height: 1;
+    color: #f6faff;
+  }
+  .brand-meta {
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .header-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .status-line {
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--muted);
+    margin-right: 4px;
+  }
+
+  /* Buttons (40px touch target) */
+  button {
+    min-height: 40px;
+    padding: 8px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-alt);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+  button:hover {
+    border-color: var(--accent);
+    background: #1d2f48;
+  }
+  button.primary {
+    background: var(--accent-bg);
+    border-color: var(--accent);
+    color: #e6f2ff;
+  }
+  button.primary:hover {
+    background: rgba(58, 118, 190, 0.42);
+  }
+  button.danger {
+    background: rgba(140, 36, 48, 0.28);
+    border-color: rgba(242, 116, 116, 0.56);
+    color: #ffd0d0;
+  }
+  button.danger:hover {
+    background: rgba(168, 42, 56, 0.42);
+  }
+
+  /* Main layout */
+  main {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 20px 24px 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  /* Single hairline-divided KPI ledger (asymmetric primary Devices Ready focal anchor) */
+  .kpi-ledger {
+    display: grid;
+    grid-template-columns: 1.45fr 0.82fr 0.95fr 1.08fr;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .kpi-cell {
+    padding: 14px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .kpi-cell:first-child {
+    background: linear-gradient(135deg, rgba(35, 74, 128, 0.24) 0%, transparent 100%);
+    border-top: 2px solid var(--accent);
+  }
+  .kpi-cell:first-child .kpi-val {
+    font-size: 26px;
+  }
+  .kpi-cell + .kpi-cell {
+    border-left: 1px solid var(--border);
+  }
+  .kpi-label {
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .kpi-val {
+    font-family: var(--mono);
+    font-size: 22px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: #f6faff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .kpi-sub {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+
+  /* Section chrome */
+  .sec-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .sec-head h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: #eef5fd;
+  }
+  .sec-note {
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  /* Asymmetric 2-column primary workbench: Devices dominant on left, Locks & Leases on right */
+  .workbench {
+    display: grid;
+    grid-template-columns: minmax(0, 1.22fr) minmax(380px, 1.0fr);
+    gap: 24px;
+    align-items: start;
+  }
+  .rail {
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+    min-width: 0;
+  }
+
+  /* Device workbench list (flat hairline rows — no nested card-in-card inception) */
+  .device-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .device-row {
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .device-row + .device-row {
+    border-top: 1px solid var(--border);
+  }
+  .dev-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px 16px;
+  }
+  .dev-ident {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+  .dev-id {
+    font-family: var(--mono);
+    font-size: 15px;
+    font-weight: 600;
+    color: #f6faff;
+    word-break: break-word;
+  }
+  .dev-kind {
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .dev-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  /* Inline status indicator (replaces pill-soup badges) */
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .s-ready { color: var(--ok); }
+  .s-ready .dot { background: var(--ok); }
+  .s-parked { color: var(--warn); }
+  .s-parked .dot { background: var(--warn); }
+  .s-err { color: var(--err); }
+  .s-err .dot { background: var(--err); }
+  .s-muted { color: var(--muted); }
+  .s-muted .dot { background: var(--muted); }
+
+  /* Interactive Framebuffer Stage (flat surface, zero nested border box when idle) */
+  .stage-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 4px;
+  }
+  .stage-viewport {
+    position: relative;
+    background: var(--stage);
+    border-top: 1px solid var(--border);
+    margin: 4px -18px -16px;
+    padding: 14px 18px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+  .stage-viewport.hidden { display: none; }
+  .stage-frame-box {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+  }
+  .stage-viewport img {
+    max-width: 100%;
+    max-height: 400px;
+    display: block;
+    cursor: crosshair;
+    border: 1px solid var(--border);
+  }
+  .tap-reticle {
+    position: absolute;
+    width: 24px;
+    height: 24px;
+    margin: -12px 0 0 -12px;
+    border-radius: 50%;
+    border: 2px solid var(--accent);
+    background: rgba(124, 182, 242, 0.24);
+    pointer-events: none;
+    animation: tap-fade 650ms ease-out forwards;
+  }
+  @keyframes tap-fade {
+    0% { transform: scale(0.6); opacity: 1; }
+    100% { transform: scale(1.45); opacity: 0; }
+  }
+  .stage-hint {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+
+  /* Responsive Tables */
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  th, td {
+    padding: 10px 14px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  th {
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--surface-alt);
+    white-space: nowrap;
+  }
+  td.mono, code {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+  td.mono-nowrap {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  td a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+    padding: 4px 0;
+  }
+
+  /* Grouped Ecosystem Ledger (replaces 27-chip pill soup) */
+  .eco-ledger {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .eco-col {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+  .eco-col + .eco-col {
+    border-left: 1px solid var(--border);
+  }
+  .eco-col-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
+    font-size: 13.5px;
+  }
+  .eco-col-count {
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .eco-items {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .eco-items li {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 13px;
+  }
+  .eco-name {
+    font-family: var(--mono);
+    color: var(--text);
+  }
+  .eco-loc {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--muted);
+    text-align: right;
+  }
+  .eco-miss .eco-name { color: var(--muted); }
+
+  /* Dialog */
+  dialog {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    max-width: 860px;
+    width: calc(100vw - 32px);
+    padding: 18px 20px;
+  }
+  dialog::backdrop { background: rgba(4, 9, 16, 0.74); }
+  .dialog-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .dialog-head h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  pre {
+    margin: 0;
+    background: var(--stage);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 14px;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.5;
+    overflow: auto;
+    max-height: 60vh;
+    color: #d6e5f7;
+  }
+
+  .empty-state {
+    padding: 16px;
+    color: var(--muted);
+    font-size: 13.5px;
+  }
+  .row-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  /* Responsive breakpoints */
+  @media (max-width: 1040px) {
+    .workbench { grid-template-columns: 1fr; }
+    .eco-ledger { grid-template-columns: 1fr; }
+    .eco-col + .eco-col { border-left: none; border-top: 1px solid var(--border); }
+  }
+  @media (max-width: 720px) {
+    header { padding: 12px 16px; }
+    main { padding: 16px 14px 32px; gap: 20px; }
+    .kpi-ledger { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpi-cell:nth-child(3) { border-left: none; }
+    .kpi-cell:nth-child(n+3) { border-top: 1px solid var(--border); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    button { transition: none; }
+    .tap-reticle { animation: none; }
+  }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <span>iosmux</span>
-    <span class="pill" id="ver">Mission Control</span>
+    <h1>iosmux</h1>
+    <span class="brand-meta" id="ver">Mission Control</span>
   </div>
-  <div class="actions">
-    <span id="status-msg" style="font-size:12px;color:var(--muted)">Loading…</span>
-    <button class="primary" onclick="loadOverview(true)">Refresh Now</button>
-    <button onclick="stopService('all')" class="danger">Stop All Services</button>
+  <div class="header-actions">
+    <span id="status-msg" class="status-line" role="status" aria-live="polite">Loading…</span>
+    <button class="primary" type="button" onclick="loadOverview(true)">Refresh Now</button>
+    <button class="danger" type="button" onclick="stopService('all')">Stop All Services</button>
   </div>
 </header>
+
 <main>
-  <div class="stats" id="stats"></div>
-  <section>
-    <h2><span>Devices & Live Preview</span><span style="font-size:11px;text-transform:none">Click screen preview to capture or inspect AX</span></h2>
-    <div class="grid" id="devices"></div>
+  <section aria-label="Overview telemetry">
+    <div class="kpi-ledger" id="stats"></div>
   </section>
-  <section>
-    <h2><span>Host 2-Phase Locks & TTL Leases</span></h2>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
-      <div id="hosts"></div>
-      <div id="leases"></div>
+
+  <div class="workbench">
+    <section aria-label="Devices and live interactive preview">
+      <div class="sec-head">
+        <h2>Devices &amp; Live Stage</h2>
+        <span class="sec-note">Capture a live frame, then click anywhere on screen to send a tap</span>
+      </div>
+      <div class="device-list" id="devices"></div>
+    </section>
+
+    <div class="rail">
+      <section aria-label="Host two-phase locks">
+        <div class="sec-head">
+          <h2>Host 2-Phase Locks</h2>
+          <span class="sec-note">Build / simulator memory guard</span>
+        </div>
+        <div class="table-wrap" id="hosts"></div>
+      </section>
+
+      <section aria-label="Active device leases">
+        <div class="sec-head">
+          <h2>Active TTL Leases</h2>
+          <span class="sec-note">Cross-driver exclusive ownership</span>
+        </div>
+        <div class="table-wrap" id="leases"></div>
+      </section>
     </div>
+  </div>
+
+  <section aria-label="Managed background services">
+    <div class="sec-head">
+      <h2>Managed Services &amp; SSH Tunnels</h2>
+      <div class="row-actions">
+        <button type="button" onclick="startService('webkit')">+ WebKit CDP</button>
+        <button type="button" onclick="startService('x86sim-hub')">+ x86sim Hub</button>
+      </div>
+    </div>
+    <div class="table-wrap" id="services"></div>
   </section>
-  <section>
-    <h2>
-      <span>Managed Services & SSH Tunnels</span>
-      <span class="row">
-        <button onclick="startService('webkit')">+ WebKit CDP</button>
-        <button onclick="startService('x86sim-hub')">+ x86sim Hub</button>
-      </span>
-    </h2>
-    <div id="services"></div>
-  </section>
-  <section>
-    <h2><span>Multi-Host Ecosystem Matrix</span><span id="eco-summary" style="font-size:11px;text-transform:none"></span></h2>
-    <div class="eco-grid" id="ecosystem"></div>
+
+  <section aria-label="Multi-host ecosystem matrix">
+    <div class="sec-head">
+      <h2>Multi-Host Ecosystem Matrix</h2>
+      <span class="sec-note" id="eco-summary"></span>
+    </div>
+    <div class="eco-ledger" id="ecosystem"></div>
   </section>
 </main>
-<dialog id="ax-modal">
-  <div class="card-head" style="margin-bottom:10px">
-    <strong id="ax-title">Accessibility Tree</strong>
-    <button onclick="document.getElementById('ax-modal').close()">Close</button>
+
+<dialog id="ax-modal" aria-labelledby="ax-title">
+  <div class="dialog-head">
+    <h3 id="ax-title">Accessibility Tree</h3>
+    <button type="button" onclick="document.getElementById('ax-modal').close()">Close</button>
   </div>
   <pre id="ax-body">Loading…</pre>
 </dialog>
+
 <script>
 const $ = (id) => document.getElementById(id);
-function badgeClass(s) {
-  const k = (s || '').toLowerCase();
-  if (k === 'ready') return 'b-ready';
-  if (k === 'parked') return 'b-parked';
-  if (k === 'unavailable' || k === 'degraded') return 'b-err';
-  return 'b-muted';
+
+function esc(val) {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
+
+function safeHref(url) {
+  const s = String(url || '').trim();
+  return /^https?:\/\//i.test(s) ? s : '';
+}
+
+function statusClass(s) {
+  const k = String(s || '').toLowerCase();
+  if (k === 'ready' || k === 'idle' || k === 'alive') return 's-ready';
+  if (k === 'parked' || k === 'building' || k === 'simulating') return 's-parked';
+  if (k === 'unavailable' || k === 'degraded' || k === 'stopped') return 's-err';
+  return 's-muted';
+}
+
+function renderStatus(label) {
+  return `<span class="status ${statusClass(label)}"><span class="dot" aria-hidden="true"></span>${esc(label)}</span>`;
+}
+
 async function loadOverview(force = false) {
   $('status-msg').textContent = force ? 'Refreshing…' : 'Syncing…';
   try {
     const r = await fetch(`/api/overview${force ? '?refresh=1' : ''}`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const d = await r.json();
     $('ver').textContent = `v${d.version} · Mission Control`;
-    const ready = (d.devices || []).filter(x => x.status === 'Ready').length;
-    const eco = d.ecosystem || { available_anywhere_count: 0, installed_count: 0, total: 0, tools: [] };
-    $('stats').innerHTML = [
-      ['Devices Ready', `${ready} / ${(d.devices || []).length}`],
-      ['Active Leases', `${(d.leases || []).length}`],
-      ['Managed Services', `${(d.services || []).filter(s => s.alive).length} alive`],
-      ['Ecosystem Tools', `${eco.available_anywhere_count}/${eco.total} (${eco.installed_count} local)`],
-    ].map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
 
-    $('devices').innerHTML = (d.devices || []).map(dev => `
-      <div class="card">
-        <div class="card-head">
-          <div><strong>${dev.id}</strong> <span class="meta">(${dev.driver} · ${dev.kind})</span></div>
-          <span class="badge ${badgeClass(dev.status)}">${dev.status}</span>
-        </div>
-        <div class="meta">${dev.summary || 'No status details'}${dev.host ? ` · host=${dev.host}` : ''}</div>
-        <div class="screen-wrap" id="wrap-${dev.id}">
-          <span class="meta">Click "Snapshot" to fetch live frame</span>
-        </div>
-        <div class="row">
-          <button class="primary" onclick="captureScreen('${dev.id}')">Snapshot</button>
-          <button onclick="inspectAx('${dev.id}')">AX Tree</button>
-          ${dev.driver === 'sim' ? `<button onclick="startService('serve-sim', '${dev.id}')">Stream (serve-sim)</button>` : ''}
-        </div>
+    const devices = d.devices || [];
+    const ready = devices.filter(x => x.status === 'Ready').length;
+    const leases = d.leases || [];
+    const services = d.services || [];
+    const aliveSvc = services.filter(s => s.alive).length;
+    const eco = d.ecosystem || { available_anywhere_count: 0, installed_count: 0, total: 0, tools: [], probed_hosts: [] };
+
+    $('stats').innerHTML = [
+      ['Devices Ready', `${ready} / ${devices.length}`, devices.length ? 'configured targets' : 'no devices'],
+      ['Active Leases', `${leases.length}`, 'TTL exclusive locks'],
+      ['Managed Services', `${aliveSvc} / ${services.length}`, 'alive background daemons'],
+      ['Ecosystem Tools', `${eco.available_anywhere_count} / ${eco.total}`, `${eco.installed_count} local installed`],
+    ].map(([k, v, sub]) => `
+      <div class="kpi-cell">
+        <span class="kpi-label">${esc(k)}</span>
+        <span class="kpi-val">${esc(v)}</span>
+        <span class="kpi-sub">${esc(sub)}</span>
       </div>`).join('');
 
-    $('hosts').innerHTML = `<table><thead><tr><th>Host</th><th>Transport</th><th>2-Phase Lock</th><th>RAM</th></tr></thead><tbody>` +
-      ((d.host_locks || []).length ? d.host_locks.map(h => `<tr><td><strong>${h.host}</strong></td><td>${h.ssh_target || h.transport}</td><td><span class="badge ${h.lock_state === 'idle' ? 'b-ready' : 'b-parked'}">${h.lock_state}</span></td><td>${h.memory_budget_gb} GB</td></tr>`).join('') : `<tr><td colspan="4" class="meta">No remote hosts configured</td></tr>`) +
+    if (!devices.length) {
+      $('devices').innerHTML = `<div class="empty-state">No devices configured in iosmux.toml yet.</div>`;
+    } else {
+      $('devices').innerHTML = devices.map((dev, idx) => `
+        <article class="device-row" data-device-id="${esc(dev.id)}">
+          <div class="dev-top">
+            <div class="dev-ident">
+              <div class="dev-id">${esc(dev.id)}</div>
+              <div class="dev-kind">${esc(dev.driver)} · ${esc(dev.kind)}${dev.host ? ` · host ${esc(dev.host)}` : ''}</div>
+            </div>
+            ${renderStatus(dev.status)}
+          </div>
+          <div class="stage-bar">
+            <span class="sec-note">${esc(dev.summary || 'No status details')}</span>
+            <div class="dev-actions">
+              <button class="primary" type="button" data-action="snap" data-idx="${idx}">Snapshot</button>
+              <button type="button" data-action="ax" data-idx="${idx}">AX Tree</button>
+              ${dev.driver === 'sim' ? `<button type="button" data-action="stream" data-idx="${idx}">Stream</button>` : ''}
+            </div>
+          </div>
+          <div class="stage-viewport hidden" id="stage-${idx}"></div>
+        </article>`).join('');
+
+      $('devices').querySelectorAll('button[data-action]').forEach((btn) => {
+        const dev = devices[Number(btn.dataset.idx)];
+        if (!dev) return;
+        const action = btn.dataset.action;
+        if (action === 'snap') btn.addEventListener('click', () => captureScreen(dev.id, Number(btn.dataset.idx)));
+        if (action === 'ax') btn.addEventListener('click', () => inspectAx(dev.id));
+        if (action === 'stream') btn.addEventListener('click', () => startService('serve-sim', dev.id));
+      });
+    }
+
+    const hosts = d.host_locks || [];
+    $('hosts').innerHTML = `<table><thead><tr><th>Host</th><th>Transport</th><th>Lock State</th><th>RAM</th></tr></thead><tbody>` +
+      (hosts.length
+        ? hosts.map(h => `<tr>
+            <td class="mono-nowrap"><strong>${esc(h.host)}</strong></td>
+            <td class="mono">${esc(h.ssh_target || h.transport)}</td>
+            <td>${renderStatus(h.lock_state)}</td>
+            <td class="mono-nowrap">${esc(h.memory_budget_gb)} GB</td>
+          </tr>`).join('')
+        : `<tr><td colspan="4" class="sec-note">No remote hosts configured</td></tr>`) +
       `</tbody></table>`;
 
-    $('leases').innerHTML = `<table><thead><tr><th>Device</th><th>Owner</th><th>Purpose</th><th></th></tr></thead><tbody>` +
-      ((d.leases || []).length ? d.leases.map(l => `<tr><td><strong>${l.device_id}</strong></td><td>${l.owner}</td><td>${l.purpose || '-'}</td><td><button class="danger" onclick="releaseLease('${l.device_id}')">Release</button></td></tr>`).join('') : `<tr><td colspan="4" class="meta">No active device leases</td></tr>`) +
+    $('leases').innerHTML = `<table><thead><tr><th>Device</th><th>Owner</th><th>Purpose</th><th>Action</th></tr></thead><tbody>` +
+      (leases.length
+        ? leases.map((l, idx) => `<tr>
+            <td class="mono-nowrap"><strong>${esc(l.device_id)}</strong></td>
+            <td class="mono">${esc(l.owner)}</td>
+            <td>${esc(l.purpose || '—')}</td>
+            <td><button class="danger" type="button" data-release-idx="${idx}">Release</button></td>
+          </tr>`).join('')
+        : `<tr><td colspan="4" class="sec-note">No active device leases</td></tr>`) +
       `</tbody></table>`;
+    $('leases').querySelectorAll('button[data-release-idx]').forEach((btn) => {
+      const lease = leases[Number(btn.dataset.releaseIdx)];
+      if (lease) btn.addEventListener('click', () => releaseLease(lease.device_id));
+    });
 
-    $('services').innerHTML = `<table><thead><tr><th>ID</th><th>Backend</th><th>Status</th><th>URL</th><th>SSH</th><th></th></tr></thead><tbody>` +
-      ((d.services || []).length ? d.services.map(s => `<tr><td><code>${s.id}</code></td><td>${s.backend}</td><td><span class="badge ${s.alive ? 'b-ready' : 'b-err'}">${s.alive ? 'ALIVE' : 'STOPPED'}</span></td><td>${s.url ? `<a href="${s.url}" target="_blank" style="color:var(--accent)">${s.url}</a>` : '-'}</td><td>${s.ssh_host || 'local'}</td><td><button class="danger" onclick="stopService('${s.id}')">Stop</button></td></tr>`).join('') : `<tr><td colspan="6" class="meta">No active managed services</td></tr>`) +
+    $('services').innerHTML = `<table><thead><tr><th>ID</th><th>Backend</th><th>Status</th><th>Endpoint</th><th>Host</th><th>Action</th></tr></thead><tbody>` +
+      (services.length
+        ? services.map((s, idx) => {
+            const href = safeHref(s.url);
+            const urlCell = href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(href)}</a>` : '—';
+            return `<tr>
+              <td class="mono">${esc(s.id)}</td>
+              <td class="mono">${esc(s.backend)}</td>
+              <td>${renderStatus(s.alive ? 'Alive' : 'Stopped')}</td>
+              <td class="mono">${urlCell}</td>
+              <td class="mono">${esc(s.ssh_host || 'local')}</td>
+              <td><button class="danger" type="button" data-stop-idx="${idx}">Stop</button></td>
+            </tr>`;
+          }).join('')
+        : `<tr><td colspan="6" class="sec-note">No active managed services</td></tr>`) +
       `</tbody></table>`;
+    $('services').querySelectorAll('button[data-stop-idx]').forEach((btn) => {
+      const svc = services[Number(btn.dataset.stopIdx)];
+      if (svc) btn.addEventListener('click', () => stopService(svc.id));
+    });
 
-    $('eco-summary').textContent = `Probed hosts: ${(eco.probed_hosts || []).join(', ')}`;
-    $('ecosystem').innerHTML = (eco.tools || []).map(t => {
+    $('eco-summary').textContent = (eco.probed_hosts || []).length
+      ? `Probed hosts: ${eco.probed_hosts.join(', ')}`
+      : 'Local host only';
+
+    const localTools = [];
+    const remoteTools = [];
+    const missingTools = [];
+    for (const t of (eco.tools || [])) {
       const rem = Object.keys(t.remote_paths || {});
-      const cls = t.installed ? 'eco-local' : (rem.length ? 'eco-remote' : 'eco-miss');
-      const tag = t.installed ? 'local' : (rem.length ? rem.join(',') : 'missing');
-      return `<div class="eco-chip ${cls}" title="${t.summary}"><strong>${t.id}</strong> · ${tag}</div>`;
-    }).join('');
+      if (t.installed) localTools.push({ id: t.id, loc: 'local', summary: t.summary });
+      else if (rem.length) remoteTools.push({ id: t.id, loc: rem.join(', '), summary: t.summary });
+      else missingTools.push({ id: t.id, loc: 'not found', summary: t.summary });
+    }
+    const renderEcoCol = (title, items, extraClass = '') => `
+      <div class="eco-col ${extraClass}">
+        <div class="eco-col-head"><span>${esc(title)}</span><span class="eco-col-count">${items.length}</span></div>
+        <ul class="eco-items">
+          ${items.length
+            ? items.map(it => `<li title="${esc(it.summary)}"><span class="eco-name">${esc(it.id)}</span><span class="eco-loc">${esc(it.loc)}</span></li>`).join('')
+            : `<li class="sec-note">None</li>`}
+        </ul>
+      </div>`;
+    $('ecosystem').innerHTML =
+      renderEcoCol('Local Available', localTools) +
+      renderEcoCol('Remote Host Available', remoteTools) +
+      renderEcoCol('Not Installed', missingTools, 'eco-miss');
 
     $('status-msg').textContent = `Updated ${new Date().toLocaleTimeString()}`;
   } catch (e) {
-    $('status-msg').textContent = `Error: ${e}`;
+    $('status-msg').textContent = `Error: ${e.message || e}`;
   }
 }
-function captureScreen(id) {
-  const wrap = $(`wrap-${id}`);
-  wrap.innerHTML = `<span class="meta">Capturing ${id}…</span>`;
+
+function captureScreen(id, idx) {
+  const stage = $(`stage-${idx}`);
+  if (!stage) return;
+  stage.classList.remove('hidden');
+  stage.innerHTML = `<span class="stage-hint">Capturing live frame from ${esc(id)}…</span>`;
+
   const img = new Image();
-  img.onload = () => { wrap.innerHTML = ''; wrap.appendChild(img); };
-  img.onerror = () => { wrap.innerHTML = `<span class="meta" style="color:var(--err)">Failed to capture frame (device parked/offline?)</span>`; };
+  img.alt = `Live screen of ${id}`;
+  img.onload = () => {
+    const box = document.createElement('div');
+    box.className = 'stage-frame-box';
+    box.appendChild(img);
+
+    const hint = document.createElement('span');
+    hint.className = 'stage-hint';
+    hint.textContent = `Click anywhere on screen to tap (${img.naturalWidth}×${img.naturalHeight})`;
+
+    img.addEventListener('click', async (ev) => {
+      const rect = img.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const rx = ev.clientX - rect.left;
+      const ry = ev.clientY - rect.top;
+      const devX = Math.round((rx / rect.width) * img.naturalWidth);
+      const devY = Math.round((ry / rect.height) * img.naturalHeight);
+
+      const reticle = document.createElement('span');
+      reticle.className = 'tap-reticle';
+      reticle.style.left = `${rx}px`;
+      reticle.style.top = `${ry}px`;
+      box.appendChild(reticle);
+      setTimeout(() => reticle.remove(), 700);
+
+      $('status-msg').textContent = `Tapping ${id} at (${devX}, ${devY})…`;
+      try {
+        const resp = await fetch(`/api/devices/${encodeURIComponent(id)}/tap`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ x: devX, y: devY }),
+        });
+        const res = await resp.json();
+        if (!resp.ok || !res.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+        hint.textContent = `Tapped (${devX}, ${devY}) — refreshing frame…`;
+        $('status-msg').textContent = `Tapped ${id} at (${devX}, ${devY})`;
+        setTimeout(() => captureScreen(id, idx), 350);
+      } catch (err) {
+        hint.textContent = `Tap failed: ${err.message || err}`;
+        $('status-msg').textContent = `Tap failed on ${id}`;
+      }
+    });
+
+    stage.innerHTML = '';
+    stage.appendChild(box);
+    stage.appendChild(hint);
+  };
+  img.onerror = () => {
+    stage.innerHTML = `<span class="stage-hint" style="color:var(--err)">Failed to capture frame (device parked or offline?)</span>`;
+  };
   img.src = `/api/devices/${encodeURIComponent(id)}/screen.jpg?t=${Date.now()}`;
 }
+
 async function inspectAx(id) {
-  $('ax-title').textContent = `AX Tree · ${id}`;
+  $('ax-title').textContent = `Accessibility Tree · ${id}`;
   $('ax-body').textContent = 'Fetching accessibility hierarchy…';
   $('ax-modal').showModal();
-  const r = await fetch(`/api/devices/${encodeURIComponent(id)}/ax`);
-  const d = await r.json();
-  $('ax-body').textContent = d.compact || d.error || JSON.stringify(d, null, 2);
+  try {
+    const r = await fetch(`/api/devices/${encodeURIComponent(id)}/ax`);
+    const d = await r.json();
+    $('ax-body').textContent = d.compact || d.error || JSON.stringify(d, null, 2);
+  } catch (e) {
+    $('ax-body').textContent = `Error: ${e.message || e}`;
+  }
 }
+
 async function releaseLease(deviceId) {
-  await fetch('/api/leases/release', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ device_id: deviceId }) });
+  await fetch('/api/leases/release', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ device_id: deviceId }),
+  });
   loadOverview(false);
 }
+
 async function startService(backend, deviceId = null) {
   $('status-msg').textContent = `Starting ${backend}…`;
-  await fetch('/api/services/start', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ backend, device_id: deviceId }) });
+  await fetch('/api/services/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ backend, device_id: deviceId }),
+  });
   loadOverview(false);
 }
+
 async function stopService(id) {
-  await fetch('/api/services/stop', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ id }) });
+  await fetch('/api/services/stop', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
+  });
   loadOverview(false);
 }
+
 loadOverview(false);
 </script>
 </body>

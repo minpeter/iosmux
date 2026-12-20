@@ -721,9 +721,37 @@ mod tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
+                let mut req_bytes = Vec::new();
                 let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos);
+                        if let Ok(head) = std::str::from_utf8(&req_bytes[..pos]) {
+                            for line in head.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pos) = header_end
+                        && req_bytes.len() >= pos + 4 + content_len
+                    {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_bytes);
                 let body = if req.starts_with("GET /status") {
                     r#"{"sessionId":"sess-1","value":{"ready":true}}"#.to_string()
                 } else if req.starts_with("GET /screenshot") {
@@ -737,6 +765,7 @@ mod tests {
                     body
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
             }
         });
 

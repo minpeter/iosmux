@@ -1,0 +1,1407 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    IphoneSim,
+    IpadSim,
+    WatchSim,
+    VisionSim,
+    TvSim,
+    DuoSim,
+    #[serde(rename = "x86sim", alias = "x86_sim")]
+    X86Sim,
+    #[serde(rename = "x86sim_watch", alias = "x86_sim_watch")]
+    X86SimWatch,
+    #[serde(rename = "x86sim_vision", alias = "x86_sim_vision")]
+    X86SimVision,
+    #[serde(rename = "x86sim_tv", alias = "x86_sim_tv")]
+    X86SimTv,
+    #[serde(rename = "x86sim_duo", alias = "x86_sim_duo")]
+    X86SimDuo,
+    Vphone,
+    PhysicalIphone,
+    PhysicalIpad,
+    MacCatalystIpa,
+}
+
+impl DeviceKind {
+    pub fn is_ipad(&self) -> bool {
+        matches!(self, DeviceKind::IpadSim | DeviceKind::PhysicalIpad)
+    }
+
+    pub fn is_watch(&self) -> bool {
+        matches!(self, DeviceKind::WatchSim | DeviceKind::X86SimWatch)
+    }
+
+    pub fn is_vision(&self) -> bool {
+        matches!(self, DeviceKind::VisionSim | DeviceKind::X86SimVision)
+    }
+
+    pub fn is_tv(&self) -> bool {
+        matches!(self, DeviceKind::TvSim | DeviceKind::X86SimTv)
+    }
+
+    pub fn is_duo(&self) -> bool {
+        matches!(self, DeviceKind::DuoSim | DeviceKind::X86SimDuo)
+    }
+
+    pub fn is_x86sim(&self) -> bool {
+        matches!(
+            self,
+            DeviceKind::X86Sim
+                | DeviceKind::X86SimWatch
+                | DeviceKind::X86SimVision
+                | DeviceKind::X86SimTv
+                | DeviceKind::X86SimDuo
+        )
+    }
+
+    pub fn is_simulator(&self) -> bool {
+        matches!(
+            self,
+            DeviceKind::IphoneSim
+                | DeviceKind::IpadSim
+                | DeviceKind::WatchSim
+                | DeviceKind::VisionSim
+                | DeviceKind::TvSim
+                | DeviceKind::DuoSim
+                | DeviceKind::X86Sim
+                | DeviceKind::X86SimWatch
+                | DeviceKind::X86SimVision
+                | DeviceKind::X86SimTv
+                | DeviceKind::X86SimDuo
+        )
+    }
+
+    /// Apple OS platform identifier (`ios`, `ipados`, `watchos`, `visionos`, `tvos`, `macos`).
+    pub fn platform(&self) -> &'static str {
+        match self {
+            DeviceKind::IpadSim | DeviceKind::PhysicalIpad => "ipados",
+            DeviceKind::WatchSim | DeviceKind::X86SimWatch => "watchos",
+            DeviceKind::VisionSim | DeviceKind::X86SimVision => "visionos",
+            DeviceKind::TvSim | DeviceKind::X86SimTv => "tvos",
+            DeviceKind::MacCatalystIpa => "macos",
+            DeviceKind::IphoneSim
+            | DeviceKind::DuoSim
+            | DeviceKind::X86Sim
+            | DeviceKind::X86SimDuo
+            | DeviceKind::Vphone
+            | DeviceKind::PhysicalIphone => "ios",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DriverCapabilities {
+    pub supports_source_build: bool,
+    pub supports_arm64_ipa: bool,
+    pub supports_simulator_app: bool,
+    pub native_ax_tree: bool,
+    pub instant_appearance: bool,
+    pub deterministic_status_bar: bool,
+    pub fast_resume: bool,
+    pub split_view: bool,
+    pub zero_wda: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AppArtifact {
+    BundleId {
+        id: String,
+    },
+    AppBundle {
+        path: PathBuf,
+    },
+    IpaFile {
+        path: PathBuf,
+    },
+    SourceRepo {
+        url_or_path: String,
+        scheme: Option<String>,
+    },
+}
+
+impl AppArtifact {
+    /// Heuristic classifier for CLI/MCP string targets.
+    pub fn parse(input: &str) -> Self {
+        let trimmed = input.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with(".ipa") || lower.ends_with(".xcarchive") {
+            return Self::IpaFile {
+                path: PathBuf::from(trimmed),
+            };
+        }
+        if lower.ends_with(".app") || lower.ends_with(".app.zip") {
+            return Self::AppBundle {
+                path: PathBuf::from(trimmed),
+            };
+        }
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("git@")
+            || lower.ends_with(".git")
+            || lower.ends_with(".xcodeproj")
+            || lower.ends_with(".xcworkspace")
+            || trimmed.contains('/')
+        {
+            return Self::SourceRepo {
+                url_or_path: trimmed.to_string(),
+                scheme: None,
+            };
+        }
+        Self::BundleId {
+            id: trimmed.to_string(),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::BundleId { id } => format!("bundle:{id}"),
+            Self::AppBundle { path } => format!("app:{}", path.display()),
+            Self::IpaFile { path } => format!("ipa:{}", path.display()),
+            Self::SourceRepo { url_or_path, .. } => format!("source:{url_or_path}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TapTarget {
+    Point { x: f32, y: f32 },
+    Ref { ref_id: String },
+    Text { query: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyAction {
+    Home,
+    Back,
+    Enter,
+    Escape,
+    Delete,
+    Tab,
+    Named(String),
+}
+
+impl KeyAction {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "home" => Self::Home,
+            "back" => Self::Back,
+            "enter" | "return" => Self::Enter,
+            "esc" | "escape" => Self::Escape,
+            "delete" | "backspace" => Self::Delete,
+            "tab" => Self::Tab,
+            other => Self::Named(other.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettleResult {
+    pub moved: bool,
+    pub settled: bool,
+    pub elapsed_ms: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverResult {
+    pub recovered: bool,
+    pub method: String,
+    pub elapsed_ms: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolLease {
+    pub pool: String,
+    pub phone: String,
+    pub ttl_secs: u64,
+    pub frozen: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct RectF32 {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl RectF32 {
+    pub fn center(&self) -> (f32, f32) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AxSource {
+    AgentDevice,
+    Baguette,
+    SimUse,
+    Axe,
+    X86Sim,
+    VphoneUiTree,
+    CoreDeviceZeroWda,
+    Wda,
+    OcrFallback,
+}
+
+/// Centralized secret/secure-field redaction (inspired by simee#4627/#4631 & sim-use#193).
+pub fn is_secure_role_or_label(role: &str, label: &str) -> bool {
+    let r = role.to_ascii_lowercase();
+    let l = label.to_ascii_lowercase();
+    r.contains("secure")
+        || r.contains("password")
+        || l.contains("password")
+        || l.contains("passcode")
+        || l.contains("secret")
+        || l.contains("api key")
+        || l.contains("api_key")
+        || l.contains("api-key")
+        || l.contains("private key")
+        || l.contains("private_key")
+        || l.contains("token")
+        || l.contains("bearer")
+        || l.contains("otp")
+        || l.contains("totp")
+        || l.contains("2fa")
+        || l.contains("cvv")
+        || l.contains("cvc")
+        || l.contains("pin code")
+        || l.contains("pin_code")
+        || l.contains("verification code")
+}
+
+pub fn redact_secret_value(
+    is_secure: bool,
+    role: &str,
+    label: &str,
+    value: Option<String>,
+) -> Option<String> {
+    let val = value?;
+    if val.is_empty() {
+        return None;
+    }
+    if is_secure || is_secure_role_or_label(role, label) {
+        Some("[REDACTED]".into())
+    } else {
+        Some(val)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AxNode {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
+    pub role: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub clickable: bool,
+    pub frame: RectF32,
+    #[serde(default)]
+    pub hidden_content_below: bool,
+    #[serde(default)]
+    pub occluded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub under: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_point: Option<(f32, f32)>,
+    #[serde(default)]
+    pub is_secure: bool,
+}
+
+impl AxNode {
+    /// Preferred tap coordinate: explicit `accessibilityActivationPoint` if present, else frame center.
+    pub fn tap_point(&self) -> (f32, f32) {
+        self.activation_point.unwrap_or_else(|| self.frame.center())
+    }
+
+    pub fn display_ref(&self, idx: usize) -> String {
+        self.ref_id
+            .clone()
+            .unwrap_or_else(|| format!("@e{}", idx + 1))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AxSnapshot {
+    pub source: AxSource,
+    pub point_width: f32,
+    pub point_height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_bundle_id: Option<String>,
+    #[serde(default)]
+    pub rev: String,
+    #[serde(default)]
+    pub screen_identity: String,
+    pub nodes: Vec<AxNode>,
+}
+
+impl AxSnapshot {
+    /// Sanitize secure values, fill missing `@eN` refs, and compute deterministic
+    /// 64-bit `rev` hash + `screen_identity` (excluding volatile status-bar clocks).
+    pub fn finalize(mut self) -> Self {
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            if node.ref_id.is_none() {
+                node.ref_id = Some(format!("@e{}", i + 1));
+            }
+            if is_secure_role_or_label(&node.role, &node.label) {
+                node.is_secure = true;
+            }
+            node.value =
+                redact_secret_value(node.is_secure, &node.role, &node.label, node.value.take());
+        }
+        self.rev = self.compute_rev();
+        self.screen_identity = self.compute_screen_identity();
+        self
+    }
+
+    /// 64-bit FNV-1a hash over normalized AX nodes (ignoring status bar / volatile clocks).
+    pub fn compute_rev(&self) -> String {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, s: &str| {
+            for b in s.as_bytes() {
+                *h ^= *b as u64;
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+            *h ^= 0xff;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        if let Some(b) = &self.front_bundle_id {
+            mix(&mut h, b);
+        }
+        let structured_count = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                let r = n.role.to_ascii_lowercase();
+                !matches!(r.as_str(), "text" | "ocr" | "statictext")
+                    && !r.contains("statusbar")
+                    && !r.contains("status_bar")
+                    && !(n.frame.y > 0.0 && n.frame.y < 54.0 && n.frame.h <= 44.0)
+            })
+            .count();
+        let has_native_structure = structured_count >= 3;
+
+        let mut item_keys: Vec<String> = Vec::with_capacity(self.nodes.len());
+        for n in &self.nodes {
+            let role_l = n.role.to_ascii_lowercase();
+            let label_l = n.label.to_ascii_lowercase();
+            if role_l.contains("statusbar")
+                || role_l.contains("status_bar")
+                || (n.frame.y > 0.0 && n.frame.y < 54.0 && n.frame.h <= 44.0)
+                || label_l.contains("battery power")
+                || label_l == "cellular"
+                || label_l.contains("wi-fi")
+            {
+                continue;
+            }
+            // Ignore sporadic supplemental OCR / anonymous text nodes on screens with rich native AX structure.
+            if has_native_structure
+                && !n.clickable
+                && matches!(role_l.as_str(), "ocr" | "text")
+                && (n.id.is_empty() || n.id.starts_with('@'))
+            {
+                continue;
+            }
+            // Quantize frame to 4pt buckets to avoid 1pt jitter invalidating rev
+            let qx = (n.frame.x / 4.0).round() as i32;
+            let qy = (n.frame.y / 4.0).round() as i32;
+            item_keys.push(format!(
+                "{}|{}|{}|{}|{}|{qx},{qy}",
+                n.role,
+                n.label,
+                n.value.as_deref().unwrap_or(""),
+                if n.clickable { '1' } else { '0' },
+                if n.occluded { 'c' } else { 'v' },
+            ));
+        }
+        item_keys.sort();
+        for k in &item_keys {
+            mix(&mut h, k);
+        }
+        format!("{h:016x}")
+    }
+
+    /// Structured screen identity (`front_bundle|heading|sheet/alert`), inspired by simee#4623.
+    pub fn compute_screen_identity(&self) -> String {
+        let front = self.front_bundle_id.as_deref().unwrap_or("unknown");
+        let heading = self
+            .nodes
+            .iter()
+            .find(|n| {
+                let r = n.role.to_ascii_lowercase();
+                (r.contains("heading") || r.contains("navigationbar") || r.contains("title"))
+                    && !n.label.is_empty()
+            })
+            .map(|n| n.label.as_str())
+            .unwrap_or("");
+        let alert = self
+            .nodes
+            .iter()
+            .find(|n| {
+                let r = n.role.to_ascii_lowercase();
+                r.contains("alert") || r.contains("sheet") || r.contains("dialog")
+            })
+            .map(|n| {
+                if n.label.is_empty() {
+                    n.role.as_str()
+                } else {
+                    n.label.as_str()
+                }
+            })
+            .unwrap_or("");
+        if alert.is_empty() && heading.is_empty() {
+            front.to_string()
+        } else if alert.is_empty() {
+            format!("{front}|{heading}")
+        } else {
+            format!("{front}|{heading}|overlay:{alert}")
+        }
+    }
+
+    /// Extract right-pane nodes on iPad SplitView layouts (`x >= detail_x_ratio * point_width`).
+    pub fn split_view_detail_nodes(&self, detail_x_ratio: f32) -> Vec<&AxNode> {
+        let cutoff = self.point_width * detail_x_ratio;
+        self.nodes.iter().filter(|n| n.frame.x >= cutoff).collect()
+    }
+
+    /// Case-insensitive substring check across all node labels, values, identifiers, and `screen_identity`.
+    pub fn contains_text(&self, needle: &str) -> bool {
+        let q = needle.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        if self.screen_identity.to_ascii_lowercase().contains(&q) {
+            return true;
+        }
+        self.nodes.iter().any(|n| {
+            n.label.to_ascii_lowercase().contains(&q)
+                || n.id.to_ascii_lowercase().contains(&q)
+                || n.value
+                    .as_deref()
+                    .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
+        })
+    }
+
+    /// Query all nodes matching a CSS-like selector (`@eN`, `id:...`, `#id`, `role:...`,
+    /// `button:Label`, `text~=glob`, or plain label/substring).
+    pub fn query_selector(&self, raw: &str) -> Vec<&AxNode> {
+        crate::selector::Selector::parse(raw).query(self)
+    }
+
+    /// Return the highest-priority node matching a CSS-like selector.
+    pub fn find_first_selector(&self, raw: &str) -> Option<&AxNode> {
+        crate::selector::Selector::parse(raw).find_first(self)
+    }
+
+    /// Hit-test a point `(x, y)` in screen points and return the deepest non-occluded node.
+    pub fn node_at_point(&self, x: f32, y: f32) -> Option<&AxNode> {
+        crate::selector::node_at_point(self, x, y)
+    }
+
+    /// Resolve a `TapTarget` (`Ref` or `Text`/selector) to a concrete node.
+    pub fn resolve_target(&self, target: &TapTarget) -> Option<&AxNode> {
+        match target {
+            TapTarget::Point { .. } => None,
+            TapTarget::Ref { ref_id } => {
+                crate::selector::Selector::Ref(ref_id.trim().to_string()).find_first(self)
+            }
+            TapTarget::Text { query } => self.find_first_selector(query),
+        }
+    }
+
+    /// Token-efficient compact rendering for LLMs & CLI (3-5x smaller than pretty JSON).
+    pub fn to_compact_text(&self, interactive_only: bool, max_nodes: Option<usize>) -> String {
+        let mut lines = Vec::new();
+        let front = self.front_bundle_id.as_deref().unwrap_or("-");
+        lines.push(format!(
+            "screen {}x{} pt · front {} · rev {} · id {} · nodes {}",
+            self.point_width as i32,
+            self.point_height as i32,
+            front,
+            if self.rev.is_empty() { "-" } else { &self.rev },
+            if self.screen_identity.is_empty() {
+                "-"
+            } else {
+                &self.screen_identity
+            },
+            self.nodes.len()
+        ));
+        let filtered: Vec<(usize, &AxNode)> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !interactive_only || n.clickable)
+            .collect();
+        let total = filtered.len();
+        let limit = max_nodes.unwrap_or(total);
+        for (i, n) in filtered.iter().take(limit) {
+            let ref_id = n.display_ref(*i);
+            let (cx, cy) = n.tap_point();
+            let mut flags = Vec::new();
+            if n.occluded {
+                if let Some(u) = &n.under {
+                    flags.push(format!("[covered:{u}]"));
+                } else {
+                    flags.push("[covered]".into());
+                }
+            }
+            if n.is_secure {
+                flags.push("[secure]".into());
+            }
+            if n.hidden_content_below {
+                flags.push("[more-below]".into());
+            }
+            let val_part = n
+                .value
+                .as_deref()
+                .map(|v| format!(" val=\"{v}\""))
+                .unwrap_or_default();
+            let id_part =
+                if !n.id.is_empty() && n.id != ref_id && n.id != ref_id.trim_start_matches('@') {
+                    if n.id.contains(char::is_whitespace) {
+                        format!(" id=\"{}\"", n.id)
+                    } else {
+                        format!(" id={}", n.id)
+                    }
+                } else {
+                    String::new()
+                };
+            let flag_part = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", flags.join(" "))
+            };
+            lines.push(format!(
+                "{ref_id} {} \"{}\"{val_part}{id_part}{flag_part} ({:.0},{:.0})",
+                n.role, n.label, cx, cy
+            ));
+        }
+        if total > limit {
+            lines.push(format!(
+                "... ({} more nodes truncated; pass --all or higher limit)",
+                total - limit
+            ));
+        }
+        lines.join("\n")
+    }
+
+    /// Compact diff against a previous snapshot; returns `"The screen did not change."` if `rev` matches.
+    pub fn diff_against(&self, prev: &AxSnapshot) -> String {
+        if !self.rev.is_empty() && self.rev == prev.rev {
+            return format!("The screen did not change. (rev {})", self.rev);
+        }
+        let prev_keys: HashSet<String> = prev
+            .nodes
+            .iter()
+            .map(|n| {
+                format!(
+                    "{}|{}|{}",
+                    n.role,
+                    n.label,
+                    n.value.as_deref().unwrap_or("")
+                )
+            })
+            .collect();
+        let cur_keys: HashSet<String> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                format!(
+                    "{}|{}|{}",
+                    n.role,
+                    n.label,
+                    n.value.as_deref().unwrap_or("")
+                )
+            })
+            .collect();
+
+        let mut lines = vec![format!(
+            "diff rev {} -> {} · front {} · id {}",
+            prev.rev,
+            self.rev,
+            self.front_bundle_id.as_deref().unwrap_or("-"),
+            self.screen_identity
+        )];
+        let mut added = 0usize;
+        for (i, n) in self.nodes.iter().enumerate() {
+            let k = format!(
+                "{}|{}|{}",
+                n.role,
+                n.label,
+                n.value.as_deref().unwrap_or("")
+            );
+            if !prev_keys.contains(&k) {
+                let (cx, cy) = n.tap_point();
+                lines.push(format!(
+                    "+ {} {} \"{}\" ({:.0},{:.0})",
+                    n.display_ref(i),
+                    n.role,
+                    n.label,
+                    cx,
+                    cy
+                ));
+                added += 1;
+            }
+        }
+        let mut removed = 0usize;
+        for n in &prev.nodes {
+            let k = format!(
+                "{}|{}|{}",
+                n.role,
+                n.label,
+                n.value.as_deref().unwrap_or("")
+            );
+            if !cur_keys.contains(&k) {
+                lines.push(format!("- {} \"{}\"", n.role, n.label));
+                removed += 1;
+            }
+        }
+        if added == 0 && removed == 0 {
+            lines.push("(layout positions changed; node labels unchanged)".into());
+        }
+        lines.join("\n")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameMeta {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub captured_at: DateTime<Utc>,
+}
+
+/// Raw in-memory RGB24 frame for zero-disk-I/O image pipelines (MCP inline JPEG, Set-of-Mark).
+#[derive(Debug, Clone)]
+pub struct RgbFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    Ready,
+    Parked,
+    Degraded,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthReport {
+    pub device_id: String,
+    pub kind: DeviceKind,
+    pub status: HealthStatus,
+    pub summary: String,
+    #[serde(default)]
+    pub details: Vec<String>,
+    pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RouteRequest {
+    pub artifact: Option<AppArtifact>,
+    #[serde(default)]
+    pub form_factors: Vec<String>,
+    #[serde(default)]
+    pub driver_override: Vec<String>,
+    #[serde(default)]
+    pub require_native_ax: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteCandidate {
+    pub device_id: String,
+    pub kind: DeviceKind,
+    pub score: i32,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteDecision {
+    pub target: String,
+    pub lane: String,
+    pub selected: Vec<RouteCandidate>,
+    pub rejected: Vec<(String, String)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ax_snapshot_computes_rev_redacts_secrets_and_diffs() {
+        let s1 = AxSnapshot {
+            source: AxSource::X86Sim,
+            point_width: 402.0,
+            point_height: 874.0,
+            front_bundle_id: Some("com.apple.Preferences".into()),
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![
+                AxNode {
+                    id: "pw".into(),
+                    role: "secureTextField".into(),
+                    label: "Password".into(),
+                    value: Some("super-secret-123".into()),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 20.0,
+                        y: 100.0,
+                        w: 360.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "gen".into(),
+                    role: "button".into(),
+                    label: "General".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 20.0,
+                        y: 200.0,
+                        w: 360.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                },
+            ],
+        }
+        .finalize();
+
+        assert_eq!(s1.nodes[0].value.as_deref(), Some("[REDACTED]"));
+        assert!(s1.nodes[0].is_secure);
+        assert_eq!(s1.rev.len(), 16);
+        assert!(
+            s1.diff_against(&s1)
+                .starts_with("The screen did not change.")
+        );
+        let compact = s1.to_compact_text(true, None);
+        assert!(compact.contains("@e1"));
+        assert!(compact.contains("[REDACTED]"));
+        assert!(!compact.contains("super-secret-123"));
+
+        // Status-bar band jitter (y < 54, h <= 44) should not invalidate rev.
+        let mut s2 = s1.clone();
+        s2.nodes.push(AxNode {
+            id: "clock".into(),
+            role: "text".into(),
+            label: "9:42".into(),
+            frame: RectF32 {
+                x: 20.0,
+                y: 12.0,
+                w: 50.0,
+                h: 22.0,
+            },
+            ..Default::default()
+        });
+        let s2 = s2.finalize();
+        assert_eq!(s1.rev, s2.rev);
+
+        // Supplemental OCR/anonymous text echoes on a structured screen (>=3 native nodes)
+        // must not cause spurious rev invalidation.
+        let mut s3 = s1.clone();
+        s3.nodes.push(AxNode {
+            id: "about".into(),
+            role: "button".into(),
+            label: "About".into(),
+            clickable: true,
+            frame: RectF32 {
+                x: 20.0,
+                y: 300.0,
+                w: 360.0,
+                h: 44.0,
+            },
+            ..Default::default()
+        });
+        let s3 = s3.finalize();
+        let mut s4 = s3.clone();
+        s4.nodes.push(AxNode {
+            id: "@e29".into(),
+            ref_id: Some("@e29".into()),
+            role: "text".into(),
+            label: "About".into(),
+            clickable: false,
+            frame: RectF32 {
+                x: 100.0,
+                y: 320.0,
+                w: 40.0,
+                h: 16.0,
+            },
+            ..Default::default()
+        });
+        let s4 = s4.finalize();
+        assert_eq!(s3.rev, s4.rev);
+    }
+
+    #[test]
+    fn artifact_parse_handles_xcarchive_and_app_zip() {
+        assert!(matches!(
+            AppArtifact::parse("/tmp/MyApp.xcarchive"),
+            AppArtifact::IpaFile { .. }
+        ));
+        assert!(matches!(
+            AppArtifact::parse("/tmp/MyApp.app.zip"),
+            AppArtifact::AppBundle { .. }
+        ));
+    }
+}
+
+/// Device orientation for rotation testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceOrientation {
+    Portrait,
+    PortraitUpsideDown,
+    LandscapeLeft,
+    LandscapeRight,
+}
+
+impl DeviceOrientation {
+    pub fn as_sim_arg(self) -> &'static str {
+        match self {
+            Self::Portrait => "portrait",
+            Self::PortraitUpsideDown => "portraitUpsideDown",
+            Self::LandscapeLeft => "landscapeLeft",
+            Self::LandscapeRight => "landscapeRight",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        let norm = s.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "portrait" | "p" | "0" => Some(Self::Portrait),
+            "portrait_upside_down" | "portraitupsidedown" | "upsidedown" | "180" => {
+                Some(Self::PortraitUpsideDown)
+            }
+            "landscape_left" | "landscapeleft" | "landscape" | "left" | "90" => {
+                Some(Self::LandscapeLeft)
+            }
+            "landscape_right" | "landscaperight" | "right" | "270" => Some(Self::LandscapeRight),
+            _ => None,
+        }
+    }
+}
+
+/// Physical/system hardware button or device event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareAction {
+    Shake,
+    MemoryWarning,
+    AppSwitcher,
+    Lock,
+    Side,
+    VolumeUp,
+    VolumeDown,
+    Siri,
+    ActionButton,
+    Wallet,
+    Mute,
+}
+
+impl HardwareAction {
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shake" => Some(Self::Shake),
+            "memory_warning" | "memwarn" | "memory-warning" => Some(Self::MemoryWarning),
+            "app_switcher" | "appswitcher" | "app-switcher" => Some(Self::AppSwitcher),
+            "lock" => Some(Self::Lock),
+            "side" | "power" => Some(Self::Side),
+            "volume_up" | "volup" | "volume-up" => Some(Self::VolumeUp),
+            "volume_down" | "voldown" | "volume-down" => Some(Self::VolumeDown),
+            "siri" => Some(Self::Siri),
+            "action" | "action_button" | "action-button" => Some(Self::ActionButton),
+            "wallet" | "apple_pay" => Some(Self::Wallet),
+            "mute" | "ringer" => Some(Self::Mute),
+            _ => None,
+        }
+    }
+}
+
+/// iOS Dynamic Type (`UIContentSizeCategory`) setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DynamicTypeSize {
+    ExtraSmall,
+    Small,
+    Medium,
+    Large,
+    ExtraLarge,
+    ExtraExtraLarge,
+    ExtraExtraExtraLarge,
+    AccessibilityMedium,
+    AccessibilityLarge,
+    AccessibilityExtraLarge,
+    AccessibilityExtraExtraLarge,
+    AccessibilityExtraExtraExtraLarge,
+    Increment,
+    Decrement,
+}
+
+impl DynamicTypeSize {
+    pub fn as_simctl_arg(self) -> &'static str {
+        match self {
+            Self::ExtraSmall => "extra-small",
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+            Self::ExtraLarge => "extra-large",
+            Self::ExtraExtraLarge => "extra-extra-large",
+            Self::ExtraExtraExtraLarge => "extra-extra-extra-large",
+            Self::AccessibilityMedium => "accessibility-medium",
+            Self::AccessibilityLarge => "accessibility-large",
+            Self::AccessibilityExtraLarge => "accessibility-extra-large",
+            Self::AccessibilityExtraExtraLarge => "accessibility-extra-extra-large",
+            Self::AccessibilityExtraExtraExtraLarge => "accessibility-extra-extra-extra-large",
+            Self::Increment => "increment",
+            Self::Decrement => "decrement",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "extra-small" | "xs" => Some(Self::ExtraSmall),
+            "small" | "s" => Some(Self::Small),
+            "medium" | "m" => Some(Self::Medium),
+            "large" | "l" | "default" => Some(Self::Large),
+            "extra-large" | "xl" => Some(Self::ExtraLarge),
+            "extra-extra-large" | "xxl" => Some(Self::ExtraExtraLarge),
+            "extra-extra-extra-large" | "xxxl" => Some(Self::ExtraExtraExtraLarge),
+            "accessibility-medium" | "ax1" | "ax-m" => Some(Self::AccessibilityMedium),
+            "accessibility-large" | "ax2" | "ax-l" => Some(Self::AccessibilityLarge),
+            "accessibility-extra-large" | "ax3" | "ax-xl" => Some(Self::AccessibilityExtraLarge),
+            "accessibility-extra-extra-large" | "ax4" | "ax-xxl" => {
+                Some(Self::AccessibilityExtraExtraLarge)
+            }
+            "accessibility-extra-extra-extra-large" | "ax5" | "ax-xxxl" => {
+                Some(Self::AccessibilityExtraExtraExtraLarge)
+            }
+            "increment" | "inc" | "+" => Some(Self::Increment),
+            "decrement" | "dec" | "-" => Some(Self::Decrement),
+            _ => None,
+        }
+    }
+}
+
+/// Visual accessibility toggles (iOS Settings > Accessibility > Display & Motion).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct A11ySettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub increase_contrast: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduce_transparency: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduce_motion: Option<bool>,
+}
+
+/// Deterministic iOS status bar override (or `clear: true` to restore live status bar).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StatusBarSpec {
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_network: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_bars: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cellular_bars: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_name: Option<String>,
+}
+
+/// TCC privacy permission mutation action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyAction {
+    Grant,
+    Revoke,
+    Reset,
+}
+
+impl PrivacyAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grant => "grant",
+            Self::Revoke => "revoke",
+            Self::Reset => "reset",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "grant" | "allow" => Some(Self::Grant),
+            "revoke" | "deny" => Some(Self::Revoke),
+            "reset" | "clear" => Some(Self::Reset),
+            _ => None,
+        }
+    }
+}
+
+/// Biometric simulation action (Face ID / Touch ID / Optic ID).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BiometricAction {
+    Enroll,
+    Unenroll,
+    Match,
+    NoMatch,
+}
+
+impl BiometricAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enroll => "enroll",
+            Self::Unenroll => "unenroll",
+            Self::Match => "match",
+            Self::NoMatch => "nomatch",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "enroll" => Some(Self::Enroll),
+            "unenroll" => Some(Self::Unenroll),
+            "match" | "pass" | "succeed" => Some(Self::Match),
+            "nomatch" | "no_match" | "no-match" | "fail" => Some(Self::NoMatch),
+            _ => None,
+        }
+    }
+}
+
+/// Biometric sensor type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BiometricKind {
+    #[default]
+    Face,
+    Touch,
+    Optic,
+}
+
+impl BiometricKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Face => "face",
+            Self::Touch => "touch",
+            Self::Optic => "optic",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "face" | "faceid" | "face_id" => Some(Self::Face),
+            "touch" | "touchid" | "touch_id" => Some(Self::Touch),
+            "optic" | "opticid" | "optic_id" => Some(Self::Optic),
+            _ => None,
+        }
+    }
+}
+
+/// Simulated GPS location, built-in scenario, moving waypoint route, or clear.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum LocationSpec {
+    Point {
+        lat: f64,
+        lon: f64,
+    },
+    Clear,
+    Scenario {
+        name: String,
+    },
+    Route {
+        waypoints: Vec<(f64, f64)>,
+        #[serde(default)]
+        speed_mps: Option<f64>,
+        #[serde(default)]
+        interval_secs: Option<f64>,
+    },
+}
+
+/// Installed iOS application metadata returned by `list_apps`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledApp {
+    pub bundle_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub app_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_path: Option<String>,
+}
+
+/// Rich launch options for starting an iOS app with custom arguments and environment variables.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LaunchOptions {
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub terminate_running: bool,
+}
+
+/// Screen video recording control action.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RecordAction {
+    Start {
+        out_path: PathBuf,
+        #[serde(default)]
+        max_secs: Option<u32>,
+    },
+    Stop,
+    Status,
+    Clip {
+        out_path: PathBuf,
+        seconds: u32,
+    },
+}
+
+/// Zero-proxy iOS network traffic capture and URLSession HTTP mocking actions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum NetworkAction {
+    Capture {
+        bundle_id: String,
+        enable: bool,
+        #[serde(default)]
+        relaunch: bool,
+    },
+    Log {
+        #[serde(default)]
+        bundle_id: Option<String>,
+        #[serde(default)]
+        filter: Option<String>,
+    },
+    Clear,
+    MockAdd {
+        url: String,
+        #[serde(default)]
+        status: Option<u16>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        body_file: Option<PathBuf>,
+        #[serde(default)]
+        latency_ms: Option<u64>,
+        #[serde(default)]
+        fail: Option<String>,
+    },
+    MockList,
+    MockRemove {
+        id: String,
+    },
+    MockClear,
+}
+
+/// Virtual iOS hardware sensors & background task simulation actions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "sensor", rename_all = "snake_case")]
+pub enum SensorAction {
+    Camera {
+        mode: String,
+        #[serde(default)]
+        source: Option<String>,
+    },
+    Motion {
+        mode: String,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        attitude: Option<String>,
+        #[serde(default)]
+        gravity: Option<String>,
+        #[serde(default)]
+        file: Option<PathBuf>,
+    },
+    Nfc {
+        mode: String,
+        #[serde(default)]
+        file: Option<PathBuf>,
+    },
+    Bluetooth {
+        mode: String,
+        #[serde(default)]
+        file: Option<PathBuf>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        characteristic: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+    },
+    BgTask {
+        bundle_id: String,
+        #[serde(default)]
+        identifier: Option<String>,
+        #[serde(default)]
+        expire: bool,
+    },
+    AudioRecord {
+        out_path: PathBuf,
+        secs: u32,
+    },
+    Haptics {
+        mode: String,
+    },
+}
+
+/// Real-time frame-pacing, FPS, and GPU jank profile captured from the display pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FpsProfileReport {
+    pub duration_ms: u64,
+    pub frames_delivered: u64,
+    pub delivered_fps: f64,
+    pub gap_p50_ms: f64,
+    pub gap_p90_ms: f64,
+    pub gap_p99_ms: f64,
+    pub gap_max_ms: f64,
+    pub jank_frames_over_33ms: u64,
+    pub gpu_age_avg_ms: f64,
+    pub gpu_age_max_ms: f64,
+    pub source: String,
+}
+
+/// Metadata for a saved reflink device state snapshot (e.g., `x86sim saved`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedStateInfo {
+    pub name: String,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub home_reached: bool,
+    #[serde(default)]
+    pub size_mb: Option<u64>,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// Device environmental / network / thermal condition inducer (Round 24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceCondition {
+    Network3G,
+    NetworkLte,
+    NetworkVeryBad,
+    NetworkLoss100,
+    NetworkWifi,
+    ThermalFair,
+    ThermalSerious,
+    ThermalCritical,
+    LowPowerOn,
+    LowPowerOff,
+    Reset,
+}
+
+impl DeviceCondition {
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "3g" | "network_3g" | "network3g" => Some(Self::Network3G),
+            "lte" | "4g" | "network_lte" | "networklte" => Some(Self::NetworkLte),
+            "very_bad" | "bad" | "network_very_bad" => Some(Self::NetworkVeryBad),
+            "loss100" | "offline" | "network_loss100" | "100_loss" => Some(Self::NetworkLoss100),
+            "wifi" | "network_wifi" => Some(Self::NetworkWifi),
+            "thermal_fair" => Some(Self::ThermalFair),
+            "thermal_serious" => Some(Self::ThermalSerious),
+            "thermal_critical" => Some(Self::ThermalCritical),
+            "low_power_on" | "low_power" | "lpm_on" => Some(Self::LowPowerOn),
+            "low_power_off" | "lpm_off" => Some(Self::LowPowerOff),
+            "reset" | "clear" | "normal" => Some(Self::Reset),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Network3G => "network_3g",
+            Self::NetworkLte => "network_lte",
+            Self::NetworkVeryBad => "network_very_bad",
+            Self::NetworkLoss100 => "network_loss100",
+            Self::NetworkWifi => "network_wifi",
+            Self::ThermalFair => "thermal_fair",
+            Self::ThermalSerious => "thermal_serious",
+            Self::ThermalCritical => "thermal_critical",
+            Self::LowPowerOn => "low_power_on",
+            Self::LowPowerOff => "low_power_off",
+            Self::Reset => "reset",
+        }
+    }
+}
+
+/// Standard iOS system edge-swipe gestures (Round 24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeSwipeKind {
+    ControlCenter,
+    NotificationCenter,
+    BackEdge,
+    HomeIndicator,
+}
+
+impl EdgeSwipeKind {
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "control_center" | "cc" => Some(Self::ControlCenter),
+            "notification_center" | "nc" | "notifications" => Some(Self::NotificationCenter),
+            "back" | "back_edge" | "left_edge" => Some(Self::BackEdge),
+            "home" | "home_indicator" | "bottom" => Some(Self::HomeIndicator),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ControlCenter => "control_center",
+            Self::NotificationCenter => "notification_center",
+            Self::BackEdge => "back_edge",
+            Self::HomeIndicator => "home_indicator",
+        }
+    }
+}

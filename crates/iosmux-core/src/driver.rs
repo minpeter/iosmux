@@ -1,0 +1,590 @@
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use crate::audit::{AxAuditReport, audit_ax_snapshot};
+use crate::error::{IosmuxError, Result};
+use crate::types::{
+    A11ySettings, AppArtifact, Appearance, AxSnapshot, BiometricAction, BiometricKind,
+    DeviceCondition, DeviceKind, DeviceOrientation, DriverCapabilities, DynamicTypeSize,
+    EdgeSwipeKind, FpsProfileReport, FrameMeta, HardwareAction, HealthReport, InstalledApp,
+    KeyAction, LaunchOptions, LocationSpec, NetworkAction, PrivacyAction, RecordAction,
+    RecoverResult, RgbFrame, ScrollDir, SensorAction, SettleResult, StatusBarSpec, TapTarget,
+};
+
+/// Unified asynchronous interface implemented by every iOS execution backend
+/// (macbox/macOS Simulator, Linux x86sim, vphone-linux, physical USB iPhone/iPad).
+#[async_trait]
+pub trait IosDriver: Send + Sync {
+    fn id(&self) -> &str;
+    fn kind(&self) -> DeviceKind;
+    fn host_name(&self) -> Option<&str> {
+        None
+    }
+    fn capabilities(&self) -> DriverCapabilities;
+
+    async fn health_check(&self) -> Result<HealthReport>;
+    async fn prepare(&self) -> Result<()>;
+
+    async fn install(&self, artifact: &AppArtifact) -> Result<String>;
+    async fn open(&self, bundle_id: &str) -> Result<()>;
+    async fn terminate(&self, bundle_id: &str) -> Result<()>;
+
+    async fn snapshot_ax(&self) -> Result<AxSnapshot>;
+    async fn screenshot(&self, out_path: &Path) -> Result<FrameMeta>;
+
+    /// Fast in-memory RGB24 frame capture (e.g. zero-copy `SIMFB` SHM) avoiding disk PNG round-trips.
+    /// Drivers without direct SHM access return `Ok(None)` so callers fall back to `screenshot()`.
+    async fn screenshot_rgb(&self) -> Result<Option<RgbFrame>> {
+        Ok(None)
+    }
+
+    async fn tap(&self, x: f32, y: f32) -> Result<()>;
+    async fn scroll(&self, dir: ScrollDir, distance_ratio: f32) -> Result<()>;
+    async fn set_appearance(&self, mode: Appearance) -> Result<()>;
+
+    async fn park(&self) -> Result<()>;
+
+    /// Fully stop the simulator/device to reclaim memory (distinct from `park()` when `park_mode = pause`).
+    async fn force_stop(&self) -> Result<()> {
+        self.park().await
+    }
+
+    /// Semantic tap by `@eN` ref, visible label, or raw point.
+    /// Default implementation resolves refs/labels via `snapshot_ax()` and checks occlusion.
+    async fn tap_target(&self, target: &TapTarget) -> Result<()> {
+        match target {
+            TapTarget::Point { x, y } => self.tap(*x, *y).await,
+            TapTarget::Ref { .. } | TapTarget::Text { .. } => {
+                let snap = self.snapshot_ax().await?;
+                let node =
+                    snap.resolve_target(target)
+                        .ok_or_else(|| IosmuxError::CommandFailed {
+                            cmd: format!("{}:tap_target", self.id()),
+                            stderr: format!("target {target:?} not found in current AX tree"),
+                        })?;
+                if node.occluded {
+                    return Err(IosmuxError::CommandFailed {
+                        cmd: format!("{}:tap_target", self.id()),
+                        stderr: format!(
+                            "target \"{}\" is occluded by {}",
+                            node.label,
+                            node.under.as_deref().unwrap_or("an overlapping overlay")
+                        ),
+                    });
+                }
+                let (x, y) = node.tap_point();
+                self.tap(x, y).await
+            }
+        }
+    }
+
+    /// Type text into the focused input field. When `secret` is true, drivers must never log/echo `text`.
+    async fn type_text(&self, _text: &str, _secret: bool) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "type_text".into(),
+        })
+    }
+
+    /// Trigger a hardware/navigation key (`Home`, `Back`, `Enter`, `Escape`, `Delete`, ...).
+    async fn press_key(&self, _key: &KeyAction) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "press_key".into(),
+        })
+    }
+
+    /// Open a URL or deep link on the target device.
+    async fn open_url(&self, _url: &str) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "open_url".into(),
+        })
+    }
+
+    /// Wait until the UI stops animating/changing (visual or AX settling).
+    async fn wait_still(&self, _timeout_secs: u32) -> Result<SettleResult> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "wait_still".into(),
+        })
+    }
+
+    /// Retrieve recent device or app logs.
+    async fn logs(&self, _bundle_id: Option<&str>, _lines: usize) -> Result<String> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "logs".into(),
+        })
+    }
+
+    /// Recover a wedged SpringBoard/backboardd/tunnel without a full reboot if supported.
+    async fn recover(&self) -> Result<RecoverResult> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "recover".into(),
+        })
+    }
+
+    /// Return the out-of-process command line to start live display streaming for this device.
+    fn stream_command(&self, _port: Option<u16>) -> Result<Vec<String>> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "stream".into(),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Rich Gestures & Hardware Controls
+    // -------------------------------------------------------------------------
+
+    /// Long-press a semantic target or coordinate for `duration_ms` milliseconds.
+    async fn long_press(&self, _target: &TapTarget, _duration_ms: u64) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "long_press".into(),
+        })
+    }
+
+    /// Drag from one target/coordinate to another (hold to lift, move, drop).
+    async fn drag(
+        &self,
+        _from: &TapTarget,
+        _to: &TapTarget,
+        _hold_ms: u64,
+        _duration_ms: u64,
+    ) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "drag".into(),
+        })
+    }
+
+    /// Two-finger pinch/zoom centered at `(cx, cy)` from radius `r1` to `r2`.
+    async fn pinch(&self, _cx: f32, _cy: f32, _r1: f32, _r2: f32, _duration_ms: u64) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "pinch".into(),
+        })
+    }
+
+    /// Set a slider, switch, stepper, segmented control, or picker wheel to `value`.
+    async fn set_value(&self, _target: &TapTarget, _value: &str) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "set_value".into(),
+        })
+    }
+
+    /// Fill multiple form fields in a single operation (default falls back to `tap_target` + `type_text`).
+    async fn fill_form(&self, fields: &[(String, String)], submit: bool) -> Result<()> {
+        for (target_label, value) in fields {
+            let target = if target_label.starts_with('@') {
+                TapTarget::Ref {
+                    ref_id: target_label.clone(),
+                }
+            } else {
+                TapTarget::Text {
+                    query: target_label.clone(),
+                }
+            };
+            self.tap_target(&target).await?;
+            let is_secret = crate::types::is_secure_role_or_label("", target_label);
+            self.type_text(value, is_secret).await?;
+        }
+        if submit {
+            let _ = self.press_key(&KeyAction::Enter).await;
+        }
+        Ok(())
+    }
+
+    /// Rotate the device to a target orientation (`portrait`, `landscape_left`, ...).
+    async fn set_orientation(&self, _orientation: DeviceOrientation) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "set_orientation".into(),
+        })
+    }
+
+    /// Trigger a hardware button or device event (`shake`, `memory_warning`, `appswitcher`, `lock`, ...).
+    async fn hardware_action(&self, _action: HardwareAction) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "hardware_action".into(),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // iOS System Environment, Accessibility & Localization
+    // -------------------------------------------------------------------------
+
+    /// Set iOS Dynamic Type (`UIContentSizeCategory`).
+    async fn set_content_size(&self, _size: DynamicTypeSize) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "set_content_size".into(),
+        })
+    }
+
+    /// Toggle visual accessibility settings (`increase_contrast`, `reduce_transparency`, `reduce_motion`).
+    async fn set_a11y_settings(&self, _settings: &A11ySettings) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "set_a11y_settings".into(),
+        })
+    }
+
+    /// Set device language order, locale, and/or timezone.
+    async fn set_locale(
+        &self,
+        _language: Option<&str>,
+        _locale: Option<&str>,
+        _timezone: Option<&str>,
+    ) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "set_locale".into(),
+        })
+    }
+
+    /// Override or clear the iOS status bar (time, Wi-Fi/cellular bars, battery).
+    async fn set_status_bar(&self, _spec: &StatusBarSpec) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "set_status_bar".into(),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Security, Permissions (TCC), Biometrics & Push Notifications
+    // -------------------------------------------------------------------------
+
+    /// Grant, revoke, or reset an iOS TCC privacy permission (`camera`, `photos`, `location`, `all`, ...).
+    async fn privacy(
+        &self,
+        _action: PrivacyAction,
+        _service: &str,
+        _bundle_id: Option<&str>,
+    ) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "privacy".into(),
+        })
+    }
+
+    /// Simulate Face ID / Touch ID / Optic ID enrollment or match / non-match attempt.
+    async fn biometric(&self, _action: BiometricAction, _kind: BiometricKind) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "biometric".into(),
+        })
+    }
+
+    /// Deliver a simulated APNs push notification (including silent `content-available` background pushes).
+    async fn push_notification(&self, _bundle_id: &str, _payload: &Value) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "push_notification".into(),
+        })
+    }
+
+    /// Reset all keychain items on the device.
+    async fn keychain_reset(&self) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "keychain_reset".into(),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // GPS Location, Pasteboard, Media & File Transfer
+    // -------------------------------------------------------------------------
+
+    /// Pin a simulated GPS point, scenario, waypoint route, or clear location simulation.
+    async fn set_location(&self, _spec: &LocationSpec) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "set_location".into(),
+        })
+    }
+
+    /// Write text to the iOS device pasteboard.
+    async fn clipboard_set(&self, _text: &str) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "clipboard_set".into(),
+        })
+    }
+
+    /// Read text from the iOS device pasteboard.
+    async fn clipboard_get(&self) -> Result<String> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "clipboard_get".into(),
+        })
+    }
+
+    /// Inject photos, videos, or contacts into the device Photos library (`addmedia`).
+    async fn add_media(&self, _paths: &[PathBuf]) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "add_media".into(),
+        })
+    }
+
+    /// Upload a local file onto the device (Files app / CoreDevice container).
+    async fn file_push(&self, _local: &Path, _remote: &str) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "file_push".into(),
+        })
+    }
+
+    /// Download a file from the device to a local path.
+    async fn file_pull(&self, _remote: &str, _local: &Path) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "file_pull".into(),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // App Lifecycle, Diagnostics, Accessibility Audit, Perf, Network & Sensors
+    // -------------------------------------------------------------------------
+
+    /// Uninstall an application by bundle ID.
+    async fn uninstall(&self, _bundle_id: &str) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "uninstall".into(),
+        })
+    }
+
+    /// Enumerate installed applications on the device.
+    async fn list_apps(&self) -> Result<Vec<InstalledApp>> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "list_apps".into(),
+        })
+    }
+
+    /// Inspect runtime state (PID, foreground/background, memory, CPU) of one or all running apps.
+    async fn app_state(&self, _bundle_id: Option<&str>) -> Result<Value> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "app_state".into(),
+        })
+    }
+
+    /// Launch an application with custom launch arguments and environment variables.
+    /// Defaults to plain `open(bundle_id)` when options are empty.
+    async fn launch_app(&self, bundle_id: &str, opts: &LaunchOptions) -> Result<()> {
+        if opts.args.is_empty() && opts.env.is_empty() && !opts.terminate_running {
+            return self.open(bundle_id).await;
+        }
+        if opts.terminate_running {
+            let _ = self.terminate(bundle_id).await;
+        }
+        self.open(bundle_id).await
+    }
+
+    /// List recent crash reports (`.ips`/`.crash`) for a process/bundle or the entire device.
+    async fn crashes(&self, _process_or_bundle: Option<&str>, _limit: usize) -> Result<Value> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "crashes".into(),
+        })
+    }
+
+    /// Run an iOS accessibility audit (HIG 44pt targets, VoiceOver labels, duplicates, occlusions).
+    /// Default implementation runs `iosmux-core`'s pure-Rust audit over `snapshot_ax()` so every driver supports it.
+    async fn ax_audit(&self, _dynamic_type: bool) -> Result<AxAuditReport> {
+        let snap = self.snapshot_ax().await?;
+        Ok(audit_ax_snapshot(&snap))
+    }
+
+    /// Control background screen video recording (`start`, `stop`, `status`, `clip`).
+    async fn record_video(&self, _action: &RecordAction) -> Result<Value> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "record_video".into(),
+        })
+    }
+
+    /// Profile real-time frame delivery, FPS, frame-gap percentiles, and jank (>33ms).
+    async fn profile_fps(&self, _duration_secs: f64) -> Result<FpsProfileReport> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "profile_fps".into(),
+        })
+    }
+
+    /// Zero-proxy URLSession network capture & HTTP response mocking.
+    async fn network_ctl(&self, _action: &NetworkAction) -> Result<Value> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "network_ctl".into(),
+        })
+    }
+
+    /// Virtual hardware sensors (Camera, CoreMotion, CoreNFC, CoreBluetooth BLE, BGTask, Audio, Haptics).
+    async fn sensor_ctl(&self, _action: &SensorAction) -> Result<Value> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "sensor_ctl".into(),
+        })
+    }
+
+    /// Clone a stopped device into a new device instance (returns new device name/UDID).
+    async fn clone_device(&self, _new_name: &str) -> Result<String> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "clone_device".into(),
+        })
+    }
+
+    /// Erase a stopped device back to factory state (`simctl erase` / `x86sim erase`).
+    async fn erase_device(&self) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "erase_device".into(),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // App Sandbox UserDefaults & Root CA Certificate Trust (Round 23)
+    // -------------------------------------------------------------------------
+
+    /// Read an app's sandbox `UserDefaults` plist (entire dict as JSON, or one `key`).
+    async fn defaults_read(&self, _bundle_id: &str, _key: Option<&str>) -> Result<Value> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "defaults_read".into(),
+        })
+    }
+
+    /// Write a key in an app's sandbox `UserDefaults` (`value_type`: `string`, `int`, `float`, `bool`).
+    async fn defaults_write(
+        &self,
+        _bundle_id: &str,
+        _key: &str,
+        _value: &str,
+        _value_type: Option<&str>,
+    ) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "defaults_write".into(),
+        })
+    }
+
+    /// Delete a key from an app's sandbox `UserDefaults`.
+    async fn defaults_delete(&self, _bundle_id: &str, _key: &str) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "defaults_delete".into(),
+        })
+    }
+
+    /// Install and trust a custom Root CA certificate (`.pem` / `.cer` / `.der`) in the device keychain.
+    async fn trust_cert(&self, _cert_path: &Path) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "trust_cert".into(),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Device Condition Inducer, System Edge Swipes & Key Combos (Round 24)
+    // -------------------------------------------------------------------------
+
+    /// Induce a network, thermal, or low-power device condition (`reset` restores normal state).
+    async fn set_condition(&self, _cond: DeviceCondition) -> Result<()> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "set_condition".into(),
+        })
+    }
+
+    /// Perform a standard iOS system edge swipe (`control_center`, `notification_center`, `back_edge`, `home_indicator`).
+    /// Default implementation computes exact edge coordinates from `snapshot_ax()` and dispatches `drag()`.
+    async fn edge_swipe(&self, edge: EdgeSwipeKind) -> Result<()> {
+        let (w, h) = self
+            .snapshot_ax()
+            .await
+            .map(|s| {
+                (
+                    if s.point_width > 50.0 {
+                        s.point_width
+                    } else {
+                        393.0
+                    },
+                    if s.point_height > 50.0 {
+                        s.point_height
+                    } else {
+                        852.0
+                    },
+                )
+            })
+            .unwrap_or((393.0, 852.0));
+        let (from, to) = match edge {
+            EdgeSwipeKind::ControlCenter => (
+                TapTarget::Point {
+                    x: w * 0.88,
+                    y: 12.0,
+                },
+                TapTarget::Point {
+                    x: w * 0.88,
+                    y: h * 0.55,
+                },
+            ),
+            EdgeSwipeKind::NotificationCenter => (
+                TapTarget::Point {
+                    x: w * 0.45,
+                    y: 12.0,
+                },
+                TapTarget::Point {
+                    x: w * 0.45,
+                    y: h * 0.65,
+                },
+            ),
+            EdgeSwipeKind::BackEdge => (
+                TapTarget::Point {
+                    x: 4.0,
+                    y: h * 0.50,
+                },
+                TapTarget::Point {
+                    x: w * 0.72,
+                    y: h * 0.50,
+                },
+            ),
+            EdgeSwipeKind::HomeIndicator => (
+                TapTarget::Point {
+                    x: w * 0.50,
+                    y: (h - 8.0).max(10.0),
+                },
+                TapTarget::Point {
+                    x: w * 0.50,
+                    y: h * 0.35,
+                },
+            ),
+        };
+        self.drag(&from, &to, 40, 220).await
+    }
+
+    /// Press a hardware keyboard chord/combo (e.g. `["cmd", "a"]` or `["shift", "tab"]`).
+    async fn key_combo(&self, keys: &[String]) -> Result<()> {
+        let combo: Vec<String> = keys
+            .iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        if combo.is_empty() {
+            return Err(IosmuxError::Config(
+                "key_combo requires at least one key".into(),
+            ));
+        }
+        self.press_key(&KeyAction::Named(combo.join("+"))).await
+    }
+}

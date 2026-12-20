@@ -1,0 +1,440 @@
+//! Pure-Rust `.app` bundle & `.ipa` archive static analyzer (inspired by Emerge Tools):
+//! computes binary/framework/assets/localization size breakdowns, Top-10 largest files,
+//! and extracts `Info.plist` metadata (`CFBundleIdentifier`, versions, URL schemes,
+//! and `NS*UsageDescription` TCC permission keys) with zero external dependencies.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{IosmuxError, Result};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppFileEntry {
+    pub path: String,
+    pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compressed_bytes: Option<u64>,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppCategoryBreakdown {
+    pub executable_bytes: u64,
+    pub frameworks_bytes: u64,
+    pub plugins_bytes: u64,
+    pub assets_car_bytes: u64,
+    pub localizations_bytes: u64,
+    pub other_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppInspectionReport {
+    pub artifact_path: String,
+    pub artifact_kind: String,
+    pub total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compressed_bytes: Option<u64>,
+    pub file_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_os_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable_name: Option<String>,
+    #[serde(default)]
+    pub url_schemes: Vec<String>,
+    #[serde(default)]
+    pub tcc_permissions: BTreeMap<String, String>,
+    pub breakdown: AppCategoryBreakdown,
+    pub largest_files: Vec<AppFileEntry>,
+}
+
+/// Inspect a local `.app` directory or `.ipa` archive.
+pub fn inspect_app_artifact(path: &Path) -> Result<AppInspectionReport> {
+    if !path.exists() {
+        return Err(IosmuxError::Config(format!(
+            "artifact does not exist: {}",
+            path.display()
+        )));
+    }
+    if path.is_dir() {
+        inspect_app_dir(path)
+    } else {
+        inspect_ipa_zip(path)
+    }
+}
+
+fn classify_entry(rel_path: &str, executable_name: Option<&str>) -> &'static str {
+    let norm = rel_path.trim_start_matches("./");
+    // Strip `Payload/Foo.app/` prefix when inspecting `.ipa`
+    let inner = if let Some(rest) = norm.strip_prefix("Payload/") {
+        if let Some((_, after_app)) = rest.split_once(".app/") {
+            after_app
+        } else {
+            norm
+        }
+    } else {
+        norm
+    };
+    if let Some(exec) = executable_name
+        && !exec.is_empty()
+        && inner == exec
+    {
+        return "executable";
+    }
+    if inner.starts_with("Frameworks/") {
+        "frameworks"
+    } else if inner.starts_with("PlugIns/") || inner.starts_with("Extensions/") {
+        "plugins"
+    } else if inner.eq_ignore_ascii_case("Assets.car") || inner.ends_with("/Assets.car") {
+        "assets_car"
+    } else if inner.contains(".lproj/") {
+        "localizations"
+    } else {
+        "other"
+    }
+}
+
+fn add_to_breakdown(bd: &mut AppCategoryBreakdown, cat: &str, bytes: u64) {
+    match cat {
+        "executable" => bd.executable_bytes += bytes,
+        "frameworks" => bd.frameworks_bytes += bytes,
+        "plugins" => bd.plugins_bytes += bytes,
+        "assets_car" => bd.assets_car_bytes += bytes,
+        "localizations" => bd.localizations_bytes += bytes,
+        _ => bd.other_bytes += bytes,
+    }
+}
+
+fn inspect_app_dir(root: &Path) -> Result<AppInspectionReport> {
+    let mut report = AppInspectionReport {
+        artifact_path: root.display().to_string(),
+        artifact_kind: "app_bundle".into(),
+        ..AppInspectionReport::default()
+    };
+
+    let plist_path = root.join("Info.plist");
+    if plist_path.is_file()
+        && let Ok(bytes) = std::fs::read(&plist_path)
+    {
+        if bytes.starts_with(b"bplist00") {
+            report.bundle_id =
+                crate::artifact::extract_bplist_top_string(&bytes, "CFBundleIdentifier");
+            report.display_name =
+                crate::artifact::extract_bplist_top_string(&bytes, "CFBundleDisplayName")
+                    .or_else(|| crate::artifact::extract_bplist_top_string(&bytes, "CFBundleName"));
+            report.short_version =
+                crate::artifact::extract_bplist_top_string(&bytes, "CFBundleShortVersionString");
+            report.build_version =
+                crate::artifact::extract_bplist_top_string(&bytes, "CFBundleVersion");
+            report.minimum_os_version =
+                crate::artifact::extract_bplist_top_string(&bytes, "MinimumOSVersion");
+            report.executable_name =
+                crate::artifact::extract_bplist_top_string(&bytes, "CFBundleExecutable");
+        } else if let Ok(text) = String::from_utf8(bytes) {
+            populate_from_xml_plist(&text, &mut report);
+        }
+    }
+
+    let mut entries = Vec::new();
+    walk_dir_collect(root, root, report.executable_name.as_deref(), &mut entries)?;
+    report.file_count = entries.len();
+    for e in &entries {
+        report.total_bytes += e.bytes;
+        add_to_breakdown(&mut report.breakdown, &e.category, e.bytes);
+    }
+    entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    entries.truncate(10);
+    report.largest_files = entries;
+    Ok(report)
+}
+
+fn walk_dir_collect(
+    root: &Path,
+    cur: &Path,
+    exec_name: Option<&str>,
+    out: &mut Vec<AppFileEntry>,
+) -> Result<()> {
+    for ent in std::fs::read_dir(cur)? {
+        let ent = ent?;
+        let p = ent.path();
+        let meta = std::fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_dir_collect(root, &p, exec_name, out)?;
+        } else if meta.is_file() {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let cat = classify_entry(&rel, exec_name);
+            out.push(AppFileEntry {
+                path: rel,
+                bytes: meta.len(),
+                compressed_bytes: None,
+                category: cat.into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Pure-Rust ZIP Central Directory reader for `.ipa` files (no external crate needed).
+fn inspect_ipa_zip(path: &Path) -> Result<AppInspectionReport> {
+    let data = std::fs::read(path)?;
+    if data.len() < 22 || &data[0..4] != b"PK\x03\x04" {
+        return Err(IosmuxError::Parse {
+            context: format!("inspect_app_artifact({})", path.display()),
+            detail: "file is not a valid ZIP/.ipa archive".into(),
+        });
+    }
+
+    // Locate End of Central Directory record (EOCD signature 0x06054b50) within trailing 64KB
+    let search_start = data.len().saturating_sub(65557);
+    let eocd_pos = (search_start..=data.len() - 22)
+        .rev()
+        .find(|&i| &data[i..i + 4] == b"PK\x05\x06")
+        .ok_or_else(|| IosmuxError::Parse {
+            context: format!("inspect_app_artifact({})", path.display()),
+            detail: "ZIP End of Central Directory not found".into(),
+        })?;
+
+    let cd_size = u32::from_le_bytes([
+        data[eocd_pos + 12],
+        data[eocd_pos + 13],
+        data[eocd_pos + 14],
+        data[eocd_pos + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        data[eocd_pos + 16],
+        data[eocd_pos + 17],
+        data[eocd_pos + 18],
+        data[eocd_pos + 19],
+    ]) as usize;
+
+    if cd_offset.saturating_add(cd_size) > data.len() {
+        return Err(IosmuxError::Parse {
+            context: format!("inspect_app_artifact({})", path.display()),
+            detail: "corrupt ZIP central directory bounds".into(),
+        });
+    }
+
+    let mut report = AppInspectionReport {
+        artifact_path: path.display().to_string(),
+        artifact_kind: "ipa_archive".into(),
+        compressed_bytes: Some(data.len() as u64),
+        ..AppInspectionReport::default()
+    };
+
+    // First pass: extract stored (method 0) Info.plist if present + collect entries
+    let mut raw_entries: Vec<(String, u64, u64)> = Vec::new();
+    let mut pos = cd_offset;
+    let end = cd_offset + cd_size;
+    while pos + 46 <= end && &data[pos..pos + 4] == b"PK\x01\x02" {
+        let method = u16::from_le_bytes([data[pos + 10], data[pos + 11]]);
+        let comp_sz = u32::from_le_bytes([
+            data[pos + 20],
+            data[pos + 21],
+            data[pos + 22],
+            data[pos + 23],
+        ]) as u64;
+        let uncomp_sz = u32::from_le_bytes([
+            data[pos + 24],
+            data[pos + 25],
+            data[pos + 26],
+            data[pos + 27],
+        ]) as u64;
+        let name_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([data[pos + 32], data[pos + 33]]) as usize;
+        let local_hdr_off = u32::from_le_bytes([
+            data[pos + 42],
+            data[pos + 43],
+            data[pos + 44],
+            data[pos + 45],
+        ]) as usize;
+
+        let name_end = pos + 46 + name_len;
+        if name_end > end {
+            break;
+        }
+        let name = String::from_utf8_lossy(&data[pos + 46..name_end]).into_owned();
+        if !name.ends_with('/') {
+            // Check top-level Payload/*.app/Info.plist (stored uncompressed -> parse directly)
+            if name.starts_with("Payload/")
+                && name.ends_with(".app/Info.plist")
+                && name.matches('/').count() == 2
+                && method == 0
+                && local_hdr_off + 30 <= data.len()
+                && &data[local_hdr_off..local_hdr_off + 4] == b"PK\x03\x04"
+            {
+                let lh_name =
+                    u16::from_le_bytes([data[local_hdr_off + 26], data[local_hdr_off + 27]])
+                        as usize;
+                let lh_extra =
+                    u16::from_le_bytes([data[local_hdr_off + 28], data[local_hdr_off + 29]])
+                        as usize;
+                let payload_start = local_hdr_off + 30 + lh_name + lh_extra;
+                let payload_end = payload_start.saturating_add(uncomp_sz as usize);
+                if payload_end <= data.len()
+                    && let Ok(text) = std::str::from_utf8(&data[payload_start..payload_end])
+                {
+                    populate_from_xml_plist(text, &mut report);
+                }
+            }
+            raw_entries.push((name, uncomp_sz, comp_sz));
+        }
+        pos = name_end + extra_len + comment_len;
+    }
+
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for (name, uncomp_sz, comp_sz) in raw_entries {
+        let cat = classify_entry(&name, report.executable_name.as_deref());
+        report.total_bytes += uncomp_sz;
+        add_to_breakdown(&mut report.breakdown, cat, uncomp_sz);
+        entries.push(AppFileEntry {
+            path: name,
+            bytes: uncomp_sz,
+            compressed_bytes: Some(comp_sz),
+            category: cat.into(),
+        });
+    }
+    report.file_count = entries.len();
+    entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    entries.truncate(10);
+    report.largest_files = entries;
+    Ok(report)
+}
+
+/// Lightweight XML `Info.plist` extractor for core metadata, URL schemes, and TCC usage strings.
+pub fn populate_from_xml_plist(xml: &str, report: &mut AppInspectionReport) {
+    let mut cursor = xml;
+    let mut in_url_schemes = false;
+
+    while let Some(k_start) = cursor.find("<key>") {
+        let after_open = &cursor[k_start + 5..];
+        let Some(k_end) = after_open.find("</key>") else {
+            break;
+        };
+        let key = after_open[..k_end].trim();
+        let rest = &after_open[k_end + 6..];
+
+        if key == "CFBundleURLSchemes" {
+            in_url_schemes = true;
+            if let Some(arr_start) = rest.find("<array>")
+                && let Some(arr_end) = rest[arr_start..].find("</array>")
+            {
+                let mut arr_body = &rest[arr_start + 7..arr_start + arr_end];
+                while let Some(s_start) = arr_body.find("<string>") {
+                    let s_after = &arr_body[s_start + 8..];
+                    let Some(s_end) = s_after.find("</string>") else {
+                        break;
+                    };
+                    let scheme = s_after[..s_end].trim();
+                    if !scheme.is_empty() && !report.url_schemes.iter().any(|u| u == scheme) {
+                        report.url_schemes.push(scheme.to_string());
+                    }
+                    arr_body = &s_after[s_end + 9..];
+                }
+            }
+            cursor = rest;
+            continue;
+        }
+        let _ = in_url_schemes;
+
+        // Grab immediately following `<string>...</string>` before the next `<key>`
+        let next_key_pos = rest.find("<key>").unwrap_or(rest.len());
+        let window = &rest[..next_key_pos];
+        if let Some(s_start) = window.find("<string>") {
+            let s_after = &window[s_start + 8..];
+            if let Some(s_end) = s_after.find("</string>") {
+                let val = s_after[..s_end].trim().to_string();
+                match key {
+                    "CFBundleIdentifier" => report.bundle_id = Some(val),
+                    "CFBundleDisplayName" => report.display_name = Some(val),
+                    "CFBundleName" if report.display_name.is_none() => {
+                        report.display_name = Some(val);
+                    }
+                    "CFBundleShortVersionString" => report.short_version = Some(val),
+                    "CFBundleVersion" => report.build_version = Some(val),
+                    "MinimumOSVersion" => report.minimum_os_version = Some(val),
+                    "CFBundleExecutable" => report.executable_name = Some(val),
+                    other if other.starts_with("NS") && other.ends_with("UsageDescription") => {
+                        report.tcc_permissions.insert(other.to_string(), val);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cursor = rest;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspects_app_bundle_plist_sizes_schemes_and_tcc_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-inspect-test-{}.app",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("Frameworks")).unwrap();
+        std::fs::create_dir_all(dir.join("en.lproj")).unwrap();
+        std::fs::write(
+            dir.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.Demo</string>
+  <key>CFBundleDisplayName</key><string>DemoApp</string>
+  <key>CFBundleShortVersionString</key><string>2.4.0</string>
+  <key>CFBundleVersion</key><string>420</string>
+  <key>MinimumOSVersion</key><string>17.0</string>
+  <key>CFBundleExecutable</key><string>DemoBin</string>
+  <key>NSCameraUsageDescription</key><string>Scan QR codes</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>Find stores nearby</string>
+  <key>CFBundleURLTypes</key>
+  <array><dict>
+    <key>CFBundleURLSchemes</key>
+    <array><string>demoapp</string><string>demo-oauth</string></array>
+  </dict></array>
+</dict></plist>"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("DemoBin"), vec![0u8; 4096]).unwrap();
+        std::fs::write(dir.join("Assets.car"), vec![1u8; 2048]).unwrap();
+        std::fs::write(dir.join("Frameworks/Core.dylib"), vec![2u8; 1024]).unwrap();
+        std::fs::write(dir.join("en.lproj/Localizable.strings"), vec![3u8; 256]).unwrap();
+
+        let rep = inspect_app_artifact(&dir).unwrap();
+        assert_eq!(rep.artifact_kind, "app_bundle");
+        assert_eq!(rep.bundle_id.as_deref(), Some("com.example.Demo"));
+        assert_eq!(rep.display_name.as_deref(), Some("DemoApp"));
+        assert_eq!(rep.short_version.as_deref(), Some("2.4.0"));
+        assert_eq!(rep.minimum_os_version.as_deref(), Some("17.0"));
+        assert_eq!(rep.url_schemes, vec!["demoapp", "demo-oauth"]);
+        assert_eq!(rep.tcc_permissions.len(), 2);
+        assert_eq!(rep.breakdown.executable_bytes, 4096);
+        assert_eq!(rep.breakdown.assets_car_bytes, 2048);
+        assert_eq!(rep.breakdown.frameworks_bytes, 1024);
+        assert_eq!(rep.breakdown.localizations_bytes, 256);
+        assert_eq!(rep.largest_files[0].path, "DemoBin");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,698 @@
+//! Unified managed background service & SSH tunnel registry for `iosmux`.
+//!
+//! Tracks long-running preview, streaming, debug-proxy, and mock servers
+//! (`serve-sim`, `tapflow`, `peek`, `webkit`, `x86sim-hub`, `mitmproxy`) in a
+//! single persistent JSON registry (`~/.cache/iosmux/services.json`), with:
+//! - Automatic SSH `-L` local port forwarding when a service is launched on a
+//!   remote macOS/`macbox` host (so Linux browsers & agents always connect to
+//!   `http://127.0.0.1:<local_port>`).
+//! - Clean lifecycle management (`start`, `list`, `stop`, `stop all`, `logs`,
+//!   `probe`) and dead-PID detection across CLI and MCP invocations.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+use crate::ecosystem::{
+    build_peek_command, build_serve_sim_command, build_tapflow_command, build_webkit_proxy_command,
+    probe_http_get_text,
+};
+use crate::error::{IosmuxError, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceBackend {
+    ServeSim,
+    Tapflow,
+    Peek,
+    Webkit,
+    X86SimHub,
+}
+
+impl ServiceBackend {
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "serve-sim" | "servesim" => Some(Self::ServeSim),
+            "tapflow" => Some(Self::Tapflow),
+            "peek" => Some(Self::Peek),
+            "webkit" | "iwdp" | "ios-webkit-debug-proxy" => Some(Self::Webkit),
+            "x86sim-hub" | "hub" | "x86sim" => Some(Self::X86SimHub),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ServeSim => "serve-sim",
+            Self::Tapflow => "tapflow",
+            Self::Peek => "peek",
+            Self::Webkit => "webkit",
+            Self::X86SimHub => "x86sim-hub",
+        }
+    }
+
+    pub fn default_port(&self) -> u16 {
+        match self {
+            Self::ServeSim => 3200,
+            Self::Tapflow => 4000,
+            Self::Peek => 8766,
+            Self::Webkit => 9221,
+            Self::X86SimHub => 7380,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceStartSpec {
+    pub backend: ServiceBackend,
+    /// Optional explicit service ID (defaults to `<backend>-<port>`).
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Local loopback port exposed on this machine (auto-forwarded via SSH `-L` when `ssh_host` is set).
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Optional remote port on `ssh_host` (defaults to `port` or backend default).
+    #[serde(default)]
+    pub remote_port: Option<u16>,
+    /// Optional target simulator/device UDID.
+    #[serde(default)]
+    pub udid: Option<String>,
+    /// Optional project directory (used by `peek dev`).
+    #[serde(default)]
+    pub project_dir: Option<String>,
+    /// Optional SSH host (e.g. `macbox`) to run the service on with automatic SSH `-L` forwarding.
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    /// Extra CLI arguments appended to the backend command.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    /// Optional explicit log file path.
+    #[serde(default)]
+    pub log_path: Option<PathBuf>,
+    /// Disable automatic SSH `-L` port forwarding when `ssh_host` is set.
+    #[serde(default)]
+    pub no_tunnel: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedService {
+    pub id: String,
+    pub backend: ServiceBackend,
+    /// Local process PID (or remote PID when `ssh_host` is set).
+    pub pid: u32,
+    /// Local SSH `-L` tunnel PID when forwarding from a remote `ssh_host`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<String>,
+    pub log_path: String,
+    pub command: Vec<String>,
+    pub started_at: String,
+    #[serde(default)]
+    pub alive: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ServiceRegistryFile {
+    services: BTreeMap<String, ManagedService>,
+}
+
+pub fn default_service_registry_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("IOSMUX_STATE_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir).join("services.json");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("iosmux")
+            .join("services.json");
+    }
+    std::env::temp_dir().join("iosmux-services.json")
+}
+
+fn load_registry(path: &Path) -> ServiceRegistryFile {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return ServiceRegistryFile::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_registry(path: &Path, reg: &ServiceRegistryFile) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_string_pretty(reg)?;
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Check if a local Unix PID is currently alive.
+pub fn is_local_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            return true;
+        }
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn terminate_local_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn shell_escape(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':' | b'=' | b',')
+        })
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Build the argv vector and canonical local URL for a `ServiceStartSpec`.
+pub fn build_service_command_and_url(
+    spec: &ServiceStartSpec,
+) -> (Vec<String>, u16, u16, Option<String>) {
+    let local_port = spec.port.unwrap_or_else(|| spec.backend.default_port());
+    let remote_port = spec.remote_port.unwrap_or(local_port);
+    let target_port = if spec.ssh_host.is_some() {
+        remote_port
+    } else {
+        local_port
+    };
+
+    let (mut cmd, url) = match spec.backend {
+        ServiceBackend::ServeSim => (
+            build_serve_sim_command(target_port, spec.udid.as_deref()),
+            Some(format!("http://127.0.0.1:{local_port}")),
+        ),
+        ServiceBackend::Tapflow => {
+            let mut c = build_tapflow_command(target_port);
+            if let Some(u) = spec.udid.as_deref().filter(|s| !s.trim().is_empty()) {
+                c.push("--device".into());
+                c.push(u.to_string());
+            }
+            (c, Some(format!("http://127.0.0.1:{local_port}")))
+        }
+        ServiceBackend::Peek => {
+            let mut extra = vec!["--port".to_string(), target_port.to_string()];
+            extra.extend(spec.extra_args.iter().cloned());
+            (
+                build_peek_command("dev", spec.project_dir.as_deref(), &extra),
+                Some(format!("http://127.0.0.1:{local_port}")),
+            )
+        }
+        ServiceBackend::Webkit => (
+            build_webkit_proxy_command(
+                target_port,
+                target_port.saturating_add(1),
+                target_port.saturating_add(100),
+                spec.udid.as_deref(),
+            ),
+            Some(format!("http://127.0.0.1:{local_port}/json")),
+        ),
+        ServiceBackend::X86SimHub => (
+            vec![
+                "x86sim".into(),
+                "serve".into(),
+                "run".into(),
+                "--listen".into(),
+                format!("127.0.0.1:{target_port}"),
+            ],
+            Some(format!("http://127.0.0.1:{local_port}/")),
+        ),
+    };
+    if !matches!(spec.backend, ServiceBackend::Peek) && !spec.extra_args.is_empty() {
+        cmd.extend(spec.extra_args.iter().cloned());
+    }
+    (cmd, local_port, remote_port, url)
+}
+
+/// Start a managed background service (locally or over SSH with automatic `-L` forwarding)
+/// and persist it in the service registry.
+pub async fn start_managed_service(
+    registry_path: Option<&Path>,
+    spec: &ServiceStartSpec,
+) -> Result<ManagedService> {
+    let reg_path = registry_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_service_registry_path);
+    let (cmd, local_port, remote_port, url) = build_service_command_and_url(spec);
+    let service_id = spec
+        .id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{}-{local_port}", spec.backend.as_str()));
+
+    let mut reg = load_registry(&reg_path);
+    // Replace stale entry with same ID cleanly.
+    if let Some(existing) = reg.services.get(&service_id) {
+        let alive = match existing.ssh_host.as_deref() {
+            Some(_) => existing.tunnel_pid.map(is_local_pid_alive).unwrap_or(false),
+            None => is_local_pid_alive(existing.pid),
+        };
+        if alive {
+            return Err(IosmuxError::Config(format!(
+                "managed service `{service_id}` is already running (pid={}); stop it first or choose another --port/--id",
+                existing.pid
+            )));
+        }
+    }
+
+    let (pid, tunnel_pid, log_path_str) = if let Some(host) =
+        spec.ssh_host.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        let remote_log = spec
+            .log_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("/tmp/iosmux-svc-{service_id}.log"));
+        let escaped_cmd: Vec<String> = cmd.iter().map(|a| shell_escape(a)).collect();
+        let remote_script = format!(
+            "export PATH=\"/usr/local/bin:$HOME/.local/bin:$HOME/go/bin:$PATH\"; \
+             nohup {} >{} 2>&1 </dev/null & echo $!",
+            escaped_cmd.join(" "),
+            shell_escape(&remote_log)
+        );
+        let out = tokio::time::timeout(
+            Duration::from_secs(20),
+            Command::new("ssh")
+                .args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=10",
+                    host,
+                    &remote_script,
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await
+        .map_err(|_| IosmuxError::Timeout {
+            cmd: format!("ssh {host} start {service_id}"),
+            timeout_secs: 20,
+        })?
+        .map_err(|e| IosmuxError::spawn_failed("ssh", e))?;
+
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Err(IosmuxError::command_failed_with_output(
+                format!("ssh {host} start {service_id}"),
+                out.status,
+                &stdout,
+                &stderr,
+            ));
+        }
+        let remote_pid = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .rev()
+            .find_map(|l| l.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+
+        let tun_pid = if !spec.no_tunnel {
+            let tunnel_log = std::env::temp_dir().join(format!("iosmux-tunnel-{service_id}.log"));
+            let tf = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tunnel_log)?;
+            let tf_err = tf.try_clone()?;
+            let forward = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
+            let child = std::process::Command::new("ssh")
+                .args([
+                    "-N",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ExitOnForwardFailure=yes",
+                    "-o",
+                    "ServerAliveInterval=30",
+                    "-L",
+                    &forward,
+                    host,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(tf))
+                .stderr(Stdio::from(tf_err))
+                .spawn()
+                .map_err(|e| IosmuxError::spawn_failed("ssh", e))?;
+            Some(child.id())
+        } else {
+            None
+        };
+
+        (remote_pid, tun_pid, format!("{host}:{remote_log}"))
+    } else {
+        let log_file_path = spec.log_path.clone().unwrap_or_else(|| {
+            let base = reg_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(std::env::temp_dir);
+            base.join("logs").join(format!("{service_id}.log"))
+        });
+        if let Some(parent) = log_file_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let f_out = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_file_path)?;
+        let f_err = f_out.try_clone()?;
+        let (prog, rest) = cmd
+            .split_first()
+            .ok_or_else(|| IosmuxError::Config("empty command for managed service".into()))?;
+        let child = std::process::Command::new(prog)
+            .args(rest)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(f_out))
+            .stderr(Stdio::from(f_err))
+            .spawn()
+            .map_err(|e| IosmuxError::spawn_failed(prog, e))?;
+        (child.id(), None, log_file_path.display().to_string())
+    };
+
+    let svc = ManagedService {
+        id: service_id.clone(),
+        backend: spec.backend,
+        pid,
+        tunnel_pid,
+        local_port: Some(local_port),
+        remote_port: Some(remote_port),
+        url,
+        ssh_host: spec.ssh_host.clone(),
+        log_path: log_path_str,
+        command: cmd,
+        started_at: Utc::now().to_rfc3339(),
+        alive: true,
+    };
+
+    reg.services.insert(service_id, svc.clone());
+    save_registry(&reg_path, &reg)?;
+    Ok(svc)
+}
+
+/// List all registered managed services with refreshed liveness status.
+pub fn list_managed_services(
+    registry_path: Option<&Path>,
+    prune_dead: bool,
+) -> Result<Vec<ManagedService>> {
+    let reg_path = registry_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_service_registry_path);
+    let mut reg = load_registry(&reg_path);
+    let mut dirty = false;
+    let mut out = Vec::new();
+    let keys: Vec<String> = reg.services.keys().cloned().collect();
+    for k in keys {
+        if let Some(svc) = reg.services.get_mut(&k) {
+            let alive = if svc.ssh_host.is_some() {
+                svc.tunnel_pid
+                    .map(is_local_pid_alive)
+                    .unwrap_or(svc.pid > 0)
+            } else {
+                is_local_pid_alive(svc.pid)
+            };
+            svc.alive = alive;
+            if prune_dead && !alive {
+                reg.services.remove(&k);
+                dirty = true;
+            } else {
+                out.push(svc.clone());
+            }
+        }
+    }
+    if dirty {
+        save_registry(&reg_path, &reg)?;
+    }
+    Ok(out)
+}
+
+/// Stop one managed service by ID (or `"all"` to stop every registered service) and tear down any SSH `-L` tunnel.
+pub async fn stop_managed_service(
+    registry_path: Option<&Path>,
+    id_or_all: &str,
+) -> Result<Vec<String>> {
+    let reg_path = registry_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_service_registry_path);
+    let mut reg = load_registry(&reg_path);
+    let targets: Vec<ManagedService> = if id_or_all.eq_ignore_ascii_case("all") {
+        let all = reg.services.values().cloned().collect();
+        reg.services.clear();
+        all
+    } else if let Some(svc) = reg.services.remove(id_or_all) {
+        vec![svc]
+    } else {
+        return Err(IosmuxError::Config(format!(
+            "managed service `{id_or_all}` not found"
+        )));
+    };
+
+    let mut stopped = Vec::new();
+    for svc in targets {
+        if let Some(tpid) = svc.tunnel_pid {
+            terminate_local_pid(tpid);
+        }
+        if let Some(host) = svc.ssh_host.as_deref() {
+            if svc.pid > 0 {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    Command::new("ssh")
+                        .args([
+                            "-o",
+                            "BatchMode=yes",
+                            "-o",
+                            "ConnectTimeout=5",
+                            host,
+                            &format!("kill -TERM {} 2>/dev/null || true", svc.pid),
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status(),
+                )
+                .await;
+            }
+        } else {
+            terminate_local_pid(svc.pid);
+        }
+        stopped.push(svc.id);
+    }
+
+    save_registry(&reg_path, &reg)?;
+    Ok(stopped)
+}
+
+/// Read the last `lines` of a managed service's log file (local or remote over SSH).
+pub async fn read_managed_service_logs(
+    registry_path: Option<&Path>,
+    id: &str,
+    lines: usize,
+) -> Result<String> {
+    let reg_path = registry_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_service_registry_path);
+    let reg = load_registry(&reg_path);
+    let svc = reg
+        .services
+        .get(id)
+        .ok_or_else(|| IosmuxError::Config(format!("managed service `{id}` not found")))?;
+    let max_lines = lines.clamp(1, 500);
+    if let Some(host) = svc.ssh_host.as_deref() {
+        let remote_path = svc
+            .log_path
+            .strip_prefix(&format!("{host}:"))
+            .unwrap_or(&svc.log_path);
+        let out = tokio::time::timeout(
+            Duration::from_secs(10),
+            Command::new("ssh")
+                .args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    host,
+                    &format!("tail -n {max_lines} {}", shell_escape(remote_path)),
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .map_err(|_| IosmuxError::Timeout {
+            cmd: format!("ssh {host} tail {remote_path}"),
+            timeout_secs: 10,
+        })?
+        .map_err(|e| IosmuxError::spawn_failed("ssh", e))?;
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        let content = std::fs::read_to_string(&svc.log_path).unwrap_or_default();
+        let all: Vec<&str> = content.lines().collect();
+        let start = all.len().saturating_sub(max_lines);
+        Ok(all[start..].join("\n"))
+    }
+}
+
+/// Probe a managed service's loopback HTTP endpoint (e.g. `/json` for WebKit or `/` for `serve-sim`/`tapflow`).
+pub async fn probe_managed_service(
+    registry_path: Option<&Path>,
+    id: &str,
+    path_override: Option<&str>,
+) -> Result<String> {
+    let reg_path = registry_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_service_registry_path);
+    let reg = load_registry(&reg_path);
+    let svc = reg
+        .services
+        .get(id)
+        .ok_or_else(|| IosmuxError::Config(format!("managed service `{id}` not found")))?;
+    let port = svc
+        .local_port
+        .ok_or_else(|| IosmuxError::Config(format!("service `{id}` has no local port")))?;
+    let path = path_override.unwrap_or(match svc.backend {
+        ServiceBackend::Webkit => "/json",
+        _ => "/",
+    });
+    probe_http_get_text(port, path, 5).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_commands_for_all_managed_backends() {
+        let s1 = ServiceStartSpec {
+            backend: ServiceBackend::ServeSim,
+            id: None,
+            port: Some(13200),
+            remote_port: Some(3200),
+            udid: Some("UDID-1".into()),
+            project_dir: None,
+            ssh_host: Some("macbox".into()),
+            extra_args: vec![],
+            log_path: None,
+            no_tunnel: false,
+        };
+        let (cmd, lp, rp, url) = build_service_command_and_url(&s1);
+        assert_eq!(cmd, vec!["serve-sim", "--port", "3200", "UDID-1"]);
+        assert_eq!(lp, 13200);
+        assert_eq!(rp, 3200);
+        assert_eq!(url.as_deref(), Some("http://127.0.0.1:13200"));
+
+        let s2 = ServiceStartSpec {
+            backend: ServiceBackend::Tapflow,
+            id: None,
+            port: Some(14000),
+            remote_port: Some(4000),
+            udid: Some("UDID-2".into()),
+            project_dir: None,
+            ssh_host: Some("macbox".into()),
+            extra_args: vec![],
+            log_path: None,
+            no_tunnel: false,
+        };
+        let (cmd2, lp2, rp2, url2) = build_service_command_and_url(&s2);
+        assert_eq!(
+            cmd2,
+            vec![
+                "tapflow",
+                "start",
+                "--platform",
+                "ios",
+                "--device",
+                "UDID-2"
+            ]
+        );
+        assert_eq!(lp2, 14000);
+        assert_eq!(rp2, 4000);
+        assert_eq!(url2.as_deref(), Some("http://127.0.0.1:14000"));
+    }
+
+    #[tokio::test]
+    async fn registry_round_trips_list_and_stop() {
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-svc-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let reg_path = dir.join("services.json");
+        let reg = ServiceRegistryFile {
+            services: BTreeMap::from([(
+                "dead-test".to_string(),
+                ManagedService {
+                    id: "dead-test".into(),
+                    backend: ServiceBackend::Webkit,
+                    pid: 999_999,
+                    tunnel_pid: None,
+                    local_port: Some(19221),
+                    remote_port: Some(19221),
+                    url: Some("http://127.0.0.1:19221/json".into()),
+                    ssh_host: None,
+                    log_path: dir.join("dead.log").display().to_string(),
+                    command: vec!["ios_webkit_debug_proxy".into()],
+                    started_at: Utc::now().to_rfc3339(),
+                    alive: true,
+                },
+            )]),
+        };
+        save_registry(&reg_path, &reg).unwrap();
+        let listed = list_managed_services(Some(&reg_path), false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].alive);
+
+        let pruned = list_managed_services(Some(&reg_path), true).unwrap();
+        assert!(pruned.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

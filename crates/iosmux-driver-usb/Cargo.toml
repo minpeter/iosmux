@@ -1,0 +1,15 @@
+[package]
+name = "iosmux-driver-usb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+image.workspace = true
+iosmux-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

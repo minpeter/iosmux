@@ -1,0 +1,167 @@
+# Changelog
+
+All notable changes to `iosmux` are documented in this file.
+
+## [0.8.0] — 2026-12-21
+
+### Highlights — Linux-First Apple Dev Toolkit for Coding Agents
+
+- **Transparent Remote Mac Incremental `xcodebuild` Bridge (`iosmux dev` / `iosmux_dev`)**:
+  - `iosmux dev <xcode-project-dir>` (and MCP `iosmux_dev`) now transparently builds `.xcodeproj` and `.xcworkspace` projects from Linux without manual SSH: incremental `rsync` push → cross-process 2-Phase Lock (`HostPhaseManager` + `xcrun simctl shutdown all`) → auto scheme discovery (`xcodebuild -list -json`) → bounded `xcodebuild -jobs N -sdk <sdk>` with compact Swift/Clang error extraction → `rsync` pull of compiled `.app` into `~/.cache/iosmux/builds/<slug>/` → Phase B auto-lease → deploy/launch/settle/AX!
+  - Added `--build-host`, `--scheme`, `--configuration`, `--sdk`, and `--destination` flags to CLI `iosmux dev` and MCP `iosmux_dev`.
+  - **Live-verified end-to-end**: built a real SwiftUI `DogfoodCounter.xcodeproj` from Linux via `macbox` (`124.6s`), pulled universal `x86_64+arm64` `DogfoodCounter.app` back to Linux, auto-leased & booted `sim-iphone`, launched `dev.minpeter.iosmux.dogfood`, tapped `Increment` twice, and verified `Count: 0` → `Count: 2` in the live Accessibility tree.
+- **Built-in Single-Binary Local Web Mission Control UI (`iosmux ui`)**:
+  - Zero-dependency async HTTP/1.1 dashboard (`iosmux ui --bind 127.0.0.1 --port 7777`) embedded directly into the Rust binary with no external frontend build step.
+  - Exposes interactive SPA (`/`) + JSON/JPEG control API (`/api/overview`, `/api/devices/:id/screen.jpg`, `/api/devices/:id/ax`, `/api/devices/:id/tap`, `/api/leases/release`, `/api/services/start`, `/api/services/stop`) displaying live device health, on-demand JPEG snapshots, AX trees, host 2-phase locks, active TTL leases, managed background services + SSH tunnels, and the 27-tool multi-host ecosystem matrix.
+  - Live-verified HTTP 200 across `/`, `/api/overview`, `/api/devices/sim-iphone/screen.jpg` (331×720 JFIF JPEG), and `/api/devices/sim-iphone/ax`.
+- **Automated Delta-Debugging Minimal Reproducer (`iosmux shrink` / `iosmux_flow shrink: true`)**:
+  - Added `iosmux-core::shrink` implementing Zeller & Hildebrandt `ddmin` reduction with candidate memoization, `--keep-prefix`, `--max-attempts`, `--reset-bundle-id`, and minimal `.toml` export to automatically shrink failing multi-step UI flows to a 1-minimal reproducer.
+- **OS-Aware Self-Healing Environment Planner/Installer (`iosmux doctor --fix`)**:
+  - Added `plan_ecosystem_installs` and `apply_ecosystem_installs` in `iosmux-core::ecosystem`, wired into `iosmux doctor --fix [--apply] [--tools ...]` (safe dry-run by default).
+- **Linux End-to-End Signing & Distribution Pipeline (`iosmux ship` / `iosmux_artifact action="ship"`)**:
+  - Added `iosmux-core::ship` chaining Mach-O + binary `Info.plist` inspection → `.app` → `.ipa` packing → `zsign`/`codesign` re-signing (env-var password isolation) → USB (`xtool`/`go-ios`/`agent-iphone`) or TestFlight (`xcrun altool` local or via SSH Mac) distribution, defaulting to safe dry-run unless `--execute` is passed.
+- **Pure-Rust Binary Plist (`bplist00`) Inspector Fix**:
+  - Discovered during real Xcode `.app` dogfooding: upgraded `iosmux-core::artifact` with a zero-dependency pure-Rust `bplist00` top-level dictionary parser + executable stem fallback so compiled Xcode `.app` bundles always resolve `CFBundleIdentifier` and universal Mach-O slices (`["x86_64", "arm64"]`) accurately on Linux.
+
+## [0.7.0] — 2026-12-21
+
+### Highlights — Phase 2 Organic Integration
+
+- **15-Tool Organic MCP Agent Facade (`--profile agent`, default)**:
+  - Added `McpProfile::{Agent, Full}` and `iosmux mcp --profile <agent|full>` (default `agent` in CLI, `full` exposes all **49 tools**).
+  - Slimmed the default agent surface to **15 non-overlapping core tools**: `iosmux_dev`, `iosmux_observe`, `iosmux_tap`, `iosmux_type`, `iosmux_key`, `iosmux_scroll`, `iosmux_gesture`, `iosmux_wait_for`, `iosmux_assert`, `iosmux_batch`, `iosmux_flow`, `iosmux_service`, `iosmux_devices` (unified `devices|doctor|route|ecosystem`), `iosmux_session` (session defaults + TTL `lease_list|lease_acquire|lease_release`), and `iosmux_exec`.
+  - Wired automatic cross-driver TTL lease guarding (`LeaseManager::ensure_auto_lease`) on mutating MCP device actions so concurrent agents never collide (`IOSMUX_AUTO_LEASE=0` to opt out).
+- **Unified Managed Background Service & Auto SSH `-L` Tunnel Registry (`iosmux service` / `iosmux_service`)**:
+  - Added `iosmux-core::sessions` tracking `serve-sim`, `tapflow`, `peek`, `webkit`, and `x86sim-hub` in a single persistent JSON registry (`~/.cache/iosmux/services.json`) with `start`, `list`, `stop` (`<id>` or `all`), `logs`, and `probe`.
+  - Automatically infers `ssh_host` and `udid` from `--device <id>` / `device_id` and opens an SSH `-L` local loopback tunnel when launching remote `macbox` services so Linux browsers and agents connect directly to `http://127.0.0.1:<port>`.
+  - Live-verified: local `webkit-19221` (iPhone 16 iOS 27.2.1 CDP JSON) and remote `macbox` `serve-sim-13200` probed live over auto SSH `-L` tunnel from Linux `http://127.0.0.1:13200/`, with clean teardown.
+- **One-Shot Organic Dev Loop (`iosmux dev` / `iosmux_dev`)**:
+  - Added `iosmux-core::devloop` classifying SwiftPM / SwiftUI `.swift` dirs, `xtool.yml` projects, `.app`, `.ipa`, and bundle IDs, orchestrating build/inspect → `TaskRouter` device selection → automatic TTL lease → `prepare`/`install`/`open`/`wait_still`/`snapshot_ax` (+ inline JPEG screenshot and optional managed preview service) in a single call.
+- **Multi-Host Ecosystem Discovery (`iosmux ecosystem` / `iosmux_ecosystem`)**:
+  - Added concurrent batched SSH probing (`probe_ecosystem_multi_host`) scanning both local Linux and configured remote hosts (`macbox`) together — live-verified reporting `14/27 local | 19/27 available across hosts (local, macbox)`.
+- **Driver Auto-Fallback Chains**:
+  - Added `SimBackend::Auto` (`sim_backend = "auto"`) in `SimDriver` automatically resolving and falling back down `axe` → `sim-use` → `agent-device` → `baguette`.
+  - Added automatic out-of-process `go-ios` (`ios list --details` / `ios setlocation`) fallback in `UsbDriver` when `agent-iphone` fails or is missing.
+
+## [0.6.1] — 2026-12-21
+
+### Highlights
+
+- **Real Execution & Background Spawning for Preview, WebKit & Argent Bridges**:
+  - Upgraded `iosmux preview` (`peek`, `serve-sim`, `tapflow`, `hub`) and MCP `iosmux_preview` with `--run` (synchronous execution), `--background` (detached server spawn returning PID/URL/log), and `--ssh <host>` (remote execution on `macbox`/macOS hosts).
+  - Upgraded `iosmux webkit` (`ios_webkit_debug_proxy`) with `--run`, `--ssh`, and `--probe` (live `http://127.0.0.1:<port>/json` DevTools target verification).
+  - Added `iosmux argent` CLI and `iosmux_argent` MCP tool (**47 MCP tools total**).
+- **Live-Verified CLI Alignments Across Newly Installed Ecosystem Tools**:
+  - `AgentSimHostProvider`: aligned with real `agent-sim v0.3.1` commands (`up`, `down`, `snapshot-phone save|restore`, tab-separated `status` parser).
+  - `maestro-runner`: fixed urfave/cli global flag order (`--platform`, `--device` before `test`) + added `--host <ssh>` remote execution.
+  - `Reloc`: corrected metadata to AGPL-3.0 on-device iOS app driven via `reloc://start|stop|route|favorite` URL schemes (`iosmux farm reloc --device <id>` dispatches via `open_url`).
+  - `serve-sim` & `tapflow`: aligned with real CLI flags (`serve-sim --port <p> [<udid>]`, `tapflow start --platform ios`) and live-verified both running natively on `macbox` (`x86_64` macOS 26.7.3) alongside `sim-use 0.16.1` universal binary.
+  - Live-verified on Linux host (**14/27 tools installed locally + 6 more on `macbox`**): `go-ios 1.3.2`, `ios_webkit_debug_proxy 1.9.3` (live iPhone 16 iOS 27.2.1 CDP), `peek 0.3.0` (`2.6s` Linux → iOS 27.1 SwiftUI dylib build), `maestro-runner 1.1.31`, `agent-sim 0.3.1`, and `argent 0.39.0`.
+
+## [0.6.0] — 2026-12-21
+
+### Highlights
+
+- **Multi-OS Apple Simulator Support (`watchOS`, `visionOS`, `tvOS`, `iPhone Duo`)**:
+  - Added `DeviceKind::{WatchSim, VisionSim, TvSim, DuoSim, X86SimWatch, X86SimVision, X86SimTv, X86SimDuo}` with form-factor-aware routing (`--form-factors watch,vision,tv,duo`), `X86SimDriver` device classification (`classify_x86sim_device_kind`), runtime management (`iosmux runtime list|fetch`), Watch↔iPhone pairing (`iosmux pair`), and `ignore_load_limit = true` (`X86SIM_MAX_LOAD=0`) support for busy multi-agent workstations.
+  - Upgraded `iosmux init` to auto-discover local `watchOS`, `visionOS`, `tvOS`, and `iPhone Duo` `x86sim` instances alongside iOS simulators and USB/Tailscale physical devices.
+- **First-Class `Simbox` Integration (`anshpay/simbox`)**:
+  - Added `iosmux-core::simbox` out-of-process wrapper (`status`, `doctor`, `setup`, `start`, `stop`, `snap`, `fork`, `verify`, `diff`, `exec`) with automatic `X86SIM_MAX_LOAD=0` / `SSL_CERT_FILE` handling and tolerant JSON extraction.
+  - Exposed via `iosmux simbox ...` CLI and `iosmux_simbox` MCP tool.
+- **Broad 2025–2026 Apple Ecosystem Bridges & Discovery (`docs/ECOSYSTEM-MAP.md`)**:
+  - Added `iosmux-core::ecosystem` cataloging 27 OSS tools across 7 categories with live `PATH` discovery (`iosmux ecosystem`, `iosmux_ecosystem`).
+  - Added out-of-process CLI/MCP bridges for **`xtool`** (`iosmux xtool`, `iosmux_xtool` — Linux/cross-platform SwiftPM iOS build/deploy/sign), **`peek` / `serve-sim` / `tapflow`** (`iosmux preview`, `iosmux_preview` — live SwiftUI `#Preview` & WebRTC/WebCodecs/MJPEG streaming), and **`ios-webkit-debug-proxy`** (`iosmux webkit` — Safari/WKWebView CDP bridge).
+  - Extended **`iosmux-farm`** with **`go-ios`** (`list`, `launch`, `set-location`, `tunnel`), **`maestro-runner`** (parallel Go runner), and **`Reloc` / `iReloc`** GPS simulation helpers.
+  - Extended **`iosmux-host`** with **`LumeHostProvider`** (`trycua/lume` Apple Silicon macOS VMs) and **`AgentSimHostProvider`** (`Developing-Gamer/agent-sim` GPU-less Linux macOS VMs).
+- **MCP Server v5 (`46` Tools)**:
+  - Added `iosmux_simbox`, `iosmux_ecosystem`, `iosmux_xtool`, `iosmux_preview`, and `iosmux_runtime` (+ extended `iosmux_farm` with `go_ios_list` & `maestro_runner`), bringing the MCP tool surface to **46 tools** with full MIT out-of-process isolation.
+
+## [0.5.0] — 2026-12-20
+
+### Highlights
+
+- **Cross-Driver Lease Pool, Artifact Pipeline, Farm & Host Provisioning**:
+  - Added `iosmux-host` provisioning plane (`Proxmox`, `macbox`, `Tart`, `QEMU`, `Custom`), `iosmux-farm` (`usbip`, `netmuxd`, `uhubctl`, `pymobiledevice3` DDI/tunnel, WDA fallback), cross-driver TTL lease pool (`iosmux lease`), Mach-O / `.ipa` / `.app` artifact inspection & signing pipeline (`iosmux artifact`), `mitmproxy` sidecar, Maestro YAML bidirectional bridge, and `xcodebuild` test sharding.
+  - Expanded MCP server to 41 tools.
+
+## [0.4.0] — 2026-12-20
+
+### Highlights
+
+- **`SimDriver` Persistent AXe Pipe & Universal `simctl launch` Fast-Path**:
+  - Added a persistent out-of-process `axe serve --udid <UDID>` bidirectional NDJSON stdin/stdout pipe (`AxeServeChild`) in `iosmux-driver-sim` with automatic retry on transient IndigoHID refusals (`No translation object` / `The input was refused`) and fast `axe swipe --duration 0.25` scrolling.
+  - Switched `SimDriver::open()` across all macOS backends (`agent-device`, `axe`, `baguette`, `sim-use`) to `xcrun simctl launch`, eliminating `agent-device open` cold-launch stalls on `macbox` (**43.06s / 10.77s → 0.73s / 0.88s**; TTID **14.28s → 1.31s**; TTFD **15.10s → 2.56s**; `macbox-axe` 8/8 E2E PASS).
+- **`UsbDriver` Direct `agent-iphone` Daemon UDS IPC, Hardware JPEG & Full `IosDriver` Parity**:
+  - Added a pure-MIT out-of-process Unix domain socket JSON-RPC 2.0 client (`$AGENT_IPHONE_SOCKET` / `~/.cache/agent-iphone/daemon.sock`) with automatic CLI subprocess fallback when no daemon is running and zero-overhead `daemon_ipc=connected|cli_fallback` reporting in `iosmux doctor`.
+  - Wired daemon UDS fast-paths across `health_check`, `open`, `terminate`, `snapshot_ax`, `screenshot`, `screenshot_rgb`, `tap`, `tap_target`, `scroll`, `press_key`, `type_text`, `open_url`, `drag`, `edge_swipe`, `hardware_action`, `long_press`, `pinch`, `set_value`, `uninstall`, `app_state`, `key_combo`, `list_apps`, and `park`.
+  - Enabled iOS on-device hardware JPEG (`.jpg` + `image_format: "jpeg"` + `include_image: false`) for `screenshot_rgb` and `include_image: false` for `screenshot`, eliminating base64 JSON bloat.
+  - Added `device_ip` config field for automatic Tailscale (`--tailnet-ip`) vs LAN Wi-Fi (`--wifi-host`) routing and fixed cold USB `nusb` contention in `doctor`.
+  - **Live Physical iOS 27.2.1 Benchmarks (Zero-WDA CoreDevice RSD)**:
+    - **USB-C iPhone 16 (`iPhone17,3`)**: `list-apps` (216 apps) **1,828 ms → 62.6 ms (29.2×)**, `doctor` **3,317 ms → 248.9 ms (13.3×)**, `app-state` **1,764 ms → 162.3 ms (10.9×)**, `screenshot_png` (2.06 MB retina) **2,871 ms → 656.0 ms (4.4×)**, `screenshot_rgb` **3,519 ms → 712.8 ms (4.9×)**, `ax` **4,291 ms → 1,160 ms (3.7×)**; controlled Settings E2E **11/11 PASS**.
+    - **Tailscale WAN iPad Air Gen 4 (`iPad13,1`)**: `list-apps` (91 apps) **2,653 ms → 129.5 ms (20.5×)**, `doctor` **1,597 ms → 130.0 ms (12.3×)**, `screenshot_rgb` **2,784 ms → 528.0 ms (min 331 ms, 5.3×)**, `screenshot_png` min **325 ms (8.1×)**; dual physical device parallel fan-out (`usb-iphone,tailnet-ipad`) **3/3 PASS**.
+- **Zero-Config `iosmux init` USB + Tailscale Discovery**:
+  - Upgraded `iosmux init` to auto-detect `physical_iphone` vs `physical_ipad` via `agent-iphone devices` and concurrently probe online Tailscale iOS peers (`tailscale status --json`) to emit ready-to-use `device_ip` entries without duplicate UDIDs.
+- **`VphoneDriver` QMP `screendump` PPM Fast-Path & Full Parity**:
+  - Generalized `QmpClient::execute_with_args` and added pure-Rust PPM P6 framebuffer decoding (`parse_ppm_p6_to_rgb`) for `screenshot_rgb()` directly over QMP `screendump` (with `vphone-cli screenshot` fallback).
+  - Implemented `drag`, `long_press`, `edge_swipe` (4 edges), `press_key(Back)`, `wait_still`, `logs`, `app_state`, `file_push`, `file_pull`, `crashes`, and `set_orientation` on `VphoneDriver` with in-process mock QMP & CLI unit tests.
+
+## [0.3.0] — 2026-12-20 (Rounds 21–26)
+
+### Highlights
+
+- **Spatial Relative Selectors, Hit-Testing & Composable Flow Control (Round 21)**:
+  - Extended `Selector` grammar with Maestro-style spatial operators (`right_of(anchor)`, `left_of(anchor)`, `above(anchor)`, `below(anchor)`, `inside(container)` — both targeted like `switch:right_of(Wi-Fi)` and bare like `right_of(Wi-Fi)`).
+  - Added coordinate hit-testing (`AxSnapshot::node_at_point(x, y)` / `iosmux exec <dev> element-at <x> <y>`) returning the deepest non-occluded containing element.
+  - Added container-scoped scrolling (`scroll_to_target_inside` + `inside = "#carousel"` in flows) for horizontal carousels and SplitView panes.
+  - Added declarative flow control: `op = "include"` (reusable subflow composition with recursion guard `<= 8` and var merging), `if_visible` conditional step guards (emitting JUnit `<skipped />`), and `repeat` / `until_visible` bounded loops.
+- **Interactive Flow Trace Replay HTML & MCP Session→Flow Compiler (Round 22)**:
+  - `run_flow` now captures per-step Before/After trace frames, tap coordinates, and screen identities when `--artifacts` is set, emitting `flow-trace.json` + zero-CDN Playwright/Midscene-inspired **`flow-trace.html`** (interactive filmstrip, latency bars, Before/After frame toggle, red tap crosshair overlay, keyboard navigation, and auto-replay).
+  - `iosmux report <json>` auto-detects `FlowRunReport`, `CrawlReport`, and `matrix` reports.
+  - Added **`iosmux mcp --record <session.jsonl>`** (with automatic secret redaction) and **`iosmux compile-flow <session.jsonl>`** to compile interactive AI agent sessions into clean, reproducible `flow.toml` files.
+- **App Sandbox `UserDefaults`, Root CA Trust, Static `.app`/`.ipa` Analyzer & Figma Diff Resize (Round 23)**:
+  - Added `defaults_read`, `defaults_write`, `defaults_delete`, and `trust_cert` on `IosDriver` / `ResilientDriver` (implemented on `SimDriver` via `xcrun simctl get_app_container` / `plutil` / `simctl keychain add-root-cert` over Local & SSH, and `X86SimDriver` via `get_app_container`).
+  - Added pure-Rust zero-dependency **`iosmux inspect-app <path.app|path.ipa>`** (binary/frameworks/plugins/Assets.car/localizations size breakdown, Top-10 largest files, XML `Info.plist` metadata, URL schemes, and `NS*UsageDescription` TCC keys, including pure-Rust ZIP central directory parsing for `.ipa`).
+  - Added bilinear `resize_rgb_bilinear` + **`iosmux diff --resize-to-baseline`** (and MCP `resize_to_baseline: true`) for Figma mockup vs live simulator comparison.
+- **Zero-SDK Cold Launch Profiler (`TTID`/`TTFD`), Condition Inducer & System Gestures (Round 24)**:
+  - Added **`measure_cold_launch`** (`iosmux bench <dev> --launch <bundle_id>` & MCP `iosmux_launch_bench`): measures **TTID** (Time to Initial Display) and **TTFD** (Time to Full Display) across N cold launches purely from `screenshot_rgb` SHM / `screenshot` frames with zero app SDK integration.
+  - Added **`DeviceCondition`** (`network_3g`, `network_lte`, `network_very_bad`, `network_loss100`, `network_wifi`, `thermal_*`, `low_power_*`, `reset`) across `X86SimDriver` (real zero-proxy latency/drop rules + status bar), `SimDriver`, and `UsbDriver` (out-of-process `pymobiledevice3 developer dvt condition`).
+  - Added cross-driver **`edge_swipe`** (`control_center`, `notification_center`, `back_edge`, `home_indicator`) and **`key_combo`** (`cmd+a`, `shift+tab`, etc.) in CLI, flows, and daemon.
+- **`SimBackend::Axe`, `iosmux serve` Persistent Daemon & MCP Server v3 (Round 25)**:
+  - Added **`SimBackend::Axe`** (`sim_backend = "axe"`) supporting `AXe v2.3+` (`describe-ui --minimal-keys`, nested AX tree parsing, `tap`, `type`, `gesture`, `button`/`key`) strictly out-of-process.
+  - Added **`iosmux serve <device_id>`** persistent NDJSON stdio daemon eliminating per-command startup & config parsing overhead.
+  - Expanded **MCP Server v3** to **34 tools** (+ `iosmux_session`, `iosmux_defaults`, `iosmux_condition`, `iosmux_launch_bench`), adding session-scoped default `device_id`/`bundle_id` fallback, `--record <session.jsonl>`, and `--tool-groups <core,qa,system,flow,session>` progressive disclosure.
+
+## [0.2.0] — 2026-12-20 (Rounds 1–20)
+
+### Highlights
+
+- **Full-Spectrum iOS Platform Control (`IosDriver`)**: Unified async trait across all 4 out-of-process drivers (`SimDriver`, `X86SimDriver`, `VphoneDriver`, `UsbDriver`) covering gestures (`long_press`, `drag`, `pinch`, `set_value`, `fill_form`), hardware (`set_orientation`, `hardware_action`), accessibility & localization (`set_content_size`, `set_a11y_settings`, `set_locale`, `set_status_bar`), security (`privacy`, `biometric`, `push_notification`, `keychain_reset`), location/pasteboard/files (`set_location`, `clipboard_*`, `add_media`, `file_push`/`file_pull`), lifecycle & diagnostics (`uninstall`, `list_apps`, `app_state`, `launch_app`, `crashes`, `ax_audit`, `record_video`, `profile_fps`, `network_ctl`, `sensor_ctl`), and device provisioning (`clone_device`, `erase_device`).
+- **Zero-Copy `SIMFB` SHM & Vision Pipeline**:
+  - Persistent cached `SIMFB` v1/v2 `mmap(2)` handles (`screenshot_rgb` avg `3.7 ms`, min `2 ms` on 804×1748 frames).
+  - Pure-Rust SHM `wait_still` via cross-process `SYS_futex` (`250–311 ms`) and live SHM `profile_fps` (FPS, p50/p90/p99/max gaps, jank >33ms).
+  - Specialized 2×2 & hoisted-span `downscale_rgb`, semantic role-colored **Set-of-Mark (`--annotate`)** overlay, 64-bit perceptual `dhash64` (status-bar masked), WCAG 2.1 contrast estimator (`estimate_ax_contrast`), and blank/centered-spinner screen health heuristics (`analyze_screen_health`).
+  - SSH ControlMaster multiplexing + remote JPEG `screenshot_rgb()` (`mktemp` + `EXIT` trap) and `reims-vgpu` stderr-tolerant JSON parsing in `SimDriver` (live-verified 19/19 PASS on `macbox` iOS 26.5).
+- **Autonomous QA, Exploratory Crawling, Reporting & Telemetry**:
+  - **Reflink Saved Snapshots & Provisioning**: `iosmux saved <list|save|restore|delete>` and `iosmux device <list|models|create|delete|prune>`.
+  - **Autonomous Exploratory App Crawler**: `iosmux crawl` with dual `screen_identity` + `dhash64` dedup, destructive-action filter, OS permission alert auto-dismissal, crash/exit auto-relaunch, HIG + WCAG audits, and Mermaid transition graphs (`crawl-graph.mmd`).
+  - **Zero-CDN Interactive HTML QA Dashboard**: `iosmux report` (auto-generated by `matrix` and `crawl`) with dark-mode layout, inline JPEG thumbnails, and Raw/SoM click toggles.
+  - **Full-Stack Telemetry Correlator**: `iosmux trace` capturing concurrent app state, crashes, zero-proxy URLSession HTTP 4xx/5xx error counts, AX audit, WCAG contrast, screen health, and live FPS.
+  - **Declarative UI Flow Runner & Parallel Fleet Fan-Out**: `iosmux run <dev1,dev2> <flow.toml>` & `iosmux matrix <dev1,dev2>` with `${VAR}` interpolation, step retries, failure screenshots + AX dumps, secret redaction, and JUnit XML CI output (`--junit`).
+- **Self-Healing Middleware & Unified Selector Engine**:
+  - **`ResilientDriver`**: Bounded exponential-backoff retries on transient reads, automatic `recover()` trigger on consecutive failures, and half-open circuit-breaker protection wired into every driver.
+  - **Unified CSS-like `Selector` Engine**: `@eN`, `id:<id>` / `#<id>`, `role:<role>`, `<role>:<label>` (e.g. `button:Save`, `switch:Wi-Fi`), `text~=<glob>`, and plain text fallback, plus cross-driver `scroll_to_target`.
+- **MCP Server v2 (`iosmux mcp`)**:
+  - Expanded to **30 tools** (adding `iosmux_saved`, `iosmux_crawl`, `iosmux_flow`).
+  - Added standard MCP **`resources/list` & `resources/read`** (`iosmux://devices`, `iosmux://device/<id>/ax`, `iosmux://device/<id>/screen.jpg`).
+  - Added standard MCP **`prompts/list` & `prompts/get`** (`ios_qa_audit`, `ios_crash_triage`, `ios_exploratory_crawl`).
+- **`iosmux-qa` v2 Visual Intelligence**:
+  - Direct `96x160` grayscale `Vec<u8>` area-downsampling, O(1) MD5 dedup, triangle-inequality lower-bound pruning, 1-cycle POPCNT perceptual `dHash` pre-filter, centered loading-spinner rejection (`spinner:centered_indicator`), and throughput telemetry (`screens_per_sec`, `dhash_pruned_pairs`).
+- **Security & Soundness Hardening**:
+  - **Zero production `.unwrap()` calls** across all 8 workspace crates.
+  - Deep secret redaction across AX snapshots, `fill_form`, flow step errors, secret-named flow vars (`password`, `token`, `otp`, `api_key`, `cvv`, `bearer`, etc.), and JUnit XML.
+  - Strict path-traversal & control-character rejection in `SIMFB` SHM ring lookup + bounds-checked `unsafe` tests.
+  - **89/89 unit tests** passing with `cargo clippy --workspace --all-targets -- -D warnings` clean.
+
+## [0.1.0] — Initial Release
+
+- Core 8-crate MIT-licensed Rust workspace (`iosmux-core`, `iosmux-driver-{sim,x86sim,vphone,usb}`, `iosmux-qa`, `iosmux-mcp`, `iosmux-cli`) with strict out-of-process license isolation.

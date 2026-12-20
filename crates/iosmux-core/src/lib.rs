@@ -1,0 +1,125 @@
+pub mod artifact;
+pub mod audit;
+pub mod base64;
+pub mod config;
+pub mod crawler;
+pub mod devloop;
+pub mod diff;
+pub mod driver;
+pub mod ecosystem;
+pub mod error;
+pub mod flow;
+pub mod inspect;
+pub mod launch;
+pub mod lease;
+pub mod maestro;
+pub mod phase_lock;
+pub mod proxy;
+pub mod report;
+pub mod resilience;
+pub mod router;
+pub mod selector;
+pub mod sessions;
+pub mod ship;
+pub mod shrink;
+pub mod simbox;
+pub mod som;
+pub mod telemetry;
+pub mod types;
+pub mod vision;
+pub mod xctest;
+
+pub use artifact::{
+    ArtifactPipelineReport, LaneCompatibility, MachoAnalysis, ResignOptions, ResignResult,
+    analyze_macho_bytes, analyze_macho_file, inspect_artifact_for_lanes, pack_app_to_ipa,
+    resign_artifact, unpack_ipa_to_app,
+};
+pub use audit::{AuditSeverity, AxAuditIssue, AxAuditReport, audit_ax_snapshot};
+pub use config::{
+    DeviceConfig, HostConfig, HostProviderKind, HostTransport, IosmuxConfig, QaConfig, SimBackend,
+    SimslimMode, X86SimFidelity, X86SimParkMode, resolve_config_path,
+};
+pub use crawler::{
+    CrawlOptions, CrawlReport, CrawlTransition, CrawledScreen, crawl_app, is_destructive_label,
+    render_mermaid_graph,
+};
+pub use devloop::{
+    DevBuildStage, DevLoopMode, DevLoopReport, DevTargetKind, RemoteBuildOptions,
+    build_rsync_push_command, classify_dev_target, extract_default_scheme_from_list_json,
+    project_build_slug, resolve_remote_build_options, resolve_xcode_project_layout,
+    run_dev_build_stage, run_dev_build_stage_with_options, run_remote_xcodebuild_bridge,
+    summarize_xcodebuild_errors,
+};
+pub use diff::{
+    DiffMask, VisualDiffOptions, VisualDiffReport, compare_rgb_frames, resize_rgb_bilinear,
+};
+pub use driver::IosDriver;
+pub use ecosystem::{
+    EcosystemCategory, EcosystemFixAction, EcosystemFixExecution, EcosystemReport,
+    EcosystemToolProbe, EcosystemToolSpec, ExternalToolOutput, SpawnedProcessInfo,
+    apply_ecosystem_installs, build_peek_command, build_serve_sim_command, build_tapflow_command,
+    build_webkit_proxy_command, ecosystem_catalog, find_binary_in_path, plan_ecosystem_installs,
+    probe_ecosystem, probe_ecosystem_multi_host, probe_http_get_text, run_argent, run_command_vec,
+    run_xtool, spawn_background_command,
+};
+pub use error::{IosmuxError, Result};
+pub use flow::{
+    FlowRunReport, FlowSpec, FlowStep, FlowStepResult, RecordedAction, compile_session_to_flow,
+    interpolate_vars, load_flow_file, load_recorded_session_jsonl, render_flow_toml,
+    render_junit_xml, run_flow,
+};
+pub use inspect::{AppCategoryBreakdown, AppFileEntry, AppInspectionReport, inspect_app_artifact};
+pub use launch::{LaunchBenchReport, LaunchSample, measure_cold_launch};
+pub use lease::{DeviceLease, LeaseManager};
+pub use maestro::{export_maestro_yaml, import_maestro_yaml};
+pub use phase_lock::{BuildPermit, CrawlPermit, HostLockProbe, HostPhaseGuard, HostPhaseManager};
+pub use proxy::{
+    ProxyMockRule, ProxySession, ProxyStartSpec, generate_mitm_addon_py, list_proxy_sidecars,
+    load_mock_rules_file, start_proxy_sidecar, stop_proxy_sidecar,
+};
+pub use report::{
+    escape_html, inline_jpeg_data_uri, render_crawl_html, render_flow_trace_html,
+    render_matrix_html,
+};
+pub use resilience::{ResilienceConfig, ResilienceMetrics, ResilientDriver, is_transient_error};
+pub use router::TaskRouter;
+pub use selector::{
+    Selector, SpatialRelation, glob_match_ci, node_at_point, scroll_to_target,
+    scroll_to_target_inside,
+};
+pub use sessions::{
+    ManagedService, ServiceBackend, ServiceStartSpec, build_service_command_and_url,
+    default_service_registry_path, is_local_pid_alive, list_managed_services,
+    probe_managed_service, read_managed_service_logs, start_managed_service, stop_managed_service,
+};
+pub use ship::{
+    ShipDestination, ShipOptions, ShipReport, ShipStageResult, build_testflight_upload_command,
+    build_usb_install_command, run_ship_pipeline,
+};
+pub use shrink::{
+    ShrinkOptions, ShrinkReport, ddmin_indices, shrink_flow_on_driver, shrink_flow_with_predicate,
+};
+pub use simbox::{
+    SimboxCommandResult, build_setup_args, build_simbox_env, extract_json_tolerant,
+    resolve_simbox_bin, simbox_diff, simbox_doctor, simbox_exec, simbox_fork, simbox_setup,
+    simbox_snap, simbox_start, simbox_status, simbox_stop, simbox_verify,
+};
+pub use som::{downscale_rgb, render_som_overlay};
+pub use telemetry::{TelemetrySnapshot, capture_telemetry_snapshot, extract_http_error_count};
+pub use types::{
+    A11ySettings, AppArtifact, Appearance, AxNode, AxSnapshot, AxSource, BiometricAction,
+    BiometricKind, DeviceCondition, DeviceKind, DeviceOrientation, DriverCapabilities,
+    DynamicTypeSize, EdgeSwipeKind, FpsProfileReport, FrameMeta, HardwareAction, HealthReport,
+    HealthStatus, InstalledApp, KeyAction, LaunchOptions, LocationSpec, NetworkAction, PoolLease,
+    PrivacyAction, RecordAction, RecoverResult, RectF32, RgbFrame, RouteCandidate, RouteDecision,
+    RouteRequest, SavedStateInfo, ScrollDir, SensorAction, SettleResult, StatusBarSpec, TapTarget,
+    is_secure_role_or_label, redact_secret_value,
+};
+pub use vision::{
+    ContrastFinding, ScreenHealthHeuristic, analyze_screen_health, dhash64, estimate_ax_contrast,
+    format_dhash, hamming_distance, srgb_relative_luminance,
+};
+pub use xctest::{
+    XctestShardReport, XctestShardSpec, build_xctest_command, parse_xctest_counts,
+    plan_xctest_shards,
+};

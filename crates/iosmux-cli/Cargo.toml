@@ -1,0 +1,32 @@
+[package]
+name = "iosmux-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Unified CLI, Web Mission Control, and MCP server for iosmux."
+
+[[bin]]
+name = "iosmux"
+path = "src/main.rs"
+
+[dependencies]
+iosmux-core = { workspace = true }
+iosmux-host = { workspace = true }
+iosmux-farm = { workspace = true }
+iosmux-driver-sim = { workspace = true }
+iosmux-driver-x86sim = { workspace = true }
+iosmux-driver-vphone = { workspace = true }
+iosmux-driver-usb = { workspace = true }
+iosmux-qa = { workspace = true }
+iosmux-mcp = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+image = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -1,0 +1,192 @@
+//! Full-stack iOS telemetry correlator combining process state, crash reports,
+//! zero-copy FPS/jank metrics, URLSession HTTP 4xx/5xx errors, HIG audit,
+//! WCAG 2.1 contrast, and blank/spinner vision health in one unified snapshot.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::audit::{AxAuditReport, audit_ax_snapshot};
+use crate::driver::IosDriver;
+use crate::types::{FpsProfileReport, NetworkAction};
+use crate::vision::{
+    ContrastFinding, ScreenHealthHeuristic, analyze_screen_health, estimate_ax_contrast,
+};
+
+/// Unified full-stack health & telemetry snapshot for a running iOS device/app.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetrySnapshot {
+    pub captured_at: DateTime<Utc>,
+    pub device_id: String,
+    pub bundle_id: Option<String>,
+    pub app_state: Option<Value>,
+    pub crashes: Option<Value>,
+    pub fps: Option<FpsProfileReport>,
+    pub network_http_errors: usize,
+    pub network_raw: Option<Value>,
+    pub screen_health: Option<ScreenHealthHeuristic>,
+    pub a11y_audit: Option<AxAuditReport>,
+    pub contrast_findings: Vec<ContrastFinding>,
+    pub alerts: Vec<String>,
+}
+
+/// Count HTTP 4xx / 5xx error entries inside a `network_ctl(Log)` JSON or raw text payload.
+pub fn extract_http_error_count(val: &Value) -> usize {
+    let mut errs = 0usize;
+    if let Some(arr) = val
+        .as_array()
+        .or_else(|| val.get("entries").and_then(Value::as_array))
+        .or_else(|| val.get("requests").and_then(Value::as_array))
+    {
+        for item in arr {
+            if let Some(st) = item
+                .get("status")
+                .or_else(|| item.get("statusCode"))
+                .or_else(|| item.get("status_code"))
+                .and_then(Value::as_u64)
+                && (400..=599).contains(&st)
+            {
+                errs += 1;
+            }
+        }
+        return errs;
+    }
+    if let Some(raw) = val.get("raw").and_then(Value::as_str) {
+        for line in raw.lines() {
+            for tok in line.split_whitespace() {
+                if tok.len() == 3
+                    && let Ok(code) = tok.parse::<u16>()
+                    && (400..=599).contains(&code)
+                {
+                    errs += 1;
+                    break;
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Capture a best-effort full-stack correlated telemetry snapshot across all available
+/// driver subsystems (gracefully skipping unsupported ops on drivers that lack them).
+pub async fn capture_telemetry_snapshot(
+    drv: &dyn IosDriver,
+    bundle_id: Option<&str>,
+    fps_secs: f64,
+) -> TelemetrySnapshot {
+    let mut alerts = Vec::new();
+
+    let net_act = NetworkAction::Log {
+        bundle_id: bundle_id.map(ToOwned::to_owned),
+        filter: None,
+    };
+    let (app_state_res, crashes_res, net_res, ax_res, rgb_res) = tokio::join!(
+        drv.app_state(bundle_id),
+        drv.crashes(bundle_id, 10),
+        drv.network_ctl(&net_act),
+        drv.snapshot_ax(),
+        drv.screenshot_rgb(),
+    );
+
+    let app_state = app_state_res.ok();
+    let crashes = crashes_res.ok();
+    let network_raw = net_res.ok();
+    let network_http_errors = network_raw
+        .as_ref()
+        .map(extract_http_error_count)
+        .unwrap_or(0);
+    if network_http_errors > 0 {
+        alerts.push(format!(
+            "Detected {network_http_errors} HTTP 4xx/5xx network error(s)"
+        ));
+    }
+
+    let fps = if fps_secs > 0.05 {
+        drv.profile_fps(fps_secs).await.ok()
+    } else {
+        None
+    };
+    if let Some(ref f) = fps
+        && f.jank_frames_over_33ms >= 5
+    {
+        alerts.push(format!(
+            "High frame jank: {} frames >33ms (p90 gap {:.1}ms)",
+            f.jank_frames_over_33ms, f.gap_p90_ms
+        ));
+    }
+
+    let snap = ax_res.ok();
+    let a11y_audit = snap.as_ref().map(audit_ax_snapshot);
+    if let Some(ref a) = a11y_audit
+        && a.error_count > 0
+    {
+        alerts.push(format!(
+            "Apple HIG audit found {} error(s) on {}",
+            a.error_count, a.screen_identity
+        ));
+    }
+
+    let rgb = rgb_res.ok().flatten();
+    let screen_health = rgb
+        .as_ref()
+        .map(|f| analyze_screen_health(f.width, f.height, &f.rgb));
+    if let Some(ref h) = screen_health {
+        if h.likely_blank {
+            alerts.push(format!(
+                "Screen looks blank/solid (body luma std {:.2})",
+                h.body_luma_std
+            ));
+        } else if h.likely_loading_spinner {
+            alerts.push("Screen appears stuck on a centered loading spinner".into());
+        }
+    }
+
+    let contrast_findings = match (rgb.as_ref(), snap.as_ref()) {
+        (Some(f), Some(s)) => estimate_ax_contrast(f.width, f.height, &f.rgb, s, 4.5),
+        _ => Vec::new(),
+    };
+    if !contrast_findings.is_empty() {
+        alerts.push(format!(
+            "WCAG 2.1 contrast check flagged {} low-contrast element(s)",
+            contrast_findings.len()
+        ));
+    }
+
+    TelemetrySnapshot {
+        captured_at: Utc::now(),
+        device_id: drv.id().to_string(),
+        bundle_id: bundle_id.map(ToOwned::to_owned),
+        app_state,
+        crashes,
+        fps,
+        network_http_errors,
+        network_raw,
+        screen_health,
+        a11y_audit,
+        contrast_findings,
+        alerts,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn counts_http_errors_from_structured_and_raw_network_logs() {
+        let structured = json!({
+            "entries": [
+                { "url": "https://api.example.com/ok", "status": 200 },
+                { "url": "https://api.example.com/notfound", "status": 404 },
+                { "url": "https://api.example.com/boom", "statusCode": 502 }
+            ]
+        });
+        assert_eq!(extract_http_error_count(&structured), 2);
+
+        let raw = json!({
+            "raw": "GET /health 200 12ms\nPOST /login 401 35ms\nGET /feed 503 120ms\n"
+        });
+        assert_eq!(extract_http_error_count(&raw), 2);
+    }
+}

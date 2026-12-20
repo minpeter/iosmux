@@ -1,0 +1,14 @@
+[package]
+name = "iosmux-farm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Self-hosted physical iOS farm utilities: usbip, netmuxd, uhubctl, pymobiledevice3, Apple devicectl, WDA HTTP, and idb bridges"
+
+[dependencies]
+iosmux-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true

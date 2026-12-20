@@ -1,0 +1,5835 @@
+#![recursion_limit = "512"]
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use image::codecs::jpeg::JpegEncoder;
+use image::{ExtendedColorType, ImageEncoder};
+use iosmux_core::{
+    A11ySettings, AppArtifact, Appearance, AxSnapshot, BiometricAction, BiometricKind,
+    DeviceOrientation, DiffMask, DynamicTypeSize, HardwareAction, HealthReport, HostPhaseManager,
+    IosDriver, IosmuxConfig, KeyAction, LaunchOptions, LocationSpec, NetworkAction, PrivacyAction,
+    RecordAction, RgbFrame, RouteRequest, ScrollDir, SensorAction, StatusBarSpec, TapTarget,
+    TaskRouter, VisualDiffOptions, base64, compare_rgb_frames, downscale_rgb, render_som_overlay,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+
+/// Structured MCP tool return payload supporting text + inline multimodal image blocks.
+struct ToolOutput {
+    content: Vec<Value>,
+}
+
+impl ToolOutput {
+    fn text(s: impl Into<String>) -> Self {
+        Self {
+            content: vec![json!({ "type": "text", "text": s.into() })],
+        }
+    }
+
+    fn json_val(v: &Value) -> Self {
+        Self::text(serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()))
+    }
+
+    fn text_and_image(text: impl Into<String>, b64_data: String, mime: &str) -> Self {
+        Self {
+            content: vec![
+                json!({ "type": "text", "text": text.into() }),
+                json!({
+                    "type": "image",
+                    "data": b64_data,
+                    "mimeType": mime,
+                }),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionDefaults {
+    pub device_id: Option<String>,
+    pub bundle_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpProfile {
+    /// Organic 15-tool agent facade covering dev loop, observation, interaction,
+    /// flows, managed streaming/preview services, devices/doctor/route/ecosystem,
+    /// session+leases, and device exec escape hatch.
+    Agent,
+    /// Full catalog exposing all 49 tools (including raw ecosystem bridges).
+    #[default]
+    Full,
+}
+
+impl McpProfile {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "agent" | "core" | "compact" => Ok(Self::Agent),
+            "full" | "all" => Ok(Self::Full),
+            other => Err(format!(
+                "unknown MCP profile `{other}` (expected `agent` or `full`)"
+            )),
+        }
+    }
+}
+
+/// The 15 organic core tools advertised in `McpProfile::Agent`.
+pub const AGENT_CORE_TOOLS: [&str; 15] = [
+    "iosmux_dev",
+    "iosmux_observe",
+    "iosmux_tap",
+    "iosmux_type",
+    "iosmux_key",
+    "iosmux_scroll",
+    "iosmux_gesture",
+    "iosmux_wait_for",
+    "iosmux_assert",
+    "iosmux_batch",
+    "iosmux_flow",
+    "iosmux_service",
+    "iosmux_devices",
+    "iosmux_session",
+    "iosmux_exec",
+];
+
+#[derive(Clone)]
+pub struct McpServer {
+    pub config: Arc<IosmuxConfig>,
+    pub router: Arc<TaskRouter>,
+    pub phase_manager: HostPhaseManager,
+    last_snapshots: Arc<Mutex<HashMap<String, AxSnapshot>>>,
+    session: Arc<std::sync::Mutex<SessionDefaults>>,
+    profile: McpProfile,
+    auto_lease: bool,
+    tool_groups: Option<Vec<String>>,
+    record_path: Option<PathBuf>,
+    record_lock: Arc<Mutex<()>>,
+}
+
+impl McpServer {
+    pub fn new(config: IosmuxConfig, router: Arc<TaskRouter>) -> Self {
+        let phase_manager = HostPhaseManager::new();
+        for (name, h) in &config.hosts {
+            phase_manager.register_host(name.clone(), h.max_concurrent_sims);
+        }
+        Self {
+            config: Arc::new(config),
+            router,
+            phase_manager,
+            last_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            session: Arc::new(std::sync::Mutex::new(SessionDefaults::default())),
+            profile: McpProfile::Full,
+            auto_lease: true,
+            tool_groups: None,
+            record_path: None,
+            record_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Select the tool disclosure profile (`McpProfile::Agent` = 15 core tools, `McpProfile::Full` = all tools).
+    pub fn with_profile(mut self, profile: McpProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Enable or disable automatic TTL lease guarding on mutating device calls.
+    pub fn with_auto_lease(mut self, enabled: bool) -> Self {
+        self.auto_lease = enabled;
+        self
+    }
+
+    /// Guard a mutating call on a configured device with an automatic TTL lease.
+    /// Skips silently if `auto_lease` is disabled, `IOSMUX_AUTO_LEASE=0`, or `device_id`
+    /// is an ephemeral/mock device not present in `config.devices`.
+    fn guard_auto_lease(&self, device_id: &str, op: &str) -> Result<(), String> {
+        if !self.auto_lease || !self.config.devices.iter().any(|d| d.id == device_id) {
+            return Ok(());
+        }
+        let owner = iosmux_core::LeaseManager::default_owner("iosmux-mcp");
+        iosmux_core::LeaseManager::default_store()
+            .ensure_auto_lease(device_id, &owner, 300, Some(format!("mcp:{op}")))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Record successful action tool calls as JSONL (`iosmux compile-flow` input).
+    pub fn with_record_path(mut self, path: PathBuf) -> Self {
+        self.record_path = Some(path);
+        self
+    }
+
+    /// Filter advertised tools in `tools/list` to specific groups (`core`, `qa`, `system`, `flow`, `session`).
+    pub fn with_tool_groups(mut self, groups: Vec<String>) -> Self {
+        let normalized: Vec<String> = groups
+            .into_iter()
+            .map(|g| g.trim().to_ascii_lowercase())
+            .filter(|g| !g.is_empty())
+            .collect();
+        if !normalized.is_empty() {
+            self.tool_groups = Some(normalized);
+        }
+        self
+    }
+
+    fn filtered_tool_schemas(&self) -> Value {
+        let all = tool_schemas();
+        let items = all.as_array().cloned().unwrap_or_default();
+        if let Some(ref groups) = self.tool_groups {
+            let filtered: Vec<Value> = items
+                .into_iter()
+                .filter(|t| {
+                    let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+                    let grp = tool_group_for(name);
+                    groups.iter().any(|g| g == "all" || g == grp)
+                })
+                .collect();
+            return Value::Array(filtered);
+        }
+        if self.profile == McpProfile::Agent {
+            let filtered: Vec<Value> = items
+                .into_iter()
+                .filter(|t| {
+                    let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+                    AGENT_CORE_TOOLS.contains(&name)
+                })
+                .collect();
+            return Value::Array(filtered);
+        }
+        Value::Array(items)
+    }
+
+    async fn record_tool_call(&self, name: &str, args: &Value) {
+        let Some(ref path) = self.record_path else {
+            return;
+        };
+        let mut sanitized = args.clone();
+        if let Some(obj) = sanitized.as_object_mut() {
+            let is_secret = obj.get("secret").and_then(Value::as_bool).unwrap_or(false);
+            if is_secret && obj.contains_key("text") {
+                obj.insert("text".into(), Value::String("[REDACTED]".into()));
+            }
+        }
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let rec = iosmux_core::RecordedAction {
+            timestamp: ts_ms.to_string(),
+            tool: name.to_string(),
+            device_id: args
+                .get("device_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            args: sanitized,
+        };
+        if let Ok(line) = serde_json::to_string(&rec) {
+            let _guard = self.record_lock.lock().await;
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
+    /// Run stdio JSON-RPC 2.0 loop with concurrent per-request dispatch so slow operations
+    /// on one device never head-of-line block `ping`, `devices`, or calls to other devices.
+    pub async fn run_stdio(&self) -> std::io::Result<()> {
+        let stdin = tokio::io::stdin();
+        let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+        let mut reader = BufReader::new(stdin);
+        let mut line = String::new();
+        let mut inflight = JoinSet::new();
+
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let req: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err_resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("parse error: {e}") }
+                    });
+                    let mut out = stdout.lock().await;
+                    let serialized = serde_json::to_string(&err_resp).unwrap_or_else(|_| {
+                        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}".into()
+                    });
+                    out.write_all(format!("{serialized}\n").as_bytes()).await?;
+                    out.flush().await?;
+                    continue;
+                }
+            };
+
+            let srv = self.clone();
+            let out_w = Arc::clone(&stdout);
+            inflight.spawn(async move {
+                if let Some(resp) = srv.handle_message(req).await
+                    && let Ok(serialized) = serde_json::to_string(&resp)
+                {
+                    let line = format!("{serialized}\n");
+                    let mut out = out_w.lock().await;
+                    let _ = out.write_all(line.as_bytes()).await;
+                    let _ = out.flush().await;
+                }
+            });
+
+            // Reap completed tasks without blocking reads.
+            while inflight.try_join_next().is_some() {}
+        }
+
+        while inflight.join_next().await.is_some() {}
+        Ok(())
+    }
+
+    pub async fn handle_message(&self, msg: Value) -> Option<Value> {
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        // Notifications have no `id` and expect no reply.
+        if method.starts_with("notifications/") {
+            return None;
+        }
+        let id = id?;
+
+        match method {
+            "initialize" => {
+                let negotiated = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("2024-11-05");
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": negotiated,
+                        "capabilities": {
+                            "tools": {},
+                            "resources": {},
+                            "prompts": {}
+                        },
+                        "serverInfo": {
+                            "name": "iosmux",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                }))
+            }
+            "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+            "resources/list" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "resources": self.list_resources() }
+            })),
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                match self.read_resource(uri).await {
+                    Ok(contents) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "contents": contents }
+                    })),
+                    Err(msg) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": msg }
+                    })),
+                }
+            }
+            "prompts/list" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "prompts": prompt_schemas() }
+            })),
+            "prompts/get" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                match render_prompt(name, &args) {
+                    Ok(res) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": res
+                    })),
+                    Err(msg) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": msg }
+                    })),
+                }
+            }
+            "tools/list" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": self.filtered_tool_schemas() }
+            })),
+            "tools/call" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                match self.dispatch_tool(name, args.clone()).await {
+                    Ok(output) => {
+                        self.record_tool_call(name, &args).await;
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": output.content,
+                                "isError": false
+                            }
+                        }))
+                    }
+                    Err(err_msg) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": err_msg }],
+                            "isError": true
+                        }
+                    })),
+                }
+            }
+            _ => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("method not found: {method}") }
+            })),
+        }
+    }
+
+    async fn acquire_crawl_if_needed(
+        &self,
+        drv: &Arc<dyn IosDriver>,
+    ) -> Option<iosmux_core::CrawlPermit> {
+        let host = drv.host_name()?;
+        let enforce = self
+            .config
+            .hosts
+            .get(host)
+            .map(|h| h.enforce_two_phase)
+            .unwrap_or(false);
+        if !enforce {
+            return None;
+        }
+        let guard = self.phase_manager.guard_for(host);
+        Some(guard.acquire_crawl().await)
+    }
+
+    async fn dispatch_tool(&self, name: &str, args: Value) -> Result<ToolOutput, String> {
+        match name {
+            "iosmux_devices" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("devices")
+                    .to_ascii_lowercase();
+                match action.as_str() {
+                    "devices" | "list" => {
+                        let list: Vec<Value> = self
+                            .router
+                            .drivers()
+                            .iter()
+                            .map(|d| {
+                                json!({
+                                    "id": d.id(),
+                                    "kind": d.kind(),
+                                    "host": d.host_name(),
+                                    "capabilities": d.capabilities(),
+                                })
+                            })
+                            .collect();
+                        Ok(ToolOutput::json_val(&json!({ "devices": list })))
+                    }
+                    "doctor" => {
+                        let reports = self.run_doctor().await;
+                        let vals: Vec<Value> = reports
+                            .into_iter()
+                            .map(|r| match r {
+                                Ok(rep) => serde_json::to_value(rep).unwrap_or(Value::Null),
+                                Err(err) => json!({ "error": err }),
+                            })
+                            .collect();
+                        Ok(ToolOutput::json_val(&json!({ "reports": vals })))
+                    }
+                    "ecosystem" => {
+                        let rep = iosmux_core::probe_ecosystem_multi_host(&self.config.hosts).await;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(rep).unwrap_or(Value::Null),
+                        ))
+                    }
+                    "route" => {
+                        let target = args
+                            .get("target")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "`action=\"route\"` requires `target`".to_string())?;
+                        let req = RouteRequest {
+                            artifact: Some(AppArtifact::parse(target)),
+                            form_factors: string_array(&args, "form_factors"),
+                            driver_override: string_array(&args, "driver_override"),
+                            require_native_ax: args
+                                .get("require_native_ax")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        };
+                        let live_health = args
+                            .get("live_health")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let dec = if live_health {
+                            let mut map = HashMap::new();
+                            for rep in self.run_doctor().await.into_iter().flatten() {
+                                map.insert(rep.device_id.clone(), rep);
+                            }
+                            self.router
+                                .route_with_health(&req, &map)
+                                .map_err(|e| e.to_string())?
+                        } else {
+                            self.router.route(&req).map_err(|e| e.to_string())?
+                        };
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(dec).map_err(|e| e.to_string())?,
+                        ))
+                    }
+                    other => Err(format!(
+                        "unsupported iosmux_devices action `{other}` (use devices|doctor|route|ecosystem)"
+                    )),
+                }
+            }
+            "iosmux_doctor" => {
+                let reports = self.run_doctor().await;
+                let vals: Vec<Value> = reports
+                    .into_iter()
+                    .map(|r| match r {
+                        Ok(rep) => serde_json::to_value(rep).unwrap_or(Value::Null),
+                        Err(err) => json!({ "error": err }),
+                    })
+                    .collect();
+                Ok(ToolOutput::json_val(&json!({ "reports": vals })))
+            }
+            "iosmux_host_status" => {
+                let target_host = args.get("host").and_then(Value::as_str);
+                let mut names: Vec<String> = match target_host {
+                    Some(h) => {
+                        if !self.config.hosts.contains_key(h) {
+                            return Err(format!("unknown host `{h}`"));
+                        }
+                        vec![h.to_string()]
+                    }
+                    None => {
+                        let mut ks: Vec<String> = self.config.hosts.keys().cloned().collect();
+                        ks.sort();
+                        ks
+                    }
+                };
+                let mut set = JoinSet::new();
+                for name in names.drain(..) {
+                    if let Some(hcfg) = self.config.hosts.get(&name).cloned() {
+                        set.spawn(async move {
+                            let prov = iosmux_host::build_host_provider(&name, &hcfg);
+                            prov.status().await
+                        });
+                    }
+                }
+                let mut reports = Vec::new();
+                while let Some(res) = set.join_next().await {
+                    match res {
+                        Ok(Ok(rep)) => {
+                            reports.push(serde_json::to_value(rep).unwrap_or(Value::Null))
+                        }
+                        Ok(Err(err)) => reports.push(json!({ "error": err.to_string() })),
+                        Err(err) => {
+                            reports.push(json!({ "error": format!("task join error: {err}") }))
+                        }
+                    }
+                }
+                Ok(ToolOutput::json_val(&json!({ "hosts": reports })))
+            }
+            "iosmux_host_lifecycle" => {
+                let host = args
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required argument `host`".to_string())?;
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required argument `action`".to_string())?;
+                let hcfg = self
+                    .config
+                    .hosts
+                    .get(host)
+                    .ok_or_else(|| format!("unknown host `{host}`"))?;
+                let prov = iosmux_host::build_host_provider(host, hcfg);
+                let res = match action {
+                    "up" => {
+                        let wait_ssh = args
+                            .get("wait_ssh")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        prov.up(wait_ssh).await
+                    }
+                    "park" => prov.park().await,
+                    "stop" => {
+                        let force = args
+                            .get("force")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        prov.stop(force).await
+                    }
+                    "snapshot" => {
+                        let name = args
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "snapshot requires `name`".to_string())?;
+                        prov.snapshot(name).await
+                    }
+                    "rollback" => {
+                        let name = args
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "rollback requires `name`".to_string())?;
+                        prov.rollback(name).await
+                    }
+                    "clone" => {
+                        let new_id = args
+                            .get("new_id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "clone requires `new_id`".to_string())?;
+                        prov.clone_from_template(new_id).await
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported host lifecycle action `{other}` (use up|park|stop|snapshot|rollback|clone)"
+                        ));
+                    }
+                }
+                .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(
+                    &serde_json::to_value(res).unwrap_or(Value::Null),
+                ))
+            }
+            "iosmux_lease" => {
+                let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+                let mgr = iosmux_core::LeaseManager::default_store();
+                match action {
+                    "list" => {
+                        let leases = mgr.list().map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(&json!({ "leases": leases })))
+                    }
+                    "prune" => {
+                        let pruned = mgr.prune().map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(&json!({ "pruned": pruned })))
+                    }
+                    "acquire" => {
+                        let owner = args
+                            .get("owner")
+                            .and_then(Value::as_str)
+                            .unwrap_or("mcp-agent");
+                        let ttl = args.get("ttl_secs").and_then(Value::as_u64).unwrap_or(900);
+                        let note = args
+                            .get("note")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        let lease =
+                            if let Some(dev_id) = args.get("device_id").and_then(Value::as_str) {
+                                mgr.acquire(dev_id, owner, ttl, note)
+                            } else {
+                                let driver = args.get("driver").and_then(Value::as_str);
+                                let kind = args.get("kind").and_then(Value::as_str);
+                                mgr.acquire_matching(
+                                    &self.config.devices,
+                                    driver,
+                                    kind,
+                                    owner,
+                                    ttl,
+                                    note,
+                                )
+                            }
+                            .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(lease).unwrap_or(Value::Null),
+                        ))
+                    }
+                    "renew" => {
+                        let target = args
+                            .get("target")
+                            .or_else(|| args.get("device_id"))
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "renew requires `target` or `device_id`".to_string())?;
+                        let owner = args.get("owner").and_then(Value::as_str);
+                        let ttl = args.get("ttl_secs").and_then(Value::as_u64).unwrap_or(900);
+                        let lease = mgr.renew(target, owner, ttl).map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(lease).unwrap_or(Value::Null),
+                        ))
+                    }
+                    "release" => {
+                        let target = args
+                            .get("target")
+                            .or_else(|| args.get("device_id"))
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                "release requires `target` or `device_id`".to_string()
+                            })?;
+                        let owner = args.get("owner").and_then(Value::as_str);
+                        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                        let lease = mgr
+                            .release(target, owner, force)
+                            .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(lease).unwrap_or(Value::Null),
+                        ))
+                    }
+                    other => Err(format!(
+                        "unsupported lease action `{other}` (use list|acquire|renew|release|prune)"
+                    )),
+                }
+            }
+            "iosmux_artifact" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("inspect");
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required argument `path`".to_string())?;
+                match action {
+                    "inspect" => {
+                        let rep = iosmux_core::inspect_artifact_for_lanes(Path::new(path))
+                            .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(rep).unwrap_or(Value::Null),
+                        ))
+                    }
+                    "pack" => {
+                        let out_path = args
+                            .get("out_path")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "pack requires `out_path`".to_string())?;
+                        let packed =
+                            iosmux_core::pack_app_to_ipa(Path::new(path), Path::new(out_path))
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &json!({ "ipa": packed.display().to_string() }),
+                        ))
+                    }
+                    "unpack" => {
+                        let out_path = args
+                            .get("out_path")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "unpack requires `out_path`".to_string())?;
+                        let app =
+                            iosmux_core::unpack_ipa_to_app(Path::new(path), Path::new(out_path))
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &json!({ "app": app.display().to_string() }),
+                        ))
+                    }
+                    "ship" => {
+                        let dest_str = args
+                            .get("destination")
+                            .and_then(Value::as_str)
+                            .unwrap_or("local");
+                        let destination = match dest_str {
+                            "usb" => iosmux_core::ShipDestination::Usb {
+                                udid: args
+                                    .get("udid")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned),
+                            },
+                            "testflight" => iosmux_core::ShipDestination::TestFlight {
+                                ssh_host: args
+                                    .get("ssh_host")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned),
+                                api_key_id: args
+                                    .get("api_key")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned),
+                                api_issuer: args
+                                    .get("api_issuer")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned),
+                            },
+                            _ => iosmux_core::ShipDestination::LocalIpa,
+                        };
+                        let opts = iosmux_core::ShipOptions {
+                            input: PathBuf::from(path),
+                            output_ipa: args
+                                .get("out_path")
+                                .and_then(Value::as_str)
+                                .map(PathBuf::from),
+                            p12_path: args
+                                .get("p12_path")
+                                .and_then(Value::as_str)
+                                .map(PathBuf::from),
+                            p12_password_env: args
+                                .get("p12_password_env")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            mobileprovision_path: args
+                                .get("profile_path")
+                                .and_then(Value::as_str)
+                                .map(PathBuf::from),
+                            bundle_id_override: args
+                                .get("bundle_id")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            codesign_identity: args
+                                .get("codesign_identity")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            destination,
+                            execute: args
+                                .get("execute")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        };
+                        let rep = iosmux_core::run_ship_pipeline(&opts)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(rep).unwrap_or(Value::Null),
+                        ))
+                    }
+                    other => Err(format!(
+                        "unsupported artifact action `{other}` (use inspect|pack|unpack|ship)"
+                    )),
+                }
+            }
+            "iosmux_farm" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required argument `action`".to_string())?;
+                match action {
+                    "usbip_list" => {
+                        let res = iosmux_farm::usbip_list_local()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(res).unwrap_or(Value::Null),
+                        ))
+                    }
+                    "usbip_ports" => {
+                        let res = iosmux_farm::usbip_ports()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(res).unwrap_or(Value::Null),
+                        ))
+                    }
+                    "pmd3_list" => {
+                        let res = iosmux_farm::pmd3_list_devices(None)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(res).unwrap_or(Value::Null),
+                        ))
+                    }
+                    "pmd3_mount_ddi" => {
+                        let udid = args.get("udid").and_then(Value::as_str);
+                        let res = iosmux_farm::pmd3_mount_ddi(None, udid)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(res).unwrap_or(Value::Null),
+                        ))
+                    }
+                    "uhubctl_list" => {
+                        let ssh_host = args.get("ssh_host").and_then(Value::as_str);
+                        let res = iosmux_farm::uhubctl_list(ssh_host)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(res).unwrap_or(Value::Null),
+                        ))
+                    }
+                    "devicectl_list" => {
+                        let host = args.get("host").and_then(Value::as_str);
+                        let ssh_target = host
+                            .and_then(|h| {
+                                self.config
+                                    .hosts
+                                    .get(h)
+                                    .and_then(|hc| hc.ssh_target.as_deref())
+                            })
+                            .or(host);
+                        let res = iosmux_farm::devicectl_list_devices(ssh_target)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(res).unwrap_or(Value::Null),
+                        ))
+                    }
+                    "wda_status" => {
+                        let endpoint = args
+                            .get("endpoint")
+                            .and_then(Value::as_str)
+                            .unwrap_or("http://127.0.0.1:8100");
+                        let client = iosmux_farm::WdaClient::from_endpoint(endpoint)
+                            .map_err(|e| e.to_string())?;
+                        let st = client.status().await.map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(&st))
+                    }
+                    "go_ios_list" => {
+                        let res = iosmux_farm::go_ios_list(None)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(res).unwrap_or(Value::Null),
+                        ))
+                    }
+                    "maestro_runner" => {
+                        let flow = args
+                            .get("flow_path")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "maestro_runner requires `flow_path`".to_string())?;
+                        let udid = args.get("udid").and_then(Value::as_str);
+                        let platform = args.get("platform").and_then(Value::as_str);
+                        let res = iosmux_farm::maestro_runner_exec(None, flow, udid, platform)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(res).unwrap_or(Value::Null),
+                        ))
+                    }
+                    other => Err(format!(
+                        "unsupported farm action `{other}` (use usbip_list|usbip_ports|pmd3_list|pmd3_mount_ddi|uhubctl_list|devicectl_list|wda_status|go_ios_list|maestro_runner)"
+                    )),
+                }
+            }
+            "iosmux_proxy" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status");
+                match action {
+                    "status" => {
+                        let list = iosmux_core::list_proxy_sidecars().map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(&json!({ "proxies": list })))
+                    }
+                    "stop" => {
+                        let lane = args
+                            .get("lane")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "stop requires `lane`".to_string())?;
+                        let stopped =
+                            iosmux_core::stop_proxy_sidecar(lane).map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &json!({ "lane": lane, "stopped": stopped }),
+                        ))
+                    }
+                    "start" => {
+                        let lane = args
+                            .get("lane")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "start requires `lane`".to_string())?;
+                        let port = args.get("port").and_then(Value::as_u64).unwrap_or(8899) as u16;
+                        let rules: Vec<iosmux_core::ProxyMockRule> = args
+                            .get("rules")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default();
+                        let record = args
+                            .get("record_flows_path")
+                            .and_then(Value::as_str)
+                            .map(PathBuf::from);
+                        let sess = iosmux_core::start_proxy_sidecar(&iosmux_core::ProxyStartSpec {
+                            lane: lane.to_string(),
+                            port,
+                            listen_host: args
+                                .get("listen_host")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            rules,
+                            record_flows_path: record,
+                            mitmdump_bin: None,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(
+                            &serde_json::to_value(sess).unwrap_or(Value::Null),
+                        ))
+                    }
+                    other => Err(format!(
+                        "unsupported proxy action `{other}` (use status|start|stop)"
+                    )),
+                }
+            }
+            "iosmux_maestro" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required argument `action`".to_string())?;
+                match action {
+                    "import" => {
+                        let yaml = args
+                            .get("yaml")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "import requires `yaml`".to_string())?;
+                        let name = args
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("maestro-flow");
+                        let spec = iosmux_core::import_maestro_yaml(name, yaml)
+                            .map_err(|e| e.to_string())?;
+                        let toml =
+                            iosmux_core::render_flow_toml(&spec).map_err(|e| e.to_string())?;
+                        Ok(ToolOutput::json_val(&json!({ "flow": spec, "toml": toml })))
+                    }
+                    "export" => {
+                        let flow_path = args
+                            .get("flow_path")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "export requires `flow_path`".to_string())?;
+                        let spec = iosmux_core::load_flow_file(Path::new(flow_path))
+                            .map_err(|e| e.to_string())?;
+                        let yaml = iosmux_core::export_maestro_yaml(&spec);
+                        Ok(ToolOutput::json_val(&json!({ "yaml": yaml })))
+                    }
+                    other => Err(format!(
+                        "unsupported maestro action `{other}` (use import|export)"
+                    )),
+                }
+            }
+            "iosmux_simbox" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status");
+                let bin = args.get("bin").and_then(Value::as_str);
+                let ignore_load = args
+                    .get("ignore_load_limit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let res = match action {
+                    "status" => iosmux_core::simbox_status(bin).await,
+                    "doctor" => {
+                        let profile = args.get("profile").and_then(Value::as_str);
+                        iosmux_core::simbox_doctor(bin, profile, true).await
+                    }
+                    "setup" => {
+                        let dev = args.get("device").and_then(Value::as_str).unwrap_or("iphone");
+                        let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+                        let with_dev = args.get("dev").and_then(Value::as_bool).unwrap_or(false);
+                        iosmux_core::simbox_setup(bin, dev, dry_run, with_dev, !dry_run).await
+                    }
+                    "start" => {
+                        let dev = args
+                            .get("device")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "start requires `device`".to_string())?;
+                        let timeout = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(360);
+                        iosmux_core::simbox_start(bin, dev, timeout, ignore_load).await
+                    }
+                    "stop" => {
+                        let dev = args
+                            .get("device")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "stop requires `device`".to_string())?;
+                        iosmux_core::simbox_stop(bin, dev).await
+                    }
+                    "snap" => {
+                        let dir = args
+                            .get("dir")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "snap requires `dir`".to_string())?;
+                        let out = args
+                            .get("out")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "snap requires `out`".to_string())?;
+                        iosmux_core::simbox_snap(bin, dir, out).await
+                    }
+                    "fork" => {
+                        let world = args
+                            .get("world")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "fork requires `world`".to_string())?;
+                        let out = args
+                            .get("out")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "fork requires `out`".to_string())?;
+                        iosmux_core::simbox_fork(bin, world, out).await
+                    }
+                    "verify" => {
+                        let spec = args
+                            .get("spec")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "verify requires `spec`".to_string())?;
+                        let world = args
+                            .get("world")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "verify requires `world`".to_string())?;
+                        iosmux_core::simbox_verify(bin, spec, world).await
+                    }
+                    "diff" => {
+                        let a = args
+                            .get("world_a")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "diff requires `world_a`".to_string())?;
+                        let b = args
+                            .get("world_b")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "diff requires `world_b`".to_string())?;
+                        iosmux_core::simbox_diff(bin, a, b).await
+                    }
+                    "raw" => {
+                        let raw_args = string_array(&args, "args");
+                        iosmux_core::simbox_exec(bin, &raw_args, ignore_load, Some(300)).await
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported simbox action `{other}` (use status|doctor|setup|start|stop|snap|fork|verify|diff|raw)"
+                        ));
+                    }
+                }
+                .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(
+                    &serde_json::to_value(res).unwrap_or(Value::Null),
+                ))
+            }
+            "iosmux_ecosystem" => {
+                let rep = iosmux_core::probe_ecosystem_multi_host(&self.config.hosts).await;
+                Ok(ToolOutput::json_val(
+                    &serde_json::to_value(rep).unwrap_or(Value::Null),
+                ))
+            }
+            "iosmux_service" => self.service_tool(args).await,
+            "iosmux_dev" => self.dev_tool(args).await,
+            "iosmux_xtool" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status");
+                let cwd = args.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+                let x_args = match action {
+                    "status" => vec!["--version".to_string()],
+                    "raw" => string_array(&args, "args"),
+                    other => {
+                        let mut v = vec![other.to_string()];
+                        v.extend(string_array(&args, "args"));
+                        v
+                    }
+                };
+                let res = iosmux_core::run_xtool(None, &x_args, cwd.as_deref(), Some(300))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(
+                    &serde_json::to_value(res).unwrap_or(Value::Null),
+                ))
+            }
+            "iosmux_preview" => {
+                let backend = args
+                    .get("backend")
+                    .and_then(Value::as_str)
+                    .unwrap_or("x86sim-hub");
+                let port = args.get("port").and_then(Value::as_u64).unwrap_or(7380) as u16;
+                let udid = args.get("udid").and_then(Value::as_str);
+                let dir = args.get("dir").and_then(Value::as_str);
+                let ssh_host = args.get("ssh_host").and_then(Value::as_str);
+                let log_path = args
+                    .get("log_path")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from);
+                let run_now = args.get("run").and_then(Value::as_bool).unwrap_or(false);
+                let background = args
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let probe = args.get("probe").and_then(Value::as_bool).unwrap_or(false);
+                let timeout_secs = args
+                    .get("timeout_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(180);
+                let extra = string_array(&args, "args");
+                let (cmd, url) = match backend {
+                    "peek" => (
+                        iosmux_core::build_peek_command(
+                            args.get("peek_action")
+                                .and_then(Value::as_str)
+                                .unwrap_or("dev"),
+                            dir,
+                            &extra,
+                        ),
+                        None,
+                    ),
+                    "serve-sim" => (
+                        iosmux_core::build_serve_sim_command(port, udid),
+                        Some(format!("http://127.0.0.1:{port}")),
+                    ),
+                    "tapflow" => (
+                        iosmux_core::build_tapflow_command(port),
+                        Some(format!("http://127.0.0.1:{port}")),
+                    ),
+                    "webkit" => (
+                        iosmux_core::build_webkit_proxy_command(port, port + 1, port + 100, udid),
+                        Some(format!("http://127.0.0.1:{port}/json")),
+                    ),
+                    _ => (
+                        vec![
+                            "x86sim".into(),
+                            "serve".into(),
+                            "run".into(),
+                            "--listen".into(),
+                            format!("127.0.0.1:{port}"),
+                        ],
+                        Some(format!("http://127.0.0.1:{port}/")),
+                    ),
+                };
+                if background {
+                    let info = iosmux_core::spawn_background_command(
+                        backend,
+                        &cmd,
+                        url.clone(),
+                        log_path.as_deref(),
+                        None,
+                        ssh_host,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let probed = if probe && backend == "webkit" && ssh_host.is_none() {
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        iosmux_core::probe_http_get_text(port, "/json", 5)
+                            .await
+                            .ok()
+                            .map(|b| serde_json::from_str::<Value>(&b).unwrap_or(json!(b)))
+                    } else {
+                        None
+                    };
+                    Ok(ToolOutput::json_val(&json!({
+                        "mode": "background",
+                        "spawned": info,
+                        "probe": probed,
+                    })))
+                } else if run_now {
+                    let res = iosmux_core::run_command_vec(&cmd, None, ssh_host, timeout_secs)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(ToolOutput::json_val(
+                        &serde_json::to_value(res).unwrap_or(Value::Null),
+                    ))
+                } else {
+                    Ok(ToolOutput::json_val(&json!({
+                        "mode": "plan",
+                        "backend": backend,
+                        "command": cmd,
+                        "url": url,
+                        "ssh_host": ssh_host,
+                    })))
+                }
+            }
+            "iosmux_argent" => {
+                let cwd = args.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+                let mut a_args = string_array(&args, "args");
+                if a_args.is_empty() {
+                    a_args.push("doctor".to_string());
+                }
+                let res = iosmux_core::run_argent(None, &a_args, cwd.as_deref(), Some(120))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(
+                    &serde_json::to_value(res).unwrap_or(Value::Null),
+                ))
+            }
+            "iosmux_runtime" => {
+                let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+                let x86_bin = self
+                    .config
+                    .devices
+                    .iter()
+                    .find(|d| d.driver == "x86sim")
+                    .and_then(|d| d.binary.clone());
+                let drv = iosmux_driver_x86sim::X86SimDriver::new(iosmux_core::DeviceConfig {
+                    id: "x86sim-runtime".into(),
+                    driver: "x86sim".into(),
+                    kind: iosmux_core::DeviceKind::X86Sim,
+                    enabled: true,
+                    host: None,
+                    udid: None,
+                    pixel_density: 2,
+                    agent_device_cmd: None,
+                    sim_backend: Default::default(),
+                    split_view_detail_x_ratio: 0.34,
+                    split_view_min_diff: 0.65,
+                    timeout_secs: 90,
+                    stream_port: None,
+                    binary: x86_bin,
+                    park_mode: Default::default(),
+                    fidelity: Default::default(),
+                    simfb_max_inflight: 1,
+                    darling_rpc_spin: 256,
+                    simfb_surface_lock: false,
+                    simfb_copy_threads: 4,
+                    io_boot_max: "400M".into(),
+                    max_uptime_secs: 82800,
+                    x86sim_pool: None,
+                    x86sim_pool_needs: Vec::new(),
+                    ignore_load_limit: true,
+                    qmp_socket: None,
+                    vphone_cli: None,
+                    pregrant_tcc: true,
+                    park_with_qmp_stop: true,
+                    agent_iphone_cmd: None,
+                    device_ip: None,
+                    prefer_zero_wda_ios27: true,
+                });
+                let val = match action {
+                    "list" => {
+                        let plat = args
+                            .get("platform")
+                            .and_then(Value::as_str)
+                            .unwrap_or("all");
+                        drv.runtime_list(Some(plat)).await
+                    }
+                    "fetch" => {
+                        let build = args
+                            .get("build")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "fetch requires `build`".to_string())?;
+                        drv.runtime_fetch(build).await
+                    }
+                    "pair" => {
+                        let watch = args
+                            .get("watch")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "pair requires `watch`".to_string())?;
+                        let phone = args
+                            .get("phone")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "pair requires `phone`".to_string())?;
+                        drv.pair_watch(watch, phone).await
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported runtime action `{other}` (use list|fetch|pair)"
+                        ));
+                    }
+                }
+                .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&val))
+            }
+            "iosmux_route" => {
+                let target = args
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required argument `target`".to_string())?;
+                let form_factors = string_array(&args, "form_factors");
+                let driver_override = string_array(&args, "driver_override");
+                let require_native_ax = args
+                    .get("require_native_ax")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let live_health = args
+                    .get("live_health")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let req = RouteRequest {
+                    artifact: Some(AppArtifact::parse(target)),
+                    form_factors,
+                    driver_override,
+                    require_native_ax,
+                };
+                let dec = if live_health {
+                    let mut map = HashMap::new();
+                    for rep in self.run_doctor().await.into_iter().flatten() {
+                        map.insert(rep.device_id.clone(), rep);
+                    }
+                    self.router
+                        .route_with_health(&req, &map)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    self.router.route(&req).map_err(|e| e.to_string())?
+                };
+                Ok(ToolOutput::json_val(
+                    &serde_json::to_value(dec).map_err(|e| e.to_string())?,
+                ))
+            }
+            "iosmux_observe" => self.observe_tool(args).await,
+            "iosmux_tap" => self.tap_tool(args).await,
+            "iosmux_type" => self.type_tool(args).await,
+            "iosmux_key" => self.key_tool(args).await,
+            "iosmux_scroll" => self.scroll_tool(args).await,
+            "iosmux_open_url" => self.open_url_tool(args).await,
+            "iosmux_wait_still" => self.wait_still_tool(args).await,
+            "iosmux_wait_for" => self.wait_for_tool(args).await,
+            "iosmux_assert" => self.assert_tool(args).await,
+            "iosmux_batch" => self.batch_tool(args).await,
+            "iosmux_logs" => self.logs_tool(args).await,
+            "iosmux_recover" => self.recover_tool(args).await,
+            "iosmux_pool" => self.pool_tool(args).await,
+            "iosmux_build" => self.build_tool(args).await,
+            "iosmux_gesture" => self.gesture_tool(args).await,
+            "iosmux_env" => self.env_tool(args).await,
+            "iosmux_system" => self.system_tool(args).await,
+            "iosmux_network" => self.network_tool(args).await,
+            "iosmux_sensors" => self.sensors_tool(args).await,
+            "iosmux_audit" => self.audit_tool(args).await,
+            "iosmux_perf" => self.perf_tool(args).await,
+            "iosmux_visual_diff" => self.visual_diff_tool(args).await,
+            "iosmux_saved" => self.saved_tool(args).await,
+            "iosmux_crawl" => self.crawl_tool(args).await,
+            "iosmux_flow" => self.flow_tool(args).await,
+            "iosmux_session" => self.session_tool(args).await,
+            "iosmux_defaults" => self.defaults_tool(args).await,
+            "iosmux_condition" => self.condition_tool(args).await,
+            "iosmux_launch_bench" => self.launch_bench_tool(args).await,
+            "iosmux_qa" => {
+                let path = args
+                    .get("manifest_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required argument `manifest_path`".to_string())?;
+                let apply_fix = args.get("fix").and_then(Value::as_bool).unwrap_or(false);
+                let write_backup = args.get("backup").and_then(Value::as_bool).unwrap_or(true);
+                let qa_cfg = self.config.qa.clone();
+                let manifest = PathBuf::from(path);
+                let report = tokio::task::spawn_blocking(move || {
+                    iosmux_qa::audit_manifest(&manifest, &qa_cfg, apply_fix, write_backup)
+                })
+                .await
+                .map_err(|e| format!("qa task join error: {e}"))?
+                .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(
+                    &serde_json::to_value(report).map_err(|e| e.to_string())?,
+                ))
+            }
+            "iosmux_exec" => self.exec_tool(args).await,
+            other => Err(format!("unknown tool: {other}")),
+        }
+    }
+
+    async fn run_doctor(&self) -> Vec<Result<HealthReport, String>> {
+        let mut set: JoinSet<(usize, Result<HealthReport, String>)> = JoinSet::new();
+        for (idx, drv) in self.router.drivers().iter().enumerate() {
+            let drv: Arc<dyn IosDriver> = Arc::clone(drv);
+            set.spawn(async move {
+                let res = drv.health_check().await.map_err(|e| e.to_string());
+                (idx, res)
+            });
+        }
+        let mut ordered = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((idx, res)) => ordered.push((idx, res)),
+                Err(e) => ordered.push((usize::MAX, Err(e.to_string()))),
+            }
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+        ordered.into_iter().map(|(_, r)| r).collect()
+    }
+
+    fn resolve_driver(&self, args: &Value) -> Result<(String, Arc<dyn IosDriver>), String> {
+        let explicit = args
+            .get("device_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let device_id = explicit
+            .or_else(|| {
+                self.session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .device_id
+                    .clone()
+            })
+            .ok_or_else(|| {
+                "missing required argument `device_id` (or set a default via `iosmux_session`)"
+                    .to_string()
+            })?;
+        let drv = self.router.find(&device_id).ok_or_else(|| {
+            let valid: Vec<&str> = self.router.drivers().iter().map(|d| d.id()).collect();
+            format!(
+                "device `{device_id}` not found; available devices: [{}]",
+                valid.join(", ")
+            )
+        })?;
+        Ok((device_id, drv))
+    }
+
+    fn resolve_bundle_id(&self, args: &Value) -> Option<String> {
+        args.get("bundle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .bundle_id
+                    .clone()
+            })
+    }
+
+    async fn session_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("get")
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "lease_list" => {
+                let leases = iosmux_core::LeaseManager::default_store()
+                    .list()
+                    .map_err(|e| e.to_string())?;
+                return Ok(ToolOutput::json_val(
+                    &json!({ "ok": true, "leases": leases }),
+                ));
+            }
+            "lease_acquire" => {
+                let mgr = iosmux_core::LeaseManager::default_store();
+                let owner = args
+                    .get("owner")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| iosmux_core::LeaseManager::default_owner("iosmux-mcp"));
+                let ttl_secs = args.get("ttl_secs").and_then(Value::as_u64).unwrap_or(600);
+                let note = args
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let lease = if let Some(dev_id) = args.get("device_id").and_then(Value::as_str) {
+                    mgr.acquire(dev_id, &owner, ttl_secs, note)
+                } else {
+                    mgr.acquire_matching(
+                        &self.config.devices,
+                        args.get("driver").and_then(Value::as_str),
+                        args.get("kind").and_then(Value::as_str),
+                        &owner,
+                        ttl_secs,
+                        note,
+                    )
+                }
+                .map_err(|e| e.to_string())?;
+                return Ok(ToolOutput::json_val(&json!({ "ok": true, "lease": lease })));
+            }
+            "lease_release" => {
+                let mgr = iosmux_core::LeaseManager::default_store();
+                let target = args
+                    .get("device_id")
+                    .or_else(|| args.get("target"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "`lease_release` requires `device_id` or `target`".to_string()
+                    })?;
+                let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let owner = args.get("owner").and_then(Value::as_str);
+                let released = mgr
+                    .release(target, owner, force)
+                    .map_err(|e| e.to_string())?;
+                return Ok(ToolOutput::json_val(
+                    &json!({ "ok": true, "released": released }),
+                ));
+            }
+            _ => {}
+        }
+        let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        match action.as_str() {
+            "get" => {}
+            "set" => {
+                if let Some(did) = args
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if self.router.find(did).is_none() {
+                        let valid: Vec<&str> =
+                            self.router.drivers().iter().map(|d| d.id()).collect();
+                        return Err(format!(
+                            "device `{did}` not found; available devices: [{}]",
+                            valid.join(", ")
+                        ));
+                    }
+                    guard.device_id = Some(did.to_string());
+                }
+                if let Some(bid) = args
+                    .get("bundle_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    guard.bundle_id = Some(bid.to_string());
+                }
+            }
+            "clear" => {
+                guard.device_id = None;
+                guard.bundle_id = None;
+            }
+            other => {
+                return Err(format!(
+                    "unknown iosmux_session action `{other}` (use get|set|clear|lease_list|lease_acquire|lease_release)"
+                ));
+            }
+        }
+        Ok(ToolOutput::json_val(&json!({
+            "ok": true,
+            "device_id": guard.device_id,
+            "bundle_id": guard.bundle_id,
+        })))
+    }
+
+    async fn service_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list")
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "list" => {
+                let prune_dead = args
+                    .get("prune_dead")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let items = iosmux_core::list_managed_services(None, prune_dead)
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({ "services": items })))
+            }
+            "start" => {
+                let backend_str = args
+                    .get("backend")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`iosmux_service` start requires `backend` (serve-sim|tapflow|peek|webkit|x86sim-hub)".to_string())?;
+                let backend = iosmux_core::ServiceBackend::parse_str(backend_str).ok_or_else(
+                    || {
+                        format!(
+                            "unknown service backend `{backend_str}` (use serve-sim|tapflow|peek|webkit|x86sim-hub)"
+                        )
+                    },
+                )?;
+
+                // Auto-infer ssh_host and udid from `device_id` when omitted!
+                let mut ssh_host = args
+                    .get("ssh_host")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let mut udid = args
+                    .get("udid")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                if let Some(dev_id) = args.get("device_id").and_then(Value::as_str)
+                    && let Some(dcfg) = self.config.devices.iter().find(|d| d.id == dev_id)
+                {
+                    if udid.is_none() {
+                        udid = dcfg.udid.clone();
+                    }
+                    if ssh_host.is_none()
+                        && let Some(ref hname) = dcfg.host
+                        && let Some(hcfg) = self.config.hosts.get(hname)
+                        && hcfg.transport == iosmux_core::HostTransport::Ssh
+                    {
+                        ssh_host = hcfg.ssh_target.clone();
+                    }
+                }
+
+                let spec = iosmux_core::ServiceStartSpec {
+                    backend,
+                    id: args
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    port: args.get("port").and_then(Value::as_u64).map(|p| p as u16),
+                    remote_port: args
+                        .get("remote_port")
+                        .and_then(Value::as_u64)
+                        .map(|p| p as u16),
+                    udid,
+                    project_dir: args
+                        .get("dir")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    ssh_host,
+                    extra_args: string_array(&args, "args"),
+                    log_path: args
+                        .get("log_path")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
+                    no_tunnel: args
+                        .get("no_tunnel")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+                let svc = iosmux_core::start_managed_service(None, &spec)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({ "ok": true, "service": svc })))
+            }
+            "stop" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`iosmux_service` stop requires `id` (or `all`)".to_string())?;
+                let stopped = iosmux_core::stop_managed_service(None, id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(
+                    &json!({ "ok": true, "stopped": stopped }),
+                ))
+            }
+            "logs" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`iosmux_service` logs requires `id`".to_string())?;
+                let tail = args.get("tail").and_then(Value::as_u64).unwrap_or(80) as usize;
+                let text = iosmux_core::read_managed_service_logs(None, id, tail)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::text(text))
+            }
+            "probe" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`iosmux_service` probe requires `id`".to_string())?;
+                let path = args.get("path").and_then(Value::as_str);
+                let body = iosmux_core::probe_managed_service(None, id, path)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let parsed = serde_json::from_str::<Value>(&body).unwrap_or_else(|_| json!(body));
+                Ok(ToolOutput::json_val(
+                    &json!({ "ok": true, "id": id, "body": parsed }),
+                ))
+            }
+            other => Err(format!(
+                "unsupported iosmux_service action `{other}` (use start|list|stop|logs|probe)"
+            )),
+        }
+    }
+
+    async fn dev_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let started = Instant::now();
+        let target = args.get("target").and_then(Value::as_str).ok_or_else(|| {
+            "`iosmux_dev` requires `target` (SwiftPM/xtool dir, .app, .ipa, or bundle_id)"
+                .to_string()
+        })?;
+        let mode_str = args.get("mode").and_then(Value::as_str).unwrap_or("run");
+        let mode = iosmux_core::DevLoopMode::parse_str(mode_str)
+            .ok_or_else(|| format!("unknown dev mode `{mode_str}` (use run|preview|plan)"))?;
+        let include_image = args
+            .get("include_image")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let max_dim = args.get("max_dim").and_then(Value::as_u64).unwrap_or(720) as u32;
+        let form_factors = string_array(&args, "form_factors");
+
+        let kind = iosmux_core::classify_dev_target(target);
+        let remote_opts = iosmux_core::resolve_remote_build_options(
+            &self.config,
+            args.get("build_host").and_then(Value::as_str),
+            args.get("scheme")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            args.get("configuration")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            args.get("sdk")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            args.get("destination")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+        )
+        .map_err(|e| e.to_string())?;
+        let (build_stage, artifact_report, built_artifact) =
+            iosmux_core::run_dev_build_stage_with_options(
+                target,
+                &kind,
+                mode,
+                remote_opts.as_ref(),
+                Some(&self.phase_manager),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let build_ok = build_stage.as_ref().map(|b| b.ok).unwrap_or(true);
+
+        // Plan or preview-build-only mode returns without mutating any device.
+        if mode == iosmux_core::DevLoopMode::Plan || mode == iosmux_core::DevLoopMode::Preview {
+            let preview_service = if mode == iosmux_core::DevLoopMode::Preview
+                && args
+                    .get("start_preview")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                let spec = iosmux_core::ServiceStartSpec {
+                    backend: iosmux_core::ServiceBackend::Peek,
+                    id: None,
+                    port: None,
+                    remote_port: None,
+                    udid: None,
+                    project_dir: Some(target.to_string()),
+                    ssh_host: None,
+                    extra_args: vec![],
+                    log_path: None,
+                    no_tunnel: false,
+                };
+                iosmux_core::start_managed_service(None, &spec).await.ok()
+            } else {
+                None
+            };
+            let report = iosmux_core::DevLoopReport {
+                ok: build_ok,
+                mode,
+                target: target.to_string(),
+                target_kind: kind,
+                device_id: args
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                lane: None,
+                lease: None,
+                build_stage,
+                artifact_report,
+                bundle_id: None,
+                ax_compact: None,
+                preview_service,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                notes: vec![format!("completed in `{mode:?}` mode")],
+            };
+            return Ok(ToolOutput::json_val(
+                &serde_json::to_value(report).unwrap_or(Value::Null),
+            ));
+        }
+
+        if !build_ok {
+            let report = iosmux_core::DevLoopReport {
+                ok: false,
+                mode,
+                target: target.to_string(),
+                target_kind: kind,
+                device_id: None,
+                lane: None,
+                lease: None,
+                build_stage,
+                artifact_report,
+                bundle_id: None,
+                ax_compact: None,
+                preview_service: None,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                notes: vec!["build stage failed before device deploy".into()],
+            };
+            return Ok(ToolOutput::json_val(
+                &serde_json::to_value(report).unwrap_or(Value::Null),
+            ));
+        }
+
+        let Some(artifact) = built_artifact else {
+            let report = iosmux_core::DevLoopReport {
+                ok: true,
+                mode,
+                target: target.to_string(),
+                target_kind: kind,
+                device_id: args
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                lane: None,
+                lease: None,
+                build_stage,
+                artifact_report,
+                bundle_id: None,
+                ax_compact: None,
+                preview_service: None,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                notes: vec![
+                    "build stage completed without installable .app/.ipa (use mode=\"preview\" with start_preview=true for SwiftUI #Preview)".into(),
+                ],
+            };
+            return Ok(ToolOutput::json_val(
+                &serde_json::to_value(report).unwrap_or(Value::Null),
+            ));
+        };
+
+        // Select device: explicit `device_id` -> automatic TaskRouter
+        let (device_id, drv) = if let Some(explicit) = args.get("device_id").and_then(Value::as_str)
+        {
+            let d = self
+                .router
+                .find(explicit)
+                .ok_or_else(|| format!("device `{explicit}` not found"))?;
+            (explicit.to_string(), d)
+        } else {
+            let req = RouteRequest {
+                artifact: Some(artifact.clone()),
+                form_factors,
+                driver_override: vec![],
+                require_native_ax: false,
+            };
+            let dec = self.router.route(&req).map_err(|e| e.to_string())?;
+            let chosen = dec
+                .selected
+                .first()
+                .ok_or_else(|| "TaskRouter selected no eligible device".to_string())?
+                .device_id
+                .clone();
+            let d = self
+                .router
+                .find(&chosen)
+                .ok_or_else(|| format!("routed device `{chosen}` missing"))?;
+            (chosen, d)
+        };
+
+        // Acquire automatic cross-driver lease on real configured devices
+        let lease = if self.auto_lease && self.config.devices.iter().any(|d| d.id == device_id) {
+            let owner = iosmux_core::LeaseManager::default_owner("iosmux-mcp");
+            iosmux_core::LeaseManager::default_store()
+                .ensure_auto_lease(&device_id, &owner, 300, Some("mcp:dev".into()))
+                .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        drv.prepare().await.map_err(|e| e.to_string())?;
+
+        let bundle_id = match &artifact {
+            AppArtifact::BundleId { id } => id.clone(),
+            _ => drv.install(&artifact).await.map_err(|e| e.to_string())?,
+        };
+        drv.open(&bundle_id).await.map_err(|e| e.to_string())?;
+
+        let _ = drv.wait_still(5).await;
+        let snap = drv.snapshot_ax().await.ok();
+        let ax_compact = snap.as_ref().map(|s| s.to_compact_text(false, Some(60)));
+        if let Some(ref s) = snap {
+            let mut guard = self.last_snapshots.lock().await;
+            guard.insert(device_id.clone(), s.clone());
+        }
+
+        // Update session defaults for seamless follow-up tap/type/observe calls!
+        {
+            let mut sguard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            sguard.device_id = Some(device_id.clone());
+            sguard.bundle_id = Some(bundle_id.clone());
+        }
+
+        // Optional managed preview/stream service
+        let preview_service = if let Some(prev_val) = args.get("preview") {
+            let chosen_backend = match prev_val {
+                Value::Bool(true) => Some(if drv.host_name().is_some() {
+                    iosmux_core::ServiceBackend::ServeSim
+                } else {
+                    iosmux_core::ServiceBackend::X86SimHub
+                }),
+                Value::String(s) if !s.trim().is_empty() => {
+                    iosmux_core::ServiceBackend::parse_str(s)
+                }
+                _ => None,
+            };
+            if let Some(backend) = chosen_backend {
+                let dcfg = self.config.devices.iter().find(|d| d.id == device_id);
+                let ssh_host = dcfg
+                    .and_then(|d| d.host.as_ref())
+                    .and_then(|h| self.config.hosts.get(h))
+                    .filter(|h| h.transport == iosmux_core::HostTransport::Ssh)
+                    .and_then(|h| h.ssh_target.clone());
+                let spec = iosmux_core::ServiceStartSpec {
+                    backend,
+                    id: None,
+                    port: dcfg.and_then(|d| d.stream_port),
+                    remote_port: None,
+                    udid: dcfg.and_then(|d| d.udid.clone()),
+                    project_dir: None,
+                    ssh_host,
+                    extra_args: vec![],
+                    log_path: None,
+                    no_tunnel: false,
+                };
+                iosmux_core::start_managed_service(None, &spec).await.ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let lane = self
+            .config
+            .devices
+            .iter()
+            .find(|d| d.id == device_id)
+            .map(|d| d.driver.clone());
+        let report = iosmux_core::DevLoopReport {
+            ok: true,
+            mode,
+            target: target.to_string(),
+            target_kind: kind,
+            device_id: Some(device_id.clone()),
+            lane,
+            lease,
+            build_stage,
+            artifact_report,
+            bundle_id: Some(bundle_id),
+            ax_compact,
+            preview_service,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            notes: vec!["session defaults updated to active device_id + bundle_id".into()],
+        };
+        let text = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
+
+        if include_image
+            && let Ok((b64, mime, _, _)) =
+                capture_inline_image_for_mcp(&drv, &device_id, max_dim, None).await
+        {
+            return Ok(ToolOutput::text_and_image(text, b64, mime));
+        }
+        Ok(ToolOutput::text(text))
+    }
+
+    async fn defaults_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let bundle_id = self.resolve_bundle_id(&args).ok_or_else(|| {
+            "`iosmux_defaults` requires `bundle_id` (or set via `iosmux_session`)".to_string()
+        })?;
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("read")
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "read" => {
+                let key = args.get("key").and_then(Value::as_str);
+                let val = drv
+                    .defaults_read(&bundle_id, key)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true,
+                    "device_id": device_id,
+                    "bundle_id": bundle_id,
+                    "defaults": val,
+                })))
+            }
+            "write" => {
+                let key = args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`iosmux_defaults` write requires `key`".to_string())?;
+                let value = args
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`iosmux_defaults` write requires `value`".to_string())?;
+                let value_type = args.get("value_type").and_then(Value::as_str);
+                drv.defaults_write(&bundle_id, key, value, value_type)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true,
+                    "device_id": device_id,
+                    "bundle_id": bundle_id,
+                    "action": "write",
+                    "key": key,
+                })))
+            }
+            "delete" => {
+                let key = args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`iosmux_defaults` delete requires `key`".to_string())?;
+                drv.defaults_delete(&bundle_id, key)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true,
+                    "device_id": device_id,
+                    "bundle_id": bundle_id,
+                    "action": "delete",
+                    "key": key,
+                })))
+            }
+            other => Err(format!(
+                "unknown iosmux_defaults action `{other}` (use read|write|delete)"
+            )),
+        }
+    }
+
+    async fn condition_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let raw = args
+            .get("condition")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "`iosmux_condition` requires `condition`".to_string())?;
+        let cond = iosmux_core::DeviceCondition::parse_str(raw)
+            .ok_or_else(|| format!("invalid condition `{raw}`"))?;
+        drv.set_condition(cond).await.map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(&json!({
+            "ok": true,
+            "device_id": device_id,
+            "condition": cond.as_str(),
+        })))
+    }
+
+    async fn launch_bench_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (_, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let bundle_id = self.resolve_bundle_id(&args).ok_or_else(|| {
+            "`iosmux_launch_bench` requires `bundle_id` (or set via `iosmux_session`)".to_string()
+        })?;
+        let runs = args
+            .get("runs")
+            .and_then(Value::as_u64)
+            .unwrap_or(3)
+            .clamp(1, 20) as usize;
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .clamp(3, 120);
+        let rep = iosmux_core::measure_cold_launch(drv.as_ref(), &bundle_id, runs, timeout_secs)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(
+            &serde_json::to_value(rep).map_err(|e| e.to_string())?,
+        ))
+    }
+
+    async fn observe_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let diff_flag = args.get("diff").and_then(Value::as_bool).unwrap_or(false);
+        let format = args
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or(if diff_flag { "diff" } else { "compact" });
+        let interactive_only = args
+            .get("interactive_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let max_nodes = args
+            .get("max_nodes")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let include_image = args
+            .get("include_image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let annotate = args
+            .get("annotate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let force_full = args
+            .get("force_full")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let max_dim = args.get("max_dim").and_then(Value::as_u64).unwrap_or(720) as u32;
+
+        let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
+        let prev = {
+            let mut guard = self.last_snapshots.lock().await;
+            guard.insert(device_id.clone(), snap.clone())
+        };
+
+        let unchanged = prev
+            .as_ref()
+            .is_some_and(|p| !snap.rev.is_empty() && snap.rev == p.rev);
+
+        // Short-circuit unchanged screens before capturing/encoding an image (saves latency & vision tokens)
+        // unless the caller explicitly requests `format: "json"` or `force_full: true`.
+        if unchanged && format != "json" && !force_full {
+            return Ok(ToolOutput::text(format!(
+                "The screen did not change. (rev {} · id {})",
+                snap.rev, snap.screen_identity
+            )));
+        }
+
+        let text = match format {
+            "json" => serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?,
+            "diff" => match prev {
+                Some(p) => snap.diff_against(&p),
+                None => snap.to_compact_text(interactive_only, max_nodes),
+            },
+            _ => snap.to_compact_text(interactive_only, max_nodes),
+        };
+
+        if include_image {
+            let som = annotate.then_some((&snap, interactive_only));
+            let (b64, mime, _, _) =
+                capture_inline_image_for_mcp(&drv, &device_id, max_dim, som).await?;
+            Ok(ToolOutput::text_and_image(text, b64, mime))
+        } else {
+            Ok(ToolOutput::text(text))
+        }
+    }
+
+    async fn tap_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        self.guard_auto_lease(&device_id, "tap")?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let target = if let Some(r) = args.get("ref_id").and_then(Value::as_str) {
+            TapTarget::Ref {
+                ref_id: r.to_string(),
+            }
+        } else if let Some(t) = args.get("text").and_then(Value::as_str) {
+            TapTarget::Text {
+                query: t.to_string(),
+            }
+        } else {
+            let x = args.get("x").and_then(Value::as_f64).ok_or_else(|| {
+                "`iosmux_tap` requires `ref_id`, `text`, or numeric `x` & `y`".to_string()
+            })? as f32;
+            let y = args
+                .get("y")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "`iosmux_tap` requires numeric `y` with `x`".to_string())?
+                as f32;
+            TapTarget::Point { x, y }
+        };
+
+        drv.tap_target(&target).await.map_err(|e| e.to_string())?;
+
+        let settle = args.get("settle").and_then(Value::as_bool).unwrap_or(false);
+        let return_diff = args
+            .get("return_diff")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if settle {
+            let _ = drv.wait_still(5).await;
+        }
+        if return_diff {
+            let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
+            let prev = {
+                let mut guard = self.last_snapshots.lock().await;
+                guard.insert(device_id, snap.clone())
+            };
+            let diff = match prev {
+                Some(p) => snap.diff_against(&p),
+                None => snap.to_compact_text(false, Some(60)),
+            };
+            return Ok(ToolOutput::text(diff));
+        }
+
+        Ok(ToolOutput::json_val(&json!({
+            "ok": true,
+            "device_id": device_id,
+            "target": target,
+        })))
+    }
+
+    async fn type_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        self.guard_auto_lease(&device_id, "type")?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let text = args
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "`iosmux_type` requires `text`".to_string())?;
+        let secret = args.get("secret").and_then(Value::as_bool).unwrap_or(false);
+        drv.type_text(text, secret)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(&json!({
+            "ok": true,
+            "device_id": device_id,
+            "chars": text.chars().count(),
+            "secret": secret,
+        })))
+    }
+
+    async fn key_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        self.guard_auto_lease(&device_id, "key")?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let raw = args
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "`iosmux_key` requires `key`".to_string())?;
+        let key = KeyAction::parse(raw);
+        drv.press_key(&key).await.map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(&json!({
+            "ok": true,
+            "device_id": device_id,
+            "key": key,
+        })))
+    }
+
+    async fn scroll_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        self.guard_auto_lease(&device_id, "scroll")?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let dir = parse_scroll_dir(
+            args.get("direction")
+                .and_then(Value::as_str)
+                .unwrap_or("down"),
+        )?;
+        let ratio = args.get("ratio").and_then(Value::as_f64).unwrap_or(0.55) as f32;
+        drv.scroll(dir, ratio).await.map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(&json!({
+            "ok": true,
+            "device_id": device_id,
+            "direction": dir,
+            "ratio": ratio,
+        })))
+    }
+
+    async fn open_url_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        self.guard_auto_lease(&device_id, "open_url")?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "`iosmux_open_url` requires `url`".to_string())?;
+        drv.open_url(url).await.map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(&json!({
+            "ok": true,
+            "device_id": device_id,
+            "url": url,
+        })))
+    }
+
+    async fn wait_still_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (_, drv) = self.resolve_driver(&args)?;
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(10) as u32;
+        let res = drv
+            .wait_still(timeout_secs)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(
+            &serde_json::to_value(res).map_err(|e| e.to_string())?,
+        ))
+    }
+
+    async fn logs_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (_, drv) = self.resolve_driver(&args)?;
+        let bundle_id = args.get("bundle_id").and_then(Value::as_str);
+        let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(80) as usize;
+        let out = drv
+            .logs(bundle_id, lines)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ToolOutput::text(out))
+    }
+
+    async fn recover_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (_, drv) = self.resolve_driver(&args)?;
+        let res = drv.recover().await.map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(
+            &serde_json::to_value(res).map_err(|e| e.to_string())?,
+        ))
+    }
+
+    async fn wait_for_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let text_q = args
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let screen_q = args
+            .get("screen_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if text_q.is_none() && screen_q.is_none() {
+            return Err("`iosmux_wait_for` requires `text` or `screen_id`".into());
+        }
+        let gone = args.get("gone").and_then(Value::as_bool).unwrap_or(false);
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(15)
+            .clamp(1, 120);
+        let poll_ms = args
+            .get("poll_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(300)
+            .clamp(50, 5000);
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(timeout_secs);
+        let mut last_screen_id: String;
+
+        loop {
+            let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
+            let text_present = text_q.as_deref().map(|q| {
+                let ql = q.to_ascii_lowercase();
+                snap.nodes.iter().find(|n| {
+                    n.label.to_ascii_lowercase().contains(&ql)
+                        || n.value
+                            .as_deref()
+                            .is_some_and(|v| v.to_ascii_lowercase().contains(&ql))
+                })
+            });
+            let screen_present = screen_q.as_deref().map(|q| {
+                snap.screen_identity
+                    .to_ascii_lowercase()
+                    .contains(&q.to_ascii_lowercase())
+            });
+
+            let condition_met = match (text_present, screen_present) {
+                (Some(node_opt), Some(scr)) => {
+                    if gone {
+                        node_opt.is_none() && !scr
+                    } else {
+                        node_opt.is_some() && scr
+                    }
+                }
+                (Some(node_opt), None) => {
+                    if gone {
+                        node_opt.is_none()
+                    } else {
+                        node_opt.is_some()
+                    }
+                }
+                (None, Some(scr)) => {
+                    if gone {
+                        !scr
+                    } else {
+                        scr
+                    }
+                }
+                (None, None) => false,
+            };
+
+            if condition_met {
+                let matched_node = text_present.flatten().map(|n| {
+                    json!({
+                        "ref_id": n.ref_id,
+                        "role": n.role,
+                        "label": n.label,
+                        "occluded": n.occluded,
+                        "tap_point": n.tap_point(),
+                    })
+                });
+                {
+                    let mut guard = self.last_snapshots.lock().await;
+                    guard.insert(device_id.clone(), snap.clone());
+                }
+                return Ok(ToolOutput::json_val(&json!({
+                    "matched": true,
+                    "gone": gone,
+                    "device_id": device_id,
+                    "elapsed_ms": start.elapsed().as_millis() as u64,
+                    "rev": snap.rev,
+                    "screen_identity": snap.screen_identity,
+                    "matched_node": matched_node,
+                })));
+            }
+
+            last_screen_id = snap.screen_identity;
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        }
+
+        Err(format!(
+            "wait_for timed out after {}s on `{device_id}` (text={text_q:?}, screen_id={screen_q:?}, gone={gone}, last_screen={last_screen_id})",
+            timeout_secs,
+        ))
+    }
+
+    async fn assert_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let contains = string_array(&args, "contains");
+        let not_contains = string_array(&args, "not_contains");
+        let not_occluded = string_array(&args, "not_occluded");
+        let screen_id = args
+            .get("screen_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(true);
+
+        let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
+        {
+            let mut guard = self.last_snapshots.lock().await;
+            guard.insert(device_id.clone(), snap.clone());
+        }
+
+        let mut failures: Vec<String> = Vec::new();
+        for needle in &contains {
+            let nl = needle.to_ascii_lowercase();
+            let found = snap.nodes.iter().any(|n| {
+                n.label.to_ascii_lowercase().contains(&nl)
+                    || n.value
+                        .as_deref()
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(&nl))
+            });
+            if !found {
+                failures.push(format!("missing expected text: \"{needle}\""));
+            }
+        }
+        for needle in &not_contains {
+            let nl = needle.to_ascii_lowercase();
+            let found = snap.nodes.iter().any(|n| {
+                n.label.to_ascii_lowercase().contains(&nl)
+                    || n.value
+                        .as_deref()
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(&nl))
+            });
+            if found {
+                failures.push(format!("unexpected text present: \"{needle}\""));
+            }
+        }
+        for needle in &not_occluded {
+            let nl = needle.to_ascii_lowercase();
+            match snap
+                .nodes
+                .iter()
+                .find(|n| n.label.to_ascii_lowercase().contains(&nl))
+            {
+                None => failures.push(format!("not_occluded target missing: \"{needle}\"")),
+                Some(n) if n.occluded => failures.push(format!(
+                    "target \"{needle}\" is occluded by {}",
+                    n.under.as_deref().unwrap_or("overlay")
+                )),
+                Some(_) => {}
+            }
+        }
+        if let Some(expected_sid) = screen_id
+            && !snap
+                .screen_identity
+                .to_ascii_lowercase()
+                .contains(&expected_sid.to_ascii_lowercase())
+        {
+            failures.push(format!(
+                "screen_identity `{}` did not match expected `{expected_sid}`",
+                snap.screen_identity
+            ));
+        }
+
+        let passed = failures.is_empty();
+        let report = json!({
+            "passed": passed,
+            "device_id": device_id,
+            "rev": snap.rev,
+            "screen_identity": snap.screen_identity,
+            "node_count": snap.nodes.len(),
+            "failures": failures,
+        });
+
+        if !passed && strict {
+            return Err(
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string())
+            );
+        }
+        Ok(ToolOutput::json_val(&report))
+    }
+
+    async fn batch_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let steps = args
+            .get("steps")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "`iosmux_batch` requires a `steps` array".to_string())?;
+        let continue_on_error = args
+            .get("continue_on_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let final_observe = args
+            .get("final_observe")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let include_image = args
+            .get("include_image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let annotate = args
+            .get("annotate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let max_dim = args.get("max_dim").and_then(Value::as_u64).unwrap_or(720) as u32;
+
+        let t0 = Instant::now();
+        let mut step_logs: Vec<Value> = Vec::with_capacity(steps.len());
+
+        for (idx, step) in steps.iter().enumerate() {
+            let op = step
+                .get("op")
+                .or_else(|| step.get("action"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("batch step #{idx} missing `op`"))?;
+            let st0 = Instant::now();
+
+            let res: Result<Value, String> = match op {
+                "open" => {
+                    let bid = step
+                        .get("bundle_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("step #{idx} `open` missing `bundle_id`"))?;
+                    drv.open(bid)
+                        .await
+                        .map(|()| json!({ "bundle_id": bid }))
+                        .map_err(|e| e.to_string())
+                }
+                "terminate" => {
+                    let bid = step
+                        .get("bundle_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("step #{idx} `terminate` missing `bundle_id`"))?;
+                    drv.terminate(bid)
+                        .await
+                        .map(|()| json!({ "bundle_id": bid }))
+                        .map_err(|e| e.to_string())
+                }
+                "tap" => {
+                    let target = if let Some(r) = step.get("ref_id").and_then(Value::as_str) {
+                        TapTarget::Ref {
+                            ref_id: r.to_string(),
+                        }
+                    } else if let Some(t) = step.get("text").and_then(Value::as_str) {
+                        TapTarget::Text {
+                            query: t.to_string(),
+                        }
+                    } else if let (Some(x), Some(y)) = (
+                        step.get("x").and_then(Value::as_f64),
+                        step.get("y").and_then(Value::as_f64),
+                    ) {
+                        TapTarget::Point {
+                            x: x as f32,
+                            y: y as f32,
+                        }
+                    } else {
+                        return Err(format!(
+                            "step #{idx} `tap` requires `ref_id`, `text`, or `x`+`y`"
+                        ));
+                    };
+                    drv.tap_target(&target)
+                        .await
+                        .map(|()| json!({ "target": target }))
+                        .map_err(|e| e.to_string())
+                }
+                "type" => {
+                    let text = step
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("step #{idx} `type` missing `text`"))?;
+                    let secret = step.get("secret").and_then(Value::as_bool).unwrap_or(false);
+                    drv.type_text(text, secret)
+                        .await
+                        .map(|()| json!({ "chars": text.chars().count(), "secret": secret }))
+                        .map_err(|e| e.to_string())
+                }
+                "key" => {
+                    let raw = step
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("step #{idx} `key` missing `key`"))?;
+                    let key = KeyAction::parse(raw);
+                    drv.press_key(&key)
+                        .await
+                        .map(|()| json!({ "key": key }))
+                        .map_err(|e| e.to_string())
+                }
+                "scroll" => {
+                    let dir = parse_scroll_dir(
+                        step.get("direction")
+                            .and_then(Value::as_str)
+                            .unwrap_or("down"),
+                    )?;
+                    let ratio = step.get("ratio").and_then(Value::as_f64).unwrap_or(0.55) as f32;
+                    drv.scroll(dir, ratio)
+                        .await
+                        .map(|()| json!({ "direction": dir, "ratio": ratio }))
+                        .map_err(|e| e.to_string())
+                }
+                "open_url" => {
+                    let url = step
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("step #{idx} `open_url` missing `url`"))?;
+                    drv.open_url(url)
+                        .await
+                        .map(|()| json!({ "url": url }))
+                        .map_err(|e| e.to_string())
+                }
+                "wait_still" => {
+                    let secs = step
+                        .get("timeout_secs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(5) as u32;
+                    drv.wait_still(secs)
+                        .await
+                        .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                        .map_err(|e| e.to_string())
+                }
+                "wait_for" => {
+                    let mut wf_args = step.clone();
+                    if let Some(obj) = wf_args.as_object_mut() {
+                        obj.insert("device_id".into(), json!(device_id));
+                    }
+                    self.wait_for_tool(wf_args).await.map(|out| {
+                        let txt = out
+                            .content
+                            .first()
+                            .and_then(|c| c.get("text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("{}");
+                        serde_json::from_str(txt).unwrap_or(json!({ "ok": true }))
+                    })
+                }
+                "assert" => {
+                    let mut a_args = step.clone();
+                    if let Some(obj) = a_args.as_object_mut() {
+                        obj.insert("device_id".into(), json!(device_id));
+                    }
+                    self.assert_tool(a_args).await.map(|out| {
+                        let txt = out
+                            .content
+                            .first()
+                            .and_then(|c| c.get("text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("{}");
+                        serde_json::from_str(txt).unwrap_or(json!({ "passed": true }))
+                    })
+                }
+                "appearance" => {
+                    let mode = match step
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("light")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "dark" => Appearance::Dark,
+                        _ => Appearance::Light,
+                    };
+                    drv.set_appearance(mode)
+                        .await
+                        .map(|()| json!({ "mode": mode }))
+                        .map_err(|e| e.to_string())
+                }
+                "sleep" => {
+                    let ms = step
+                        .get("ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(250)
+                        .min(10_000);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    Ok(json!({ "slept_ms": ms }))
+                }
+                "long_press" => {
+                    let tgt = parse_tap_target_from_obj(step)?;
+                    let ms = step
+                        .get("duration_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(800);
+                    drv.long_press(&tgt, ms)
+                        .await
+                        .map(|()| json!({ "duration_ms": ms }))
+                        .map_err(|e| e.to_string())
+                }
+                "rotate" => {
+                    let s = step
+                        .get("orientation")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("step #{idx} `rotate` missing `orientation`"))?;
+                    let orient = DeviceOrientation::parse_str(s)
+                        .ok_or_else(|| format!("step #{idx} invalid orientation `{s}`"))?;
+                    drv.set_orientation(orient)
+                        .await
+                        .map(|()| json!({ "orientation": orient }))
+                        .map_err(|e| e.to_string())
+                }
+                "hardware" => {
+                    let s = step
+                        .get("hardware_action")
+                        .or_else(|| step.get("button"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            format!("step #{idx} `hardware` missing `hardware_action`")
+                        })?;
+                    let hw = HardwareAction::parse_str(s)
+                        .ok_or_else(|| format!("step #{idx} invalid hardware_action `{s}`"))?;
+                    drv.hardware_action(hw)
+                        .await
+                        .map(|()| json!({ "hardware_action": hw }))
+                        .map_err(|e| e.to_string())
+                }
+                "content_size" => {
+                    let s = step
+                        .get("size")
+                        .or_else(|| step.get("content_size"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("step #{idx} `content_size` missing `size`"))?;
+                    let sz = DynamicTypeSize::parse_str(s)
+                        .ok_or_else(|| format!("step #{idx} invalid content_size `{s}`"))?;
+                    drv.set_content_size(sz)
+                        .await
+                        .map(|()| json!({ "content_size": sz.as_simctl_arg() }))
+                        .map_err(|e| e.to_string())
+                }
+                "location" => {
+                    let spec = parse_location_spec(step)?;
+                    drv.set_location(&spec)
+                        .await
+                        .map(|()| json!({ "location": spec }))
+                        .map_err(|e| e.to_string())
+                }
+                "privacy" => {
+                    let act = step
+                        .get("privacy_action")
+                        .or_else(|| step.get("mode"))
+                        .and_then(Value::as_str)
+                        .and_then(PrivacyAction::parse_str)
+                        .ok_or_else(|| format!("step #{idx} `privacy` missing `privacy_action`"))?;
+                    let svc = step
+                        .get("service")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("step #{idx} `privacy` missing `service`"))?;
+                    let bid = step.get("bundle_id").and_then(Value::as_str);
+                    drv.privacy(act, svc, bid)
+                        .await
+                        .map(|()| json!({ "action": act, "service": svc }))
+                        .map_err(|e| e.to_string())
+                }
+                "biometric" => {
+                    let act = step
+                        .get("biometric_action")
+                        .or_else(|| step.get("mode"))
+                        .and_then(Value::as_str)
+                        .and_then(BiometricAction::parse_str)
+                        .ok_or_else(|| {
+                            format!("step #{idx} `biometric` missing `biometric_action`")
+                        })?;
+                    let kind = step
+                        .get("biometric_kind")
+                        .and_then(Value::as_str)
+                        .and_then(BiometricKind::parse_str)
+                        .unwrap_or(BiometricKind::Face);
+                    drv.biometric(act, kind)
+                        .await
+                        .map(|()| json!({ "biometric_action": act, "biometric_kind": kind }))
+                        .map_err(|e| e.to_string())
+                }
+                "clipboard_set" => {
+                    let text = step
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("step #{idx} `clipboard_set` missing `text`"))?;
+                    drv.clipboard_set(text)
+                        .await
+                        .map(|()| json!({ "chars": text.chars().count() }))
+                        .map_err(|e| e.to_string())
+                }
+                other => Err(format!("unsupported batch step op `{other}`")),
+            };
+
+            let elapsed_ms = st0.elapsed().as_millis() as u64;
+            match res {
+                Ok(detail) => {
+                    step_logs.push(json!({
+                        "step": idx,
+                        "op": op,
+                        "ok": true,
+                        "elapsed_ms": elapsed_ms,
+                        "detail": detail,
+                    }));
+                }
+                Err(err) => {
+                    step_logs.push(json!({
+                        "step": idx,
+                        "op": op,
+                        "ok": false,
+                        "elapsed_ms": elapsed_ms,
+                        "error": err,
+                    }));
+                    if !continue_on_error {
+                        return Err(serde_json::to_string_pretty(&json!({
+                            "ok": false,
+                            "device_id": device_id,
+                            "failed_step": idx,
+                            "total_ms": t0.elapsed().as_millis() as u64,
+                            "steps": step_logs,
+                        }))
+                        .unwrap_or(err));
+                    }
+                }
+            }
+        }
+
+        let mut summary = json!({
+            "ok": step_logs.iter().all(|s| s["ok"].as_bool().unwrap_or(false)),
+            "device_id": device_id,
+            "total_ms": t0.elapsed().as_millis() as u64,
+            "steps": step_logs,
+        });
+
+        if final_observe || include_image {
+            let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
+            {
+                let mut guard = self.last_snapshots.lock().await;
+                guard.insert(device_id.clone(), snap.clone());
+            }
+            if final_observe {
+                summary["final_observe"] = json!(snap.to_compact_text(false, Some(60)));
+                summary["rev"] = json!(snap.rev);
+                summary["screen_identity"] = json!(snap.screen_identity);
+            }
+            let summary_text = serde_json::to_string_pretty(&summary).unwrap_or_default();
+            if include_image {
+                let som = annotate.then_some((&snap, false));
+                let (b64, mime, _, _) =
+                    capture_inline_image_for_mcp(&drv, &device_id, max_dim, som).await?;
+                return Ok(ToolOutput::text_and_image(summary_text, b64, mime));
+            }
+            return Ok(ToolOutput::text(summary_text));
+        }
+
+        let summary_text = serde_json::to_string_pretty(&summary).unwrap_or_default();
+        Ok(ToolOutput::text(summary_text))
+    }
+
+    async fn pool_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let action = args.get("action").and_then(Value::as_str).ok_or_else(|| {
+            "`iosmux_pool` requires `action` (status|up|take|release|down|ksm)".to_string()
+        })?;
+        let pool = args
+            .get("pool")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        let bin = self
+            .config
+            .devices
+            .iter()
+            .find(|d| d.driver == "x86sim")
+            .and_then(|d| d.binary.as_deref())
+            .unwrap_or("x86sim");
+
+        let mut cli_args: Vec<String> = vec!["pool".into(), "--pool".into(), pool.into()];
+        match action {
+            "status" => cli_args.extend(["status".into(), "--json".into()]),
+            "up" => {
+                let count = args.get("count").and_then(Value::as_u64).unwrap_or(2);
+                let preset = args.get("preset").and_then(Value::as_str).unwrap_or("fast");
+                let freeze = args.get("freeze").and_then(Value::as_str).unwrap_or("auto");
+                cli_args.extend([
+                    "up".into(),
+                    count.to_string(),
+                    "--preset".into(),
+                    preset.into(),
+                    "--freeze".into(),
+                    freeze.into(),
+                ]);
+            }
+            "take" => {
+                let ttl = args.get("ttl").and_then(Value::as_u64).unwrap_or(900);
+                let reset = args.get("reset").and_then(Value::as_str).unwrap_or("auto");
+                cli_args.extend([
+                    "take".into(),
+                    "--ttl".into(),
+                    ttl.to_string(),
+                    "--reset".into(),
+                    reset.into(),
+                    "--json".into(),
+                ]);
+                let needs = string_array(&args, "needs");
+                if !needs.is_empty() {
+                    cli_args.extend(["--needs".into(), needs.join(",")]);
+                }
+            }
+            "release" => {
+                let phone = args
+                    .get("phone")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`pool release` requires `phone`".to_string())?;
+                let reset = args.get("reset").and_then(Value::as_str).unwrap_or("auto");
+                cli_args.extend([
+                    "release".into(),
+                    phone.into(),
+                    "--reset".into(),
+                    reset.into(),
+                ]);
+            }
+            "down" => {
+                cli_args.push("down".into());
+                if args.get("delete").and_then(Value::as_bool).unwrap_or(false) {
+                    cli_args.push("--delete".into());
+                }
+            }
+            "ksm" => {
+                let mode = args.get("mode").and_then(Value::as_str).unwrap_or("status");
+                cli_args.extend(["ksm".into(), mode.into()]);
+            }
+            other => return Err(format!("unsupported pool action `{other}`")),
+        }
+
+        let out = tokio::time::timeout(
+            Duration::from_secs(120),
+            Command::new(bin)
+                .args(&cli_args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| format!("`{bin} {}` timed out", cli_args.join(" ")))?
+        .map_err(|e| format!("failed to spawn `{bin}`: {e}"))?;
+
+        if !out.status.success() {
+            return Err(format!(
+                "`{bin} {}` failed: {}",
+                cli_args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(ToolOutput::text(
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ))
+    }
+
+    async fn build_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let host = args
+            .get("host")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "`iosmux_build` requires `host`".to_string())?;
+        let cmd = args
+            .get("cmd")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "`iosmux_build` requires `cmd`".to_string())?;
+        let skip_sim_shutdown = args
+            .get("skip_sim_shutdown")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let host_cfg = self
+            .config
+            .hosts
+            .get(host)
+            .cloned()
+            .ok_or_else(|| format!("host `{host}` not found in config"))?;
+
+        let guard = self.phase_manager.guard_for(host);
+        let _permit = guard.acquire_build().await;
+        if host_cfg.enforce_two_phase && !skip_sim_shutdown {
+            iosmux_driver_sim::shutdown_all_simulators(&host_cfg)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
+        let jobs = host_cfg.build_jobs;
+        let wrapped = format!("export IOSMUX_BUILD_JOBS={jobs} XCODEBUILD_JOBS={jobs}; {cmd}");
+        let output = iosmux_driver_sim::run_host_shell_with(&host_cfg, &wrapped)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(&json!({
+            "ok": true,
+            "host": host,
+            "build_jobs": jobs,
+            "output": output,
+        })))
+    }
+
+    async fn gesture_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                "`iosmux_gesture` requires `action` (long_press|drag|pinch|set_value|fill_form|rotate|hardware)"
+                    .to_string()
+            })?;
+
+        match action {
+            "long_press" => {
+                let target = parse_tap_target_from_obj(&args)?;
+                let duration_ms = args
+                    .get("duration_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(800);
+                drv.long_press(&target, duration_ms)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "long_press", "duration_ms": duration_ms
+                })))
+            }
+            "drag" => {
+                let from_obj = args
+                    .get("from")
+                    .ok_or_else(|| "`drag` requires `from` object".to_string())?;
+                let to_obj = args
+                    .get("to")
+                    .ok_or_else(|| "`drag` requires `to` object".to_string())?;
+                let from = parse_tap_target_from_obj(from_obj)?;
+                let to = parse_tap_target_from_obj(to_obj)?;
+                let hold_ms = args.get("hold_ms").and_then(Value::as_u64).unwrap_or(500);
+                let duration_ms = args
+                    .get("duration_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(400);
+                drv.drag(&from, &to, hold_ms, duration_ms)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "drag"
+                })))
+            }
+            "pinch" => {
+                let cx = args
+                    .get("cx")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "`pinch` requires `cx`, `cy`, `r1`, `r2`".to_string())?
+                    as f32;
+                let cy = args
+                    .get("cy")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "`pinch` requires `cy`".to_string())?
+                    as f32;
+                let r1 = args
+                    .get("r1")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "`pinch` requires `r1`".to_string())?
+                    as f32;
+                let r2 = args
+                    .get("r2")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "`pinch` requires `r2`".to_string())?
+                    as f32;
+                let duration_ms = args
+                    .get("duration_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(400);
+                drv.pinch(cx, cy, r1, r2, duration_ms)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "pinch", "cx": cx, "cy": cy, "r1": r1, "r2": r2
+                })))
+            }
+            "set_value" => {
+                let target = parse_tap_target_from_obj(&args)?;
+                let value = args
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`set_value` requires `value` string".to_string())?;
+                drv.set_value(&target, value)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "set_value", "value": value
+                })))
+            }
+            "fill_form" => {
+                let fields_obj =
+                    args.get("fields")
+                        .and_then(Value::as_object)
+                        .ok_or_else(|| {
+                            "`fill_form` requires `fields` object mapping target -> value"
+                                .to_string()
+                        })?;
+                let fields: Vec<(String, String)> = fields_obj
+                    .iter()
+                    .map(|(k, v)| {
+                        let s = v
+                            .as_str()
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| v.to_string());
+                        (k.clone(), s)
+                    })
+                    .collect();
+                let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+                drv.fill_form(&fields, submit)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "fill_form", "fields": fields.len(), "submit": submit
+                })))
+            }
+            "rotate" => {
+                let orient_str = args
+                    .get("orientation")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "`rotate` requires `orientation` (portrait|portrait_upside_down|landscape_left|landscape_right)"
+                            .to_string()
+                    })?;
+                let orient = DeviceOrientation::parse_str(orient_str)
+                    .ok_or_else(|| format!("invalid orientation `{orient_str}`"))?;
+                drv.set_orientation(orient)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "rotate", "orientation": orient
+                })))
+            }
+            "hardware" => {
+                let hw_str = args
+                    .get("hardware_action")
+                    .or_else(|| args.get("hardware"))
+                    .or_else(|| args.get("button"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "`hardware` requires `hardware_action` (shake|memory_warning|app_switcher|lock|side|volume_up|volume_down|siri|action_button|wallet|mute)"
+                            .to_string()
+                    })?;
+                let hw = HardwareAction::parse_str(hw_str)
+                    .ok_or_else(|| format!("invalid hardware_action `{hw_str}`"))?;
+                drv.hardware_action(hw).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "hardware", "hardware_action": hw
+                })))
+            }
+            other => Err(format!("unsupported gesture action `{other}`")),
+        }
+    }
+
+    async fn env_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let mut applied: Vec<String> = Vec::new();
+
+        if let Some(m) = args.get("appearance").and_then(Value::as_str) {
+            let mode = match m.to_ascii_lowercase().as_str() {
+                "light" => Appearance::Light,
+                "dark" => Appearance::Dark,
+                _ => return Err(format!("invalid appearance `{m}`")),
+            };
+            drv.set_appearance(mode).await.map_err(|e| e.to_string())?;
+            applied.push(format!("appearance={m}"));
+        }
+
+        if let Some(cs) = args.get("content_size").and_then(Value::as_str) {
+            let size = DynamicTypeSize::parse_str(cs)
+                .ok_or_else(|| format!("invalid content_size `{cs}`"))?;
+            drv.set_content_size(size)
+                .await
+                .map_err(|e| e.to_string())?;
+            applied.push(format!("content_size={}", size.as_simctl_arg()));
+        }
+
+        let a11y = A11ySettings {
+            increase_contrast: args.get("increase_contrast").and_then(Value::as_bool),
+            reduce_transparency: args.get("reduce_transparency").and_then(Value::as_bool),
+            reduce_motion: args.get("reduce_motion").and_then(Value::as_bool),
+        };
+        if a11y.increase_contrast.is_some()
+            || a11y.reduce_transparency.is_some()
+            || a11y.reduce_motion.is_some()
+        {
+            drv.set_a11y_settings(&a11y)
+                .await
+                .map_err(|e| e.to_string())?;
+            applied.push("a11y_settings".into());
+        }
+
+        let lang = args.get("language").and_then(Value::as_str);
+        let loc = args.get("locale").and_then(Value::as_str);
+        let tz = args.get("timezone").and_then(Value::as_str);
+        if lang.is_some() || loc.is_some() || tz.is_some() {
+            drv.set_locale(lang, loc, tz)
+                .await
+                .map_err(|e| e.to_string())?;
+            applied.push("locale".into());
+        }
+
+        if let Some(sb_val) = args.get("status_bar") {
+            let spec: StatusBarSpec = serde_json::from_value(sb_val.clone())
+                .map_err(|e| format!("invalid status_bar spec: {e}"))?;
+            drv.set_status_bar(&spec).await.map_err(|e| e.to_string())?;
+            applied.push(if spec.clear {
+                "status_bar=clear".into()
+            } else {
+                "status_bar=override".into()
+            });
+        } else if args.get("status_bar_clear").and_then(Value::as_bool) == Some(true)
+            || args
+                .get("status_bar_time")
+                .and_then(Value::as_str)
+                .is_some()
+        {
+            let spec = StatusBarSpec {
+                clear: args
+                    .get("status_bar_clear")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                time: args
+                    .get("status_bar_time")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                ..StatusBarSpec::default()
+            };
+            drv.set_status_bar(&spec).await.map_err(|e| e.to_string())?;
+            applied.push(if spec.clear {
+                "status_bar=clear".into()
+            } else {
+                "status_bar=override".into()
+            });
+        }
+
+        if let Some(loc_val) = args.get("location") {
+            let spec = parse_location_spec(loc_val)?;
+            drv.set_location(&spec).await.map_err(|e| e.to_string())?;
+            applied.push("location".into());
+        }
+
+        if let Some(privs) = args.get("privacy").and_then(Value::as_array) {
+            for p in privs {
+                let act = p
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .and_then(PrivacyAction::parse_str)
+                    .ok_or_else(|| {
+                        "privacy item requires `action` (grant|revoke|reset)".to_string()
+                    })?;
+                let svc = p
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "privacy item requires `service`".to_string())?;
+                let bid = p.get("bundle_id").and_then(Value::as_str);
+                drv.privacy(act, svc, bid)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                applied.push(format!("privacy:{}:{svc}", act.as_str()));
+            }
+        }
+
+        if args
+            .get("keychain_reset")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            drv.keychain_reset().await.map_err(|e| e.to_string())?;
+            applied.push("keychain_reset".into());
+        }
+
+        Ok(ToolOutput::json_val(&json!({
+            "ok": true,
+            "device_id": device_id,
+            "applied": applied,
+        })))
+    }
+
+    async fn system_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "`iosmux_system` requires `action`".to_string())?;
+
+        match action {
+            "biometric" => {
+                let act = args
+                    .get("biometric_action")
+                    .or_else(|| args.get("mode"))
+                    .and_then(Value::as_str)
+                    .and_then(BiometricAction::parse_str)
+                    .ok_or_else(|| {
+                        "`biometric` requires `biometric_action` (enroll|unenroll|match|nomatch)"
+                            .to_string()
+                    })?;
+                let kind = args
+                    .get("biometric_kind")
+                    .and_then(Value::as_str)
+                    .and_then(BiometricKind::parse_str)
+                    .unwrap_or(BiometricKind::Face);
+                drv.biometric(act, kind).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "biometric", "biometric_action": act, "biometric_kind": kind
+                })))
+            }
+            "push_notification" => {
+                let bid = args
+                    .get("bundle_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`push_notification` requires `bundle_id`".to_string())?;
+                let payload = args.get("payload").ok_or_else(|| {
+                    "`push_notification` requires `payload` JSON object".to_string()
+                })?;
+                drv.push_notification(bid, payload)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "push_notification", "bundle_id": bid
+                })))
+            }
+            "clipboard_set" => {
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`clipboard_set` requires `text`".to_string())?;
+                drv.clipboard_set(text).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "clipboard_set", "chars": text.chars().count()
+                })))
+            }
+            "clipboard_get" => {
+                let text = drv.clipboard_get().await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "clipboard_get", "text": text
+                })))
+            }
+            "add_media" => {
+                let paths: Vec<PathBuf> = string_array(&args, "paths")
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+                if paths.is_empty() {
+                    return Err("`add_media` requires non-empty `paths` array".into());
+                }
+                drv.add_media(&paths).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "add_media", "count": paths.len()
+                })))
+            }
+            "file_push" => {
+                let local = args
+                    .get("local_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`file_push` requires `local_path`".to_string())?;
+                let remote = args
+                    .get("remote_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                drv.file_push(Path::new(local), remote)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "file_push", "local_path": local, "remote_path": remote
+                })))
+            }
+            "file_pull" => {
+                let remote = args
+                    .get("remote_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`file_pull` requires `remote_path`".to_string())?;
+                let local = args
+                    .get("local_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`file_pull` requires `local_path`".to_string())?;
+                drv.file_pull(remote, Path::new(local))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "file_pull", "remote_path": remote, "local_path": local
+                })))
+            }
+            "uninstall" => {
+                let bid = args
+                    .get("bundle_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`uninstall` requires `bundle_id`".to_string())?;
+                drv.uninstall(bid).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "uninstall", "bundle_id": bid
+                })))
+            }
+            "list_apps" => {
+                let apps = drv.list_apps().await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "count": apps.len(), "apps": apps
+                })))
+            }
+            "app_state" => {
+                let bid = args.get("bundle_id").and_then(Value::as_str);
+                let state = drv.app_state(bid).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "state": state
+                })))
+            }
+            "launch_app" => {
+                let bid = args
+                    .get("bundle_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`launch_app` requires `bundle_id`".to_string())?;
+                let mut env_map = BTreeMap::new();
+                if let Some(obj) = args.get("env").and_then(Value::as_object) {
+                    for (k, v) in obj {
+                        let s = v
+                            .as_str()
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| v.to_string());
+                        env_map.insert(k.clone(), s);
+                    }
+                }
+                let opts = LaunchOptions {
+                    args: string_array(&args, "launch_args"),
+                    env: env_map,
+                    terminate_running: args
+                        .get("terminate_running")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+                drv.launch_app(bid, &opts)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "launch_app", "bundle_id": bid
+                })))
+            }
+            "crashes" => {
+                let proc_or_bid = args
+                    .get("bundle_id")
+                    .or_else(|| args.get("process"))
+                    .and_then(Value::as_str);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                let res = drv
+                    .crashes(proc_or_bid, limit)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "crashes": res
+                })))
+            }
+            "record_video" => {
+                let rec_action = args
+                    .get("record_action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status");
+                let act = match rec_action {
+                    "start" => {
+                        let out =
+                            args.get("out_path")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    "`record_video` start requires `out_path`".to_string()
+                                })?;
+                        RecordAction::Start {
+                            out_path: PathBuf::from(out),
+                            max_secs: args
+                                .get("max_secs")
+                                .and_then(Value::as_u64)
+                                .map(|n| n as u32),
+                        }
+                    }
+                    "stop" => RecordAction::Stop,
+                    "status" => RecordAction::Status,
+                    "clip" => {
+                        let out = args
+                            .get("out_path")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "`record_video` clip requires `out_path`".to_string())?;
+                        let secs = args.get("seconds").and_then(Value::as_u64).unwrap_or(5) as u32;
+                        RecordAction::Clip {
+                            out_path: PathBuf::from(out),
+                            seconds: secs,
+                        }
+                    }
+                    other => return Err(format!("invalid record_action `{other}`")),
+                };
+                let res = drv.record_video(&act).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&res))
+            }
+            other => Err(format!("unsupported system action `{other}`")),
+        }
+    }
+
+    async fn network_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (_device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let act: NetworkAction =
+            serde_json::from_value(args).map_err(|e| format!("invalid network action: {e}"))?;
+        let res = drv.network_ctl(&act).await.map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(&res))
+    }
+
+    async fn sensors_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (_device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let act: SensorAction =
+            serde_json::from_value(args).map_err(|e| format!("invalid sensor action: {e}"))?;
+        let res = drv.sensor_ctl(&act).await.map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(&res))
+    }
+
+    async fn audit_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (_device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let dynamic_type = args
+            .get("dynamic_type")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let report = drv
+            .ax_audit(dynamic_type)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(
+            &serde_json::to_value(report).map_err(|e| e.to_string())?,
+        ))
+    }
+
+    async fn perf_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (_device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let duration_secs = args
+            .get("duration_secs")
+            .and_then(Value::as_f64)
+            .unwrap_or(3.0);
+        let report = drv
+            .profile_fps(duration_secs)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ToolOutput::json_val(
+            &serde_json::to_value(report).map_err(|e| e.to_string())?,
+        ))
+    }
+
+    async fn visual_diff_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let baseline_path = args
+            .get("baseline_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "`iosmux_visual_diff` requires `baseline_path`".to_string())?;
+        let base_img = image::open(baseline_path)
+            .map_err(|e| format!("failed to open baseline `{baseline_path}`: {e}"))?
+            .to_rgb8();
+        let baseline = RgbFrame {
+            width: base_img.width(),
+            height: base_img.height(),
+            rgb: base_img.into_raw(),
+        };
+
+        let current = if let Some(cur_path) = args
+            .get("current_path")
+            .or_else(|| args.get("candidate_path"))
+            .and_then(Value::as_str)
+        {
+            let cur_img = image::open(cur_path)
+                .map_err(|e| format!("failed to open current `{cur_path}`: {e}"))?
+                .to_rgb8();
+            RgbFrame {
+                width: cur_img.width(),
+                height: cur_img.height(),
+                rgb: cur_img.into_raw(),
+            }
+        } else {
+            let (device_id, drv) = self.resolve_driver(&args)?;
+            let _permit = self.acquire_crawl_if_needed(&drv).await;
+            if let Ok(Some(rgb)) = drv.screenshot_rgb().await {
+                rgb
+            } else {
+                let tmp = temp_screenshot_path(&device_id);
+                let meta = drv.screenshot(&tmp).await.map_err(|e| e.to_string())?;
+                let img = image::open(&meta.path)
+                    .map_err(|e| format!("failed to decode screenshot: {e}"))?
+                    .to_rgb8();
+                let _ = tokio::fs::remove_file(&tmp).await;
+                RgbFrame {
+                    width: img.width(),
+                    height: img.height(),
+                    rgb: img.into_raw(),
+                }
+            }
+        };
+
+        let mut masks = Vec::new();
+        if let Some(arr) = args.get("masks").and_then(Value::as_array) {
+            for m in arr {
+                if let Some(s) = m.as_str()
+                    && let Some(dm) = DiffMask::parse(s)
+                {
+                    masks.push(dm);
+                } else if let Ok(dm) = serde_json::from_value::<DiffMask>(m.clone()) {
+                    masks.push(dm);
+                }
+            }
+        }
+        let opts = VisualDiffOptions {
+            tolerance: args.get("tolerance").and_then(Value::as_u64).unwrap_or(8) as u8,
+            threshold_pct: args
+                .get("threshold_pct")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.2),
+            mask_status_bar: args
+                .get("mask_status_bar")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            masks,
+            resize_to_baseline: args
+                .get("resize_to_baseline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
+        let include_image = args
+            .get("include_image")
+            .or_else(|| args.get("include_diff_image"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let diff_out = args.get("diff_out_path").and_then(Value::as_str);
+        let max_dim = args.get("max_dim").and_then(Value::as_u64).unwrap_or(720) as u32;
+
+        let render_overlay = include_image || diff_out.is_some();
+        let (report, overlay_opt) = compare_rgb_frames(&baseline, &current, &opts, render_overlay);
+
+        if let (Some(path), Some(ov)) = (diff_out, &overlay_opt) {
+            let img = image::RgbImage::from_raw(ov.width, ov.height, ov.rgb.clone())
+                .ok_or_else(|| "invalid diff overlay buffer".to_string())?;
+            img.save(path)
+                .map_err(|e| format!("failed to save diff image `{path}`: {e}"))?;
+        }
+
+        let report_json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        if include_image && let Some(ov) = overlay_opt {
+            let (dw, dh, drgb) = downscale_rgb(ov.width, ov.height, &ov.rgb, max_dim);
+            let mut jpeg_buf = Cursor::new(Vec::new());
+            JpegEncoder::new_with_quality(&mut jpeg_buf, 82)
+                .write_image(&drgb, dw, dh, ExtendedColorType::Rgb8)
+                .map_err(|e| format!("JPEG encode failed: {e}"))?;
+            let b64 = base64::encode(&jpeg_buf.into_inner());
+            return Ok(ToolOutput::text_and_image(report_json, b64, "image/jpeg"));
+        }
+
+        Ok(ToolOutput::text(report_json))
+    }
+
+    fn list_resources(&self) -> Vec<Value> {
+        let mut resources = vec![json!({
+            "uri": "iosmux://devices",
+            "name": "Configured iOS Devices",
+            "description": "Inventory of configured iosmux devices, backends, hosts, and capabilities.",
+            "mimeType": "application/json"
+        })];
+        for d in self.router.drivers() {
+            let id = d.id();
+            resources.push(json!({
+                "uri": format!("iosmux://device/{id}/ax"),
+                "name": format!("{id} Accessibility Tree"),
+                "description": format!("Live compact AX snapshot for device `{id}`."),
+                "mimeType": "text/plain"
+            }));
+            resources.push(json!({
+                "uri": format!("iosmux://device/{id}/screen.jpg"),
+                "name": format!("{id} Live Screenshot"),
+                "description": format!("Live inline JPEG screenshot for device `{id}`."),
+                "mimeType": "image/jpeg"
+            }));
+        }
+        resources
+    }
+
+    async fn read_resource(&self, uri: &str) -> Result<Vec<Value>, String> {
+        if uri == "iosmux://devices" {
+            let list: Vec<Value> = self
+                .router
+                .drivers()
+                .iter()
+                .map(|d| {
+                    json!({
+                        "id": d.id(),
+                        "kind": d.kind(),
+                        "host": d.host_name(),
+                        "capabilities": d.capabilities(),
+                    })
+                })
+                .collect();
+            let text =
+                serde_json::to_string_pretty(&json!({ "devices": list })).unwrap_or_default();
+            return Ok(vec![json!({
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": text,
+            })]);
+        }
+
+        if let Some(rest) = uri.strip_prefix("iosmux://device/")
+            && let Some((dev_id, sub)) = rest.split_once('/')
+        {
+            let drv = self
+                .router
+                .drivers()
+                .iter()
+                .find(|d| d.id() == dev_id)
+                .cloned()
+                .ok_or_else(|| format!("device `{dev_id}` not found"))?;
+            let _permit = self.acquire_crawl_if_needed(&drv).await;
+            match sub {
+                "ax" => {
+                    let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
+                    return Ok(vec![json!({
+                        "uri": uri,
+                        "mimeType": "text/plain",
+                        "text": snap.to_compact_text(false, Some(80)),
+                    })]);
+                }
+                "screen.jpg" => {
+                    let (b64, mime, _, _) =
+                        capture_inline_image_for_mcp(&drv, dev_id, 720, None).await?;
+                    return Ok(vec![json!({
+                        "uri": uri,
+                        "mimeType": mime,
+                        "blob": b64,
+                    })]);
+                }
+                _ => {}
+            }
+        }
+        Err(format!("unknown resource URI: `{uri}`"))
+    }
+
+    async fn saved_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                "`iosmux_saved` requires `action` (list|save|restore|delete|device_list|device_prune)".to_string()
+            })?;
+        let x86_cfg: iosmux_core::DeviceConfig = self
+            .config
+            .devices
+            .iter()
+            .find(|d| d.driver == "x86sim")
+            .cloned()
+            .unwrap_or_else(|| {
+                serde_json::from_value(json!({
+                    "id": "x86sim",
+                    "driver": "x86sim",
+                    "binary": "x86sim",
+                }))
+                .expect("default x86sim DeviceConfig")
+            });
+        let x86 = iosmux_driver_x86sim::X86SimDriver::new(x86_cfg);
+        match action {
+            "list" => {
+                let sizes = args.get("sizes").and_then(Value::as_bool).unwrap_or(true);
+                let items = x86.saved_list(sizes).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({ "saved": items })))
+            }
+            "save" => {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`saved save` requires `name`".to_string())?;
+                let phone = args
+                    .get("phone")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`saved save` requires `phone`".to_string())?;
+                let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let val = x86
+                    .saved_save(phone, name, force)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&val))
+            }
+            "restore" => {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`saved restore` requires `name`".to_string())?;
+                let phone = args
+                    .get("phone")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`saved restore` requires `phone`".to_string())?;
+                let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let val = x86
+                    .saved_restore(name, phone, force)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&val))
+            }
+            "delete" => {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`saved delete` requires `name`".to_string())?;
+                let val = x86.saved_delete(name).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&val))
+            }
+            "device_list" => {
+                let val = x86.device_list().await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&val))
+            }
+            "device_prune" => {
+                let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+                let val = x86.device_prune(dry_run).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&val))
+            }
+            other => Err(format!("unsupported saved action `{other}`")),
+        }
+    }
+
+    async fn crawl_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (_device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let bundle_id = args
+            .get("bundle_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "`iosmux_crawl` requires `bundle_id`".to_string())?
+            .to_string();
+        let out_dir = args
+            .get("out_dir")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                std::env::temp_dir().join(format!("iosmux-crawl-{ts}"))
+            });
+        let opts = iosmux_core::CrawlOptions {
+            bundle_id,
+            out_dir: out_dir.clone(),
+            max_steps: args.get("max_steps").and_then(Value::as_u64).unwrap_or(15) as usize,
+            max_screens: args
+                .get("max_screens")
+                .and_then(Value::as_u64)
+                .unwrap_or(10) as usize,
+            allow_destructive: args
+                .get("allow_destructive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            ..iosmux_core::CrawlOptions::default()
+        };
+        let report = iosmux_core::crawl_app(drv.as_ref(), &opts)
+            .await
+            .map_err(|e| e.to_string())?;
+        let html_path = out_dir.join("crawl-report.html");
+        let _ = std::fs::write(&html_path, iosmux_core::render_crawl_html(&report));
+        let mermaid = iosmux_core::render_mermaid_graph(&report.screens, &report.transitions);
+        Ok(ToolOutput::json_val(&json!({
+            "report": report,
+            "mermaid": mermaid,
+            "html_path": html_path,
+        })))
+    }
+
+    async fn flow_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (_device_id, drv) = self.resolve_driver(&args)?;
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+        let spec: iosmux_core::FlowSpec = if let Some(path) =
+            args.get("flow_path").and_then(Value::as_str)
+        {
+            iosmux_core::load_flow_file(Path::new(path)).map_err(|e| e.to_string())?
+        } else if let Some(inline) = args.get("flow") {
+            serde_json::from_value(inline.clone()).map_err(|e| format!("invalid flow spec: {e}"))?
+        } else {
+            return Err("`iosmux_flow` requires either `flow_path` or inline `flow`".into());
+        };
+        let mut vars = BTreeMap::new();
+        if let Some(obj) = args.get("vars").and_then(Value::as_object) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    vars.insert(k.clone(), s.to_string());
+                } else {
+                    vars.insert(k.clone(), v.to_string());
+                }
+            }
+        }
+        if args.get("shrink").and_then(Value::as_bool).unwrap_or(false) {
+            let opts = iosmux_core::ShrinkOptions {
+                keep_prefix: args.get("keep_prefix").and_then(Value::as_u64).unwrap_or(1) as usize,
+                max_attempts: args
+                    .get("max_attempts")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(40) as usize,
+                reset_bundle_id: args
+                    .get("reset_bundle_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            };
+            let report =
+                iosmux_core::shrink_flow_on_driver(drv.as_ref(), &spec, &vars, &opts).await;
+            if let Some(out_toml) = args.get("out_toml").and_then(Value::as_str) {
+                let _ = std::fs::write(out_toml, &report.minimal_toml);
+            }
+            let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            return Ok(ToolOutput::json_val(&val));
+        }
+        let art_dir = args
+            .get("artifacts_dir")
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        let report = iosmux_core::run_flow(drv.as_ref(), &spec, &vars, art_dir.as_deref()).await;
+        if let Some(junit_path) = args.get("junit_path").and_then(Value::as_str) {
+            let xml = iosmux_core::render_junit_xml(std::slice::from_ref(&report));
+            let _ = std::fs::write(junit_path, xml);
+        }
+        let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        if report.passed {
+            Ok(ToolOutput::json_val(&val))
+        } else {
+            Err(serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()))
+        }
+    }
+
+    async fn exec_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let (device_id, drv) = self.resolve_driver(&args)?;
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing required argument `action`".to_string())?;
+
+        if !matches!(action, "ax" | "screenshot" | "logs" | "wait_still") {
+            self.guard_auto_lease(&device_id, action)?;
+        }
+        let _permit = self.acquire_crawl_if_needed(&drv).await;
+
+        match action {
+            "prepare" => {
+                drv.prepare().await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "prepare"
+                })))
+            }
+            "install" => {
+                let target = args
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`install` requires `target` (.app or .ipa path)".to_string())?;
+                let bid = drv
+                    .install(&AppArtifact::parse(target))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "bundle_id": bid
+                })))
+            }
+            "open" => {
+                let bundle_id = args
+                    .get("bundle_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`open` requires `bundle_id`".to_string())?;
+                drv.open(bundle_id).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "bundle_id": bundle_id
+                })))
+            }
+            "terminate" => {
+                let bundle_id = args
+                    .get("bundle_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`terminate` requires `bundle_id`".to_string())?;
+                drv.terminate(bundle_id).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "bundle_id": bundle_id
+                })))
+            }
+            "ax" => {
+                let format = args
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .unwrap_or("compact");
+                let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
+                let prev = {
+                    let mut guard = self.last_snapshots.lock().await;
+                    guard.insert(device_id, snap.clone())
+                };
+                match format {
+                    "json" => Ok(ToolOutput::json_val(
+                        &serde_json::to_value(snap).map_err(|e| e.to_string())?,
+                    )),
+                    "diff" => Ok(ToolOutput::text(match prev {
+                        Some(p) => snap.diff_against(&p),
+                        None => snap.to_compact_text(false, Some(80)),
+                    })),
+                    _ => Ok(ToolOutput::text(snap.to_compact_text(false, Some(80)))),
+                }
+            }
+            "tap" => self.tap_tool(args).await,
+            "type" => self.type_tool(args).await,
+            "key" => self.key_tool(args).await,
+            "scroll" => self.scroll_tool(args).await,
+            "open_url" => self.open_url_tool(args).await,
+            "wait_still" => self.wait_still_tool(args).await,
+            "logs" => self.logs_tool(args).await,
+            "recover" => self.recover_tool(args).await,
+            "screenshot" => {
+                let explicit = args.get("out_path").and_then(Value::as_str);
+                let include_image = args
+                    .get("include_image")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let annotate = args
+                    .get("annotate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let max_dim = args.get("max_dim").and_then(Value::as_u64).unwrap_or(720) as u32;
+
+                // Zero-disk-I/O fast path when no explicit `out_path` is requested!
+                if explicit.is_none() && include_image {
+                    let snap_opt = if annotate {
+                        drv.snapshot_ax().await.ok()
+                    } else {
+                        None
+                    };
+                    let som = snap_opt.as_ref().map(|s| (s, false));
+                    let (b64, mime, w, h) =
+                        capture_inline_image_for_mcp(&drv, &device_id, max_dim, som).await?;
+                    let meta_json = serde_json::to_string_pretty(&json!({
+                        "device_id": device_id,
+                        "width": w,
+                        "height": h,
+                        "annotated": annotate && snap_opt.is_some(),
+                        "zero_copy_mem": true,
+                    }))
+                    .unwrap_or_default();
+                    return Ok(ToolOutput::text_and_image(meta_json, b64, mime));
+                }
+
+                let out_path = explicit
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| temp_screenshot_path(&device_id));
+                let meta = drv.screenshot(&out_path).await.map_err(|e| e.to_string())?;
+                let meta_json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+
+                if include_image && meta.path.exists() {
+                    let snap_opt = if annotate {
+                        drv.snapshot_ax().await.ok()
+                    } else {
+                        None
+                    };
+                    let som = snap_opt.as_ref().map(|s| (s, false));
+                    let (b64, mime, _, _) = encode_path_image_for_mcp(&meta.path, max_dim, som)?;
+                    if explicit.is_none() {
+                        let _ = tokio::fs::remove_file(&out_path).await;
+                    }
+                    Ok(ToolOutput::text_and_image(meta_json, b64, mime))
+                } else {
+                    Ok(ToolOutput::text(meta_json))
+                }
+            }
+            "appearance" => {
+                let mode = match args
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`appearance` requires `mode` (light|dark)".to_string())?
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "light" => Appearance::Light,
+                    "dark" => Appearance::Dark,
+                    other => return Err(format!("invalid appearance `{other}`")),
+                };
+                drv.set_appearance(mode).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({ "ok": true, "mode": mode })))
+            }
+            "park" => {
+                drv.park().await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "park"
+                })))
+            }
+            "stop" => {
+                drv.force_stop().await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "action": "stop"
+                })))
+            }
+            other => Err(format!("unsupported exec action `{other}`")),
+        }
+    }
+}
+
+fn parse_scroll_dir(s: &str) -> Result<ScrollDir, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "up" => Ok(ScrollDir::Up),
+        "down" => Ok(ScrollDir::Down),
+        "left" => Ok(ScrollDir::Left),
+        "right" => Ok(ScrollDir::Right),
+        other => Err(format!("invalid scroll direction `{other}`")),
+    }
+}
+
+fn parse_tap_target_from_obj(obj: &Value) -> Result<TapTarget, String> {
+    if let Some(r) = obj.get("ref_id").and_then(Value::as_str) {
+        Ok(TapTarget::Ref {
+            ref_id: r.to_string(),
+        })
+    } else if let Some(t) = obj.get("text").and_then(Value::as_str) {
+        Ok(TapTarget::Text {
+            query: t.to_string(),
+        })
+    } else if let (Some(x), Some(y)) = (
+        obj.get("x").and_then(Value::as_f64),
+        obj.get("y").and_then(Value::as_f64),
+    ) {
+        Ok(TapTarget::Point {
+            x: x as f32,
+            y: y as f32,
+        })
+    } else {
+        Err("target requires `ref_id`, `text`, or numeric `x` & `y`".into())
+    }
+}
+
+fn parse_location_spec(val: &Value) -> Result<LocationSpec, String> {
+    if let Some(s) = val.as_str()
+        && s.eq_ignore_ascii_case("clear")
+    {
+        return Ok(LocationSpec::Clear);
+    }
+    if val.get("clear").and_then(Value::as_bool).unwrap_or(false) {
+        return Ok(LocationSpec::Clear);
+    }
+    if let Some(sc) = val.get("scenario").and_then(Value::as_str) {
+        return Ok(LocationSpec::Scenario {
+            name: sc.to_string(),
+        });
+    }
+    if let Some(arr) = val.get("waypoints").and_then(Value::as_array) {
+        let mut pts = Vec::with_capacity(arr.len());
+        for pt in arr {
+            if let Some(pair) = pt.as_array()
+                && pair.len() >= 2
+                && let (Some(lat), Some(lon)) = (pair[0].as_f64(), pair[1].as_f64())
+            {
+                pts.push((lat, lon));
+            } else if let (Some(lat), Some(lon)) = (
+                pt.get("lat").and_then(Value::as_f64),
+                pt.get("lon").and_then(Value::as_f64),
+            ) {
+                pts.push((lat, lon));
+            }
+        }
+        return Ok(LocationSpec::Route {
+            waypoints: pts,
+            speed_mps: val.get("speed_mps").and_then(Value::as_f64),
+            interval_secs: val.get("interval_secs").and_then(Value::as_f64),
+        });
+    }
+    if let (Some(lat), Some(lon)) = (
+        val.get("lat").and_then(Value::as_f64),
+        val.get("lon").and_then(Value::as_f64),
+    ) {
+        return Ok(LocationSpec::Point { lat, lon });
+    }
+    serde_json::from_value(val.clone()).map_err(|e| format!("invalid location spec: {e}"))
+}
+
+fn temp_screenshot_path(device_id: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let safe: String = device_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    std::env::temp_dir().join(format!(
+        "iosmux-mcp-{safe}-{}-{nanos}.png",
+        std::process::id()
+    ))
+}
+
+/// Capture an inline JPEG directly from zero-copy RGB SHM when available (zero disk I/O,
+/// zero PNG encode/decode), falling back to temp PNG only for drivers without SHM capture.
+async fn capture_inline_image_for_mcp(
+    drv: &Arc<dyn IosDriver>,
+    device_id: &str,
+    max_dim: u32,
+    annotate: Option<(&AxSnapshot, bool)>,
+) -> Result<(String, &'static str, u32, u32), String> {
+    if let Ok(Some(frame)) = drv.screenshot_rgb().await {
+        return encode_rgb_for_mcp(frame.width, frame.height, &frame.rgb, max_dim, annotate);
+    }
+    let tmp_path = temp_screenshot_path(device_id);
+    let meta = drv.screenshot(&tmp_path).await.map_err(|e| e.to_string())?;
+    let res = encode_path_image_for_mcp(&meta.path, max_dim, annotate);
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    res
+}
+
+fn encode_rgb_for_mcp(
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    max_dim: u32,
+    annotate: Option<(&AxSnapshot, bool)>,
+) -> Result<(String, &'static str, u32, u32), String> {
+    let (dw, dh, mut scaled) = if max_dim > 0 {
+        downscale_rgb(width, height, rgb, max_dim)
+    } else {
+        (width, height, rgb.to_vec())
+    };
+    if let Some((snap, interactive_only)) = annotate {
+        render_som_overlay(dw, dh, &mut scaled, snap, interactive_only);
+    }
+    let mut buf = Cursor::new(Vec::with_capacity((dw as usize * dh as usize) / 4));
+    let encoder = JpegEncoder::new_with_quality(&mut buf, 80);
+    encoder
+        .write_image(&scaled, dw, dh, ExtendedColorType::Rgb8)
+        .map_err(|e| format!("failed to encode JPEG: {e}"))?;
+    Ok((base64::encode(buf.get_ref()), "image/jpeg", dw, dh))
+}
+
+fn encode_path_image_for_mcp(
+    path: &Path,
+    max_dim: u32,
+    annotate: Option<(&AxSnapshot, bool)>,
+) -> Result<(String, &'static str, u32, u32), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("failed to read screenshot: {e}"))?;
+    if let Ok(img) = image::load_from_memory(&bytes) {
+        let rgb_img = img.to_rgb8();
+        return encode_rgb_for_mcp(
+            rgb_img.width(),
+            rgb_img.height(),
+            rgb_img.as_raw(),
+            max_dim,
+            annotate,
+        );
+    }
+    Ok((base64::encode(&bytes), "image/png", 0, 0))
+}
+
+fn string_array(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tool_schemas() -> Value {
+    json!([
+        {
+            "name": "iosmux_devices",
+            "description": "Inspect configured iOS/watchOS/visionOS/tvOS targets (`action=\"devices\"`), run live health checks (`action=\"doctor\"`), route an app target (`action=\"route\"`), or probe multi-host open-source ecosystem tools (`action=\"ecosystem\"`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["devices", "doctor", "route", "ecosystem"], "default": "devices" },
+                    "target": { "type": "string", "description": "App path or bundle ID when action=route" },
+                    "form_factors": { "type": "array", "items": { "type": "string" } },
+                    "driver_override": { "type": "array", "items": { "type": "string" } },
+                    "require_native_ax": { "type": "boolean" },
+                    "live_health": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "iosmux_dev",
+            "description": "One-shot organic iOS dev loop: classify/build (`peek build`, `xtool`, or transparent remote Mac incremental `xcodebuild` bridge via rsync + 2-phase lock) -> route target device -> auto-lease -> prepare/install/open -> wait_still -> return compact AX + inline screenshot (+ optional managed live preview service).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "SwiftPM/xtool directory, .xcodeproj/.xcworkspace dir, .app, .ipa, or bundle ID" },
+                    "device_id": { "type": "string", "description": "Optional explicit device ID (omitting auto-routes via TaskRouter)" },
+                    "form_factors": { "type": "array", "items": { "type": "string" }, "description": "Optional form factors (e.g. [\"iphone\"], [\"watch\"], [\"vision\"])" },
+                    "mode": { "type": "string", "enum": ["run", "preview", "plan"], "default": "run" },
+                    "build_host": { "type": "string", "description": "Optional macOS build host from [hosts.*] for .xcodeproj/.xcworkspace (defaults to `macbox` or first SSH host)" },
+                    "scheme": { "type": "string", "description": "Optional Xcode scheme name (auto-discovered via xcodebuild -list -json)" },
+                    "configuration": { "type": "string", "default": "Debug" },
+                    "sdk": { "type": "string", "default": "iphonesimulator" },
+                    "destination": { "type": "string" },
+                    "preview": { "description": "Set true or a backend name (`serve-sim`, `tapflow`, `x86sim-hub`, `webkit`) to start a managed streaming service with auto SSH tunnel" },
+                    "start_preview": { "type": "boolean", "description": "In mode=preview, also spawn managed `peek dev` background session" },
+                    "include_image": { "type": "boolean", "default": true },
+                    "max_dim": { "type": "integer", "default": 720 },
+                    "timeout_secs": { "type": "integer", "default": 300 }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "iosmux_service",
+            "description": "Unified managed background service & auto SSH `-L` tunnel registry for live preview/streaming/CDP bridges (`serve-sim`, `tapflow`, `peek`, `webkit`, `x86sim-hub`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "list", "stop", "logs", "probe"], "default": "list" },
+                    "id": { "type": "string", "description": "Service ID (or `all` for stop)" },
+                    "backend": { "type": "string", "enum": ["serve-sim", "tapflow", "peek", "webkit", "x86sim-hub"] },
+                    "device_id": { "type": "string", "description": "Optional device ID to auto-infer ssh_host and udid" },
+                    "ssh_host": { "type": "string", "description": "Remote SSH host (e.g. `macbox`); automatically opens local SSH `-L` tunnel unless no_tunnel=true" },
+                    "port": { "type": "integer" },
+                    "udid": { "type": "string" },
+                    "dir": { "type": "string", "description": "Project directory for `peek`" },
+                    "peek_action": { "type": "string", "default": "dev" },
+                    "no_tunnel": { "type": "boolean", "default": false },
+                    "path": { "type": "string", "description": "Optional HTTP probe path (e.g. `/` or `/json`)" },
+                    "tail": { "type": "integer", "default": 80 },
+                    "args": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        },
+        {
+            "name": "iosmux_doctor",
+            "description": "Run live concurrent health checks across all configured iOS drivers (SSH macbox simctl, QEMU QMP socket, usbmuxd/agent-iphone, x86sim).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "iosmux_host_status",
+            "description": "Probe live VM/container state and SSH readiness for one or all configured [hosts.*] providers (Proxmox VE, macbox KVM/QMP, Tart, QEMU, Custom, Static).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Optional host ID (omitting probes all configured hosts)" }
+                }
+            }
+        },
+        {
+            "name": "iosmux_host_lifecycle",
+            "description": "Manage host VM/runtime lifecycle via configured HostProvider (Proxmox VE qm, macbox Docker+QMP, Tart, QEMU QMP, or Custom shell hooks).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Configured host ID from [hosts.*]" },
+                    "action": { "type": "string", "enum": ["up", "park", "stop", "snapshot", "rollback", "clone"] },
+                    "name": { "type": "string", "description": "Snapshot name for snapshot/rollback" },
+                    "new_id": { "type": "string", "description": "Target VMID or VM name for clone" },
+                    "wait_ssh": { "type": "boolean", "description": "Wait for SSH readiness after up (default true)" },
+                    "force": { "type": "boolean", "description": "Force stop/kill instead of graceful shutdown" }
+                },
+                "required": ["host", "action"]
+            }
+        },
+        {
+            "name": "iosmux_lease",
+            "description": "Cross-driver TTL device lease pool (acquire, renew, release, list, prune) to prevent multi-agent or CI collisions across USB/Tailscale, macbox, x86sim, and vphone.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "acquire", "renew", "release", "prune"] },
+                    "device_id": { "type": "string" },
+                    "target": { "type": "string", "description": "Device ID or lease ID for renew/release" },
+                    "driver": { "type": "string", "description": "Optional driver filter when auto-acquiring (`sim`, `x86sim`, `vphone`, `usb`)" },
+                    "kind": { "type": "string" },
+                    "owner": { "type": "string" },
+                    "ttl_secs": { "type": "integer" },
+                    "note": { "type": "string" },
+                    "force": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "iosmux_artifact",
+            "description": "Inspect Mach-O architectures/encryption and lane compatibility (`sim`/`x86sim`/`vphone`/`usb`), pack/unpack .app <-> .ipa, or run Linux/macOS ship pipeline (`zsign`/`codesign` + USB/TestFlight dry-run or execute).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["inspect", "pack", "unpack", "ship"] },
+                    "path": { "type": "string" },
+                    "out_path": { "type": "string" },
+                    "destination": { "type": "string", "enum": ["local", "usb", "testflight"], "default": "local" },
+                    "p12_path": { "type": "string" },
+                    "p12_password_env": { "type": "string" },
+                    "profile_path": { "type": "string" },
+                    "bundle_id": { "type": "string" },
+                    "codesign_identity": { "type": "string" },
+                    "udid": { "type": "string" },
+                    "ssh_host": { "type": "string" },
+                    "api_key": { "type": "string" },
+                    "api_issuer": { "type": "string" },
+                    "execute": { "type": "boolean", "default": false }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "iosmux_farm",
+            "description": "Self-hosted physical iOS farm & legacy protocol bridge (usbip, uhubctl, pymobiledevice3, Apple devicectl, WDA HTTP, go-ios, maestro-runner).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["usbip_list", "usbip_ports", "pmd3_list", "pmd3_mount_ddi", "uhubctl_list", "devicectl_list", "wda_status", "go_ios_list", "maestro_runner"] },
+                    "udid": { "type": "string" },
+                    "host": { "type": "string" },
+                    "ssh_host": { "type": "string" },
+                    "endpoint": { "type": "string" },
+                    "flow_path": { "type": "string" },
+                    "platform": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "iosmux_proxy",
+            "description": "Manage per-lane mitmproxy (mitmdump) sidecars for deterministic HTTP API mocking, latency injection, and flow recording.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "start", "stop"] },
+                    "lane": { "type": "string" },
+                    "port": { "type": "integer" },
+                    "listen_host": { "type": "string" },
+                    "rules": { "type": "array", "items": { "type": "object" } },
+                    "record_flows_path": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "iosmux_maestro",
+            "description": "Bidirectional Maestro YAML <-> iosmux Flow TOML converter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["import", "export"] },
+                    "name": { "type": "string" },
+                    "yaml": { "type": "string" },
+                    "flow_path": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "iosmux_simbox",
+            "description": "Simbox (`anshpay/simbox`) execution & deterministic verification bridge (status, doctor, setup watch/vision/iphone/tv/duo, start/stop, world snap/fork/verify/diff, raw).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "doctor", "setup", "start", "stop", "snap", "fork", "verify", "diff", "raw"] },
+                    "device": { "type": "string" },
+                    "dry_run": { "type": "boolean" },
+                    "dev": { "type": "boolean" },
+                    "ignore_load_limit": { "type": "boolean" },
+                    "timeout_secs": { "type": "integer" },
+                    "dir": { "type": "string" },
+                    "out": { "type": "string" },
+                    "world": { "type": "string" },
+                    "spec": { "type": "string" },
+                    "world_a": { "type": "string" },
+                    "world_b": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        },
+        {
+            "name": "iosmux_ecosystem",
+            "description": "Probe all 27+ Apple/iOS/watchOS/visionOS/tvOS open-source ecosystem tools (simulators, xtool, peek, simbox, serve-sim, tapflow, go-ios, maestro-runner, lume, agent-sim) for host availability and license isolation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "iosmux_xtool",
+            "description": "Linux-native SwiftPM iOS app builder & deployer (`xtool-org/xtool`, no Mac required).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        },
+        {
+            "name": "iosmux_preview",
+            "description": "Plan, execute (`run: true`), or background-spawn (`background: true`) live SwiftUI/simulator preview and WebKit CDP bridges (`peek`, `serve-sim`, `tapflow`, `webkit`, `x86sim-hub`), locally or over `ssh_host`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "backend": { "type": "string", "enum": ["x86sim-hub", "peek", "serve-sim", "tapflow", "webkit"] },
+                    "port": { "type": "integer" },
+                    "udid": { "type": "string" },
+                    "dir": { "type": "string" },
+                    "peek_action": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "run": { "type": "boolean", "default": false },
+                    "background": { "type": "boolean", "default": false },
+                    "probe": { "type": "boolean", "default": false },
+                    "ssh_host": { "type": "string" },
+                    "log_path": { "type": "string" },
+                    "timeout_secs": { "type": "integer", "default": 180 }
+                }
+            }
+        },
+        {
+            "name": "iosmux_argent",
+            "description": "Invoke `@swmansion/argent` CLI (`doctor`, `tools`, `run`, `e2e`, `server`, etc.) out-of-process.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "cwd": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "iosmux_runtime",
+            "description": "Manage multi-OS Apple simulator runtimes (`ios`, `watchos`, `xros`/`visionos`, `tvos`) and Apple Watch <-> iPhone pairing via `x86sim`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "fetch", "pair"] },
+                    "platform": { "type": "string", "enum": ["all", "ios", "watchos", "xros", "tvos"] },
+                    "build": { "type": "string" },
+                    "watch": { "type": "string" },
+                    "phone": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "iosmux_route",
+            "description": "Select the optimal iOS driver(s) for a target (.ipa, .app, Git/Xcode source repo, or bundle ID). Set live_health=true to incorporate live device availability.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "App target: .ipa path, .app path, git URL, or bundle ID" },
+                    "form_factors": { "type": "array", "items": { "type": "string" } },
+                    "driver_override": { "type": "array", "items": { "type": "string" } },
+                    "require_native_ax": { "type": "boolean" },
+                    "live_health": { "type": "boolean", "description": "Probe live health before ranking (default false)" }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "iosmux_observe",
+            "description": "Capture token-efficient compact/diff AX tree (with rev hash, occlusion flags, and redacted secrets) plus an optional inline multimodal screenshot image in one turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "format": { "type": "string", "enum": ["compact", "diff", "json"], "description": "Default: compact (short-circuits to 'The screen did not change.' on matching rev)" },
+                    "diff": { "type": "boolean", "description": "Shorthand alias for format='diff'" },
+                    "force_full": { "type": "boolean", "description": "Bypass unchanged-screen short-circuit and force full snapshot/image" },
+                    "interactive_only": { "type": "boolean" },
+                    "max_nodes": { "type": "integer" },
+                    "include_image": { "type": "boolean", "description": "Attach inline downscaled JPEG screenshot block via zero-copy SHM when available (default false)" },
+                    "annotate": { "type": "boolean", "description": "Draw Set-of-Mark (@eN) bounding boxes and badges onto the inline JPEG image (default false)" },
+                    "max_dim": { "type": "integer", "description": "Max width/height in pixels for inline image (default 720)" }
+                },
+                "required": ["device_id"]
+            }
+        },
+        {
+            "name": "iosmux_tap",
+            "description": "Tap a UI element by @eN ref_id, visible text label, or (x, y) point coordinates. Optionally wait for UI settle and return an AX diff.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "ref_id": { "type": "string", "description": "Element ref like @e6 from iosmux_observe" },
+                    "text": { "type": "string", "description": "Visible label text to tap" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "settle": { "type": "boolean", "description": "Wait for visual settling after tap" },
+                    "return_diff": { "type": "boolean", "description": "Return compact AX diff after tap" }
+                },
+                "required": ["device_id"]
+            }
+        },
+        {
+            "name": "iosmux_type",
+            "description": "Type text into the focused field. Set secret=true for passwords/tokens so values are never echoed or logged.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "secret": { "type": "boolean" }
+                },
+                "required": ["device_id", "text"]
+            }
+        },
+        {
+            "name": "iosmux_key",
+            "description": "Send a navigation or hardware key (home, back, enter, escape, delete, tab).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "key": { "type": "string" }
+                },
+                "required": ["device_id", "key"]
+            }
+        },
+        {
+            "name": "iosmux_scroll",
+            "description": "Scroll the current view in a direction with a distance ratio (0.1..1.0).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                    "ratio": { "type": "number" }
+                },
+                "required": ["device_id", "direction"]
+            }
+        },
+        {
+            "name": "iosmux_open_url",
+            "description": "Open a URL or deep link on the target device.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "url": { "type": "string" }
+                },
+                "required": ["device_id", "url"]
+            }
+        },
+        {
+            "name": "iosmux_wait_still",
+            "description": "Wait until UI animations settle (x86sim sparse 8x8 pixel diff / agent-device settle / zero-decode HEVC).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "timeout_secs": { "type": "integer" }
+                },
+                "required": ["device_id"]
+            }
+        },
+        {
+            "name": "iosmux_wait_for",
+            "description": "Poll compact AX tree until a label/text or screen_identity appears (or disappears with gone=true) without wasting LLM turns.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "text": { "type": "string", "description": "Substring to match in any node label or value" },
+                    "screen_id": { "type": "string", "description": "Substring to match in screen_identity" },
+                    "gone": { "type": "boolean", "description": "Wait for condition to disappear instead of appear (default false)" },
+                    "timeout_secs": { "type": "integer", "description": "Max wait seconds (default 15)" },
+                    "poll_ms": { "type": "integer", "description": "Poll interval in milliseconds (default 300)" }
+                },
+                "required": ["device_id"]
+            }
+        },
+        {
+            "name": "iosmux_assert",
+            "description": "Deterministic UI state assertions against the live AX tree (contains, not_contains, not_occluded, screen_id).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "contains": { "type": "array", "items": { "type": "string" } },
+                    "not_contains": { "type": "array", "items": { "type": "string" } },
+                    "not_occluded": { "type": "array", "items": { "type": "string" } },
+                    "screen_id": { "type": "string" },
+                    "strict": { "type": "boolean", "description": "Return isError=true when any assertion fails (default true)" }
+                },
+                "required": ["device_id"]
+            }
+        },
+        {
+            "name": "iosmux_batch",
+            "description": "Execute a multi-step sequence of UI operations (open, tap, type, key, scroll, open_url, wait_still, wait_for, assert, appearance, sleep) in a single MCP turn, optionally ending with compact observe + inline/annotated JPEG.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": { "type": "string", "enum": ["open", "terminate", "tap", "type", "key", "scroll", "open_url", "wait_still", "wait_for", "assert", "appearance", "sleep"] }
+                            },
+                            "required": ["op"]
+                        }
+                    },
+                    "continue_on_error": { "type": "boolean" },
+                    "final_observe": { "type": "boolean", "description": "Append final compact AX snapshot after steps complete (default true)" },
+                    "include_image": { "type": "boolean", "description": "Attach final inline JPEG screenshot (default false)" },
+                    "annotate": { "type": "boolean", "description": "Overlay Set-of-Mark (@eN) boxes on final inline JPEG (default false)" },
+                    "max_dim": { "type": "integer" }
+                },
+                "required": ["device_id", "steps"]
+            }
+        },
+        {
+            "name": "iosmux_pool",
+            "description": "Manage warm x86sim device pools (status, up, take, release, down, ksm).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "up", "take", "release", "down", "ksm"] },
+                    "pool": { "type": "string" },
+                    "count": { "type": "integer" },
+                    "preset": { "type": "string" },
+                    "freeze": { "type": "string" },
+                    "ttl": { "type": "integer" },
+                    "reset": { "type": "string" },
+                    "needs": { "type": "array", "items": { "type": "string" } },
+                    "phone": { "type": "string" },
+                    "delete": { "type": "boolean" },
+                    "mode": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "iosmux_build",
+            "description": "Run a Phase-A exclusive cross-process flock-guarded build on a configured host (shuts down simulators first when enforce_two_phase=true and injects IOSMUX_BUILD_JOBS).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "cmd": { "type": "string" },
+                    "skip_sim_shutdown": { "type": "boolean" }
+                },
+                "required": ["host", "cmd"]
+            }
+        },
+        {
+            "name": "iosmux_logs",
+            "description": "Fetch recent app or device logs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "bundle_id": { "type": "string" },
+                    "lines": { "type": "integer" }
+                },
+                "required": ["device_id"]
+            }
+        },
+        {
+            "name": "iosmux_recover",
+            "description": "Recover a wedged SpringBoard/backboardd/tunnel without a full reboot when supported.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" }
+                },
+                "required": ["device_id"]
+            }
+        },
+        {
+            "name": "iosmux_qa",
+            "description": "Run the rayon-parallel iosmux QA gate on a capture manifest JSON (OS popup, blank std, masked L1 near-dup, cross-mode dup, missing icon checks).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "manifest_path": { "type": "string" },
+                    "fix": { "type": "boolean", "description": "Atomically prune rejected screens when true (default false: dry-run)" },
+                    "backup": { "type": "boolean", "description": "Write .pre-iosmux-qa.json backup before fixing (default true)" }
+                },
+                "required": ["manifest_path"]
+            }
+        },
+        {
+            "name": "iosmux_exec",
+            "description": "Unified IosDriver dispatcher supporting prepare, install, open, terminate, ax, tap, type, key, scroll, open_url, wait_still, logs, recover, screenshot (returns inline image by default), appearance, park, and stop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "prepare", "install", "open", "terminate", "ax",
+                            "tap", "type", "key", "scroll", "open_url",
+                            "wait_still", "logs", "recover", "screenshot",
+                            "appearance", "park", "stop"
+                        ]
+                    },
+                    "target": { "type": "string" },
+                    "bundle_id": { "type": "string" },
+                    "format": { "type": "string", "enum": ["compact", "diff", "json"] },
+                    "ref_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "secret": { "type": "boolean" },
+                    "key": { "type": "string" },
+                    "url": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                    "ratio": { "type": "number" },
+                    "out_path": { "type": "string" },
+                    "include_image": { "type": "boolean" },
+                    "annotate": { "type": "boolean", "description": "Draw Set-of-Mark (@eN) boxes on inline screenshot" },
+                    "max_dim": { "type": "integer" },
+                    "mode": { "type": "string", "enum": ["light", "dark"] },
+                    "timeout_secs": { "type": "integer" },
+                    "lines": { "type": "integer" }
+                },
+                "required": ["device_id", "action"]
+            }
+        },
+        {
+            "name": "iosmux_gesture",
+            "description": "Execute rich iOS touch gestures, form filling, control value setting, orientation rotation, or hardware actions (shake, memory warning, app switcher, volume, lock, Siri, Wallet).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["long_press", "drag", "pinch", "set_value", "fill_form", "rotate", "hardware"]
+                    },
+                    "ref_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "from": { "type": "object", "description": "Drag start target ({ref_id|text|x,y})" },
+                    "to": { "type": "object", "description": "Drag end target ({ref_id|text|x,y})" },
+                    "hold_ms": { "type": "integer" },
+                    "duration_ms": { "type": "integer" },
+                    "cx": { "type": "number" },
+                    "cy": { "type": "number" },
+                    "r1": { "type": "number" },
+                    "r2": { "type": "number" },
+                    "value": { "type": "string", "description": "Target value for slider/switch/stepper/picker" },
+                    "fields": { "type": "object", "description": "Map of field label/@ref -> text for fill_form" },
+                    "submit": { "type": "boolean" },
+                    "orientation": {
+                        "type": "string",
+                        "enum": ["portrait", "portrait_upside_down", "landscape_left", "landscape_right"]
+                    },
+                    "hardware_action": {
+                        "type": "string",
+                        "enum": ["shake", "memory_warning", "app_switcher", "lock", "side", "volume_up", "volume_down", "siri", "action_button", "wallet", "mute"]
+                    }
+                },
+                "required": ["device_id", "action"]
+            }
+        },
+        {
+            "name": "iosmux_env",
+            "description": "One-shot deterministic iOS test environment configuration: appearance, Dynamic Type content_size, accessibility toggles, language/locale/timezone, status bar override, GPS location, TCC privacy permissions, and keychain reset.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "appearance": { "type": "string", "enum": ["light", "dark"] },
+                    "content_size": { "type": "string", "description": "Dynamic Type category (extra-small..accessibility-extra-extra-extra-large, increment, decrement)" },
+                    "increase_contrast": { "type": "boolean" },
+                    "reduce_transparency": { "type": "boolean" },
+                    "reduce_motion": { "type": "boolean" },
+                    "language": { "type": "string", "description": "Comma-separated BCP-47 language order (e.g. ko-KR,en)" },
+                    "locale": { "type": "string", "description": "Locale identifier (e.g. ko_KR, en_US, ar_SA)" },
+                    "timezone": { "type": "string", "description": "IANA timezone (e.g. Asia/Seoul) or 'host'" },
+                    "status_bar": { "type": "object", "description": "{clear, time, data_network, wifi_bars, cellular_bars, battery_state, battery_level, operator_name}" },
+                    "location": { "description": "{lat, lon} | {clear: true} | {scenario: 'City Run'} | {waypoints: [[lat,lon], ...], speed_mps}" },
+                    "privacy": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": { "type": "string", "enum": ["grant", "revoke", "reset"] },
+                                "service": { "type": "string" },
+                                "bundle_id": { "type": "string" }
+                            },
+                            "required": ["action", "service"]
+                        }
+                    },
+                    "keychain_reset": { "type": "boolean" }
+                },
+                "required": ["device_id"]
+            }
+        },
+        {
+            "name": "iosmux_system",
+            "description": "iOS system & app lifecycle operations: Face/Touch/Optic ID biometrics, APNs push notifications (including silent background push), pasteboard read/write, media injection, file push/pull, uninstall, list_apps, app_state, launch_app with args/env, crash reports, and screen video recording.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "biometric", "push_notification", "clipboard_set", "clipboard_get",
+                            "add_media", "file_push", "file_pull", "uninstall",
+                            "list_apps", "app_state", "launch_app", "crashes", "record_video"
+                        ]
+                    },
+                    "biometric_action": { "type": "string", "enum": ["enroll", "unenroll", "match", "nomatch"] },
+                    "biometric_kind": { "type": "string", "enum": ["face", "touch", "optic"] },
+                    "bundle_id": { "type": "string" },
+                    "payload": { "type": "object", "description": "APNs JSON payload for push_notification" },
+                    "text": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "local_path": { "type": "string" },
+                    "remote_path": { "type": "string" },
+                    "launch_args": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object" },
+                    "terminate_running": { "type": "boolean" },
+                    "limit": { "type": "integer" },
+                    "record_action": { "type": "string", "enum": ["start", "stop", "status", "clip"] },
+                    "out_path": { "type": "string" },
+                    "max_secs": { "type": "integer" },
+                    "seconds": { "type": "integer" }
+                },
+                "required": ["device_id", "action"]
+            }
+        },
+        {
+            "name": "iosmux_network",
+            "description": "Zero-proxy URLSession network traffic capture and deterministic HTTP response/latency/error mocking.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["capture", "log", "clear", "mock_add", "mock_list", "mock_remove", "mock_clear"] },
+                    "bundle_id": { "type": "string" },
+                    "enable": { "type": "boolean" },
+                    "relaunch": { "type": "boolean" },
+                    "filter": { "type": "string" },
+                    "url": { "type": "string" },
+                    "status": { "type": "integer" },
+                    "body": { "type": "string" },
+                    "body_file": { "type": "string" },
+                    "latency_ms": { "type": "integer" },
+                    "fail": { "type": "string" },
+                    "id": { "type": "string" }
+                },
+                "required": ["device_id", "action"]
+            }
+        },
+        {
+            "name": "iosmux_sensors",
+            "description": "Control virtual iOS hardware sensors & subsystems: virtual camera (image/video/QR), CoreMotion (accelerometer/gyro), CoreNFC tag tap, CoreBluetooth BLE peripherals, BGTask execution, mixed 48kHz audio recording, and haptics log.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "sensor": { "type": "string", "enum": ["camera", "motion", "nfc", "bluetooth", "bg_task", "audio_record", "haptics"] },
+                    "mode": { "type": "string" },
+                    "source": { "type": "string" },
+                    "preset": { "type": "string" },
+                    "attitude": { "type": "string" },
+                    "gravity": { "type": "string" },
+                    "file": { "type": "string" },
+                    "name": { "type": "string" },
+                    "characteristic": { "type": "string" },
+                    "value": { "type": "string" },
+                    "bundle_id": { "type": "string" },
+                    "identifier": { "type": "string" },
+                    "expire": { "type": "boolean" },
+                    "out_path": { "type": "string" },
+                    "secs": { "type": "integer" }
+                },
+                "required": ["device_id", "sensor"]
+            }
+        },
+        {
+            "name": "iosmux_audit",
+            "description": "Run an iOS accessibility audit (Apple HIG 44x44 pt touch targets, missing VoiceOver labels, duplicate interactive labels, occluded controls, and native Dynamic Type / WCAG checks).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "dynamic_type": { "type": "boolean", "default": false }
+                },
+                "required": ["device_id"]
+            }
+        },
+        {
+            "name": "iosmux_perf",
+            "description": "Profile real-time zero-copy frame delivery (FPS, frame-gap p50/p90/p99/max, jank frames >33ms, and GPU frame age) directly from the display ring.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "duration_secs": { "type": "number", "default": 3.0 }
+                },
+                "required": ["device_id"]
+            }
+        },
+        {
+            "name": "iosmux_visual_diff",
+            "description": "Compare a baseline PNG against either a current PNG or a live device frame (auto-masking the status bar), returning pixel diff stats, changed bounding box, and an inline magenta diff highlight image.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "baseline_path": { "type": "string" },
+                    "current_path": { "type": "string", "description": "Optional second image path; omit and pass device_id to capture live" },
+                    "device_id": { "type": "string" },
+                    "tolerance": { "type": "integer", "default": 8 },
+                    "threshold_pct": { "type": "number", "default": 0.2 },
+                    "mask_status_bar": { "type": "boolean", "default": true },
+                    "masks": { "type": "array", "description": "Mask rectangles ('x,y,w,h' or {x,y,w,h})" },
+                    "diff_out_path": { "type": "string" },
+                    "resize_to_baseline": { "type": "boolean", "default": false, "description": "Resize candidate frame to match baseline dimensions (ideal for Figma mockups)" },
+                    "include_image": { "type": "boolean", "default": true },
+                    "max_dim": { "type": "integer", "default": 720 }
+                },
+                "required": ["baseline_path"]
+            }
+        },
+        {
+            "name": "iosmux_saved",
+            "description": "Manage x86sim reflink saved device snapshots (instant save/restore) and device provisioning/pruning.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "save", "restore", "delete", "device_list", "device_prune"] },
+                    "name": { "type": "string" },
+                    "phone": { "type": "string" },
+                    "force": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": true },
+                    "stale_only": { "type": "boolean", "default": false }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "iosmux_crawl",
+            "description": "Autonomously explore an iOS app via dual AX+dHash deduplication, auto-dismissing OS alerts, avoiding destructive actions, and running HIG + WCAG contrast + blank/spinner audits.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "bundle_id": { "type": "string" },
+                    "out_dir": { "type": "string" },
+                    "max_steps": { "type": "integer", "default": 15 },
+                    "max_screens": { "type": "integer", "default": 10 },
+                    "allow_destructive": { "type": "boolean", "default": false }
+                },
+                "required": ["device_id", "bundle_id"]
+            }
+        },
+        {
+            "name": "iosmux_flow",
+            "description": "Execute (or delta-debug minimize via `shrink: true`) a declarative UI test flow (inline JSON FlowSpec or TOML/JSON file) with variable interpolation, secret redaction, failure artifacts, and optional JUnit XML output.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "flow_path": { "type": "string" },
+                    "flow": { "type": "object" },
+                    "vars": { "type": "object" },
+                    "artifacts_dir": { "type": "string" },
+                    "junit_path": { "type": "string" },
+                    "shrink": { "type": "boolean", "default": false, "description": "Run ddmin delta-debugging to produce a 1-minimal failing reproducer" },
+                    "keep_prefix": { "type": "integer", "default": 1 },
+                    "max_attempts": { "type": "integer", "default": 40 },
+                    "reset_bundle_id": { "type": "string" },
+                    "out_toml": { "type": "string" }
+                },
+                "required": ["device_id"]
+            }
+        },
+        {
+            "name": "iosmux_session",
+            "description": "Manage session defaults (`get`, `set`, `clear`) and cross-driver TTL device leases (`lease_list`, `lease_acquire`, `lease_release`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["get", "set", "clear", "lease_list", "lease_acquire", "lease_release"], "default": "get" },
+                    "device_id": { "type": "string" },
+                    "bundle_id": { "type": "string" },
+                    "target": { "type": "string", "description": "Device or lease ID for lease_release" },
+                    "driver": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "owner": { "type": "string" },
+                    "ttl_secs": { "type": "integer", "default": 600 },
+                    "note": { "type": "string" },
+                    "force": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "iosmux_defaults",
+            "description": "Read, write, or delete keys in an app's sandbox UserDefaults plist (feature flags, onboarding bypass, test state).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "bundle_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["read", "write", "delete"], "default": "read" },
+                    "key": { "type": "string" },
+                    "value": { "type": "string" },
+                    "value_type": { "type": "string", "enum": ["string", "int", "float", "bool"] }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "iosmux_condition",
+            "description": "Induce a network, thermal, or low-power device condition (`network_3g`, `network_lte`, `network_very_bad`, `network_loss100`, `network_wifi`, `thermal_fair`, `thermal_serious`, `thermal_critical`, `low_power_on`, `low_power_off`, `reset`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "condition": { "type": "string" }
+                },
+                "required": ["condition"]
+            }
+        },
+        {
+            "name": "iosmux_launch_bench",
+            "description": "Zero-SDK Cold Launch TTID (Time to Initial Display) & TTFD (Time to Full Display) profiler across N cold launches.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": { "type": "string" },
+                    "bundle_id": { "type": "string" },
+                    "runs": { "type": "integer", "default": 3 },
+                    "timeout_secs": { "type": "integer", "default": 20 }
+                }
+            }
+        }
+    ])
+}
+
+fn tool_group_for(name: &str) -> &'static str {
+    match name {
+        "iosmux_session" => "session",
+        "iosmux_dev" | "iosmux_service" | "iosmux_devices" | "iosmux_doctor" | "iosmux_route"
+        | "iosmux_observe" | "iosmux_tap" | "iosmux_type" | "iosmux_key" | "iosmux_scroll"
+        | "iosmux_open_url" | "iosmux_wait_still" | "iosmux_wait_for" | "iosmux_assert"
+        | "iosmux_gesture" | "iosmux_exec" => "core",
+        "iosmux_qa"
+        | "iosmux_audit"
+        | "iosmux_perf"
+        | "iosmux_visual_diff"
+        | "iosmux_crawl"
+        | "iosmux_launch_bench" => "qa",
+        "iosmux_batch" | "iosmux_flow" => "flow",
+        _ => "system",
+    }
+}
+
+fn prompt_schemas() -> Value {
+    json!([
+        {
+            "name": "ios_qa_audit",
+            "description": "Guided Apple HIG + WCAG 2.1 contrast + Dark Mode + Dynamic Type QA audit workflow.",
+            "arguments": [
+                { "name": "device_id", "description": "Target iosmux device ID", "required": true },
+                { "name": "bundle_id", "description": "iOS app bundle identifier", "required": true }
+            ]
+        },
+        {
+            "name": "ios_crash_triage",
+            "description": "Guided crash, console log, FPS jank, and HTTP 4xx/5xx network triage workflow.",
+            "arguments": [
+                { "name": "device_id", "description": "Target iosmux device ID", "required": true },
+                { "name": "bundle_id", "description": "iOS app bundle identifier", "required": true }
+            ]
+        },
+        {
+            "name": "ios_exploratory_crawl",
+            "description": "Guided autonomous exploratory app crawl + HTML QA report + visual regression diff.",
+            "arguments": [
+                { "name": "device_id", "description": "Target iosmux device ID", "required": true },
+                { "name": "bundle_id", "description": "iOS app bundle identifier", "required": true }
+            ]
+        }
+    ])
+}
+
+fn render_prompt(name: &str, args: &Value) -> Result<Value, String> {
+    let device_id = args
+        .get("device_id")
+        .and_then(Value::as_str)
+        .unwrap_or("<device_id>");
+    let bundle_id = args
+        .get("bundle_id")
+        .and_then(Value::as_str)
+        .unwrap_or("<bundle_id>");
+
+    let (desc, text) = match name {
+        "ios_qa_audit" => (
+            "Apple HIG + WCAG + Dark Mode + Dynamic Type QA Audit",
+            format!(
+                "Audit `{bundle_id}` on device `{device_id}`:\n\
+                 1. Call `iosmux_exec` with `action: \"open\"`, `bundle_id: \"{bundle_id}\"` and `iosmux_wait_still`.\n\
+                 2. Call `iosmux_observe` (`include_image: true`, `annotate: true`) and `iosmux_audit` (`dynamic_type: true`).\n\
+                 3. Switch to Dark Mode via `iosmux_exec` (`action: \"appearance\"`, `mode: \"dark\"`), re-observe, and verify contrast + visual adaptation via `iosmux_visual_diff`.\n\
+                 4. Test Accessibility Dynamic Type (`iosmux_env` `content_size: \"accessibility-extra-large\"`) and check for clipped/occluded elements.\n\
+                 5. Restore Light Mode and `large` content size, then summarize all HIG errors, WCAG contrast failures, and layout regressions."
+            ),
+        ),
+        "ios_crash_triage" => (
+            "iOS Crash & Telemetry Triage",
+            format!(
+                "Triage runtime health of `{bundle_id}` on device `{device_id}`:\n\
+                 1. Call `iosmux_system` with `action: \"app_state\"` and `action: \"crashes\"` for `{bundle_id}`.\n\
+                 2. Fetch recent logs via `iosmux_logs` (`bundle_id: \"{bundle_id}\"`, `lines: 120`).\n\
+                 3. Inspect zero-proxy URLSession traffic via `iosmux_network` (`action: \"dump\"`) for HTTP 4xx/5xx failures.\n\
+                 4. Sample 2s of live frame delivery via `iosmux_perf` (`duration_secs: 2.0`) to check for >33ms jank.\n\
+                 5. Correlate crash/exit symptoms with logs and network errors into a root-cause report."
+            ),
+        ),
+        "ios_exploratory_crawl" => (
+            "Autonomous Exploratory Crawl & Visual Diff",
+            format!(
+                "Run an autonomous exploratory crawl on `{bundle_id}` (`{device_id}`):\n\
+                 1. Call `iosmux_crawl` with `device_id: \"{device_id}\"`, `bundle_id: \"{bundle_id}\"`, `max_steps: 15`, `max_screens: 10`.\n\
+                 2. Inspect the returned Mermaid screen-transition graph, HIG errors, WCAG contrast findings, and unexpected exits.\n\
+                 3. Open the generated `crawl-report.html` path or compare key screens against baselines with `iosmux_visual_diff`."
+            ),
+        ),
+        other => return Err(format!("unknown prompt `{other}`")),
+    };
+
+    Ok(json!({
+        "description": desc,
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": text
+                }
+            }
+        ]
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use iosmux_core::{
+        AxNode, AxSource, DeviceKind, DriverCapabilities, FrameMeta, HealthStatus, RectF32,
+        Result as CoreResult,
+    };
+
+    struct StubDriver {
+        id: String,
+        kind: DeviceKind,
+        caps: DriverCapabilities,
+    }
+
+    #[async_trait]
+    impl IosDriver for StubDriver {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> DeviceKind {
+            self.kind
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            self.caps.clone()
+        }
+        async fn health_check(&self) -> CoreResult<HealthReport> {
+            Ok(HealthReport {
+                device_id: self.id.clone(),
+                kind: self.kind,
+                status: HealthStatus::Ready,
+                summary: "stub ready".into(),
+                details: vec![],
+                checked_at: Utc::now(),
+            })
+        }
+        async fn prepare(&self) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn install(&self, _: &AppArtifact) -> CoreResult<String> {
+            Ok("com.example.app".into())
+        }
+        async fn open(&self, _: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn terminate(&self, _: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn snapshot_ax(&self) -> CoreResult<AxSnapshot> {
+            Ok(AxSnapshot {
+                source: AxSource::X86Sim,
+                point_width: 402.0,
+                point_height: 874.0,
+                front_bundle_id: Some("com.apple.Preferences".into()),
+                rev: String::new(),
+                screen_identity: String::new(),
+                nodes: vec![AxNode {
+                    id: "com.apple.settings.general".into(),
+                    role: "button".into(),
+                    label: "General".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 20.0,
+                        y: 200.0,
+                        w: 360.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                }],
+            }
+            .finalize())
+        }
+        async fn screenshot(&self, out_path: &Path) -> CoreResult<FrameMeta> {
+            let img = image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]));
+            img.save(out_path).unwrap();
+            let bytes = std::fs::metadata(out_path).unwrap().len();
+            Ok(FrameMeta {
+                path: out_path.to_path_buf(),
+                width: 16,
+                height: 16,
+                bytes,
+                captured_at: Utc::now(),
+            })
+        }
+        async fn tap(&self, _: f32, _: f32) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn scroll(&self, _: ScrollDir, _: f32) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn set_appearance(&self, _: Appearance) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn park(&self) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_initialize_observe_short_circuit_and_inline_image() {
+        let sim = Arc::new(StubDriver {
+            id: "macbox-iphone".into(),
+            kind: DeviceKind::IphoneSim,
+            caps: DriverCapabilities {
+                supports_source_build: true,
+                supports_simulator_app: true,
+                native_ax_tree: true,
+                ..Default::default()
+            },
+        });
+        let router = Arc::new(TaskRouter::new(vec![sim]));
+        let srv = McpServer::new(IosmuxConfig::default(), router);
+
+        let init = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+
+        let list = srv
+            .handle_message(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+            .await
+            .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 49);
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_dev"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_service"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_host_status"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_host_lifecycle"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_lease"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_artifact"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_farm"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_proxy"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_maestro"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_simbox"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_ecosystem"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_xtool"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_preview"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_argent"));
+        assert!(tools.iter().any(|t| t["name"] == "iosmux_runtime"));
+
+        // Agent profile discloses exact 15 organic core tools (isolated instance)
+        let agent_srv = McpServer::new(IosmuxConfig::default(), Arc::clone(&srv.router))
+            .with_profile(McpProfile::Agent);
+        let alist = agent_srv
+            .handle_message(json!({ "jsonrpc": "2.0", "id": 22, "method": "tools/list" }))
+            .await
+            .unwrap();
+        let atools = alist["result"]["tools"].as_array().unwrap();
+        assert_eq!(atools.len(), 15);
+        for expected in AGENT_CORE_TOOLS {
+            assert!(
+                atools.iter().any(|t| t["name"] == expected),
+                "agent profile missing {expected}"
+            );
+        }
+
+        // One-shot `iosmux_dev` in plan mode classifies cleanly without touching devices
+        let dev_plan = agent_srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_dev",
+                    "arguments": { "target": "com.apple.Preferences", "mode": "plan" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(dev_plan["result"]["isError"], false);
+
+        // `iosmux_dev` in run mode deploys, settles, observes, and updates session defaults
+        let dev_run = agent_srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 24,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_dev",
+                    "arguments": { "target": "com.apple.Preferences", "include_image": false }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(dev_run["result"]["isError"], false);
+
+        // Session defaults allow calling tools without passing `device_id`
+        let sess_set = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_session",
+                    "arguments": { "action": "set", "device_id": "macbox-iphone", "bundle_id": "com.apple.Preferences" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sess_set["result"]["isError"], false);
+
+        // Filtered tool groups disclose only requested categories
+        let filtered_srv = srv
+            .clone()
+            .with_tool_groups(vec!["session".into(), "flow".into()]);
+        let flist = filtered_srv
+            .handle_message(json!({ "jsonrpc": "2.0", "id": 100, "method": "tools/list" }))
+            .await
+            .unwrap();
+        assert_eq!(flist["result"]["tools"].as_array().unwrap().len(), 3);
+
+        // Resources & Prompts (Round 16)
+        assert!(init["result"]["capabilities"].get("resources").is_some());
+        assert!(init["result"]["capabilities"].get("prompts").is_some());
+
+        let rlist = srv
+            .handle_message(json!({ "jsonrpc": "2.0", "id": 101, "method": "resources/list" }))
+            .await
+            .unwrap();
+        assert_eq!(rlist["result"]["resources"].as_array().unwrap().len(), 3);
+
+        let rdev = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "resources/read",
+                "params": { "uri": "iosmux://devices" }
+            }))
+            .await
+            .unwrap();
+        assert!(
+            rdev["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("macbox-iphone")
+        );
+
+        let rax = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "resources/read",
+                "params": { "uri": "iosmux://device/macbox-iphone/ax" }
+            }))
+            .await
+            .unwrap();
+        assert!(
+            rax["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("General")
+        );
+
+        let rimg = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "resources/read",
+                "params": { "uri": "iosmux://device/macbox-iphone/screen.jpg" }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rimg["result"]["contents"][0]["mimeType"], "image/jpeg");
+        assert!(
+            !rimg["result"]["contents"][0]["blob"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+
+        let plist = srv
+            .handle_message(json!({ "jsonrpc": "2.0", "id": 105, "method": "prompts/list" }))
+            .await
+            .unwrap();
+        assert_eq!(plist["result"]["prompts"].as_array().unwrap().len(), 3);
+
+        let pget = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 106,
+                "method": "prompts/get",
+                "params": {
+                    "name": "ios_qa_audit",
+                    "arguments": { "device_id": "macbox-iphone", "bundle_id": "com.apple.Preferences" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert!(
+            pget["result"]["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("com.apple.Preferences")
+        );
+
+        // Inline flow execution via iosmux_flow
+        let flw = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 107,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_flow",
+                    "arguments": {
+                        "device_id": "macbox-iphone",
+                        "flow": {
+                            "name": "smoke",
+                            "steps": [
+                                { "op": "assert", "contains": ["General"] }
+                            ]
+                        }
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(flw["result"]["isError"], false);
+        assert!(
+            flw["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"passed\": true")
+        );
+
+        // Accessibility audit runs natively via iosmux-core even on minimal drivers
+        let aud = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 200,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_audit",
+                    "arguments": { "device_id": "macbox-iphone" }
+                }
+            }))
+            .await
+            .unwrap();
+        let aud_json: Value =
+            serde_json::from_str(aud["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(aud_json["passed"], true);
+
+        let obs1 = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_observe",
+                    "arguments": {
+                        "device_id": "macbox-iphone",
+                        "include_image": true,
+                        "annotate": true
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        let obs1_blocks = obs1["result"]["content"].as_array().unwrap();
+        assert_eq!(obs1_blocks.len(), 2);
+        assert!(obs1_blocks[0]["text"].as_str().unwrap().contains("General"));
+        assert_eq!(obs1_blocks[1]["type"], "image");
+        assert_eq!(obs1_blocks[1]["mimeType"], "image/jpeg");
+
+        // Second observe on unchanged screen short-circuits cleanly even when include_image=true!
+        let obs2 = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_observe",
+                    "arguments": { "device_id": "macbox-iphone", "include_image": true }
+                }
+            }))
+            .await
+            .unwrap();
+        let obs2_blocks = obs2["result"]["content"].as_array().unwrap();
+        assert_eq!(obs2_blocks.len(), 1);
+        assert!(
+            obs2_blocks[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("The screen did not change.")
+        );
+
+        // wait_for matches immediately on visible text
+        let wf = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_wait_for",
+                    "arguments": { "device_id": "macbox-iphone", "text": "General", "timeout_secs": 2 }
+                }
+            }))
+            .await
+            .unwrap();
+        assert!(
+            wf["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"matched\": true")
+        );
+
+        // assert passes and fails deterministically
+        let asrt_ok = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_assert",
+                    "arguments": { "device_id": "macbox-iphone", "contains": ["General"], "not_contains": ["Crash"] }
+                }
+            }))
+            .await
+            .unwrap();
+        assert!(
+            asrt_ok["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"passed\": true")
+        );
+
+        let asrt_fail = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_assert",
+                    "arguments": { "device_id": "macbox-iphone", "contains": ["NonExistent"] }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(asrt_fail["result"]["isError"], true);
+
+        // batch executes multi-step sequence in one MCP turn + returns annotated image
+        let batch = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_batch",
+                    "arguments": {
+                        "device_id": "macbox-iphone",
+                        "steps": [
+                            { "op": "tap", "text": "General" },
+                            { "op": "assert", "contains": ["General"] }
+                        ],
+                        "final_observe": true,
+                        "include_image": true,
+                        "annotate": true
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        let batch_blocks = batch["result"]["content"].as_array().unwrap();
+        assert_eq!(batch_blocks.len(), 2);
+        let batch_json: Value =
+            serde_json::from_str(batch_blocks[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(batch_json["ok"], true);
+        assert!(
+            batch_json["final_observe"]
+                .as_str()
+                .unwrap()
+                .contains("General")
+        );
+        assert_eq!(batch_blocks[1]["mimeType"], "image/jpeg");
+
+        // Multimodal screenshot returns both text metadata and inline base64 image block
+        let shot = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_exec",
+                    "arguments": {
+                        "device_id": "macbox-iphone",
+                        "action": "screenshot",
+                        "annotate": true
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        let blocks = shot["result"]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/jpeg");
+        assert!(!blocks[1]["data"].as_str().unwrap().is_empty());
+
+        // Verify session default device_id works when omitted + JSONL session recording compiles to flow
+        let rec_path = std::env::temp_dir().join(format!(
+            "iosmux-mcp-rec-{}.jsonl",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let rec_srv = srv.clone().with_record_path(rec_path.clone());
+        let no_dev_obs = rec_srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_observe",
+                    "arguments": { "force_full": true }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(no_dev_obs["result"]["isError"], false);
+        assert!(
+            no_dev_obs["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("General")
+        );
+        let tap_rec = rec_srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_tap",
+                    "arguments": { "text": "button:General" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(tap_rec["result"]["isError"], false);
+        let recorded = iosmux_core::load_recorded_session_jsonl(&rec_path).unwrap();
+        assert_eq!(recorded.len(), 2);
+        let compiled = iosmux_core::compile_session_to_flow("from-mcp", &recorded);
+        assert_eq!(compiled.steps.len(), 1);
+        assert_eq!(compiled.steps[0].op, "tap");
+        let _ = std::fs::remove_file(&rec_path);
+    }
+}

@@ -1,0 +1,114 @@
+# iosmux configuration — run `iosmux init` or copy to `iosmux.local.toml` / `iosmux.toml`
+# Auto-discovery order: --config -> $IOSMUX_CONFIG -> ./iosmux.local.toml -> ./iosmux.toml -> ~/.config/iosmux/config.toml -> ./iosmux.example.toml
+
+[hosts.macbox]
+transport = "ssh"
+ssh_target = "macbox"
+provider = "macbox"           # static | proxmox | macbox | tart | qemu | custom
+container_name = "macbox"
+memory_budget_gb = 16
+enforce_two_phase = true
+build_jobs = 2
+# Prefer `simslim auto` (v0.18.0+); fallback manual list NEVER includes "photos"!
+simslim_mode = "auto"
+simslim_except = ["pim", "apps", "search"]
+animation_drag_coefficient = 0.01
+
+# Optional Proxmox VE macOS KVM / Linux x86sim VM host:
+# [hosts.pve-macos]
+# transport = "ssh"
+# ssh_target = "pve-macos-vm"
+# provider = "proxmox"
+# provider_ssh_target = "root@pve01"
+# pve_node = "pve01"
+# vmid = 104
+# template_vmid = 9001
+# park_to_disk = false
+#
+# Optional Apple Silicon Tart VM host:
+# [hosts.mini-tart]
+# transport = "ssh"
+# ssh_target = "tart-macos"
+# provider = "tart"
+# provider_ssh_target = "mac-mini"
+# vm_name = "sequoia-xcode"
+# template_image = "ghcr.io/cirruslabs/macos-sequoia-xcode:latest"
+#
+# Optional Custom hook host (Corellium, AWS EC2 Mac, Orka, Lume, UTM, Scaleway):
+# [hosts.cloud-mac]
+# transport = "ssh"
+# ssh_target = "ec2-mac-1"
+# provider = "custom"
+# status_cmd = "aws ec2 describe-instances --instance-ids i-xxxx --query 'Reservations[0].Instances[0].State.Name' --output text"
+# up_cmd = "aws ec2 start-instances --instance-ids i-xxxx"
+# stop_cmd = "aws ec2 stop-instances --instance-ids i-xxxx"
+
+[[devices]]
+id = "sim-iphone"
+driver = "sim"
+host = "macbox"
+kind = "iphone_sim"
+udid = "11111111-2222-3333-4444-555555555555"
+pixel_density = 2
+# Supports either plain `agent-device` or a custom simulator wrapper path:
+agent_device_cmd = "agent-device"
+sim_backend = "auto" # auto | axe | sim-use | agent-device | baguette
+
+[[devices]]
+id = "sim-ipad"
+driver = "sim"
+host = "macbox"
+kind = "ipad_sim"
+udid = "22222222-3333-4444-5555-666666666666"
+pixel_density = 1
+agent_device_cmd = "agent-device"
+sim_backend = "auto"
+split_view_detail_x_ratio = 0.34
+split_view_min_diff = 0.65
+
+[[devices]]
+id = "x86sim-local"
+driver = "x86sim"
+kind = "x86sim"
+udid = "bench-ocr"
+pixel_density = 3
+binary = "x86sim"
+fidelity = "fast"        # fast (2x, recommended for Polaris/iGPU) | high (3x native)
+park_mode = "pause"      # pause (cgroup v2 0% CPU, ~0.6s resume) | stop
+simfb_max_inflight = 1
+darling_rpc_spin = 256
+simfb_surface_lock = false
+simfb_copy_threads = 4
+io_boot_max = "400M"
+max_uptime_secs = 82800  # 23h auto-rotation (< upstream 24h timeout #763)
+timeout_secs = 150
+stream_port = 7070
+# Optional dynamic pool lease checkout (`x86sim pool take`):
+# x86sim_pool = "pool"
+# x86sim_pool_needs = ["safari", "assets"]
+enabled = false
+
+[[devices]]
+id = "vphone-local"
+driver = "vphone"
+kind = "vphone"
+qmp_socket = "/var/lib/vphone/qmp.sock"
+vphone_cli = "vphone-cli"
+pregrant_tcc = true
+park_with_qmp_stop = true
+
+[[devices]]
+id = "usb-iphone"
+driver = "usb"
+kind = "physical_iphone"
+# Optional direct Wi-Fi LAN (`--wifi-host`) or Tailscale WAN (`--tailnet-ip`, 100.64.0.0/10 / fd7a:115c:a1e0::/48):
+# device_ip = "100.64.0.42"
+agent_iphone_cmd = "agent-iphone"
+prefer_zero_wda_ios27 = true
+
+[qa]
+min_body_std = 3.0
+near_dup_l1_threshold = 1.0
+same_text_l1_threshold = 3.5
+cross_mode_l1_threshold = 0.8
+reject_os_popups = true

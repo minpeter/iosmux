@@ -1,0 +1,16 @@
+[package]
+name = "iosmux-qa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+chrono.workspace = true
+image.workspace = true
+iosmux-core.workspace = true
+md5.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true

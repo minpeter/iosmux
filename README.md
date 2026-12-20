@@ -118,6 +118,10 @@ iosmux dev ./MySwiftUIApp --mode preview
 iosmux ui --port 7777
 ```
 
+<p align="center">
+  <img src="assets/mission-control.png" alt="iosmux Embedded Web Mission Control UI" width="100%" />
+</p>
+
 ---
 
 ## Live Verified Performance Snapshot (`v0.8.0`)

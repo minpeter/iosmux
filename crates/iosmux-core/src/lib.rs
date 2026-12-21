@@ -25,14 +25,16 @@ pub mod shrink;
 pub mod simbox;
 pub mod som;
 pub mod telemetry;
+pub mod trajectory;
 pub mod types;
 pub mod vision;
 pub mod xctest;
 
 pub use artifact::{
-    ArtifactPipelineReport, LaneCompatibility, MachoAnalysis, ResignOptions, ResignResult,
-    analyze_macho_bytes, analyze_macho_file, inspect_artifact_for_lanes, pack_app_to_ipa,
-    resign_artifact, unpack_ipa_to_app,
+    ArtifactPipelineReport, LaneCompatibility, MachoAnalysis, ProvisioningProfileInfo,
+    ResignOptions, ResignResult, analyze_macho_bytes, analyze_macho_file,
+    inspect_artifact_for_lanes, pack_app_to_ipa, parse_mobileprovision_bytes, resign_artifact,
+    unpack_ipa_to_app,
 };
 pub use audit::{AuditSeverity, AxAuditIssue, AxAuditReport, audit_ax_snapshot};
 pub use config::{
@@ -106,6 +108,14 @@ pub use simbox::{
 };
 pub use som::{downscale_rgb, render_som_overlay};
 pub use telemetry::{TelemetrySnapshot, capture_telemetry_snapshot, extract_http_error_count};
+pub use trajectory::{
+    DeviceUsageStats, TRAJECTORY_CAPTURE_ENV, TRAJECTORY_DIR_ENV, TRAJECTORY_SCHEMA_VERSION,
+    TRAJECTORY_TRACE_ID_ENV, ToolUsageStats, TrajectoryArtifactRef, TrajectoryCollector,
+    TrajectoryConfig, TrajectoryEnableSource, TrajectoryEnvironment, TrajectoryLockInfo,
+    TrajectoryManifest, TrajectoryRecordInput, TrajectoryStatus, TrajectoryStep, TrajectorySummary,
+    UsageReport, aggregate_usage, default_usage_roots, is_strict_true, sanitize_json_value,
+    sha256_hex, usage_summary_json,
+};
 pub use types::{
     A11ySettings, AppArtifact, Appearance, AxNode, AxSnapshot, AxSource, BiometricAction,
     BiometricKind, DeviceCondition, DeviceKind, DeviceOrientation, DriverCapabilities,

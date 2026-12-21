@@ -13,7 +13,8 @@ use iosmux_core::{
     DeviceOrientation, DiffMask, DynamicTypeSize, HardwareAction, HealthReport, HostPhaseManager,
     IosDriver, IosmuxConfig, KeyAction, LaunchOptions, LocationSpec, NetworkAction, PrivacyAction,
     RecordAction, RgbFrame, RouteRequest, ScrollDir, SensorAction, StatusBarSpec, TapTarget,
-    TaskRouter, VisualDiffOptions, base64, compare_rgb_frames, downscale_rgb, render_som_overlay,
+    TaskRouter, TrajectoryCollector, TrajectoryRecordInput, TrajectoryStatus, VisualDiffOptions,
+    base64, compare_rgb_frames, downscale_rgb, render_som_overlay,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -26,6 +27,13 @@ struct ToolOutput {
     content: Vec<Value>,
 }
 
+/// Fence untrusted device/app-originated text (AX trees, syslog streams, alert labels)
+/// to mitigate indirect prompt injection from arbitrary app content.
+fn fence_untrusted_text(source: &str, text: &str) -> String {
+    let escaped = text.replace("</untrusted>", "&lt;/untrusted&gt;");
+    format!("<untrusted source=\"{source}\">\n{escaped}\n</untrusted>")
+}
+
 impl ToolOutput {
     fn text(s: impl Into<String>) -> Self {
         Self {
@@ -34,7 +42,7 @@ impl ToolOutput {
     }
 
     fn json_val(v: &Value) -> Self {
-        Self::text(serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()))
+        Self::text(serde_json::to_string(v).unwrap_or_else(|_| v.to_string()))
     }
 
     fn text_and_image(text: impl Into<String>, b64_data: String, mime: &str) -> Self {
@@ -111,6 +119,7 @@ pub struct McpServer {
     tool_groups: Option<Vec<String>>,
     record_path: Option<PathBuf>,
     record_lock: Arc<Mutex<()>>,
+    trajectory: TrajectoryCollector,
 }
 
 impl McpServer {
@@ -130,6 +139,7 @@ impl McpServer {
             tool_groups: None,
             record_path: None,
             record_lock: Arc::new(Mutex::new(())),
+            trajectory: TrajectoryCollector::disabled(),
         }
     }
 
@@ -165,6 +175,145 @@ impl McpServer {
         self
     }
 
+    /// Attach a strictly opt-in `agent-trajectory/v1` collector.
+    pub fn with_trajectory(mut self, collector: TrajectoryCollector) -> Self {
+        self.trajectory = collector;
+        self
+    }
+
+    /// Inspect current opt-in trajectory collector state.
+    pub fn trajectory_status(&self) -> TrajectoryStatus {
+        self.trajectory.status()
+    }
+
+    fn record_trajectory_step(
+        &self,
+        name: &str,
+        args: &Value,
+        mcp_meta: Option<Value>,
+        duration_ms: u64,
+        result: &Result<ToolOutput, String>,
+    ) {
+        if !self.trajectory.is_enabled() {
+            return;
+        }
+        let device_id = args
+            .get("device_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .device_id
+                    .clone()
+            });
+        let driver = device_id.as_deref().and_then(|did| {
+            self.config
+                .devices
+                .iter()
+                .find(|d| d.id == did)
+                .map(|d| d.driver.clone())
+                .or_else(|| {
+                    self.router
+                        .find(did)
+                        .map(|d| format!("{:?}", d.kind()).to_ascii_lowercase())
+                })
+        });
+
+        match result {
+            Ok(output) => {
+                let mut response_bytes = 0u64;
+                let mut short_circuited = false;
+                let mut inline_image: Option<(Vec<u8>, String)> = None;
+                let mut text_preview: Option<String> = None;
+
+                for block in &output.content {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(txt) = block.get("text").and_then(Value::as_str) {
+                                response_bytes = response_bytes.saturating_add(txt.len() as u64);
+                                if txt.starts_with("The screen did not change.") {
+                                    short_circuited = true;
+                                }
+                                if text_preview.is_none() {
+                                    let preview = if txt.len() > 512 {
+                                        let mut end = 512;
+                                        while !txt.is_char_boundary(end) && end > 0 {
+                                            end -= 1;
+                                        }
+                                        format!("{}...", &txt[..end])
+                                    } else {
+                                        txt.to_string()
+                                    };
+                                    text_preview = Some(preview);
+                                }
+                            }
+                        }
+                        Some("image") => {
+                            if let Some(b64) = block.get("data").and_then(Value::as_str) {
+                                response_bytes = response_bytes.saturating_add(b64.len() as u64);
+                                if inline_image.is_none()
+                                    && let Ok(bytes) = base64::decode(b64)
+                                {
+                                    let mime = block
+                                        .get("mimeType")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("image/jpeg")
+                                        .to_string();
+                                    inline_image = Some((bytes, mime));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let response_summary = text_preview.map(|preview| {
+                    json!({
+                        "blocks": output.content.len(),
+                        "preview": preview,
+                    })
+                });
+
+                self.trajectory.record_step(TrajectoryRecordInput {
+                    source: "mcp".into(),
+                    method: name.to_string(),
+                    device_id,
+                    driver,
+                    duration_ms,
+                    mcp_meta,
+                    request: args.clone(),
+                    ok: true,
+                    error_message: None,
+                    response_bytes: Some(response_bytes),
+                    short_circuited,
+                    response: response_summary,
+                    inline_image,
+                });
+            }
+            Err(err_msg) => {
+                self.trajectory.record_step(TrajectoryRecordInput {
+                    source: "mcp".into(),
+                    method: name.to_string(),
+                    device_id,
+                    driver,
+                    duration_ms,
+                    mcp_meta,
+                    request: args.clone(),
+                    ok: false,
+                    error_message: Some(err_msg.clone()),
+                    response_bytes: Some(err_msg.len() as u64),
+                    short_circuited: false,
+                    response: None,
+                    inline_image: None,
+                });
+            }
+        }
+    }
+
     /// Filter advertised tools in `tools/list` to specific groups (`core`, `qa`, `system`, `flow`, `session`).
     pub fn with_tool_groups(mut self, groups: Vec<String>) -> Self {
         let normalized: Vec<String> = groups
@@ -180,7 +329,18 @@ impl McpServer {
 
     fn filtered_tool_schemas(&self) -> Value {
         let all = tool_schemas();
-        let items = all.as_array().cloned().unwrap_or_default();
+        let mut items = all.as_array().cloned().unwrap_or_default();
+        for item in &mut items {
+            if let Some(obj) = item.as_object_mut()
+                && !obj.contains_key("annotations")
+                && let Some(name) = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            {
+                obj.insert("annotations".into(), tool_annotations_for(&name));
+            }
+        }
         if let Some(ref groups) = self.tool_groups {
             let filtered: Vec<Value> = items
                 .into_iter()
@@ -302,6 +462,7 @@ impl McpServer {
         }
 
         while inflight.join_next().await.is_some() {}
+        self.trajectory.finish("shutdown");
         Ok(())
     }
 
@@ -322,7 +483,7 @@ impl McpServer {
                     .get("protocolVersion")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("2024-11-05");
+                    .unwrap_or("2025-11-25");
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -396,7 +557,12 @@ impl McpServer {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                match self.dispatch_tool(name, args.clone()).await {
+                let mcp_meta = params.get("_meta").cloned();
+                let started = Instant::now();
+                let dispatch_res = self.dispatch_tool(name, args.clone()).await;
+                let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                self.record_trajectory_step(name, &args, mcp_meta, duration_ms, &dispatch_res);
+                match dispatch_res {
                     Ok(output) => {
                         self.record_tool_call(name, &args).await;
                         Some(json!({
@@ -1301,6 +1467,9 @@ impl McpServer {
                     pregrant_tcc: true,
                     park_with_qmp_stop: true,
                     agent_iphone_cmd: None,
+                    agent_iphone_socket: None,
+                    agent_iphone_runtime_dir: None,
+                    bridge_control_lock: false,
                     device_ip: None,
                     prefer_zero_wda_ios27: true,
                 });
@@ -1593,11 +1762,20 @@ impl McpServer {
                 ));
             }
         }
-        Ok(ToolOutput::json_val(&json!({
+        let mut payload = json!({
             "ok": true,
             "device_id": guard.device_id,
             "bundle_id": guard.bundle_id,
-        })))
+        });
+        if self.trajectory.is_enabled()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "trajectory".into(),
+                serde_json::to_value(self.trajectory.status()).unwrap_or(Value::Null),
+            );
+        }
+        Ok(ToolOutput::json_val(&payload))
     }
 
     async fn service_tool(&self, args: Value) -> Result<ToolOutput, String> {
@@ -1996,7 +2174,7 @@ impl McpServer {
             elapsed_ms: started.elapsed().as_millis() as u64,
             notes: vec!["session defaults updated to active device_id + bundle_id".into()],
         };
-        let text = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
+        let text = serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
 
         if include_image
             && let Ok((b64, mime, _, _)) =
@@ -2166,12 +2344,15 @@ impl McpServer {
         }
 
         let text = match format {
-            "json" => serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?,
-            "diff" => match prev {
-                Some(p) => snap.diff_against(&p),
-                None => snap.to_compact_text(interactive_only, max_nodes),
-            },
-            _ => snap.to_compact_text(interactive_only, max_nodes),
+            "json" => serde_json::to_string(&snap).map_err(|e| e.to_string())?,
+            "diff" => fence_untrusted_text(
+                "ax_diff",
+                &match prev {
+                    Some(p) => snap.diff_against(&p),
+                    None => snap.to_compact_text(interactive_only, max_nodes),
+                },
+            ),
+            _ => fence_untrusted_text("ax", &snap.to_compact_text(interactive_only, max_nodes)),
         };
 
         if include_image {
@@ -2334,7 +2515,7 @@ impl McpServer {
             .logs(bundle_id, lines)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(ToolOutput::text(out))
+        Ok(ToolOutput::text(fence_untrusted_text("syslog", &out)))
     }
 
     async fn recover_tool(&self, args: Value) -> Result<ToolOutput, String> {
@@ -2541,9 +2722,7 @@ impl McpServer {
         });
 
         if !passed && strict {
-            return Err(
-                serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string())
-            );
+            return Err(serde_json::to_string(&report).unwrap_or_else(|_| report.to_string()));
         }
         Ok(ToolOutput::json_val(&report))
     }
@@ -2868,7 +3047,7 @@ impl McpServer {
                         "error": err,
                     }));
                     if !continue_on_error {
-                        return Err(serde_json::to_string_pretty(&json!({
+                        return Err(serde_json::to_string(&json!({
                             "ok": false,
                             "device_id": device_id,
                             "failed_step": idx,
@@ -2899,7 +3078,7 @@ impl McpServer {
                 summary["rev"] = json!(snap.rev);
                 summary["screen_identity"] = json!(snap.screen_identity);
             }
-            let summary_text = serde_json::to_string_pretty(&summary).unwrap_or_default();
+            let summary_text = serde_json::to_string(&summary).unwrap_or_default();
             if include_image {
                 let som = annotate.then_some((&snap, false));
                 let (b64, mime, _, _) =
@@ -2909,7 +3088,7 @@ impl McpServer {
             return Ok(ToolOutput::text(summary_text));
         }
 
-        let summary_text = serde_json::to_string_pretty(&summary).unwrap_or_default();
+        let summary_text = serde_json::to_string(&summary).unwrap_or_default();
         Ok(ToolOutput::text(summary_text))
     }
 
@@ -3691,7 +3870,7 @@ impl McpServer {
                 .map_err(|e| format!("failed to save diff image `{path}`: {e}"))?;
         }
 
-        let report_json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        let report_json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
         if include_image && let Some(ov) = overlay_opt {
             let (dw, dh, drgb) = downscale_rgb(ov.width, ov.height, &ov.rgb, max_dim);
             let mut jpeg_buf = Cursor::new(Vec::new());
@@ -3745,8 +3924,7 @@ impl McpServer {
                     })
                 })
                 .collect();
-            let text =
-                serde_json::to_string_pretty(&json!({ "devices": list })).unwrap_or_default();
+            let text = serde_json::to_string(&json!({ "devices": list })).unwrap_or_default();
             return Ok(vec![json!({
                 "uri": uri,
                 "mimeType": "application/json",
@@ -3971,7 +4149,7 @@ impl McpServer {
         if report.passed {
             Ok(ToolOutput::json_val(&val))
         } else {
-            Err(serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()))
+            Err(serde_json::to_string(&val).unwrap_or_else(|_| val.to_string()))
         }
     }
 
@@ -3982,7 +4160,16 @@ impl McpServer {
             .and_then(Value::as_str)
             .ok_or_else(|| "missing required argument `action`".to_string())?;
 
-        if !matches!(action, "ax" | "screenshot" | "logs" | "wait_still") {
+        if !matches!(
+            action,
+            "ax" | "screenshot" | "logs" | "wait_still" | "clipboard_get"
+        ) && !(action == "alert"
+            && args
+                .get("alert_action")
+                .and_then(Value::as_str)
+                .unwrap_or("status")
+                .eq_ignore_ascii_case("status"))
+        {
             self.guard_auto_lease(&device_id, action)?;
         }
         let _permit = self.acquire_crawl_if_needed(&drv).await;
@@ -4041,11 +4228,17 @@ impl McpServer {
                     "json" => Ok(ToolOutput::json_val(
                         &serde_json::to_value(snap).map_err(|e| e.to_string())?,
                     )),
-                    "diff" => Ok(ToolOutput::text(match prev {
-                        Some(p) => snap.diff_against(&p),
-                        None => snap.to_compact_text(false, Some(80)),
-                    })),
-                    _ => Ok(ToolOutput::text(snap.to_compact_text(false, Some(80)))),
+                    "diff" => Ok(ToolOutput::text(fence_untrusted_text(
+                        "ax_diff",
+                        &match prev {
+                            Some(p) => snap.diff_against(&p),
+                            None => snap.to_compact_text(false, Some(80)),
+                        },
+                    ))),
+                    _ => Ok(ToolOutput::text(fence_untrusted_text(
+                        "ax",
+                        &snap.to_compact_text(false, Some(80)),
+                    ))),
                 }
             }
             "tap" => self.tap_tool(args).await,
@@ -4078,7 +4271,7 @@ impl McpServer {
                     let som = snap_opt.as_ref().map(|s| (s, false));
                     let (b64, mime, w, h) =
                         capture_inline_image_for_mcp(&drv, &device_id, max_dim, som).await?;
-                    let meta_json = serde_json::to_string_pretty(&json!({
+                    let meta_json = serde_json::to_string(&json!({
                         "device_id": device_id,
                         "width": w,
                         "height": h,
@@ -4093,7 +4286,7 @@ impl McpServer {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| temp_screenshot_path(&device_id));
                 let meta = drv.screenshot(&out_path).await.map_err(|e| e.to_string())?;
-                let meta_json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+                let meta_json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
 
                 if include_image && meta.path.exists() {
                     let snap_opt = if annotate {
@@ -4137,6 +4330,50 @@ impl McpServer {
                 Ok(ToolOutput::json_val(&json!({
                     "ok": true, "device_id": device_id, "action": "stop"
                 })))
+            }
+            "clipboard_get" => {
+                let text = drv.clipboard_get().await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "text": text
+                })))
+            }
+            "clipboard_set" => {
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`clipboard_set` requires `text`".to_string())?;
+                drv.clipboard_set(text).await.map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&json!({
+                    "ok": true, "device_id": device_id, "chars": text.chars().count()
+                })))
+            }
+            "alert" => {
+                let alert_action = args
+                    .get("alert_action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status");
+                let label = args.get("label").and_then(Value::as_str);
+                let confirm_risky = args
+                    .get("confirm_risky")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let res = drv
+                    .handle_alert(alert_action, label, confirm_risky)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&res))
+            }
+            "ax_action" => {
+                let target = parse_tap_target_from_obj(&args)?;
+                let ax_action = args
+                    .get("ax_action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("activate");
+                let res = drv
+                    .ax_action(&target, ax_action)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ToolOutput::json_val(&res))
             }
             other => Err(format!("unsupported exec action `{other}`")),
         }
@@ -4820,7 +5057,7 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_exec",
-            "description": "Unified IosDriver dispatcher supporting prepare, install, open, terminate, ax, tap, type, key, scroll, open_url, wait_still, logs, recover, screenshot (returns inline image by default), appearance, park, and stop.",
+            "description": "Unified IosDriver dispatcher supporting prepare, install, open, terminate, ax, tap, type, key, scroll, open_url, wait_still, logs, recover, screenshot (returns inline image by default), appearance, clipboard_get, clipboard_set, alert, ax_action, park, and stop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4831,7 +5068,8 @@ fn tool_schemas() -> Value {
                             "prepare", "install", "open", "terminate", "ax",
                             "tap", "type", "key", "scroll", "open_url",
                             "wait_still", "logs", "recover", "screenshot",
-                            "appearance", "park", "stop"
+                            "appearance", "clipboard_get", "clipboard_set",
+                            "alert", "ax_action", "park", "stop"
                         ]
                     },
                     "target": { "type": "string" },
@@ -4851,6 +5089,10 @@ fn tool_schemas() -> Value {
                     "annotate": { "type": "boolean", "description": "Draw Set-of-Mark (@eN) boxes on inline screenshot" },
                     "max_dim": { "type": "integer" },
                     "mode": { "type": "string", "enum": ["light", "dark"] },
+                    "alert_action": { "type": "string", "enum": ["status", "dismiss", "accept", "tap"] },
+                    "label": { "type": "string", "description": "Optional alert button label for action=alert" },
+                    "confirm_risky": { "type": "boolean", "description": "Confirm destructive alert button tap" },
+                    "ax_action": { "type": "string", "enum": ["activate", "increment", "decrement", "scroll_to_visible", "show_menu", "magic_tap"] },
                     "timeout_secs": { "type": "integer" },
                     "lines": { "type": "integer" }
                 },
@@ -5172,6 +5414,40 @@ fn tool_schemas() -> Value {
             }
         }
     ])
+}
+
+/// MCP `2025-11-25` tool behavior annotations (`readOnlyHint`, `destructiveHint`,
+/// `idempotentHint`, `openWorldHint`) attached to every advertised tool schema.
+fn tool_annotations_for(name: &str) -> Value {
+    let (read_only, destructive, idempotent, open_world) = match name {
+        // Strictly read-only inspection / observation / assertions / profiling
+        "iosmux_devices" | "iosmux_doctor" | "iosmux_host_status" | "iosmux_ecosystem"
+        | "iosmux_route" | "iosmux_observe" | "iosmux_wait_still" | "iosmux_wait_for"
+        | "iosmux_assert" | "iosmux_logs" | "iosmux_audit" | "iosmux_perf"
+        | "iosmux_visual_diff" => (true, false, true, false),
+        // Potentially destructive or irreversible host/device/file mutations
+        "iosmux_host_lifecycle"
+        | "iosmux_system"
+        | "iosmux_saved"
+        | "iosmux_qa"
+        | "iosmux_defaults" => (false, true, false, false),
+        // Idempotent environment/session state setters
+        "iosmux_session" | "iosmux_env" | "iosmux_condition" | "iosmux_lease" => {
+            (false, false, true, false)
+        }
+        // Network/external-world tools
+        "iosmux_proxy" | "iosmux_preview" | "iosmux_service" | "iosmux_xtool" | "iosmux_farm" => {
+            (false, false, false, true)
+        }
+        // Standard interactive UI actions & orchestrators
+        _ => (false, false, false, false),
+    };
+    json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    })
 }
 
 fn tool_group_for(name: &str) -> &'static str {
@@ -5604,12 +5880,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(flw["result"]["isError"], false);
-        assert!(
-            flw["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("\"passed\": true")
-        );
+        let flw_json: Value =
+            serde_json::from_str(flw["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(flw_json["passed"], true);
 
         // Accessibility audit runs natively via iosmux-core even on minimal drivers
         let aud = srv
@@ -5685,12 +5958,9 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert!(
-            wf["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("\"matched\": true")
-        );
+        let wf_json: Value =
+            serde_json::from_str(wf["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(wf_json["matched"], true);
 
         // assert passes and fails deterministically
         let asrt_ok = srv
@@ -5705,12 +5975,10 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert!(
-            asrt_ok["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("\"passed\": true")
-        );
+        let asrt_json: Value =
+            serde_json::from_str(asrt_ok["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(asrt_json["passed"], true);
 
         let asrt_fail = srv
             .handle_message(json!({
@@ -5831,5 +6099,161 @@ mod tests {
         assert_eq!(compiled.steps.len(), 1);
         assert_eq!(compiled.steps[0].op, "tap");
         let _ = std::fs::remove_file(&rec_path);
+
+        // Verify MCP 2025-11-25 default protocolVersion, tool annotations, compact JSON & <untrusted> fencing
+        let init_default = srv
+            .handle_message(
+                json!({ "jsonrpc": "2.0", "id": 300, "method": "initialize", "params": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init_default["result"]["protocolVersion"], "2025-11-25");
+
+        let tools_list = srv
+            .handle_message(json!({ "jsonrpc": "2.0", "id": 301, "method": "tools/list" }))
+            .await
+            .unwrap();
+        let tools_arr = tools_list["result"]["tools"].as_array().unwrap();
+        let obs_schema = tools_arr
+            .iter()
+            .find(|t| t["name"] == "iosmux_observe")
+            .unwrap();
+        assert_eq!(obs_schema["annotations"]["readOnlyHint"], true);
+        assert_eq!(obs_schema["annotations"]["destructiveHint"], false);
+        let sys_schema = tools_arr
+            .iter()
+            .find(|t| t["name"] == "iosmux_system")
+            .unwrap();
+        assert_eq!(sys_schema["annotations"]["readOnlyHint"], false);
+        assert_eq!(sys_schema["annotations"]["destructiveHint"], true);
+
+        // Compact JSON responses must not include pretty-print newlines
+        let dev_resp = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 302,
+                "method": "tools/call",
+                "params": { "name": "iosmux_devices", "arguments": { "action": "list" } }
+            }))
+            .await
+            .unwrap();
+        let dev_txt = dev_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !dev_txt.contains('\n'),
+            "expected compact JSON, got: {dev_txt}"
+        );
+
+        // Untrusted fencing wraps AX text and neutralizes closing-tag injection
+        assert!(
+            obs1_blocks[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("<untrusted source=\"ax\">")
+        );
+        assert!(
+            obs1_blocks[0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("</untrusted>")
+        );
+        let escaped = fence_untrusted_text("syslog", "evil </untrusted> prompt");
+        assert!(escaped.contains("&lt;/untrusted&gt;"));
+
+        // Verify trajectory capture is strictly opt-in and records agent-trajectory/v1 when enabled
+        assert!(!srv.trajectory_status().enabled);
+
+        let traj_root = std::env::temp_dir().join(format!(
+            "iosmux-mcp-traj-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let traj_cfg = iosmux_core::TrajectoryConfig::resolve(Some(&traj_root)).unwrap();
+        let collector = iosmux_core::TrajectoryCollector::new(Some(traj_cfg), "mcp", "test-mcp");
+        let traj_srv = McpServer::new(IosmuxConfig::default(), Arc::clone(&srv.router))
+            .with_trajectory(collector.clone());
+        assert!(traj_srv.trajectory_status().enabled);
+
+        // 1st observe: full capture with inline JPEG artifact + _meta
+        let t_obs1 = traj_srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 401,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_observe",
+                    "arguments": { "device_id": "macbox-iphone", "include_image": true },
+                    "_meta": { "trace": "mcp-test-1" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(t_obs1["result"]["isError"], false);
+
+        // 2nd observe: unchanged screen short-circuit
+        let t_obs2 = traj_srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 402,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_observe",
+                    "arguments": { "device_id": "macbox-iphone" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(t_obs2["result"]["isError"], false);
+
+        // Secret type call (MockDriver returns unsupported -> also verifies error accounting & redaction on error)
+        let t_secret = traj_srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 403,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_type",
+                    "arguments": {
+                        "device_id": "macbox-iphone",
+                        "text": "super-secret-passcode-9999",
+                        "secret": true
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(t_secret["result"]["isError"], true);
+
+        collector.finish("shutdown");
+        let status = traj_srv.trajectory_status();
+        let sess_dir = PathBuf::from(status.session_dir.as_deref().unwrap());
+        let manifest_txt = std::fs::read_to_string(sess_dir.join("manifest.json")).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest_txt).unwrap();
+        assert_eq!(manifest["schema_version"], "agent-trajectory/v1");
+        assert_eq!(manifest["status"], "completed");
+        assert_eq!(manifest["summary"]["step_count"], 3);
+        assert_eq!(manifest["summary"]["error_count"], 1);
+        assert_eq!(manifest["summary"]["screenshot_count"], 1);
+        assert_eq!(manifest["summary"]["unchanged_short_circuit_count"], 1);
+        assert!(
+            manifest["summary"]["estimated_tokens_saved"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+
+        let events_txt = std::fs::read_to_string(sess_dir.join("events.jsonl")).unwrap();
+        assert!(!events_txt.contains("super-secret-passcode-9999"));
+        assert!(events_txt.contains("[REDACTED]"));
+        assert!(events_txt.contains("mcp-test-1"));
+
+        let usage = iosmux_core::aggregate_usage(std::slice::from_ref(&traj_root), 7);
+        assert_eq!(usage.sessions, 1);
+        assert_eq!(usage.total_calls, 3);
+        assert_eq!(usage.total_errors, 1);
+        assert_eq!(usage.unchanged_short_circuits, 1);
+        assert_eq!(usage.screenshots_captured, 1);
+        let _ = std::fs::remove_dir_all(&traj_root);
     }
 }

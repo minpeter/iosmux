@@ -1005,29 +1005,231 @@ fn build_network_ctl_subcmd(
     }
 }
 
-/// Resolve the local `agent-iphone` JSON-RPC 2.0 Unix domain socket path.
-/// Honors `AGENT_IPHONE_SOCKET`, then `$XDG_CACHE_HOME/agent-iphone/daemon.sock`,
-/// then `$HOME/.cache/agent-iphone/daemon.sock`.
+/// Resolve candidate local `agent-iphone` JSON-RPC 2.0 Unix domain socket paths in priority order.
+///
+/// Priority:
+/// 1. Per-device `agent_iphone_socket` (strict — no fallback to another device's socket)
+/// 2. Per-device `agent_iphone_runtime_dir` + `/daemon.sock` (strict)
+/// 3. `AGENT_IPHONE_SOCKET` env var (strict)
+/// 4. `AGENT_IPHONE_RUNTIME_DIR` env var + `/daemon.sock` (strict)
+/// 5. `$XDG_RUNTIME_DIR/agent-iphone/daemon.sock` (modern `agent-iphone v0.4.x` default)
+/// 6. `$XDG_CACHE_HOME/agent-iphone/daemon.sock` (legacy fallback)
+/// 7. `$HOME/.cache/agent-iphone/daemon.sock` (legacy fallback)
+fn resolve_agent_iphone_socket_candidates(
+    cfg_socket: Option<&str>,
+    cfg_runtime_dir: Option<&str>,
+    env_socket: Option<&str>,
+    env_runtime_dir: Option<&str>,
+    xdg_runtime_dir: Option<&str>,
+    xdg_cache_home: Option<&str>,
+    home: Option<&str>,
+) -> Vec<PathBuf> {
+    fn clean_opt(opt: Option<&str>) -> Option<&str> {
+        opt.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    if let Some(s) = clean_opt(cfg_socket) {
+        return vec![PathBuf::from(s)];
+    }
+    if let Some(dir) = clean_opt(cfg_runtime_dir) {
+        return vec![PathBuf::from(dir).join("daemon.sock")];
+    }
+    if let Some(s) = clean_opt(env_socket) {
+        return vec![PathBuf::from(s)];
+    }
+    if let Some(dir) = clean_opt(env_runtime_dir) {
+        return vec![PathBuf::from(dir).join("daemon.sock")];
+    }
+
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(xdg_runtime) = clean_opt(xdg_runtime_dir) {
+        candidates.push(PathBuf::from(xdg_runtime).join("agent-iphone/daemon.sock"));
+    }
+    if let Some(xdg_cache) = clean_opt(xdg_cache_home) {
+        candidates.push(PathBuf::from(xdg_cache).join("agent-iphone/daemon.sock"));
+    }
+    if let Some(h) = clean_opt(home) {
+        candidates.push(PathBuf::from(h).join(".cache/agent-iphone/daemon.sock"));
+    }
+    candidates
+}
+
+fn pick_agent_iphone_socket(candidates: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(existing) = candidates
+        .iter()
+        .find(|p| std::fs::symlink_metadata(p).is_ok())
+    {
+        return Some(existing.clone());
+    }
+    candidates.first().cloned()
+}
+
+/// Resolve the local `agent-iphone` JSON-RPC 2.0 Unix domain socket path using environment
+/// variables (`AGENT_IPHONE_SOCKET`, `AGENT_IPHONE_RUNTIME_DIR`, `$XDG_RUNTIME_DIR`,
+/// legacy `$XDG_CACHE_HOME` / `$HOME/.cache`).
 pub fn resolve_agent_iphone_socket() -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("AGENT_IPHONE_SOCKET") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
+    let env_socket = std::env::var("AGENT_IPHONE_SOCKET").ok();
+    let env_runtime = std::env::var("AGENT_IPHONE_RUNTIME_DIR").ok();
+    let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+    let xdg_cache = std::env::var("XDG_CACHE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let candidates = resolve_agent_iphone_socket_candidates(
+        None,
+        None,
+        env_socket.as_deref(),
+        env_runtime.as_deref(),
+        xdg_runtime.as_deref(),
+        xdg_cache.as_deref(),
+        home.as_deref(),
+    );
+    pick_agent_iphone_socket(&candidates)
+}
+
+/// Resolve the `agent-iphone` daemon socket for a specific configured USB device,
+/// honoring per-device `agent_iphone_socket` / `agent_iphone_runtime_dir` overrides
+/// before global env vars and XDG runtime/cache defaults.
+pub fn resolve_agent_iphone_socket_for_device(cfg: &DeviceConfig) -> Option<PathBuf> {
+    let env_socket = std::env::var("AGENT_IPHONE_SOCKET").ok();
+    let env_runtime = std::env::var("AGENT_IPHONE_RUNTIME_DIR").ok();
+    let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+    let xdg_cache = std::env::var("XDG_CACHE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let candidates = resolve_agent_iphone_socket_candidates(
+        cfg.agent_iphone_socket.as_deref(),
+        cfg.agent_iphone_runtime_dir.as_deref(),
+        env_socket.as_deref(),
+        env_runtime.as_deref(),
+        xdg_runtime.as_deref(),
+        xdg_cache.as_deref(),
+        home.as_deref(),
+    );
+    pick_agent_iphone_socket(&candidates)
+}
+
+fn parse_clipboard_get_value(val: &Value) -> Result<String> {
+    if val.get("ok").and_then(Value::as_bool) == Some(false) {
+        let msg = val
+            .get("message")
+            .or_else(|| val.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("agent-iphone clipboard get returned ok=false");
+        return Err(IosmuxError::CommandFailed {
+            cmd: "agent-iphone clipboard get".into(),
+            stderr: msg.to_string(),
+        });
     }
-    if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME") {
-        let trimmed = xdg_cache.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("agent-iphone/daemon.sock"));
-        }
+    if let Some(text) = val
+        .get("text")
+        .or_else(|| val.pointer("/clipboard/text"))
+        .and_then(Value::as_str)
+    {
+        return Ok(text.to_string());
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join(".cache/agent-iphone/daemon.sock"));
+    Ok(String::new())
+}
+
+fn build_alert_act_and_cli(
+    action: &str,
+    label: Option<&str>,
+    confirm_risky: bool,
+) -> Result<(Option<Value>, Vec<String>)> {
+    let norm = action.trim().to_ascii_lowercase();
+    let clean_label = label.map(str::trim).filter(|s| !s.is_empty());
+    match norm.as_str() {
+        "status" => Ok((None, vec!["alert".into(), "status".into()])),
+        "dismiss" | "accept" | "tap" => {
+            if norm == "tap" && clean_label.is_none() {
+                return Err(IosmuxError::Config(
+                    "handle_alert(\"tap\") requires a non-empty button label".into(),
+                ));
+            }
+            let prefer = if norm == "accept" { "accept" } else { "cancel" };
+            let mut payload = json!({
+                "action": "handle_alert",
+                "prefer": prefer,
+                "confirm_risky": confirm_risky,
+            });
+            if let Some(lbl) = clean_label
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("label".into(), Value::String(lbl.to_string()));
+            }
+            let mut subcmd = vec!["alert".into(), norm];
+            if let Some(lbl) = clean_label {
+                subcmd.push(lbl.to_string());
+            }
+            if confirm_risky {
+                subcmd.push("--confirm-risky".into());
+            }
+            Ok((Some(payload), subcmd))
         }
+        other => Err(IosmuxError::Config(format!(
+            "unsupported alert action `{other}` (use status|dismiss|accept|tap)"
+        ))),
     }
-    None
+}
+
+fn build_ax_action_payload_and_cli(
+    target: &TapTarget,
+    action: &str,
+) -> Result<(Value, Vec<String>)> {
+    let norm = action.trim().to_ascii_lowercase();
+    if !matches!(
+        norm.as_str(),
+        "activate" | "increment" | "decrement" | "scroll_to_visible" | "show_menu" | "magic_tap"
+    ) {
+        return Err(IosmuxError::Config(format!(
+            "unsupported ax_action `{action}` (use activate|increment|decrement|scroll_to_visible|show_menu|magic_tap)"
+        )));
+    }
+    match target {
+        TapTarget::Ref { ref_id } => {
+            let trimmed = ref_id.trim();
+            if trimmed.is_empty() {
+                return Err(IosmuxError::Config(
+                    "ax_action ref_id must not be empty".into(),
+                ));
+            }
+            let payload = json!({
+                "action": "ax_action",
+                "ax_action": norm,
+                "ref": trimmed,
+            });
+            Ok((payload, vec!["ax-action".into(), trimmed.to_string(), norm]))
+        }
+        TapTarget::Text { query } => {
+            let trimmed = query.trim();
+            if trimmed.is_empty() {
+                return Err(IosmuxError::Config(
+                    "ax_action text query must not be empty".into(),
+                ));
+            }
+            let payload = if let Some(id) = trimmed.strip_prefix("id:") {
+                json!({
+                    "action": "ax_action",
+                    "ax_action": norm,
+                    "identifier": id.trim(),
+                })
+            } else if let Some((role, label)) = trimmed.split_once(':') {
+                json!({
+                    "action": "ax_action",
+                    "ax_action": norm,
+                    "role": role.trim(),
+                    "label": label.trim(),
+                })
+            } else {
+                json!({
+                    "action": "ax_action",
+                    "ax_action": norm,
+                    "label": trimmed,
+                })
+            };
+            Ok((payload, vec!["ax-action".into(), trimmed.to_string(), norm]))
+        }
+        TapTarget::Point { .. } => Err(IosmuxError::Config(
+            "ax_action requires a Ref or Text target (not raw x,y Point coordinates)".into(),
+        )),
+    }
 }
 
 enum DaemonCallOutcome {
@@ -1491,11 +1693,15 @@ impl UsbDriver {
         }
     }
 
+    fn resolved_socket(&self) -> Option<PathBuf> {
+        resolve_agent_iphone_socket_for_device(&self.cfg)
+    }
+
     async fn probe_daemon_ipc(&self) -> &'static str {
         if !self.uses_standard_binary() {
             return "cli_fallback";
         }
-        let Some(sock) = resolve_agent_iphone_socket() else {
+        let Some(sock) = self.resolved_socket() else {
             return "cli_fallback";
         };
         match call_daemon_rpc(&sock, "ping", json!({}), Duration::from_millis(300)).await {
@@ -1504,11 +1710,16 @@ impl UsbDriver {
         }
     }
 
-    async fn try_daemon_rpc(&self, method: &str, mut params: Value) -> Option<Result<Value>> {
+    async fn try_daemon_rpc_with_timeout(
+        &self,
+        method: &str,
+        mut params: Value,
+        timeout: Duration,
+    ) -> Option<Result<Value>> {
         if !self.uses_standard_binary() {
             return None;
         }
-        let sock = resolve_agent_iphone_socket()?;
+        let sock = self.resolved_socket()?;
         if let Some(obj) = params.as_object_mut()
             && !obj.contains_key("udid")
             && let Some(udid) = self
@@ -1520,11 +1731,19 @@ impl UsbDriver {
         {
             obj.insert("udid".into(), Value::String(udid.to_string()));
         }
-        let timeout = Duration::from_secs(self.command_timeout_secs());
         match call_daemon_rpc(&sock, method, params, timeout).await {
             DaemonCallOutcome::Unreachable => None,
             DaemonCallOutcome::Response(res) => Some(res),
         }
+    }
+
+    async fn try_daemon_rpc(&self, method: &str, params: Value) -> Option<Result<Value>> {
+        self.try_daemon_rpc_with_timeout(
+            method,
+            params,
+            Duration::from_secs(self.command_timeout_secs()),
+        )
+        .await
     }
 
     async fn run_act_payload(&self, payload: Value) -> Result<Value> {
@@ -1634,6 +1853,24 @@ impl UsbDriver {
         let out = loop {
             let mut cmd = Command::new(self.bin());
             cmd.args(args).kill_on_drop(true);
+            if let Some(sock) = self
+                .cfg
+                .agent_iphone_socket
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cmd.env("AGENT_IPHONE_SOCKET", sock);
+            }
+            if let Some(runtime_dir) = self
+                .cfg
+                .agent_iphone_runtime_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cmd.env("AGENT_IPHONE_RUNTIME_DIR", runtime_dir);
+            }
 
             match tokio::time::timeout(timeout, cmd.output()).await {
                 Ok(Ok(out)) => break out,
@@ -1759,62 +1996,103 @@ impl IosDriver for UsbDriver {
         };
 
         // Fast-path: if the local `agent-iphone daemon` socket answers `status` directly,
-        // avoid spawning `devices` + `status` subprocesses altogether.
+        // avoid spawning `devices` + `status` subprocesses altogether. Bound by a short
+        // doctor budget so an offline/busy remote device behind a running daemon never
+        // blocks `iosmux doctor` for the full 90s command timeout.
         let daemon_ipc_state = self.probe_daemon_ipc().await;
-        if daemon_ipc_state == "connected"
-            && let Some(Ok(val)) = self.try_daemon_rpc("status", json!({})).await
-            && let Ok(raw_status) = serde_json::to_string(&val)
-            && let Some(caps) = parse_status_rsd_capabilities(&raw_status)
-        {
-            let mut details = vec![
-                format!("usbmuxd_socket={usbmux_exists}"),
-                "daemon_ipc=connected".to_string(),
-                format!("prefer_zero_wda_ios27={}", self.cfg.prefer_zero_wda_ios27),
-            ];
-            let udid = caps.udid.as_deref().or(configured_udid).unwrap_or("?");
-            details.push(format!("udid={udid}"));
-            if let Some(host) = configured_host {
-                details.push(format!("endpoint={host}"));
+        if daemon_ipc_state == "connected" {
+            let daemon_status_budget = status_budget.max(Duration::from_secs(4));
+            match self
+                .try_daemon_rpc_with_timeout("status", json!({}), daemon_status_budget)
+                .await
+            {
+                Some(Ok(val)) => {
+                    if let Ok(raw_status) = serde_json::to_string(&val)
+                        && let Some(caps) = parse_status_rsd_capabilities(&raw_status)
+                    {
+                        let mut details = vec![
+                            format!("usbmuxd_socket={usbmux_exists}"),
+                            "daemon_ipc=connected".to_string(),
+                            format!("prefer_zero_wda_ios27={}", self.cfg.prefer_zero_wda_ios27),
+                        ];
+                        if let Some(sock) = self.resolved_socket() {
+                            details.push(format!("daemon_socket={}", sock.display()));
+                        }
+                        let udid = caps.udid.as_deref().or(configured_udid).unwrap_or("?");
+                        details.push(format!("udid={udid}"));
+                        if let Some(host) = configured_host {
+                            details.push(format!("endpoint={host}"));
+                        }
+                        let product = caps.product_type.as_deref().unwrap_or("unknown");
+                        let ios_ver = caps.ios_version.as_deref().unwrap_or("unknown");
+                        let transport = caps.transport.as_deref().unwrap_or("wifi");
+                        let zero_wda_svcs = caps.zero_wda_service_names();
+                        let rsd_label = if zero_wda_svcs.is_empty() {
+                            "none".to_string()
+                        } else {
+                            zero_wda_svcs.join(",")
+                        };
+                        let (effective_mode, zero_wda_note) =
+                            zero_wda_diagnostic(self.cfg.prefer_zero_wda_ios27, &caps);
+                        details.push(format!("product_type={product}"));
+                        details.push(format!("ios_version={ios_ver}"));
+                        details.push(format!("transport={transport}"));
+                        details.push(format!("rsd_zero_wda_services={rsd_label}"));
+                        details.push(format!("zero_wda_ready={}", caps.is_zero_wda_ready()));
+                        details.push(format!("effective_mode={effective_mode}"));
+                        details.push(format!("zero_wda_diagnostic={zero_wda_note}"));
+                        if let Some(locked) = caps.locked {
+                            details.push(format!("locked={locked}"));
+                        }
+                        if let Some(ddi) = caps.ddi_mounted {
+                            details.push(format!("ddi_mounted={ddi}"));
+                        }
+                        let summary = format!(
+                            "Physical iOS {product} (iOS {ios_ver}, {transport}, {udid}, mode: {effective_mode}, RSD: {rsd_label})"
+                        );
+                        return Ok(HealthReport {
+                            device_id: self.cfg.id.clone(),
+                            kind: self.cfg.kind,
+                            status: if caps.connected {
+                                HealthStatus::Ready
+                            } else {
+                                HealthStatus::Degraded
+                            },
+                            summary,
+                            details,
+                            checked_at: Utc::now(),
+                        });
+                    }
+                }
+                Some(Err(err)) => {
+                    let mut details = vec![
+                        format!("usbmuxd_socket={usbmux_exists}"),
+                        "daemon_ipc=connected".to_string(),
+                        format!("prefer_zero_wda_ios27={}", self.cfg.prefer_zero_wda_ios27),
+                        format!("daemon_status_error={err}"),
+                    ];
+                    if let Some(sock) = self.resolved_socket() {
+                        details.push(format!("daemon_socket={}", sock.display()));
+                    }
+                    if let Some(u) = configured_udid {
+                        details.push(format!("udid={u}"));
+                    }
+                    if let Some(host) = configured_host {
+                        details.push(format!("endpoint={host}"));
+                    }
+                    return Ok(HealthReport {
+                        device_id: self.cfg.id.clone(),
+                        kind: self.cfg.kind,
+                        status: HealthStatus::Degraded,
+                        summary: format!(
+                            "agent-iphone daemon reachable, but device status probe failed: {err}"
+                        ),
+                        details,
+                        checked_at: Utc::now(),
+                    });
+                }
+                None => {}
             }
-            let product = caps.product_type.as_deref().unwrap_or("unknown");
-            let ios_ver = caps.ios_version.as_deref().unwrap_or("unknown");
-            let transport = caps.transport.as_deref().unwrap_or("wifi");
-            let zero_wda_svcs = caps.zero_wda_service_names();
-            let rsd_label = if zero_wda_svcs.is_empty() {
-                "none".to_string()
-            } else {
-                zero_wda_svcs.join(",")
-            };
-            let (effective_mode, zero_wda_note) =
-                zero_wda_diagnostic(self.cfg.prefer_zero_wda_ios27, &caps);
-            details.push(format!("product_type={product}"));
-            details.push(format!("ios_version={ios_ver}"));
-            details.push(format!("transport={transport}"));
-            details.push(format!("rsd_zero_wda_services={rsd_label}"));
-            details.push(format!("zero_wda_ready={}", caps.is_zero_wda_ready()));
-            details.push(format!("effective_mode={effective_mode}"));
-            details.push(format!("zero_wda_diagnostic={zero_wda_note}"));
-            if let Some(locked) = caps.locked {
-                details.push(format!("locked={locked}"));
-            }
-            if let Some(ddi) = caps.ddi_mounted {
-                details.push(format!("ddi_mounted={ddi}"));
-            }
-            let summary = format!(
-                "Physical iOS {product} (iOS {ios_ver}, {transport}, {udid}, mode: {effective_mode}, RSD: {rsd_label})"
-            );
-            return Ok(HealthReport {
-                device_id: self.cfg.id.clone(),
-                kind: self.cfg.kind,
-                status: if caps.connected {
-                    HealthStatus::Ready
-                } else {
-                    HealthStatus::Degraded
-                },
-                summary,
-                details,
-                checked_at: Utc::now(),
-            });
         }
 
         // Direct explicit host (e.g. Tailscale WAN IP) probe: `agent-iphone devices` only
@@ -2089,6 +2367,21 @@ impl IosDriver for UsbDriver {
     }
 
     async fn prepare(&self) -> Result<()> {
+        if self.cfg.bridge_control_lock
+            && let Some(res) = self
+                .try_daemon_rpc(
+                    "control_lock",
+                    json!({
+                        "operation": "acquire",
+                        "owner": format!("iosmux:{}", self.cfg.id),
+                        "reason": "iosmux prepare",
+                        "ttl": 600,
+                    }),
+                )
+                .await
+        {
+            res?;
+        }
         Ok(())
     }
 
@@ -2905,7 +3198,76 @@ impl IosDriver for UsbDriver {
         Ok(())
     }
 
+    async fn clipboard_get(&self) -> Result<String> {
+        if let Some(res) = self.try_daemon_rpc("clipboard_get", json!({})).await {
+            let val = res?;
+            return parse_clipboard_get_value(&val);
+        }
+        let raw = self.run_cli_ro(&["clipboard", "get"]).await?;
+        let val = parse_json_or_raw(&raw);
+        parse_clipboard_get_value(&val)
+    }
+
+    async fn clipboard_set(&self, text: &str) -> Result<()> {
+        if let Some(res) = self
+            .try_daemon_rpc("clipboard_set", json!({ "text": text }))
+            .await
+        {
+            res?;
+            return Ok(());
+        }
+        self.run_cli_control(&["clipboard", "set", "--", text])
+            .await?;
+        Ok(())
+    }
+
+    async fn handle_alert(
+        &self,
+        action: &str,
+        label: Option<&str>,
+        confirm_risky: bool,
+    ) -> Result<Value> {
+        let (act_payload_opt, cli_subcmd) = build_alert_act_and_cli(action, label, confirm_risky)?;
+        if let Some(payload) = act_payload_opt {
+            if let Some(res) = self.try_daemon_rpc("act", payload).await {
+                return res;
+            }
+            let args = self.build_cli_args_owned(true, None, &cli_subcmd);
+            let raw = self.run_cli_raw(&args).await?;
+            Ok(parse_json_or_raw(&raw))
+        } else {
+            if let Some(res) = self.try_daemon_rpc("alert_status", json!({})).await {
+                return res;
+            }
+            let args = self.build_cli_args_owned(false, None, &cli_subcmd);
+            let raw = self.run_cli_raw(&args).await?;
+            Ok(parse_json_or_raw(&raw))
+        }
+    }
+
+    async fn ax_action(&self, target: &TapTarget, action: &str) -> Result<Value> {
+        let (payload, cli_subcmd) = build_ax_action_payload_and_cli(target, action)?;
+        if let Some(res) = self.try_daemon_rpc("act", payload).await {
+            return res;
+        }
+        let args = self.build_cli_args_owned(true, None, &cli_subcmd);
+        let raw = self.run_cli_raw(&args).await?;
+        Ok(parse_json_or_raw(&raw))
+    }
+
     async fn park(&self) -> Result<()> {
+        if self.cfg.bridge_control_lock {
+            let _ = self
+                .try_daemon_rpc(
+                    "control_lock",
+                    json!({
+                        "operation": "release",
+                        "owner": format!("iosmux:{}", self.cfg.id),
+                        "end_keep_awake": false,
+                    }),
+                )
+                .await;
+        }
         // Gently put DisplayService/virtual HID to sleep if the local daemon is active
         // (never stops keep-awake or disconnects user pairing).
         let _ = self
@@ -4486,5 +4848,256 @@ echo '{"ok":true}'
         );
         let reset = build_go_ios_location_args(None, &LocationSpec::Clear).unwrap();
         assert_eq!(reset, vec!["setlocation", "reset"]);
+    }
+
+    #[test]
+    fn socket_resolution_honors_per_device_and_xdg_runtime_priority() {
+        // 1. Per-device socket wins exclusively
+        let c1 = resolve_agent_iphone_socket_candidates(
+            Some("/run/user/1000/agent-iphone-ipad/daemon.sock"),
+            Some("/run/user/1000/ignored"),
+            Some("/tmp/env.sock"),
+            Some("/tmp/env-rt"),
+            Some("/run/user/1000"),
+            Some("/home/u/.cache"),
+            Some("/home/u"),
+        );
+        assert_eq!(
+            c1,
+            vec![PathBuf::from(
+                "/run/user/1000/agent-iphone-ipad/daemon.sock"
+            )]
+        );
+
+        // 2. Per-device runtime_dir wins exclusively over env/XDG
+        let c2 = resolve_agent_iphone_socket_candidates(
+            None,
+            Some("/run/user/1000/agent-iphone-ipad"),
+            Some("/tmp/env.sock"),
+            None,
+            Some("/run/user/1000"),
+            None,
+            Some("/home/u"),
+        );
+        assert_eq!(
+            c2,
+            vec![PathBuf::from(
+                "/run/user/1000/agent-iphone-ipad/daemon.sock"
+            )]
+        );
+
+        // 3. AGENT_IPHONE_RUNTIME_DIR wins over XDG_RUNTIME_DIR
+        let c3 = resolve_agent_iphone_socket_candidates(
+            None,
+            None,
+            None,
+            Some("/run/user/1000/custom-rt"),
+            Some("/run/user/1000"),
+            None,
+            Some("/home/u"),
+        );
+        assert_eq!(
+            c3,
+            vec![PathBuf::from("/run/user/1000/custom-rt/daemon.sock")]
+        );
+
+        // 4. Default order prioritizes XDG_RUNTIME_DIR ahead of legacy XDG_CACHE_HOME / HOME/.cache
+        let c4 = resolve_agent_iphone_socket_candidates(
+            None,
+            None,
+            None,
+            None,
+            Some("/run/user/1000"),
+            Some("/home/u/.cache"),
+            Some("/home/u"),
+        );
+        assert_eq!(
+            c4,
+            vec![
+                PathBuf::from("/run/user/1000/agent-iphone/daemon.sock"),
+                PathBuf::from("/home/u/.cache/agent-iphone/daemon.sock"),
+                PathBuf::from("/home/u/.cache/agent-iphone/daemon.sock"),
+            ]
+        );
+    }
+
+    #[test]
+    fn clipboard_alert_and_ax_action_builders_validate_inputs() {
+        assert_eq!(
+            parse_clipboard_get_value(&json!({"ok": true, "text": "hello iOS"})).unwrap(),
+            "hello iOS"
+        );
+        assert_eq!(
+            parse_clipboard_get_value(&json!({"ok": true, "text": null, "empty": true})).unwrap(),
+            ""
+        );
+        assert!(parse_clipboard_get_value(&json!({"ok": false, "message": "denied"})).is_err());
+
+        let (st_payload, st_cli) = build_alert_act_and_cli("status", None, false).unwrap();
+        assert!(st_payload.is_none());
+        assert_eq!(st_cli, vec!["alert", "status"]);
+
+        let (ac_payload, ac_cli) = build_alert_act_and_cli("accept", Some("Allow"), true).unwrap();
+        let ac_val = ac_payload.unwrap();
+        assert_eq!(ac_val["action"], "handle_alert");
+        assert_eq!(ac_val["prefer"], "accept");
+        assert_eq!(ac_val["label"], "Allow");
+        assert_eq!(ac_val["confirm_risky"], true);
+        assert_eq!(ac_cli, vec!["alert", "accept", "Allow", "--confirm-risky"]);
+
+        assert!(build_alert_act_and_cli("tap", None, false).is_err());
+        assert!(build_alert_act_and_cli("bogus", None, false).is_err());
+
+        let (ax_ref_payload, ax_ref_cli) = build_ax_action_payload_and_cli(
+            &TapTarget::Ref {
+                ref_id: "@e7".into(),
+            },
+            "increment",
+        )
+        .unwrap();
+        assert_eq!(ax_ref_payload["action"], "ax_action");
+        assert_eq!(ax_ref_payload["ax_action"], "increment");
+        assert_eq!(ax_ref_payload["ref"], "@e7");
+        assert_eq!(ax_ref_cli, vec!["ax-action", "@e7", "increment"]);
+
+        let (ax_id_payload, _) = build_ax_action_payload_and_cli(
+            &TapTarget::Text {
+                query: "id:volumeSlider".into(),
+            },
+            "decrement",
+        )
+        .unwrap();
+        assert_eq!(ax_id_payload["identifier"], "volumeSlider");
+        assert!(
+            build_ax_action_payload_and_cli(&TapTarget::Point { x: 10.0, y: 20.0 }, "activate")
+                .is_err()
+        );
+        assert!(
+            build_ax_action_payload_and_cli(
+                &TapTarget::Ref {
+                    ref_id: "@e1".into()
+                },
+                "invalid_op"
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_ipc_roundtrip_for_clipboard_alert_ax_action_and_control_lock() {
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-usb-ipc-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let seen_srv = std::sync::Arc::clone(&seen);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_conn = std::sync::Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let params = req.get("params").cloned().unwrap_or(Value::Null);
+                    seen_conn
+                        .lock()
+                        .await
+                        .push((method.clone(), params.clone()));
+                    let result = match method.as_str() {
+                        "clipboard_get" => json!({"ok": true, "text": "copied from ipad"}),
+                        "clipboard_set" => json!({"ok": true, "kind": "text"}),
+                        "alert_status" => {
+                            json!({"ok": true, "has_alert": true, "active_alert": {"title": "Allow Paste"}})
+                        }
+                        "act" => json!({"ok": true, "echo": params}),
+                        "control_lock" => json!({"ok": true, "operation": params["operation"]}),
+                        "daemon_sleep" => json!({"ok": true}),
+                        _ => json!({"ok": true}),
+                    };
+                    let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    let _ = w.write_all(out.as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-ipad-test",
+            "driver": "usb",
+            "kind": "physical_ipad",
+            "udid": "00008101-TEST",
+            "agent_iphone_runtime_dir": dir.to_string_lossy(),
+            "bridge_control_lock": true
+        }))
+        .unwrap();
+        let drv = UsbDriver::new(cfg);
+
+        drv.prepare().await.unwrap();
+        assert_eq!(drv.clipboard_get().await.unwrap(), "copied from ipad");
+        drv.clipboard_set("hello clipboard").await.unwrap();
+        let st = drv.handle_alert("status", None, false).await.unwrap();
+        assert_eq!(st["has_alert"], true);
+        let dm = drv.handle_alert("dismiss", None, false).await.unwrap();
+        assert_eq!(dm["echo"]["action"], "handle_alert");
+        assert_eq!(dm["echo"]["prefer"], "cancel");
+        let ax = drv
+            .ax_action(
+                &TapTarget::Ref {
+                    ref_id: "@e4".into(),
+                },
+                "activate",
+            )
+            .await
+            .unwrap();
+        assert_eq!(ax["echo"]["action"], "ax_action");
+        assert_eq!(ax["echo"]["ax_action"], "activate");
+        drv.park().await.unwrap();
+
+        let recorded = seen.lock().await;
+        let methods: Vec<&str> = recorded.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "control_lock",
+                "clipboard_get",
+                "clipboard_set",
+                "alert_status",
+                "act",
+                "act",
+                "control_lock",
+                "daemon_sleep",
+            ]
+        );
+        assert_eq!(recorded[0].1["operation"], "acquire");
+        assert_eq!(recorded[6].1["operation"], "release");
+        assert_eq!(recorded[6].1["end_keep_awake"], false);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

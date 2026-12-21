@@ -1,0 +1,1221 @@
+//! Strictly opt-in, fail-closed `agent-trajectory/v1` session collector and
+//! `iosmux usage` cross-session telemetry/token-savings analytics.
+//!
+//! # Privacy & Safety Contract
+//! - **Disabled by default**: Zero filesystem writes, zero directory creation, and near-zero
+//!   overhead unless explicitly enabled via `--trajectory-dir <DIR>` OR **both**
+//!   `IOSMUX_TRAJECTORY_CAPTURE=1` (strict `"1"` or `"true"`) **and**
+//!   `IOSMUX_TRAJECTORY_DIR=<DIR>`.
+//! - **Fail-open on disk I/O**: Trajectory write errors never fail or interrupt device operations.
+//! - **Private & redacted**: Directories use `0700`, files use `0600` (on Unix), symlinks are
+//!   refused, secrets/credentials/typed secret text/raw base64 blobs are scrubbed before writing.
+//! - **Cross-tool schema parity**: Emits `schema_version = "agent-trajectory/v1"` (`manifest.json`,
+//!   `events.jsonl`, `artifacts/`) matching `agent-iphone` and `agent-android`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::error::{IosmuxError, Result};
+
+pub const TRAJECTORY_SCHEMA_VERSION: &str = "agent-trajectory/v1";
+pub const TRAJECTORY_CAPTURE_ENV: &str = "IOSMUX_TRAJECTORY_CAPTURE";
+pub const TRAJECTORY_DIR_ENV: &str = "IOSMUX_TRAJECTORY_DIR";
+pub const TRAJECTORY_TRACE_ID_ENV: &str = "IOSMUX_TRAJECTORY_TRACE_ID";
+
+const MAX_INLINE_BASE64_LEN: usize = 2048;
+const MAX_SESSION_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SESSION_ARTIFACT_COUNT: u64 = 2000;
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+pub fn is_strict_true(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true")
+}
+
+/// How trajectory capture was explicitly enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrajectoryEnableSource {
+    CliFlag,
+    EnvVars,
+}
+
+/// Resolved strictly opt-in configuration for trajectory collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrajectoryConfig {
+    pub root_dir: PathBuf,
+    pub source: TrajectoryEnableSource,
+}
+
+impl TrajectoryConfig {
+    /// Fail-closed resolution:
+    /// 1. Explicit CLI `--trajectory-dir <PATH>` (non-empty) enables capture.
+    /// 2. Otherwise **both** `IOSMUX_TRAJECTORY_CAPTURE` (`"1"` or `"true"`) AND
+    ///    non-empty `IOSMUX_TRAJECTORY_DIR` must be set.
+    /// 3. In every other case returns `None` (strictly disabled).
+    pub fn resolve(cli_dir: Option<&Path>) -> Option<Self> {
+        Self::resolve_with_env(cli_dir, |k| std::env::var(k).ok())
+    }
+
+    pub fn from_env() -> Option<Self> {
+        Self::resolve(None)
+    }
+
+    pub fn resolve_with_env<F>(cli_dir: Option<&Path>, env_get: F) -> Option<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(dir) = cli_dir {
+            return normalize_dir_path(dir).map(|root_dir| Self {
+                root_dir,
+                source: TrajectoryEnableSource::CliFlag,
+            });
+        }
+        let flag = env_get(TRAJECTORY_CAPTURE_ENV)?;
+        if !is_strict_true(&flag) {
+            return None;
+        }
+        let dir_raw = env_get(TRAJECTORY_DIR_ENV)?;
+        let root_dir = normalize_dir_path(Path::new(&dir_raw))?;
+        Some(Self {
+            root_dir,
+            source: TrajectoryEnableSource::EnvVars,
+        })
+    }
+}
+
+fn normalize_dir_path(dir: &Path) -> Option<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    let trimmed = if let Some(s) = dir.to_str() {
+        let t = s.trim();
+        if t.is_empty() {
+            return None;
+        }
+        PathBuf::from(t)
+    } else {
+        dir.to_path_buf()
+    };
+    let base = if trimmed.is_absolute() {
+        trimmed
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(trimmed)
+    } else {
+        trimmed
+    };
+    let mut normalized = PathBuf::new();
+    for comp in base.components() {
+        match comp {
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrajectoryLockInfo {
+    pub owner: String,
+    pub owner_hash: String,
+    pub reason: String,
+    pub control_epoch: u64,
+    pub acquired_at_ms: u64,
+    pub acquired_at_utc: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at_utc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrajectoryEnvironment {
+    pub runtime_mode: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub correlation_hints: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrajectorySummary {
+    pub step_count: u64,
+    pub error_count: u64,
+    pub artifact_count: u64,
+    pub screenshot_count: u64,
+    pub ax_snapshot_count: u64,
+    pub total_duration_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unchanged_short_circuit_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub deduplicated_screenshot_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub estimated_tokens_saved: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub budget_exceeded: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrajectoryArtifactRef {
+    pub kind: String,
+    pub path: String,
+    pub mime_type: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrajectoryManifest {
+    pub schema_version: String,
+    pub session_id: String,
+    pub tool: String,
+    pub tool_version: String,
+    pub platform: String,
+    pub host_os: String,
+    pub host_arch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    pub mode: String,
+    pub status: String,
+    pub lock: TrajectoryLockInfo,
+    pub environment: TrajectoryEnvironment,
+    pub summary: TrajectorySummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrajectoryStep {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub ts_utc: String,
+    pub duration_ms: u64,
+    pub source: String,
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_meta: Option<Value>,
+    pub request: Value,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub short_circuited: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<TrajectoryArtifactRef>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrajectoryRecordInput {
+    pub source: String,
+    pub method: String,
+    pub device_id: Option<String>,
+    pub driver: Option<String>,
+    pub duration_ms: u64,
+    pub mcp_meta: Option<Value>,
+    pub request: Value,
+    pub ok: bool,
+    pub error_message: Option<String>,
+    pub response_bytes: Option<u64>,
+    pub short_circuited: bool,
+    pub response: Option<Value>,
+    pub inline_image: Option<(Vec<u8>, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrajectoryStatus {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<TrajectoryEnableSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_dir: Option<String>,
+    pub step_count: u64,
+    pub error_count: u64,
+    pub artifact_count: u64,
+}
+
+struct CollectorInner {
+    config: TrajectoryConfig,
+    session_dir: PathBuf,
+    manifest: TrajectoryManifest,
+    next_seq: u64,
+    next_artifact_seq: u64,
+    total_artifact_bytes: u64,
+    last_screenshot_sha256: Option<String>,
+    initialized_on_disk: bool,
+}
+
+/// Thread-safe, cheaply cloneable opt-in trajectory collector.
+/// When disabled (`inner == None`), all methods are zero-I/O no-ops.
+#[derive(Clone, Default)]
+pub struct TrajectoryCollector {
+    inner: Option<Arc<Mutex<CollectorInner>>>,
+}
+
+impl std::fmt::Debug for TrajectoryCollector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrajectoryCollector")
+            .field("enabled", &self.inner.is_some())
+            .finish()
+    }
+}
+
+impl TrajectoryCollector {
+    pub fn disabled() -> Self {
+        Self { inner: None }
+    }
+
+    pub fn new(config: Option<TrajectoryConfig>, runtime_mode: &str, owner: &str) -> Self {
+        let Some(cfg) = config else {
+            return Self::disabled();
+        };
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis().max(0) as u64;
+        let pid = std::process::id();
+        let owner_hash = sha256_hex(owner.as_bytes())[..16].to_string();
+        let session_id = format!(
+            "{}-{}-{:06x}",
+            now.format("%Y%m%dT%H%M%SZ"),
+            pid,
+            (now_ms ^ u64::from(pid)) & 0x00ff_ffff
+        );
+        let session_dir = cfg.root_dir.join(&session_id);
+
+        let mut correlation_hints = BTreeMap::new();
+        if let Ok(trace_id) = std::env::var(TRAJECTORY_TRACE_ID_ENV) {
+            let trimmed = trace_id.trim();
+            if !trimmed.is_empty() {
+                correlation_hints.insert("trace_id".into(), trimmed.to_string());
+            }
+        }
+
+        let manifest = TrajectoryManifest {
+            schema_version: TRAJECTORY_SCHEMA_VERSION.to_string(),
+            session_id,
+            tool: "iosmux".to_string(),
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            platform: "ios".to_string(),
+            host_os: std::env::consts::OS.to_string(),
+            host_arch: std::env::consts::ARCH.to_string(),
+            device_id: None,
+            mode: "opt_in_session".to_string(),
+            status: "active".to_string(),
+            lock: TrajectoryLockInfo {
+                owner: owner.to_string(),
+                owner_hash,
+                reason: format!("iosmux {runtime_mode}"),
+                control_epoch: 1,
+                acquired_at_ms: now_ms,
+                acquired_at_utc: now.to_rfc3339(),
+                ended_at_ms: None,
+                ended_at_utc: None,
+                end_reason: None,
+            },
+            environment: TrajectoryEnvironment {
+                runtime_mode: runtime_mode.to_string(),
+                correlation_hints,
+            },
+            summary: TrajectorySummary::default(),
+        };
+
+        Self {
+            inner: Some(Arc::new(Mutex::new(CollectorInner {
+                config: cfg,
+                session_dir,
+                manifest,
+                next_seq: 1,
+                next_artifact_seq: 1,
+                total_artifact_bytes: 0,
+                last_screenshot_sha256: None,
+                initialized_on_disk: false,
+            }))),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    pub fn status(&self) -> TrajectoryStatus {
+        let Some(ref inner) = self.inner else {
+            return TrajectoryStatus {
+                enabled: false,
+                source: None,
+                root_dir: None,
+                session_id: None,
+                session_dir: None,
+                step_count: 0,
+                error_count: 0,
+                artifact_count: 0,
+            };
+        };
+        let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        TrajectoryStatus {
+            enabled: true,
+            source: Some(guard.config.source),
+            root_dir: Some(guard.config.root_dir.display().to_string()),
+            session_id: Some(guard.manifest.session_id.clone()),
+            session_dir: Some(guard.session_dir.display().to_string()),
+            step_count: guard.manifest.summary.step_count,
+            error_count: guard.manifest.summary.error_count,
+            artifact_count: guard.manifest.summary.artifact_count,
+        }
+    }
+
+    /// Record a completed MCP/CLI tool step. Fail-open on disk I/O errors so recording
+    /// can never break a device command.
+    pub fn record_step(&self, input: TrajectoryRecordInput) {
+        let Some(ref inner) = self.inner else {
+            return;
+        };
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.initialized_on_disk {
+            if ensure_private_dir(&guard.config.root_dir).is_err()
+                || ensure_private_dir(&guard.session_dir).is_err()
+                || ensure_private_dir(&guard.session_dir.join("artifacts")).is_err()
+            {
+                return;
+            }
+            guard.initialized_on_disk = true;
+        }
+
+        if guard.manifest.device_id.is_none()
+            && let Some(ref did) = input.device_id
+        {
+            guard.manifest.device_id = Some(did.clone());
+        }
+
+        let seq = guard.next_seq;
+        guard.next_seq += 1;
+
+        let now = Utc::now();
+        let ts_ms = now.timestamp_millis().max(0) as u64;
+
+        let mut artifacts = Vec::new();
+        if let Some((img_bytes, mime)) = input.inline_image {
+            let digest = sha256_hex(&img_bytes);
+            if guard.last_screenshot_sha256.as_deref() == Some(digest.as_str()) {
+                guard.manifest.summary.deduplicated_screenshot_count += 1;
+            } else {
+                let sz = img_bytes.len() as u64;
+                if guard.manifest.summary.artifact_count >= MAX_SESSION_ARTIFACT_COUNT
+                    || guard.total_artifact_bytes.saturating_add(sz) > MAX_SESSION_ARTIFACT_BYTES
+                {
+                    guard.manifest.summary.budget_exceeded = true;
+                } else {
+                    let ext = if mime.contains("png") { "png" } else { "jpg" };
+                    let a_seq = guard.next_artifact_seq;
+                    guard.next_artifact_seq += 1;
+                    let rel = format!("artifacts/step-{seq:05}-img-{a_seq:04}.{ext}");
+                    let abs = guard.session_dir.join(&rel);
+                    if write_private_file(&abs, &img_bytes).is_ok() {
+                        guard.total_artifact_bytes = guard.total_artifact_bytes.saturating_add(sz);
+                        guard.manifest.summary.artifact_count += 1;
+                        guard.manifest.summary.screenshot_count += 1;
+                        guard.last_screenshot_sha256 = Some(digest.clone());
+                        artifacts.push(TrajectoryArtifactRef {
+                            kind: "screenshot".into(),
+                            path: rel,
+                            mime_type: mime,
+                            sha256: digest,
+                            bytes: sz,
+                        });
+                    }
+                }
+            }
+        }
+
+        if input.method.contains("observe") || input.method == "ax" {
+            guard.manifest.summary.ax_snapshot_count += 1;
+        }
+        if input.short_circuited {
+            guard.manifest.summary.unchanged_short_circuit_count += 1;
+            // Unchanged screen short-circuit avoids ~650 AX + ~1200 image tokens on average.
+            guard.manifest.summary.estimated_tokens_saved += 1_850;
+        }
+
+        guard.manifest.summary.step_count += 1;
+        if !input.ok {
+            guard.manifest.summary.error_count += 1;
+        }
+        guard.manifest.summary.total_duration_ms = guard
+            .manifest
+            .summary
+            .total_duration_ms
+            .saturating_add(input.duration_ms);
+
+        let step = TrajectoryStep {
+            seq,
+            ts_ms,
+            ts_utc: now.to_rfc3339(),
+            duration_ms: input.duration_ms,
+            source: input.source,
+            method: input.method,
+            device_id: input.device_id,
+            driver: input.driver,
+            mcp_meta: input.mcp_meta.map(|v| sanitize_json_value(&v, false)),
+            request: sanitize_json_value(&input.request, false),
+            ok: input.ok,
+            error_message: input.error_message,
+            response_bytes: input.response_bytes,
+            short_circuited: input.short_circuited,
+            response: input.response.map(|v| sanitize_json_value(&v, false)),
+            artifacts,
+        };
+
+        let events_path = guard.session_dir.join("events.jsonl");
+        if let Ok(line) = serde_json::to_string(&step) {
+            let _ = append_private_line(&events_path, &line);
+        }
+        let manifest_path = guard.session_dir.join("manifest.json");
+        if let Ok(manifest_json) = serde_json::to_string_pretty(&guard.manifest) {
+            let _ = write_private_file(&manifest_path, manifest_json.as_bytes());
+        }
+    }
+
+    /// Mark the active trajectory session cleanly finalized (`completed` / `shutdown`).
+    pub fn finish(&self, end_reason: &str) {
+        let Some(ref inner) = self.inner else {
+            return;
+        };
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.initialized_on_disk {
+            return;
+        }
+        let now = Utc::now();
+        guard.manifest.status = "completed".to_string();
+        guard.manifest.lock.ended_at_ms = Some(now.timestamp_millis().max(0) as u64);
+        guard.manifest.lock.ended_at_utc = Some(now.to_rfc3339());
+        guard.manifest.lock.end_reason = Some(end_reason.to_string());
+        let manifest_path = guard.session_dir.join("manifest.json");
+        if let Ok(manifest_json) = serde_json::to_string_pretty(&guard.manifest) {
+            let _ = write_private_file(&manifest_path, manifest_json.as_bytes());
+        }
+    }
+}
+
+/// Scrub sensitive fields (`secret`, `password`, `token`, `passcode`, `api_key`, `session_key`,
+/// `p12_password`) and oversized base64/data-URI blobs from recorded trajectory JSON.
+pub fn sanitize_json_value(val: &Value, parent_is_secret: bool) -> Value {
+    match val {
+        Value::Object(map) => {
+            let obj_secret =
+                parent_is_secret || map.get("secret").and_then(Value::as_bool).unwrap_or(false);
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                let kl = k.to_ascii_lowercase();
+                let key_is_sensitive = kl.contains("password")
+                    || kl.contains("secret")
+                    || kl.contains("token")
+                    || kl.contains("passcode")
+                    || kl.contains("api_key")
+                    || kl == "session_key"
+                    || kl == "authorization"
+                    || (obj_secret && (kl == "text" || kl == "value"));
+                if key_is_sensitive && !matches!(v, Value::Bool(_)) {
+                    out.insert(k.clone(), Value::String("[REDACTED]".into()));
+                } else {
+                    out.insert(k.clone(), sanitize_json_value(v, false));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| sanitize_json_value(v, parent_is_secret))
+                .collect(),
+        ),
+        Value::String(s) => {
+            if parent_is_secret {
+                return Value::String("[REDACTED]".into());
+            }
+            if s.starts_with("data:image/") && s.len() > 256 {
+                return Value::String(format!("[IMAGE_DATA_URI_OMITTED len={}]", s.len()));
+            }
+            if s.len() > MAX_INLINE_BASE64_LEN
+                && s.bytes()
+                    .take(256)
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+            {
+                return Value::String(format!("[BASE64_OMITTED len={}]", s.len()));
+            }
+            Value::String(s.clone())
+        }
+        other => other.clone(),
+    }
+}
+
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(IosmuxError::Config(format!(
+                "refusing symlink trajectory path: {}",
+                path.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(IosmuxError::Config(format!(
+                "trajectory path is not a directory: {}",
+                path.display()
+            )));
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(IosmuxError::Config(format!(
+            "refusing symlink trajectory file: {}",
+            path.display()
+        )));
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    Ok(())
+}
+
+fn append_private_line(path: &Path, line: &str) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(IosmuxError::Config(format!(
+            "refusing symlink trajectory file: {}",
+            path.display()
+        )));
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    writeln!(f, "{line}")?;
+    Ok(())
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero external crate dependencies).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
+// =============================================================================
+// Usage Analytics (`iosmux usage`)
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolUsageStats {
+    pub tool: String,
+    pub calls: u64,
+    pub errors: u64,
+    pub avg_ms: f64,
+    pub p95_ms: u64,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceUsageStats {
+    pub device_id: String,
+    pub driver: Option<String>,
+    pub calls: u64,
+    pub errors: u64,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageReport {
+    pub scanned_roots: Vec<String>,
+    pub days: u32,
+    pub sessions: u64,
+    pub total_calls: u64,
+    pub total_errors: u64,
+    pub error_rate_pct: f64,
+    pub total_duration_ms: u64,
+    pub avg_duration_ms: f64,
+    pub p95_duration_ms: u64,
+    pub screenshots_captured: u64,
+    pub unchanged_short_circuits: u64,
+    pub deduplicated_screenshots: u64,
+    pub estimated_tokens_saved: u64,
+    pub by_tool: Vec<ToolUsageStats>,
+    pub by_device: Vec<DeviceUsageStats>,
+}
+
+/// Discover default trajectory roots (`IOSMUX_TRAJECTORY_DIR`, `AGENT_IPHONE_TRAJECTORY_DIR`,
+/// `~/.local/share/iosmux/trajectories`, `~/.local/share/agent-iphone/trajectories`).
+pub fn default_usage_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for env_key in [TRAJECTORY_DIR_ENV, "AGENT_IPHONE_TRAJECTORY_DIR"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() && !roots.contains(&p) {
+                    roots.push(p);
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let base = PathBuf::from(home).join(".local/share");
+        for sub in ["iosmux/trajectories", "agent-iphone/trajectories"] {
+            let p = base.join(sub);
+            if p.is_dir() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+    roots
+}
+
+/// Aggregate `agent-trajectory/v1` sessions across one or more trajectory directories over the
+/// last `days` days (`days == 0` includes all timestamps).
+pub fn aggregate_usage(roots: &[PathBuf], days: u32) -> UsageReport {
+    let cutoff_ms = if days == 0 {
+        0u64
+    } else {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        now_ms.saturating_sub(u64::from(days) * 86_400 * 1000)
+    };
+
+    let mut sessions = 0u64;
+    let mut total_calls = 0u64;
+    let mut total_errors = 0u64;
+    let mut total_duration_ms = 0u64;
+    let mut screenshots_captured = 0u64;
+    let mut unchanged_short_circuits = 0u64;
+    let mut deduplicated_screenshots = 0u64;
+    let mut estimated_tokens_saved = 0u64;
+    let mut all_durations: Vec<u64> = Vec::new();
+
+    #[derive(Default)]
+    struct ToolAcc {
+        calls: u64,
+        errors: u64,
+        total_ms: u64,
+        durations: Vec<u64>,
+    }
+    #[derive(Default)]
+    struct DevAcc {
+        driver: Option<String>,
+        calls: u64,
+        errors: u64,
+        total_ms: u64,
+    }
+
+    let mut tool_map: HashMap<String, ToolAcc> = HashMap::new();
+    let mut dev_map: HashMap<String, DevAcc> = HashMap::new();
+
+    for root in roots {
+        let Ok(rd) = fs::read_dir(root) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let sess_dir = ent.path();
+            if !sess_dir.is_dir() {
+                continue;
+            }
+            let manifest_path = sess_dir.join("manifest.json");
+            let events_path = sess_dir.join("events.jsonl");
+            if !manifest_path.is_file() && !events_path.is_file() {
+                continue;
+            }
+
+            let manifest_val: Option<Value> = fs::read_to_string(&manifest_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+
+            let session_ts_ms = manifest_val
+                .as_ref()
+                .and_then(|m| {
+                    m.pointer("/lock/acquired_at_ms")
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            m.pointer("/lock/acquired_at_utc")
+                                .and_then(Value::as_str)
+                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                .map(|dt| dt.timestamp_millis().max(0) as u64)
+                        })
+                })
+                .unwrap_or(0);
+
+            if cutoff_ms > 0 && session_ts_ms > 0 && session_ts_ms < cutoff_ms {
+                continue;
+            }
+
+            sessions += 1;
+            let default_dev = manifest_val
+                .as_ref()
+                .and_then(|m| m.get("device_id").and_then(Value::as_str))
+                .map(ToOwned::to_owned);
+            let default_tool_prefix = manifest_val
+                .as_ref()
+                .and_then(|m| m.get("tool").and_then(Value::as_str))
+                .map(ToOwned::to_owned);
+
+            if let Some(ref m) = manifest_val {
+                screenshots_captured += m
+                    .pointer("/summary/screenshot_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                unchanged_short_circuits += m
+                    .pointer("/summary/unchanged_short_circuit_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                deduplicated_screenshots += m
+                    .pointer("/summary/deduplicated_screenshot_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                estimated_tokens_saved += m
+                    .pointer("/summary/estimated_tokens_saved")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            }
+
+            if let Ok(file) = fs::File::open(&events_path) {
+                for line in BufReader::new(file)
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    if let Some(ev_ts) = ev.get("ts_ms").and_then(Value::as_u64)
+                        && cutoff_ms > 0
+                        && ev_ts < cutoff_ms
+                    {
+                        continue;
+                    }
+                    let method = ev
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let dur = ev.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+                    let ok = ev.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    let dev = ev
+                        .get("device_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| default_dev.clone())
+                        .unwrap_or_else(|| "unknown".into());
+                    let drv = ev
+                        .get("driver")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| default_tool_prefix.clone());
+
+                    total_calls += 1;
+                    if !ok {
+                        total_errors += 1;
+                    }
+                    total_duration_ms = total_duration_ms.saturating_add(dur);
+                    all_durations.push(dur);
+
+                    let t_acc = tool_map.entry(method).or_default();
+                    t_acc.calls += 1;
+                    if !ok {
+                        t_acc.errors += 1;
+                    }
+                    t_acc.total_ms = t_acc.total_ms.saturating_add(dur);
+                    t_acc.durations.push(dur);
+
+                    let d_acc = dev_map.entry(dev).or_default();
+                    if d_acc.driver.is_none() {
+                        d_acc.driver = drv;
+                    }
+                    d_acc.calls += 1;
+                    if !ok {
+                        d_acc.errors += 1;
+                    }
+                    d_acc.total_ms = d_acc.total_ms.saturating_add(dur);
+                }
+            }
+        }
+    }
+
+    let mut by_tool: Vec<ToolUsageStats> = tool_map
+        .into_iter()
+        .map(|(tool, mut acc)| {
+            acc.durations.sort_unstable();
+            let p95_ms = percentile_u64(&acc.durations, 95);
+            let avg_ms = if acc.calls > 0 {
+                (acc.total_ms as f64) / (acc.calls as f64)
+            } else {
+                0.0
+            };
+            ToolUsageStats {
+                tool,
+                calls: acc.calls,
+                errors: acc.errors,
+                avg_ms: (avg_ms * 10.0).round() / 10.0,
+                p95_ms,
+                total_ms: acc.total_ms,
+            }
+        })
+        .collect();
+    by_tool.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.tool.cmp(&b.tool)));
+
+    let mut by_device: Vec<DeviceUsageStats> = dev_map
+        .into_iter()
+        .map(|(device_id, acc)| DeviceUsageStats {
+            device_id,
+            driver: acc.driver,
+            calls: acc.calls,
+            errors: acc.errors,
+            total_ms: acc.total_ms,
+        })
+        .collect();
+    by_device.sort_by(|a, b| {
+        b.calls
+            .cmp(&a.calls)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+
+    all_durations.sort_unstable();
+    let p95_duration_ms = percentile_u64(&all_durations, 95);
+    let avg_duration_ms = if total_calls > 0 {
+        ((total_duration_ms as f64 / total_calls as f64) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let error_rate_pct = if total_calls > 0 {
+        ((total_errors as f64 * 100.0 / total_calls as f64) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    UsageReport {
+        scanned_roots: roots.iter().map(|r| r.display().to_string()).collect(),
+        days,
+        sessions,
+        total_calls,
+        total_errors,
+        error_rate_pct,
+        total_duration_ms,
+        avg_duration_ms,
+        p95_duration_ms,
+        screenshots_captured,
+        unchanged_short_circuits,
+        deduplicated_screenshots,
+        estimated_tokens_saved,
+        by_tool,
+        by_device,
+    }
+}
+
+fn percentile_u64(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len().saturating_sub(1)) * pct).div_ceil(100);
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Helper to build a lightweight JSON summary of a `UsageReport` for human or MCP formatting.
+pub fn usage_summary_json(report: &UsageReport) -> Value {
+    json!(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_standard_fips_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn trajectory_config_is_strictly_fail_closed() {
+        // Missing both -> None
+        assert!(TrajectoryConfig::resolve_with_env(None, |_| None).is_none());
+
+        // Capture=1 without dir -> None
+        assert!(
+            TrajectoryConfig::resolve_with_env(None, |k| match k {
+                TRAJECTORY_CAPTURE_ENV => Some("1".into()),
+                _ => None,
+            })
+            .is_none()
+        );
+
+        // Dir set without capture=1 -> None
+        assert!(
+            TrajectoryConfig::resolve_with_env(None, |k| match k {
+                TRAJECTORY_DIR_ENV => Some("/tmp/traj".into()),
+                _ => None,
+            })
+            .is_none()
+        );
+
+        // Capture="yes" (non-strict) -> None
+        assert!(
+            TrajectoryConfig::resolve_with_env(None, |k| match k {
+                TRAJECTORY_CAPTURE_ENV => Some("yes".into()),
+                TRAJECTORY_DIR_ENV => Some("/tmp/traj".into()),
+                _ => None,
+            })
+            .is_none()
+        );
+
+        // Both strict env vars -> enabled
+        let cfg = TrajectoryConfig::resolve_with_env(None, |k| match k {
+            TRAJECTORY_CAPTURE_ENV => Some("true".into()),
+            TRAJECTORY_DIR_ENV => Some("/tmp/iosmux-traj".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.source, TrajectoryEnableSource::EnvVars);
+        assert_eq!(cfg.root_dir, PathBuf::from("/tmp/iosmux-traj"));
+
+        // Explicit CLI flag enables directly
+        let cli_cfg =
+            TrajectoryConfig::resolve_with_env(Some(Path::new("/tmp/cli-traj")), |_| None).unwrap();
+        assert_eq!(cli_cfg.source, TrajectoryEnableSource::CliFlag);
+        assert_eq!(cli_cfg.root_dir, PathBuf::from("/tmp/cli-traj"));
+    }
+
+    #[test]
+    fn trajectory_collector_records_redacts_deduplicates_and_aggregates_usage() {
+        let root = std::env::temp_dir().join(format!(
+            "iosmux-traj-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = TrajectoryConfig::resolve_with_env(Some(&root), |_| None);
+        let collector = TrajectoryCollector::new(cfg, "mcp", "test-agent");
+        assert!(collector.is_enabled());
+
+        // 1. Observe step with screenshot
+        let img = vec![0xffu8, 0xd8, 0xff, 0xe0, 1, 2, 3, 4];
+        collector.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_observe".into(),
+            device_id: Some("usb-iphone".into()),
+            driver: Some("usb".into()),
+            duration_ms: 120,
+            mcp_meta: Some(json!({"progressToken": "p1"})),
+            request: json!({"device_id": "usb-iphone", "include_image": true}),
+            ok: true,
+            error_message: None,
+            response_bytes: Some(420),
+            short_circuited: false,
+            response: Some(json!({"rev": "abc123"})),
+            inline_image: Some((img.clone(), "image/jpeg".into())),
+        });
+
+        // 2. Second observe with identical image (deduplicated) + short-circuit
+        collector.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_observe".into(),
+            device_id: Some("usb-iphone".into()),
+            driver: Some("usb".into()),
+            duration_ms: 15,
+            mcp_meta: None,
+            request: json!({"device_id": "usb-iphone"}),
+            ok: true,
+            error_message: None,
+            response_bytes: Some(42),
+            short_circuited: true,
+            response: None,
+            inline_image: Some((img, "image/jpeg".into())),
+        });
+
+        // 3. Secret type call -> text must be redacted
+        collector.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_type".into(),
+            device_id: Some("usb-iphone".into()),
+            driver: Some("usb".into()),
+            duration_ms: 85,
+            mcp_meta: None,
+            request: json!({
+                "device_id": "usb-iphone",
+                "text": "my-super-secret-pw",
+                "secret": true,
+                "api_key": "sk-12345"
+            }),
+            ok: false,
+            error_message: Some("keyboard not focused".into()),
+            response_bytes: Some(25),
+            short_circuited: false,
+            response: None,
+            inline_image: None,
+        });
+
+        collector.finish("shutdown");
+
+        let st = collector.status();
+        assert_eq!(st.step_count, 3);
+        assert_eq!(st.error_count, 1);
+        assert_eq!(st.artifact_count, 1);
+
+        let sess_dir = PathBuf::from(st.session_dir.unwrap());
+        let manifest_raw = fs::read_to_string(sess_dir.join("manifest.json")).unwrap();
+        let manifest: TrajectoryManifest = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest.schema_version, TRAJECTORY_SCHEMA_VERSION);
+        assert_eq!(manifest.status, "completed");
+        assert_eq!(manifest.summary.deduplicated_screenshot_count, 1);
+        assert_eq!(manifest.summary.unchanged_short_circuit_count, 1);
+        assert_eq!(manifest.summary.estimated_tokens_saved, 1_850);
+
+        let events_raw = fs::read_to_string(sess_dir.join("events.jsonl")).unwrap();
+        assert!(!events_raw.contains("my-super-secret-pw"));
+        assert!(!events_raw.contains("sk-12345"));
+        assert!(events_raw.contains("[REDACTED]"));
+
+        // Verify `aggregate_usage` reads the session accurately
+        let usage = aggregate_usage(std::slice::from_ref(&root), 7);
+        assert_eq!(usage.sessions, 1);
+        assert_eq!(usage.total_calls, 3);
+        assert_eq!(usage.total_errors, 1);
+        assert_eq!(usage.screenshots_captured, 1);
+        assert_eq!(usage.unchanged_short_circuits, 1);
+        assert_eq!(usage.deduplicated_screenshots, 1);
+        assert_eq!(usage.estimated_tokens_saved, 1_850);
+        assert_eq!(usage.by_tool[0].tool, "iosmux_observe");
+        assert_eq!(usage.by_tool[0].calls, 2);
+        assert_eq!(usage.by_device[0].device_id, "usb-iphone");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

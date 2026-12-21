@@ -416,6 +416,7 @@ version = "0.8.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "flate2",
  "image",
  "libc",
  "serde",

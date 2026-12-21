@@ -1,0 +1,51 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.minpeter/iosmux",
+  "title": "iosmux",
+  "description": "Unified Rust iOS device multiplexer, 2-phase host guard, parallel QA gate, and MCP server for macOS simulators, Linux x86sim, vphone, and physical USB iPhones/iPads.",
+  "version": "0.8.0",
+  "websiteUrl": "https://github.com/minpeter/iosmux",
+  "repository": {
+    "url": "https://github.com/minpeter/iosmux",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "iosmux-cli",
+      "version": "0.8.0",
+      "runtimeHint": "iosmux",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "valueHint": "mcp",
+          "default": "mcp",
+          "description": "Run the stdio JSON-RPC 2.0 MCP server subcommand.",
+          "isRequired": true
+        },
+        {
+          "type": "named",
+          "name": "--profile",
+          "default": "agent",
+          "description": "Tool disclosure profile (agent = 15 core organic tools, full = all tools).",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--config",
+          "description": "Path to iosmux TOML configuration file.",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--trajectory-dir",
+          "description": "Strictly opt-in agent-trajectory/v1 session capture directory (disabled by default).",
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}

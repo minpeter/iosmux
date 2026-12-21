@@ -163,17 +163,27 @@ pub async fn run_ship_pipeline(opts: &ShipOptions) -> Result<ShipReport> {
         .as_ref()
         .and_then(|m| m.platform.as_deref())
         .is_some_and(|p| p == "ios-simulator");
+    let prov_summary = match initial_report.provisioning.as_ref() {
+        Some(p) if p.expired => "expired".to_string(),
+        Some(p) if p.short_lived_7day => {
+            format!("7d-short({}d-left)", p.days_until_expiry.unwrap_or(0))
+        }
+        Some(p) => format!("ok({}d-left)", p.days_until_expiry.unwrap_or(0)),
+        None if initial_report.has_embedded_mobileprovision => "present".to_string(),
+        None => "none".to_string(),
+    };
     stages.push(ShipStageResult {
         stage: "inspect".into(),
         ok: true,
         executed: true,
         command: None,
         detail: format!(
-            "format={} bundle_id={} signed={} provision={} archs={:?} platform={}",
+            "format={} bundle_id={} signed={} provision={} fairplay_sinf={} archs={:?} platform={}",
             initial_report.format,
             initial_report.bundle_id.as_deref().unwrap_or("-"),
             initial_report.has_code_signature,
-            initial_report.has_embedded_mobileprovision,
+            prov_summary,
+            initial_report.has_sc_info_sinf,
             initial_report
                 .macho
                 .as_ref()
@@ -186,6 +196,26 @@ pub async fn run_ship_pipeline(opts: &ShipOptions) -> Result<ShipReport> {
                 .unwrap_or("unknown"),
         ),
     });
+
+    if initial_report.has_sc_info_sinf {
+        next_steps.push(
+            "Artifact contains App Store FairPlay `SC_Info/*.sinf` metadata; it can only run on devices authorized for the purchasing Apple ID unless decrypted.".into(),
+        );
+    }
+    if let Some(ref prov) = initial_report.provisioning {
+        if prov.expired {
+            next_steps.push(format!(
+                "Embedded provisioning profile expired ({}); re-sign with a fresh `.mobileprovision` before USB install.",
+                prov.expiration_date.as_deref().unwrap_or("unknown date")
+            ));
+        } else if prov.short_lived_7day {
+            next_steps.push(format!(
+                "Embedded provisioning profile is a short-lived 7-day profile (~{}d remaining, team: {}); refresh or use a paid developer/LiveContainer workflow before expiry.",
+                prov.days_until_expiry.unwrap_or(0),
+                prov.team_name.as_deref().unwrap_or("unknown")
+            ));
+        }
+    }
 
     if is_sim_binary && !matches!(opts.destination, ShipDestination::LocalIpa) {
         next_steps.push(

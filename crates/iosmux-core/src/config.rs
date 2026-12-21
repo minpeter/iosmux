@@ -282,6 +282,18 @@ pub struct DeviceConfig {
     // usb fields
     #[serde(default)]
     pub agent_iphone_cmd: Option<String>,
+    /// Explicit `agent-iphone` daemon Unix socket path (overrides env/XDG discovery,
+    /// e.g. `"/run/user/1000/agent-iphone-ipad/daemon.sock"` for `agent-iphone@ipad.service`).
+    #[serde(default)]
+    pub agent_iphone_socket: Option<String>,
+    /// Explicit `agent-iphone` runtime directory containing `daemon.sock` (e.g.
+    /// `"/run/user/1000/agent-iphone-ipad"`). Propagated as `AGENT_IPHONE_RUNTIME_DIR`.
+    #[serde(default)]
+    pub agent_iphone_runtime_dir: Option<String>,
+    /// When `true`, `prepare()` acquires and `park()` releases the `agent-iphone` daemon
+    /// `control_lock` (preserving `keep_awake`) to coordinate with standalone `agent-iphone` clients.
+    #[serde(default)]
+    pub bridge_control_lock: bool,
     /// Direct IP address for a Wi-Fi LAN (`--wifi-host`) or Tailscale WAN (`--tailnet-ip`) iOS device.
     #[serde(default)]
     pub device_ip: Option<String>,

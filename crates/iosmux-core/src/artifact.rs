@@ -12,10 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::error::{IosmuxError, Result};
+use crate::inspect::{extract_zip_entry_bytes, parse_zip_central_directory};
 
 const CPU_TYPE_X86_64: u32 = 0x0100_0007;
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
@@ -46,6 +48,29 @@ pub struct LaneCompatibility {
     pub suggested_action: Option<String>,
 }
 
+/// Parsed metadata extracted from an `embedded.mobileprovision` CMS/PKCS#7 blob.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProvisioningProfileInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_id_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creation_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiration_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days_until_expiry: Option<i64>,
+    pub expired: bool,
+    /// True when the profile expires within 7 days (typical of free Apple ID sideloading).
+    pub short_lived_7day: bool,
+    pub provisioned_devices_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub get_task_allow: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactPipelineReport {
     pub path: String,
@@ -53,6 +78,11 @@ pub struct ArtifactPipelineReport {
     pub bundle_id: Option<String>,
     pub has_code_signature: bool,
     pub has_embedded_mobileprovision: bool,
+    /// True when `SC_Info/*.sinf` (App Store FairPlay metadata) is present inside the bundle/`.ipa`.
+    #[serde(default)]
+    pub has_sc_info_sinf: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisioning: Option<ProvisioningProfileInfo>,
     pub macho: Option<MachoAnalysis>,
     pub lanes: Vec<LaneCompatibility>,
 }
@@ -237,6 +267,229 @@ fn cpu_type_name(cputype: u32) -> String {
     }
 }
 
+/// Parse the embedded XML plist inside an Apple `embedded.mobileprovision` CMS/PKCS#7 blob.
+pub fn parse_mobileprovision_bytes(raw: &[u8]) -> Option<ProvisioningProfileInfo> {
+    parse_mobileprovision_bytes_at(raw, Utc::now())
+}
+
+fn parse_mobileprovision_bytes_at(
+    raw: &[u8],
+    now: DateTime<Utc>,
+) -> Option<ProvisioningProfileInfo> {
+    let start_marker = b"<plist";
+    let end_marker = b"</plist>";
+    let start = raw
+        .windows(start_marker.len())
+        .position(|w| w == start_marker)?;
+    let end_rel = raw[start..]
+        .windows(end_marker.len())
+        .position(|w| w == end_marker)?;
+    let xml = std::str::from_utf8(&raw[start..start + end_rel + end_marker.len()]).ok()?;
+
+    let name = extract_plist_string(xml, "Name");
+    let team_name = extract_plist_string(xml, "TeamName");
+    let app_id_name = extract_plist_string(xml, "AppIDName");
+    let creation_date = extract_plist_date(xml, "CreationDate");
+    let expiration_date = extract_plist_date(xml, "ExpirationDate");
+    let get_task_allow = extract_plist_bool(xml, "get-task-allow");
+    let provisioned_devices_count = count_plist_array_strings(xml, "ProvisionedDevices");
+
+    let (days_until_expiry, expired, short_lived_7day) = if let Some(ref exp_str) = expiration_date
+        && let Ok(exp_dt) = DateTime::parse_from_rfc3339(exp_str)
+    {
+        let exp_utc = exp_dt.with_timezone(&Utc);
+        let secs = (exp_utc - now).num_seconds();
+        let expired = secs <= 0;
+        let days = if expired { 0 } else { secs / 86_400 };
+        let total_span_days = creation_date
+            .as_deref()
+            .and_then(|c| DateTime::parse_from_rfc3339(c).ok())
+            .map(|c| (exp_utc - c.with_timezone(&Utc)).num_days());
+        let short_lived = total_span_days.is_some_and(|span| span <= 8) || (!expired && days <= 7);
+        (Some(days), expired, short_lived)
+    } else {
+        (None, false, false)
+    };
+
+    Some(ProvisioningProfileInfo {
+        name,
+        team_name,
+        app_id_name,
+        creation_date,
+        expiration_date,
+        days_until_expiry,
+        expired,
+        short_lived_7day,
+        provisioned_devices_count,
+        get_task_allow,
+    })
+}
+
+fn extract_plist_date(xml: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let pos = xml.find(&needle)?;
+    let rest = &xml[pos + needle.len()..];
+    let next_key = rest.find("<key>").unwrap_or(rest.len());
+    let window = &rest[..next_key];
+    let s_start = window.find("<date>")?;
+    let after = &window[s_start + 6..];
+    let s_end = after.find("</date>")?;
+    Some(after[..s_end].trim().to_string())
+}
+
+fn extract_plist_bool(xml: &str, key: &str) -> Option<bool> {
+    let needle = format!("<key>{key}</key>");
+    let pos = xml.find(&needle)?;
+    let rest = &xml[pos + needle.len()..];
+    let next_key = rest.find("<key>").unwrap_or(rest.len());
+    let window = &rest[..next_key];
+    if window.contains("<true/>") || window.contains("<true />") {
+        Some(true)
+    } else if window.contains("<false/>") || window.contains("<false />") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn count_plist_array_strings(xml: &str, key: &str) -> usize {
+    let needle = format!("<key>{key}</key>");
+    let Some(pos) = xml.find(&needle) else {
+        return 0;
+    };
+    let rest = &xml[pos + needle.len()..];
+    let next_key = rest.find("<key>").unwrap_or(rest.len());
+    let window = &rest[..next_key];
+    let Some(arr_start) = window.find("<array>") else {
+        return 0;
+    };
+    let Some(arr_end) = window[arr_start..].find("</array>") else {
+        return 0;
+    };
+    let body = &window[arr_start + 7..arr_start + arr_end];
+    body.matches("<string>").count()
+}
+
+fn read_plist_id_and_exec_bytes(bytes: &[u8]) -> (Option<String>, Option<String>) {
+    if bytes.starts_with(b"bplist00") {
+        return (
+            extract_bplist_top_string(bytes, "CFBundleIdentifier"),
+            extract_bplist_top_string(bytes, "CFBundleExecutable"),
+        );
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return (None, None);
+    };
+    (
+        extract_plist_string(text, "CFBundleIdentifier"),
+        extract_plist_string(text, "CFBundleExecutable"),
+    )
+}
+
+#[derive(Debug, Default)]
+struct ExtractedArtifactMeta {
+    bundle_id: Option<String>,
+    has_sig: bool,
+    has_prov: bool,
+    has_sc_info_sinf: bool,
+    provisioning: Option<ProvisioningProfileInfo>,
+    macho: Option<MachoAnalysis>,
+}
+
+fn inspect_ipa_for_lanes(path: &Path) -> Result<ExtractedArtifactMeta> {
+    let data = std::fs::read(path)?;
+    let ctx = format!("inspect_artifact_for_lanes({})", path.display());
+    let entries = parse_zip_central_directory(&data, &ctx)?;
+
+    // Locate top-level `Payload/<Name>.app/` prefix
+    let app_prefix = entries.iter().find_map(|e| {
+        let rest = e.name.strip_prefix("Payload/")?;
+        let (app_dir, _) = rest.split_once(".app/")?;
+        if !app_dir.contains('/') {
+            Some(format!("Payload/{app_dir}.app/"))
+        } else {
+            None
+        }
+    });
+
+    let Some(prefix) = app_prefix else {
+        return Ok(ExtractedArtifactMeta::default());
+    };
+
+    let info_path = format!("{prefix}Info.plist");
+    let sig_prefix = format!("{prefix}_CodeSignature/");
+    let prov_path = format!("{prefix}embedded.mobileprovision");
+    let sc_info_prefix = format!("{prefix}SC_Info/");
+
+    let mut bundle_id = None;
+    let mut exec_name = None;
+    let mut has_sig = false;
+    let mut has_prov = false;
+    let mut has_sc_info_sinf = false;
+    let mut provisioning = None;
+
+    for e in &entries {
+        if e.name == info_path
+            && let Some(bytes) = extract_zip_entry_bytes(&data, e, 2 * 1024 * 1024)
+        {
+            let (bid, exec) = read_plist_id_and_exec_bytes(&bytes);
+            bundle_id = bid;
+            exec_name = exec;
+        } else if e.name.starts_with(&sig_prefix) {
+            has_sig = true;
+        } else if e.name == prov_path {
+            has_prov = true;
+            if let Some(bytes) = extract_zip_entry_bytes(&data, e, 2 * 1024 * 1024) {
+                provisioning = parse_mobileprovision_bytes(&bytes);
+            }
+        } else if e.name.starts_with(&sc_info_prefix) && e.name.ends_with(".sinf") {
+            has_sc_info_sinf = true;
+        }
+    }
+
+    let fallback_exec = prefix
+        .trim_end_matches(".app/")
+        .rsplit('/')
+        .next()
+        .map(ToOwned::to_owned);
+    let macho = exec_name.or(fallback_exec).and_then(|exec| {
+        let exec_entry_name = format!("{prefix}{exec}");
+        let entry = entries.iter().find(|e| e.name == exec_entry_name)?;
+        // Read enough header bytes to cover thin Mach-O or first fat slice offset.
+        let mut head = extract_zip_entry_bytes(&data, entry, 65_536)?;
+        let mut analysis = analyze_macho_bytes(Path::new(&exec_entry_name), &head).ok()?;
+        if analysis.is_fat
+            && analysis.platform.is_none()
+            && let Some(slice_off) = first_fat_slice_offset(&head)
+        {
+            let need = (slice_off as usize).saturating_add(16_384);
+            if need > head.len()
+                && need <= 16 * 1024 * 1024
+                && let Some(wider) = extract_zip_entry_bytes(&data, entry, need)
+            {
+                head = wider;
+            }
+            if (slice_off as usize) < head.len()
+                && let Ok(inner) =
+                    analyze_macho_bytes(Path::new(&exec_entry_name), &head[slice_off as usize..])
+            {
+                analysis.platform = inner.platform;
+                analysis.encrypted = inner.encrypted;
+            }
+        }
+        Some(analysis)
+    });
+
+    Ok(ExtractedArtifactMeta {
+        bundle_id,
+        has_sig,
+        has_prov,
+        has_sc_info_sinf,
+        provisioning,
+        macho,
+    })
+}
+
 /// Evaluate which `iosmux` lanes (`sim`, `x86sim`, `vphone`, `usb`) can directly run an artifact.
 pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport> {
     let ext = path
@@ -252,11 +505,36 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
         ext
     };
 
-    let (bundle_id, has_sig, has_prov, macho) = if format == "app" && path.is_dir() {
+    let ExtractedArtifactMeta {
+        bundle_id,
+        has_sig,
+        has_prov,
+        has_sc_info_sinf,
+        provisioning,
+        macho,
+    } = if format == "app" && path.is_dir() {
         let info_plist = path.join("Info.plist");
         let (bid, exec_name) = read_plist_id_and_exec(&info_plist);
         let sig = path.join("_CodeSignature").exists();
-        let prov = path.join("embedded.mobileprovision").exists();
+        let prov_path = path.join("embedded.mobileprovision");
+        let prov = prov_path.exists();
+        let prov_info = if prov {
+            std::fs::read(&prov_path)
+                .ok()
+                .and_then(|b| parse_mobileprovision_bytes(&b))
+        } else {
+            None
+        };
+        let sc_sinf = path.join("SC_Info").is_dir()
+            && std::fs::read_dir(path.join("SC_Info"))
+                .ok()
+                .is_some_and(|mut rd| {
+                    rd.any(|ent| {
+                        ent.ok().is_some_and(|e| {
+                            e.path().extension().and_then(|x| x.to_str()) == Some("sinf")
+                        })
+                    })
+                });
         let fallback_exec = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -266,9 +544,18 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
             .map(|e| path.join(e))
             .filter(|p| p.is_file())
             .and_then(|p| analyze_macho_file(&p).ok());
-        (bid, sig, prov, macho)
+        ExtractedArtifactMeta {
+            bundle_id: bid,
+            has_sig: sig,
+            has_prov: prov,
+            has_sc_info_sinf: sc_sinf,
+            provisioning: prov_info,
+            macho,
+        }
+    } else if format == "ipa" && path.is_file() {
+        inspect_ipa_for_lanes(path)?
     } else {
-        (None, false, false, None)
+        ExtractedArtifactMeta::default()
     };
 
     let is_sim_plat = macho
@@ -285,7 +572,8 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
     let has_x86 = macho
         .as_ref()
         .is_some_and(|m| m.architectures.iter().any(|a| a == "x86_64"));
-    let encrypted = macho.as_ref().and_then(|m| m.encrypted).unwrap_or(false);
+    let encrypted = macho.as_ref().and_then(|m| m.encrypted).unwrap_or(false) || has_sc_info_sinf;
+    let prov_expired = provisioning.as_ref().is_some_and(|p| p.expired);
 
     let sim_compat = if format == "app" && !is_dev_plat {
         LaneCompatibility {
@@ -326,12 +614,18 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
         }
     };
 
-    let vphone_compat = if format == "ipa" || (is_dev_plat && has_arm64 && !encrypted) {
+    let vphone_compat = if (format == "ipa" && !is_sim_plat)
+        || (is_dev_plat && has_arm64 && !encrypted)
+    {
         LaneCompatibility {
             lane: "vphone".into(),
             compatible: !encrypted,
             reason: if encrypted {
-                "FairPlay encrypted binary (cryptid != 0) cannot run on vphone".into()
+                if has_sc_info_sinf {
+                    "App Store FairPlay encrypted .ipa (SC_Info/*.sinf / cryptid != 0) cannot run on vphone".into()
+                } else {
+                    "FairPlay encrypted binary (cryptid != 0) cannot run on vphone".into()
+                }
             } else {
                 "decrypted ARM64 iOS artifact compatible with vphone".into()
             },
@@ -352,16 +646,38 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
         }
     };
 
-    let usb_compat = if format == "ipa" || (is_dev_plat && has_arm64 && has_sig && has_prov) {
+    let usb_compat = if (format == "ipa" && !is_sim_plat)
+        || (is_dev_plat && has_arm64 && has_sig && has_prov)
+    {
+        let mut reason: String = if format == "ipa" {
+            if has_sc_info_sinf {
+                "App Store FairPlay .ipa (SC_Info/*.sinf) — only installs on devices authorized for the purchasing Apple ID unless decrypted".into()
+            } else if prov_expired {
+                "signed .ipa has an expired embedded.mobileprovision — re-sign before USB install"
+                    .into()
+            } else if has_sig && has_prov {
+                "signed ARM64 .ipa with embedded.mobileprovision ready for physical iOS install"
+                    .into()
+            } else {
+                ".ipa ready for physical iOS install (re-sign with `iosmux artifact resign` if provisioning differs)".into()
+            }
+        } else {
+            "signed ARM64 device .app with embedded.mobileprovision".into()
+        };
+        if let Some(ref p) = provisioning
+            && p.short_lived_7day
+            && !p.expired
+        {
+            reason.push_str(&format!(
+                " (warning: short-lived 7-day free-account profile, ~{}d left)",
+                p.days_until_expiry.unwrap_or(0)
+            ));
+        }
         LaneCompatibility {
             lane: "usb".into(),
-            compatible: true,
-            reason: if format == "ipa" {
-                ".ipa ready for physical iOS install (re-sign with `iosmux artifact resign` if provisioning differs)".into()
-            } else {
-                "signed ARM64 device .app with embedded.mobileprovision".into()
-            },
-            suggested_action: if !has_prov && format == "app" {
+            compatible: !prov_expired,
+            reason,
+            suggested_action: if prov_expired || !has_prov {
                 Some("run `iosmux artifact resign` with `.p12` + `.mobileprovision`".into())
             } else {
                 None
@@ -388,6 +704,8 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
         bundle_id,
         has_code_signature: has_sig,
         has_embedded_mobileprovision: has_prov,
+        has_sc_info_sinf,
+        provisioning,
         macho,
         lanes: vec![sim_compat, x86sim_compat, vphone_compat, usb_compat],
     })
@@ -397,19 +715,7 @@ fn read_plist_id_and_exec(plist_path: &Path) -> (Option<String>, Option<String>)
     let Ok(bytes) = std::fs::read(plist_path) else {
         return (None, None);
     };
-    if bytes.starts_with(b"bplist00") {
-        return (
-            extract_bplist_top_string(&bytes, "CFBundleIdentifier"),
-            extract_bplist_top_string(&bytes, "CFBundleExecutable"),
-        );
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return (None, None);
-    };
-    (
-        extract_plist_string(text, "CFBundleIdentifier"),
-        extract_plist_string(text, "CFBundleExecutable"),
-    )
+    read_plist_id_and_exec_bytes(&bytes)
 }
 
 /// Minimal zero-dependency reader for top-level string values inside Apple binary plists (`bplist00`).
@@ -824,5 +1130,205 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_synthetic_zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let mut buf = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, raw, deflate) in files {
+            let local_off = buf.len() as u32;
+            let (method, payload): (u16, Vec<u8>) = if deflate {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(raw).unwrap();
+                (8, enc.finish().unwrap())
+            } else {
+                (0, raw.to_vec())
+            };
+            let name_bytes = name.as_bytes();
+            let comp_sz = payload.len() as u32;
+            let uncomp_sz = raw.len() as u32;
+
+            // Local file header
+            buf.extend_from_slice(b"PK\x03\x04");
+            buf.extend_from_slice(&20u16.to_le_bytes()); // version
+            buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+            buf.extend_from_slice(&method.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+            buf.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unused by reader)
+            buf.extend_from_slice(&comp_sz.to_le_bytes());
+            buf.extend_from_slice(&uncomp_sz.to_le_bytes());
+            buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            buf.extend_from_slice(name_bytes);
+            buf.extend_from_slice(&payload);
+
+            // Central directory header
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&comp_sz.to_le_bytes());
+            cd.extend_from_slice(&uncomp_sz.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk
+            cd.extend_from_slice(&0u16.to_le_bytes()); // int attrs
+            cd.extend_from_slice(&0u32.to_le_bytes()); // ext attrs
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = buf.len() as u32;
+        let cd_size = cd.len() as u32;
+        buf.extend_from_slice(&cd);
+
+        // End of Central Directory
+        buf.extend_from_slice(b"PK\x05\x06");
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_offset.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn inspects_deflated_ipa_with_macho_provisioning_and_fairplay_sinf() {
+        let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.demo.realapp</string>
+  <key>CFBundleDisplayName</key><string>RealApp</string>
+  <key>CFBundleShortVersionString</key><string>1.2.3</string>
+  <key>CFBundleExecutable</key><string>RealApp</string>
+  <key>NSCameraUsageDescription</key><string>Camera access</string>
+</dict></plist>"#;
+
+        let mut macho = vec![0u8; 96];
+        macho[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        macho[4..8].copy_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+        macho[16..20].copy_from_slice(&2u32.to_le_bytes());
+        macho[32..36].copy_from_slice(&LC_BUILD_VERSION.to_le_bytes());
+        macho[36..40].copy_from_slice(&24u32.to_le_bytes());
+        macho[40..44].copy_from_slice(&PLATFORM_IOS.to_le_bytes());
+        macho[56..60].copy_from_slice(&LC_ENCRYPTION_INFO_64.to_le_bytes());
+        macho[60..64].copy_from_slice(&24u32.to_le_bytes());
+        macho[72..76].copy_from_slice(&0u32.to_le_bytes()); // decrypted
+
+        // CMS-wrapped mobileprovision with 7-day free-account span
+        let now = Utc::now();
+        let created = (now - chrono::Duration::days(1))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let expires = (now + chrono::Duration::days(6))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let prov_cms = format!(
+            "CMS_HEADER_BYTES<plist version=\"1.0\"><dict>\
+            <key>Name</key><string>iOS Team Provisioning Profile</string>\
+            <key>TeamName</key><string>Personal Free Team</string>\
+            <key>CreationDate</key><date>{created}</date>\
+            <key>ExpirationDate</key><date>{expires}</date>\
+            <key>ProvisionedDevices</key><array><string>00008140-AAA</string><string>00008101-BBB</string></array>\
+            <key>Entitlements</key><dict><key>get-task-allow</key><true/></dict>\
+            </dict></plist>CMS_TRAILER_BYTES"
+        );
+
+        let zip_bytes = build_synthetic_zip(&[
+            ("Payload/RealApp.app/Info.plist", plist, true),
+            ("Payload/RealApp.app/RealApp", &macho, true),
+            (
+                "Payload/RealApp.app/_CodeSignature/CodeResources",
+                b"sig",
+                true,
+            ),
+            (
+                "Payload/RealApp.app/embedded.mobileprovision",
+                prov_cms.as_bytes(),
+                true,
+            ),
+        ]);
+
+        let ipa_path = std::env::temp_dir().join(format!(
+            "iosmux-deflated-ipa-test-{}.ipa",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&ipa_path, &zip_bytes).unwrap();
+
+        // 1. `inspect_app_artifact` must decompress Deflate Info.plist
+        let app_rep = crate::inspect::inspect_app_artifact(&ipa_path).unwrap();
+        assert_eq!(app_rep.bundle_id.as_deref(), Some("com.demo.realapp"));
+        assert_eq!(app_rep.display_name.as_deref(), Some("RealApp"));
+        assert_eq!(app_rep.short_version.as_deref(), Some("1.2.3"));
+        assert_eq!(app_rep.executable_name.as_deref(), Some("RealApp"));
+        assert!(
+            app_rep
+                .tcc_permissions
+                .contains_key("NSCameraUsageDescription")
+        );
+
+        // 2. `inspect_artifact_for_lanes` must inspect .ipa Mach-O + signature + provisioning
+        let lane_rep = inspect_artifact_for_lanes(&ipa_path).unwrap();
+        assert_eq!(lane_rep.format, "ipa");
+        assert_eq!(lane_rep.bundle_id.as_deref(), Some("com.demo.realapp"));
+        assert!(lane_rep.has_code_signature);
+        assert!(lane_rep.has_embedded_mobileprovision);
+        assert!(!lane_rep.has_sc_info_sinf);
+        let m = lane_rep.macho.as_ref().unwrap();
+        assert_eq!(m.architectures, vec!["arm64"]);
+        assert_eq!(m.platform.as_deref(), Some("ios-device"));
+        assert_eq!(m.encrypted, Some(false));
+        let prov = lane_rep.provisioning.as_ref().unwrap();
+        assert_eq!(prov.team_name.as_deref(), Some("Personal Free Team"));
+        assert_eq!(prov.provisioned_devices_count, 2);
+        assert_eq!(prov.get_task_allow, Some(true));
+        assert!(!prov.expired);
+        assert!(prov.short_lived_7day);
+        assert!(
+            lane_rep
+                .lanes
+                .iter()
+                .find(|l| l.lane == "vphone")
+                .unwrap()
+                .compatible
+        );
+        let usb_lane = lane_rep.lanes.iter().find(|l| l.lane == "usb").unwrap();
+        assert!(usb_lane.compatible);
+        assert!(usb_lane.reason.contains("7-day"));
+
+        // 3. FairPlay SC_Info/*.sinf blocks vphone
+        let sinf_zip = build_synthetic_zip(&[
+            ("Payload/RealApp.app/Info.plist", plist, true),
+            ("Payload/RealApp.app/RealApp", &macho, true),
+            (
+                "Payload/RealApp.app/SC_Info/RealApp.sinf",
+                b"fairplay",
+                false,
+            ),
+        ]);
+        std::fs::write(&ipa_path, &sinf_zip).unwrap();
+        let sinf_rep = inspect_artifact_for_lanes(&ipa_path).unwrap();
+        assert!(sinf_rep.has_sc_info_sinf);
+        assert!(
+            !sinf_rep
+                .lanes
+                .iter()
+                .find(|l| l.lane == "vphone")
+                .unwrap()
+                .compatible
+        );
+
+        let _ = std::fs::remove_file(&ipa_path);
     }
 }

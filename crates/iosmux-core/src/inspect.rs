@@ -4,11 +4,165 @@
 //! and `NS*UsageDescription` TCC permission keys) with zero external dependencies.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 
+use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IosmuxError, Result};
+
+/// Entry metadata parsed from a ZIP Central Directory inside an `.ipa` archive.
+#[derive(Debug, Clone)]
+pub(crate) struct ZipCentralEntry {
+    pub name: String,
+    pub method: u16,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub local_header_offset: usize,
+}
+
+/// Parse the ZIP Central Directory of an `.ipa` buffer without external ZIP crates.
+pub(crate) fn parse_zip_central_directory(
+    data: &[u8],
+    context: &str,
+) -> Result<Vec<ZipCentralEntry>> {
+    if data.len() < 22 || &data[0..4] != b"PK\x03\x04" {
+        return Err(IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "file is not a valid ZIP/.ipa archive".into(),
+        });
+    }
+
+    let search_start = data.len().saturating_sub(65557);
+    let eocd_pos = (search_start..=data.len() - 22)
+        .rev()
+        .find(|&i| &data[i..i + 4] == b"PK\x05\x06")
+        .ok_or_else(|| IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "ZIP End of Central Directory not found".into(),
+        })?;
+
+    let cd_size = u32::from_le_bytes([
+        data[eocd_pos + 12],
+        data[eocd_pos + 13],
+        data[eocd_pos + 14],
+        data[eocd_pos + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        data[eocd_pos + 16],
+        data[eocd_pos + 17],
+        data[eocd_pos + 18],
+        data[eocd_pos + 19],
+    ]) as usize;
+
+    if cd_offset.saturating_add(cd_size) > data.len() {
+        return Err(IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "corrupt ZIP central directory bounds".into(),
+        });
+    }
+
+    let mut out = Vec::new();
+    let mut pos = cd_offset;
+    let end = cd_offset + cd_size;
+    while pos + 46 <= end && &data[pos..pos + 4] == b"PK\x01\x02" {
+        let method = u16::from_le_bytes([data[pos + 10], data[pos + 11]]);
+        let comp_sz = u32::from_le_bytes([
+            data[pos + 20],
+            data[pos + 21],
+            data[pos + 22],
+            data[pos + 23],
+        ]) as u64;
+        let uncomp_sz = u32::from_le_bytes([
+            data[pos + 24],
+            data[pos + 25],
+            data[pos + 26],
+            data[pos + 27],
+        ]) as u64;
+        let name_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([data[pos + 32], data[pos + 33]]) as usize;
+        let local_hdr_off = u32::from_le_bytes([
+            data[pos + 42],
+            data[pos + 43],
+            data[pos + 44],
+            data[pos + 45],
+        ]) as usize;
+
+        let name_end = pos + 46 + name_len;
+        if name_end > end {
+            break;
+        }
+        let name = String::from_utf8_lossy(&data[pos + 46..name_end]).into_owned();
+        out.push(ZipCentralEntry {
+            name,
+            method,
+            compressed_size: comp_sz,
+            uncompressed_size: uncomp_sz,
+            local_header_offset: local_hdr_off,
+        });
+        pos = name_end + extra_len + comment_len;
+    }
+    Ok(out)
+}
+
+/// Extract up to `max_bytes` of a ZIP entry (supporting both stored `method=0` and
+/// raw Deflate `method=8`).
+pub(crate) fn extract_zip_entry_bytes(
+    data: &[u8],
+    entry: &ZipCentralEntry,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let lh = entry.local_header_offset;
+    if lh + 30 > data.len() || &data[lh..lh + 4] != b"PK\x03\x04" {
+        return None;
+    }
+    let lh_name = u16::from_le_bytes([data[lh + 26], data[lh + 27]]) as usize;
+    let lh_extra = u16::from_le_bytes([data[lh + 28], data[lh + 29]]) as usize;
+    let start = lh + 30 + lh_name + lh_extra;
+
+    match entry.method {
+        0 => {
+            let len = (entry.uncompressed_size as usize).min(max_bytes);
+            let end = start.checked_add(len)?;
+            if end > data.len() {
+                return None;
+            }
+            Some(data[start..end].to_vec())
+        }
+        8 => {
+            let comp_len = entry.compressed_size as usize;
+            let end = start.checked_add(comp_len)?;
+            if end > data.len() {
+                return None;
+            }
+            let mut decoder = DeflateDecoder::new(&data[start..end]).take(max_bytes as u64);
+            let mut out = Vec::with_capacity((entry.uncompressed_size as usize).min(max_bytes));
+            decoder.read_to_end(&mut out).ok()?;
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn populate_report_from_plist_bytes(bytes: &[u8], report: &mut AppInspectionReport) {
+    if bytes.starts_with(b"bplist00") {
+        report.bundle_id = crate::artifact::extract_bplist_top_string(bytes, "CFBundleIdentifier");
+        report.display_name =
+            crate::artifact::extract_bplist_top_string(bytes, "CFBundleDisplayName")
+                .or_else(|| crate::artifact::extract_bplist_top_string(bytes, "CFBundleName"));
+        report.short_version =
+            crate::artifact::extract_bplist_top_string(bytes, "CFBundleShortVersionString");
+        report.build_version = crate::artifact::extract_bplist_top_string(bytes, "CFBundleVersion");
+        report.minimum_os_version =
+            crate::artifact::extract_bplist_top_string(bytes, "MinimumOSVersion");
+        report.executable_name =
+            crate::artifact::extract_bplist_top_string(bytes, "CFBundleExecutable");
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
+        populate_from_xml_plist(text, report);
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppFileEntry {
@@ -125,23 +279,7 @@ fn inspect_app_dir(root: &Path) -> Result<AppInspectionReport> {
     if plist_path.is_file()
         && let Ok(bytes) = std::fs::read(&plist_path)
     {
-        if bytes.starts_with(b"bplist00") {
-            report.bundle_id =
-                crate::artifact::extract_bplist_top_string(&bytes, "CFBundleIdentifier");
-            report.display_name =
-                crate::artifact::extract_bplist_top_string(&bytes, "CFBundleDisplayName")
-                    .or_else(|| crate::artifact::extract_bplist_top_string(&bytes, "CFBundleName"));
-            report.short_version =
-                crate::artifact::extract_bplist_top_string(&bytes, "CFBundleShortVersionString");
-            report.build_version =
-                crate::artifact::extract_bplist_top_string(&bytes, "CFBundleVersion");
-            report.minimum_os_version =
-                crate::artifact::extract_bplist_top_string(&bytes, "MinimumOSVersion");
-            report.executable_name =
-                crate::artifact::extract_bplist_top_string(&bytes, "CFBundleExecutable");
-        } else if let Ok(text) = String::from_utf8(bytes) {
-            populate_from_xml_plist(&text, &mut report);
-        }
+        populate_report_from_plist_bytes(&bytes, &mut report);
     }
 
     let mut entries = Vec::new();
@@ -190,45 +328,12 @@ fn walk_dir_collect(
     Ok(())
 }
 
-/// Pure-Rust ZIP Central Directory reader for `.ipa` files (no external crate needed).
+/// Pure-Rust ZIP Central Directory reader for `.ipa` files (supports stored + Deflate
+/// entries and both XML & binary `bplist00` `Info.plist`).
 fn inspect_ipa_zip(path: &Path) -> Result<AppInspectionReport> {
     let data = std::fs::read(path)?;
-    if data.len() < 22 || &data[0..4] != b"PK\x03\x04" {
-        return Err(IosmuxError::Parse {
-            context: format!("inspect_app_artifact({})", path.display()),
-            detail: "file is not a valid ZIP/.ipa archive".into(),
-        });
-    }
-
-    // Locate End of Central Directory record (EOCD signature 0x06054b50) within trailing 64KB
-    let search_start = data.len().saturating_sub(65557);
-    let eocd_pos = (search_start..=data.len() - 22)
-        .rev()
-        .find(|&i| &data[i..i + 4] == b"PK\x05\x06")
-        .ok_or_else(|| IosmuxError::Parse {
-            context: format!("inspect_app_artifact({})", path.display()),
-            detail: "ZIP End of Central Directory not found".into(),
-        })?;
-
-    let cd_size = u32::from_le_bytes([
-        data[eocd_pos + 12],
-        data[eocd_pos + 13],
-        data[eocd_pos + 14],
-        data[eocd_pos + 15],
-    ]) as usize;
-    let cd_offset = u32::from_le_bytes([
-        data[eocd_pos + 16],
-        data[eocd_pos + 17],
-        data[eocd_pos + 18],
-        data[eocd_pos + 19],
-    ]) as usize;
-
-    if cd_offset.saturating_add(cd_size) > data.len() {
-        return Err(IosmuxError::Parse {
-            context: format!("inspect_app_artifact({})", path.display()),
-            detail: "corrupt ZIP central directory bounds".into(),
-        });
-    }
+    let ctx = format!("inspect_app_artifact({})", path.display());
+    let cd_entries = parse_zip_central_directory(&data, &ctx)?;
 
     let mut report = AppInspectionReport {
         artifact_path: path.display().to_string(),
@@ -237,65 +342,24 @@ fn inspect_ipa_zip(path: &Path) -> Result<AppInspectionReport> {
         ..AppInspectionReport::default()
     };
 
-    // First pass: extract stored (method 0) Info.plist if present + collect entries
     let mut raw_entries: Vec<(String, u64, u64)> = Vec::new();
-    let mut pos = cd_offset;
-    let end = cd_offset + cd_size;
-    while pos + 46 <= end && &data[pos..pos + 4] == b"PK\x01\x02" {
-        let method = u16::from_le_bytes([data[pos + 10], data[pos + 11]]);
-        let comp_sz = u32::from_le_bytes([
-            data[pos + 20],
-            data[pos + 21],
-            data[pos + 22],
-            data[pos + 23],
-        ]) as u64;
-        let uncomp_sz = u32::from_le_bytes([
-            data[pos + 24],
-            data[pos + 25],
-            data[pos + 26],
-            data[pos + 27],
-        ]) as u64;
-        let name_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([data[pos + 32], data[pos + 33]]) as usize;
-        let local_hdr_off = u32::from_le_bytes([
-            data[pos + 42],
-            data[pos + 43],
-            data[pos + 44],
-            data[pos + 45],
-        ]) as usize;
-
-        let name_end = pos + 46 + name_len;
-        if name_end > end {
-            break;
+    for entry in &cd_entries {
+        if entry.name.ends_with('/') {
+            continue;
         }
-        let name = String::from_utf8_lossy(&data[pos + 46..name_end]).into_owned();
-        if !name.ends_with('/') {
-            // Check top-level Payload/*.app/Info.plist (stored uncompressed -> parse directly)
-            if name.starts_with("Payload/")
-                && name.ends_with(".app/Info.plist")
-                && name.matches('/').count() == 2
-                && method == 0
-                && local_hdr_off + 30 <= data.len()
-                && &data[local_hdr_off..local_hdr_off + 4] == b"PK\x03\x04"
-            {
-                let lh_name =
-                    u16::from_le_bytes([data[local_hdr_off + 26], data[local_hdr_off + 27]])
-                        as usize;
-                let lh_extra =
-                    u16::from_le_bytes([data[local_hdr_off + 28], data[local_hdr_off + 29]])
-                        as usize;
-                let payload_start = local_hdr_off + 30 + lh_name + lh_extra;
-                let payload_end = payload_start.saturating_add(uncomp_sz as usize);
-                if payload_end <= data.len()
-                    && let Ok(text) = std::str::from_utf8(&data[payload_start..payload_end])
-                {
-                    populate_from_xml_plist(text, &mut report);
-                }
-            }
-            raw_entries.push((name, uncomp_sz, comp_sz));
+        // Extract top-level Payload/*.app/Info.plist (stored OR deflated, XML OR bplist00)
+        if entry.name.starts_with("Payload/")
+            && entry.name.ends_with(".app/Info.plist")
+            && entry.name.matches('/').count() == 2
+            && let Some(bytes) = extract_zip_entry_bytes(&data, entry, 2 * 1024 * 1024)
+        {
+            populate_report_from_plist_bytes(&bytes, &mut report);
         }
-        pos = name_end + extra_len + comment_len;
+        raw_entries.push((
+            entry.name.clone(),
+            entry.uncompressed_size,
+            entry.compressed_size,
+        ));
     }
 
     let mut entries = Vec::with_capacity(raw_entries.len());

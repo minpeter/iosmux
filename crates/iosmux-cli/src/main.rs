@@ -653,6 +653,19 @@ enum Commands {
         /// Optional comma-separated tool groups to disclose (`core,qa,system,flow,session`, overrides `--profile`)
         #[arg(long, value_delimiter = ',')]
         tool_groups: Vec<String>,
+        /// Strictly opt-in `agent-trajectory/v1` session directory (or set both IOSMUX_TRAJECTORY_CAPTURE=1 and IOSMUX_TRAJECTORY_DIR)
+        #[arg(long)]
+        trajectory_dir: Option<PathBuf>,
+    },
+
+    /// Aggregate opt-in `agent-trajectory/v1` session telemetry, latency, error rates, and token savings
+    Usage {
+        /// Trajectory root director(ies) to scan (defaults to IOSMUX_TRAJECTORY_DIR, AGENT_IPHONE_TRAJECTORY_DIR, ~/.local/share/{iosmux,agent-iphone}/trajectories)
+        #[arg(long = "dir")]
+        dirs: Vec<PathBuf>,
+        /// Lookback window in days (`0` = all time)
+        #[arg(long, default_value_t = 7)]
+        days: u32,
     },
 
     /// Start a persistent newline-delimited JSON stdio daemon bound to one device (zero per-command startup overhead)
@@ -2709,6 +2722,21 @@ async fn main() -> Result<()> {
         return run_init(out, *force, cli.json).await;
     }
 
+    if let Commands::Usage { dirs, days } = &cli.command {
+        let roots = if dirs.is_empty() {
+            iosmux_core::default_usage_roots()
+        } else {
+            dirs.clone()
+        };
+        let report = iosmux_core::aggregate_usage(&roots, *days);
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print_usage_human(&report);
+        }
+        return Ok(());
+    }
+
     if let Commands::Saved { binary, action } = &cli.command {
         let cfg_stub: DeviceConfig = serde_json::from_value(json!({
             "id": "x86sim-saved",
@@ -2998,6 +3026,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Init { .. }
+        | Commands::Usage { .. }
         | Commands::Diff { .. }
         | Commands::InspectApp { .. }
         | Commands::Report { .. }
@@ -5804,6 +5833,7 @@ async fn main() -> Result<()> {
             profile,
             record,
             tool_groups,
+            trajectory_dir,
         } => {
             let parsed_profile = McpProfile::parse(&profile).map_err(anyhow::Error::msg)?;
             let drivers = build_drivers(&cfg, false)?;
@@ -5814,6 +5844,12 @@ async fn main() -> Result<()> {
             }
             if !tool_groups.is_empty() {
                 srv = srv.with_tool_groups(tool_groups);
+            }
+            let traj_cfg = iosmux_core::TrajectoryConfig::resolve(trajectory_dir.as_deref());
+            if traj_cfg.is_some() {
+                let owner = LeaseManager::default_owner("iosmux-mcp");
+                let collector = iosmux_core::TrajectoryCollector::new(traj_cfg, "mcp", &owner);
+                srv = srv.with_trajectory(collector);
             }
             srv.run_stdio().await?;
         }
@@ -5831,6 +5867,56 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_usage_human(report: &iosmux_core::UsageReport) {
+    let window = if report.days == 0 {
+        "all time".to_string()
+    } else {
+        format!("last {}d", report.days)
+    };
+    println!("iosmux usage ({window})");
+    if report.scanned_roots.is_empty() {
+        println!(
+            "  no trajectory directories found (enable capture with `iosmux mcp --trajectory-dir <DIR>` or IOSMUX_TRAJECTORY_CAPTURE=1 + IOSMUX_TRAJECTORY_DIR=<DIR>)"
+        );
+        return;
+    }
+    println!("  roots:      {}", report.scanned_roots.join(", "));
+    println!(
+        "  sessions:   {}   calls: {}   errors: {} ({:.1}%)",
+        report.sessions, report.total_calls, report.total_errors, report.error_rate_pct
+    );
+    println!(
+        "  latency:    avg {:.1}ms   p95 {}ms   total {}ms",
+        report.avg_duration_ms, report.p95_duration_ms, report.total_duration_ms
+    );
+    println!(
+        "  efficiency: screenshots {} (dedup {})   short-circuits {}   est. tokens saved ~{}",
+        report.screenshots_captured,
+        report.deduplicated_screenshots,
+        report.unchanged_short_circuits,
+        report.estimated_tokens_saved
+    );
+    if !report.by_tool.is_empty() {
+        println!("\n  top tools:");
+        for row in report.by_tool.iter().take(12) {
+            println!(
+                "    {:<24} calls={:<5} err={:<4} avg={:>6.1}ms  p95={:>5}ms",
+                row.tool, row.calls, row.errors, row.avg_ms, row.p95_ms
+            );
+        }
+    }
+    if !report.by_device.is_empty() {
+        println!("\n  by device:");
+        for row in &report.by_device {
+            let drv = row.driver.as_deref().unwrap_or("-");
+            println!(
+                "    {:<24} driver={:<12} calls={:<5} err={:<4} total={}ms",
+                row.device_id, drv, row.calls, row.errors, row.total_ms
+            );
+        }
+    }
 }
 
 fn print_exec_human(device_id: &str, action: &ExecAction, val: &Value) {

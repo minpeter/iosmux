@@ -1,0 +1,156 @@
+name: Release (Rust Binaries - 4 Targets)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing vX.Y.Z tag to build and package"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact_id }} (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact_id: darwin-arm64
+            target: aarch64-apple-darwin
+            runner: macos-latest
+            build_mode: native
+          - artifact_id: darwin-x86_64
+            target: x86_64-apple-darwin
+            runner: macos-latest
+            build_mode: native
+          - artifact_id: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            build_mode: native
+          - artifact_id: linux-arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-latest
+            build_mode: linux-cross
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.artifact_id }}-${{ matrix.target }}
+
+      - name: Install Linux aarch64 cross-compilation toolchain
+        if: matrix.build_mode == 'linux-cross'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross
+
+      - name: Build native release binary
+        if: matrix.build_mode == 'native'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}" -p iosmux-cli --bin iosmux
+
+      - name: Cross-build Linux arm64 release binary
+        if: matrix.build_mode == 'linux-cross'
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          PKG_CONFIG_ALLOW_CROSS: "1"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}" -p iosmux-cli --bin iosmux
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          NAME="iosmux-${TAG}-${{ matrix.artifact_id }}"
+          BIN_DIR="target/${{ matrix.target }}/release"
+
+          mkdir -p "dist/${NAME}"
+          cp "${BIN_DIR}/iosmux" "dist/${NAME}/"
+          cp LICENSE README.md CHANGELOG.md iosmux.example.toml server.json "dist/${NAME}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          ls -lh "dist/${NAME}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact_id }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify all 4 target archives & generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          cd dist
+
+          EXPECTED=(
+            "iosmux-${TAG}-darwin-arm64.tar.gz"
+            "iosmux-${TAG}-darwin-x86_64.tar.gz"
+            "iosmux-${TAG}-linux-x86_64.tar.gz"
+            "iosmux-${TAG}-linux-arm64.tar.gz"
+          )
+
+          for archive in "${EXPECTED[@]}"; do
+            if [[ ! -f "${archive}" ]]; then
+              echo "ERROR: Missing expected release archive: ${archive}" >&2
+              exit 1
+            fi
+          done
+
+          LC_ALL=C sha256sum "${EXPECTED[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          REPO="${{ github.repository }}"
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --repo "${REPO}" --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --repo "${REPO}" \
+              --title "iosmux ${TAG}" \
+              --generate-notes
+          fi

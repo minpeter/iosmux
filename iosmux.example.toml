@@ -103,6 +103,10 @@ driver = "usb"
 kind = "physical_iphone"
 # Optional direct Wi-Fi LAN (`--wifi-host`) or Tailscale WAN (`--tailnet-ip`, 100.64.0.0/10 / fd7a:115c:a1e0::/48):
 # device_ip = "100.64.0.42"
+# Optional per-device `agent-iphone` daemon socket or runtime dir (for multi-device systemd units like `agent-iphone@ipad.service`):
+# agent_iphone_runtime_dir = "/run/user/1000/agent-iphone-ipad"
+# agent_iphone_socket = "/run/user/1000/agent-iphone-ipad/daemon.sock"
+# bridge_control_lock = false
 agent_iphone_cmd = "agent-iphone"
 prefer_zero_wda_ios27 = true
 

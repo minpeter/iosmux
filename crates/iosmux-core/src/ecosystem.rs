@@ -122,12 +122,23 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "vphone-cli",
             EcosystemCategory::SimulatorRuntime,
             "vphone-cli",
-            "https://github.com/vphone-linux",
+            "https://github.com/Lakr233/vphone-cli",
             "MIT / GPL-2.0 (QEMU)",
-            &["linux-arm64", "linux-x86_64"],
-            "Virtualized ARM64 iOS (vresearch101) with native UI tree and QMP screendump",
-            "Install vphone-cli alongside QEMU vresearch101 VM",
+            &["linux-arm64", "linux-x86_64", "macos-arm64"],
+            "Virtualized ARM64 iOS (vresearch101) with native UI tree, WebRTC/QMP streaming & automation (v3.1.1+)",
+            "Install vphone-cli from https://github.com/Lakr233/vphone-cli",
             "VphoneDriver",
+        ),
+        tool(
+            "isim",
+            EcosystemCategory::SimulatorRuntime,
+            "isim",
+            "https://github.com/kolabs-dev/isim",
+            "MIT",
+            &["linux-x86_64", "linux-arm64"],
+            "Clean-room MIT Linux iOS Simulator runtime (pure-Rust Mach-O/dyld loader + UIKit/SwiftUI harness)",
+            "Build from https://github.com/kolabs-dev/isim (experimental clean-room MIT lane)",
+            "Tracked clean-room MIT runtime",
         ),
         // 2. Linux Swift / iOS Build & Preview Toolchains
         tool(
@@ -140,6 +151,28 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "Cross-platform Xcode replacement: build, sign, and deploy SwiftPM iOS apps on Linux",
             "Install from https://github.com/xtool-org/xtool/releases",
             "iosmux xtool / iosmux_xtool",
+        ),
+        tool(
+            "rxctools",
+            EcosystemCategory::LinuxSwiftBuild,
+            "rxctools",
+            "https://github.com/kmagiera/rxctools",
+            "MIT",
+            &["linux", "macos"],
+            "Pure-Rust open-source `actool` / `ibtool` / `momc` / `mapc` asset & CoreData compiler replacement for Linux",
+            "cargo install rxctools (or https://github.com/kmagiera/rxctools)",
+            "Linux Swift/iOS asset compilation reference",
+        ),
+        tool(
+            "isideload",
+            EcosystemCategory::LinuxSwiftBuild,
+            "isideload",
+            "https://github.com/nab138/isideload",
+            "MIT",
+            &["linux", "macos", "windows"],
+            "Pure-Rust cross-platform iOS app signer & sideloader (free & paid Apple ID provisioning, Anisette-ready)",
+            "cargo install isideload (or https://github.com/nab138/isideload)",
+            "Linux signing/sideloading reference alongside zsign",
         ),
         tool(
             "peek",
@@ -236,12 +269,34 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "agent-iphone",
             EcosystemCategory::AutomationRunner,
             "agent-iphone",
-            "local/agent-iphone",
+            "https://github.com/minpeter/agent-iphone",
             "MIT",
-            &["linux", "macos"],
-            "Zero-WDA CoreDevice RSD iOS 27+ physical device daemon (USB-C, Wi-Fi LAN, Tailscale WAN)",
-            "Installed via uv tool install agent-iphone",
+            &["linux", "macos", "windows"],
+            "Pure-Rust zero-WDA CoreDevice RSD iOS 17–27+ physical device daemon (USB-C, Wi-Fi LAN, Tailscale WAN, clipboard, alerts, ax-action, control-lock)",
+            "cargo install agent-iphone (or GitHub Releases: https://github.com/minpeter/agent-iphone/releases)",
             "UsbDriver",
+        ),
+        tool(
+            "mobile-build-mcp",
+            EcosystemCategory::AutomationRunner,
+            "mobile-build-mcp",
+            "https://github.com/getsentry/MobileBuildMCP",
+            "MIT",
+            &["macos", "linux"],
+            "Sentry MobileBuildMCP for structured Xcode/Gradle mobile build diagnostics and project automation",
+            "npx -y @sentry/mobile-build-mcp (https://github.com/getsentry/MobileBuildMCP)",
+            "macOS/CI build MCP reference",
+        ),
+        tool(
+            "device-hub-pro",
+            EcosystemCategory::PhysicalFarm,
+            "device-hub-pro",
+            "https://github.com/gitemre/device-hub-pro",
+            "MIT",
+            &["macos", "linux"],
+            "Multi-device iOS/Android physical farm dashboard & remote session broker",
+            "https://github.com/gitemre/device-hub-pro",
+            "Physical farm reference",
         ),
         tool(
             "agent-device",
@@ -912,7 +967,9 @@ pub fn plan_ecosystem_installs(
             ("simbox", _, _, "local") => Some("uv tool install simbox==0.2.2".to_string()),
             ("pymobiledevice3", _, _, "local") => Some("uv tool install pymobiledevice3".to_string()),
             ("mitmdump", _, _, "local") => Some("uv tool install mitmproxy".to_string()),
-            ("agent-iphone", _, _, "local") => Some("uv tool install agent-iphone".to_string()),
+            ("agent-iphone", _, _, "local") => Some("cargo install agent-iphone".to_string()),
+            ("isideload", _, _, "local") => Some("cargo install isideload".to_string()),
+            ("rxctools", _, _, "local") => Some("cargo install rxctools".to_string()),
             ("go-ios", _, _, "local") => Some("npm i -g go-ios".to_string()),
             ("argent", _, _, "local") => Some("npm i -g @swmansion/argent".to_string()),
             ("peek", true, _, "local") => Some(
@@ -1098,5 +1155,12 @@ mod tests {
         let ss = plan.iter().find(|a| a.tool_id == "simslim").unwrap();
         assert_eq!(ss.host, "macbox");
         assert!(ss.auto_installable);
+
+        let rust_plan = plan_ecosystem_installs(&report, "linux", &["agent-iphone".into()]);
+        assert_eq!(rust_plan.len(), 1);
+        assert_eq!(
+            rust_plan[0].command.as_deref(),
+            Some("cargo install agent-iphone")
+        );
     }
 }

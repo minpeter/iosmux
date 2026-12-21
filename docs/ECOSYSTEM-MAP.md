@@ -1,4 +1,4 @@
-# Apple / iOS / watchOS / visionOS / tvOS Open-Source Ecosystem Map (`iosmux v0.6.0`)
+# Apple / iOS / watchOS / visionOS / tvOS Open-Source Ecosystem Map (`iosmux v0.8.0+`)
 
 Comprehensive inventory of open-source runtimes, Linux builders, live previews, chaos/verification engines, UI automation frameworks, device farm bridges, and macOS VM hypervisors integrated or tracked by `iosmux`.
 
@@ -12,7 +12,8 @@ All external tools are invoked **strictly out-of-process** over CLI / SSH / QMP 
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
 | **`x86sim`** | `x86sim/x86sim` | ★753+ | GPL-3.0 (isolated) | Linux x86_64 | VM-less Apple 27.x Simulators (**iOS, iPadOS, watchOS, visionOS, tvOS, Duo**) via ARM64→x86_64 AOT + Darling + Vulkan `mtlvk` | `X86SimDriver`, `iosmux runtime`, `iosmux pair`, `iosmux pool` |
 | **`simslim`** | `MobAI-App/simslim` | ★5,087 | MIT | macOS | Disables ~180 unneeded simulator background daemons (~4× less RAM per sim across iOS/watchOS/tvOS/visionOS) | `SimDriver` (`simslim_mode = "auto"`) |
-| **`vphone-linux`** | `vphone-linux` | — | MIT / GPL-2.0 | Linux ARM64/x86_64 | Virtualized ARM64 iOS (`vresearch101`) with `vphone-cli` + QEMU QMP | `VphoneDriver` |
+| **`vphone-cli`** | `Lakr233/vphone-cli` | — | MIT / GPL-2.0 | Linux / macOS ARM64 | Virtualized ARM64 iOS (`vresearch101`) with `vphone-cli` (v3.1.1+) + QEMU QMP | `VphoneDriver` |
+| **`isim`** | `kolabs-dev/isim` | — | MIT | Linux x86_64 / ARM64 | Clean-room MIT Linux iOS Simulator runtime (pure-Rust Mach-O/dyld loader + UIKit/SwiftUI harness) | Cataloged clean-room MIT lane |
 
 ## 2. Linux-Native Swift / iOS Build & Live Preview Toolchains
 
@@ -22,6 +23,9 @@ All external tools are invoked **strictly out-of-process** over CLI / SSH / QMP 
 | **`peek`** | `kimikr/peek` | ★30 (Dec 2026 new) | MIT | Linux → real iPhone | Live SwiftUI `#Preview` / `@main` hot-reload (1–2s signed `.dylib` → `dlopen`) + `peek test` on real iPhone without a Mac | `iosmux preview peek`, `iosmux_preview` MCP |
 | **`Carryseed`** | `everettjf/carryseed` | ★455 | GPL-3.0 (isolated) | Apple Silicon Mac | Live SwiftUI previews for iOS, watchOS, visionOS, and macOS | Tracked (Apple Silicon Mac only) |
 | **`zsign`** | `zhlynn/zsign` | ★3,000+ | MIT | Linux / macOS | Cross-platform Mach-O & `.ipa` signing with `.p12` + `.mobileprovision` | `iosmux artifact resign` |
+| **`isideload`** | `nab138/isideload` | — | MIT | Linux / macOS / Win | Pure-Rust cross-platform iOS `.ipa` signer & sideloader (free & paid Apple ID provisioning) | Cataloged in `iosmux ecosystem` |
+| **`rxctools`** | `kmagiera/rxctools` | — | MIT | Linux / macOS | Pure-Rust open-source `actool` / `ibtool` / `momc` / `mapc` asset & CoreData compiler for Linux | Cataloged in `iosmux ecosystem` |
+| **`Project Malum`** | `Cam396/ProjectMalum` | — | OSS | Linux / macOS / iOS | Research reference for unsigned/JIT/sideloading workflows alongside `LiveContainer + SideStore` | Reference |
 | **`axe` (SwiftUI)** | `k-kohey/axe` | ★103 | MIT | macOS | CLI SwiftUI preview hot reloader | Reference |
 | **`ios-builder`** | `MobAI-App/ios-builder` | ★1,274 | MIT | Linux / CI | Build & develop iOS apps without a Mac using GitHub Actions / Codemagic / Bitrise + hot reload | Reference |
 
@@ -45,7 +49,8 @@ All external tools are invoked **strictly out-of-process** over CLI / SSH / QMP 
 
 | Tool | Repo | Stars (Dec 2026) | License | Host OS | Role | `iosmux` Integration |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
-| **`agent-iphone`** | local | — | MIT | Linux / macOS | Zero-WDA CoreDevice RSD physical iOS 27+ daemon (USB-C, Wi-Fi, Tailscale) | `UsbDriver` |
+| **`agent-iphone`** | `minpeter/agent-iphone` | — | MIT | Linux / macOS / Win | Pure-Rust zero-WDA CoreDevice RSD physical iOS 17–27+ daemon (`v0.4.19+`, USB-C, Wi-Fi, Tailscale, clipboard, alerts, `ax-action`, `control-lock`) | `UsbDriver` |
+| **`MobileBuildMCP`** | `getsentry/MobileBuildMCP` | — | MIT | macOS / Linux | Sentry MCP server for structured mobile build diagnostics & project automation | Cataloged in `iosmux ecosystem` |
 | **`argent`** | `software-mansion/argent` | ★3,413 | MIT | macOS / Linux | Token-efficient AI agent toolkit for iOS, Android, web, macOS & TV (drive UI, E2E, profile) | Cataloged in `iosmux ecosystem` |
 | **`baguette`** | `tddworks/baguette` | ★2,383 | Apache-2.0 | macOS | Headless control for simulators & real iPhones with 60fps streaming, 3D models & multi-finger gestures | `SimDriver` (`sim_backend = "baguette"`) |
 | **`sim-use`** | `lycorp-jp/sim-use` | ★1,600 | Apache-2.0 | macOS | AI agent eyes & hands on iOS Simulator & Android | `SimDriver` (`sim_backend = "sim-use"`) |
@@ -60,6 +65,7 @@ All external tools are invoked **strictly out-of-process** over CLI / SSH / QMP 
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
 | **`pymobiledevice3`** | `doronz88/pymobiledevice3` | ★4,000+ | GPL-3.0 (isolated) | Linux / macOS | Lockdown, DDI mount, DVT Instruments, crash logs, RSD tunnels | `iosmux farm pmd3`, `iosmux_farm` MCP |
 | **`go-ios`** | `danielpaulus/go-ios` | ★2,392 | MIT | Linux / macOS / Win | Single-binary Go iOS controller (RSD tunnel, DDI, WDA, syslog, crash reports, location) | `iosmux farm go-ios`, `iosmux_farm` MCP |
+| **`device-hub-pro`** | `gitemre/device-hub-pro` | — | MIT | Linux / macOS | Multi-device iOS/Android physical farm dashboard & remote session broker | Cataloged in `iosmux ecosystem` |
 | **`Reloc` / `iReloc`** | `Reukix/Reloc`, `copymuse/iReloc` | ★5,660 / ★1,356 | MIT | Linux / macOS | Accessory-level virtual GPS simulator (iAP2 / MFi-v3 / NMEA) | `iosmux farm reloc` |
 | **`usbip` / `netmuxd` / `uhubctl`** | Linux kernel / `jkcoxson/netmuxd` / `mvp/uhubctl` | — | GPL-2.0 / MIT | Linux | Remote USB-over-IP passthrough, TCP usbmuxd bridge, per-port USB power cycling | `iosmux farm usbip/netmuxd/uhubctl` |
 | **`devicectl` / `WDA` / `idb`** | Apple / Appium / Meta | — | Proprietary / Apache-2.0 / MIT | macOS / HTTP | Official CoreDevice CLI, legacy iOS 15–18 WDA HTTP fallback, Facebook `idb` | `iosmux farm devicectl/wda/idb` |

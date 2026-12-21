@@ -587,4 +587,27 @@ pub trait IosDriver: Send + Sync {
         }
         self.press_key(&KeyAction::Named(combo.join("+"))).await
     }
+
+    /// Inspect or handle an active iOS system alert / permission dialog
+    /// (`action`: `"status"`, `"dismiss"`, `"accept"`, or `"tap"`).
+    async fn handle_alert(
+        &self,
+        _action: &str,
+        _label: Option<&str>,
+        _confirm_risky: bool,
+    ) -> Result<Value> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "handle_alert".into(),
+        })
+    }
+
+    /// Invoke a native iOS accessibility action directly on a target UI element
+    /// (`activate`, `increment`, `decrement`, `scroll_to_visible`, `show_menu`, `magic_tap`).
+    async fn ax_action(&self, _target: &TapTarget, _action: &str) -> Result<Value> {
+        Err(IosmuxError::Unsupported {
+            driver: self.id().into(),
+            op: "ax_action".into(),
+        })
+    }
 }

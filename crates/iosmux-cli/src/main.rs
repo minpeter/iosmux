@@ -898,6 +898,22 @@ enum ExecAction {
     },
     /// Read text from the device pasteboard
     ClipboardGet,
+    /// Inspect or handle an active iOS system alert (`status`, `dismiss`, `accept`, `tap`)
+    Alert {
+        #[arg(default_value = "status")]
+        action: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        confirm_risky: bool,
+    },
+    /// Perform a native iOS accessibility action (`activate`, `increment`, `decrement`, `scroll_to_visible`, `show_menu`, `magic_tap`)
+    AxAction {
+        /// Target selector (`@eN`, `id:...`, `role:label`, or plain text)
+        target: String,
+        #[arg(default_value = "activate")]
+        action: String,
+    },
     /// List installed applications
     ListApps,
     /// Uninstall an installed application by bundle ID
@@ -2037,6 +2053,29 @@ async fn exec_single_device(
             Ok(
                 json!({ "ok": true, "device_id": device_id, "action": "clipboard_get", "text": text }),
             )
+        }
+        ExecAction::Alert {
+            action,
+            label,
+            confirm_risky,
+        } => {
+            let res = drv
+                .handle_alert(action, label.as_deref(), *confirm_risky)
+                .await?;
+            Ok(json!({ "ok": true, "device_id": device_id, "action": "alert", "result": res }))
+        }
+        ExecAction::AxAction { target, action } => {
+            let parsed_target = if target.trim().starts_with('@') {
+                TapTarget::Ref {
+                    ref_id: target.trim().to_string(),
+                }
+            } else {
+                TapTarget::Text {
+                    query: target.trim().to_string(),
+                }
+            };
+            let res = drv.ax_action(&parsed_target, action).await?;
+            Ok(json!({ "ok": true, "device_id": device_id, "action": "ax_action", "result": res }))
         }
         ExecAction::ListApps => {
             let apps = drv.list_apps().await?;
@@ -4128,6 +4167,9 @@ async fn main() -> Result<()> {
                 pregrant_tcc: true,
                 park_with_qmp_stop: true,
                 agent_iphone_cmd: None,
+                agent_iphone_socket: None,
+                agent_iphone_runtime_dir: None,
+                bridge_control_lock: false,
                 device_ip: None,
                 prefer_zero_wda_ios27: true,
             };
@@ -4175,6 +4217,9 @@ async fn main() -> Result<()> {
                 pregrant_tcc: true,
                 park_with_qmp_stop: true,
                 agent_iphone_cmd: None,
+                agent_iphone_socket: None,
+                agent_iphone_runtime_dir: None,
+                bridge_control_lock: false,
                 device_ip: None,
                 prefer_zero_wda_ios27: true,
             };

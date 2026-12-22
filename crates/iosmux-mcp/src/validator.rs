@@ -80,6 +80,19 @@ impl ToolError {
         }
     }
 
+    pub fn hidden_tool(tool_name: &str) -> Self {
+        let safe_name = truncate_echo(tool_name);
+        Self {
+            code: ErrorCode::AuthScopeDenied,
+            message: format!(
+                "tool `{safe_name}` is not enabled in the active MCP profile or tool groups"
+            ),
+            retryable: false,
+            retry_hint: "Call tools/list to inspect enabled tools for this server profile.".into(),
+            details: None,
+        }
+    }
+
     /// Serialize to canonical compact JSON envelope `{ "error": ..., "success": false }`.
     pub fn to_mcp_json_string(&self) -> String {
         canonical_json_string(&json!({
@@ -154,11 +167,20 @@ pub fn validate_tool_arguments(
             "Pass a JSON object matching the tool's inputSchema.",
         ));
     }
-    validate_node(tool_name, schema, args, "$", 0)
+    validate_node(tool_name, schema, schema, args, "$", 0)
+}
+
+fn resolve_local_ref<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
+    let ptr = pointer.strip_prefix('#')?;
+    if ptr.is_empty() {
+        return Some(root);
+    }
+    root.pointer(ptr)
 }
 
 fn validate_node(
     tool_name: &str,
+    root_schema: &Value,
     schema: &Value,
     value: &Value,
     path: &str,
@@ -171,25 +193,70 @@ fn validate_node(
         ));
     }
 
+    if let Some(b) = schema.as_bool() {
+        return if b {
+            Ok(())
+        } else {
+            Err(ToolError::validation(
+                format!("value at `{path}` is disallowed by `false` schema"),
+                format!("Remove or change `{path}`."),
+            ))
+        };
+    }
+
     let Some(sobj) = schema.as_object() else {
         return Ok(());
     };
 
+    // Follow local `$ref` pointers (and continue evaluating Draft 2020-12 sibling keywords).
+    if let Some(ref_uri) = sobj.get("$ref").and_then(Value::as_str) {
+        let lower = ref_uri.trim().to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("file://")
+            || !ref_uri.starts_with('#')
+        {
+            return Err(ToolError::validation(
+                format!(
+                    "external $ref `{}` at `{path}` is forbidden",
+                    truncate_echo(ref_uri)
+                ),
+                "Inline local schema definitions under root $defs.",
+            ));
+        }
+        let Some(target) = resolve_local_ref(root_schema, ref_uri) else {
+            return Err(ToolError::validation(
+                format!(
+                    "unresolved internal $ref `{}` at `{path}`",
+                    truncate_echo(ref_uri)
+                ),
+                "Fix the tool schema so internal $ref resolves under root $defs.",
+            ));
+        };
+        validate_node(tool_name, root_schema, target, value, path, depth + 1)?;
+    }
+
     // Composition: `anyOf`
     if let Some(branches) = sobj.get("anyOf").and_then(Value::as_array) {
+        let mut matched = false;
         let mut last_err: Option<ToolError> = None;
         for br in branches {
-            match validate_node(tool_name, br, value, path, depth + 1) {
-                Ok(()) => return Ok(()),
+            match validate_node(tool_name, root_schema, br, value, path, depth + 1) {
+                Ok(()) => {
+                    matched = true;
+                    break;
+                }
                 Err(e) => last_err = Some(e),
             }
         }
-        return Err(last_err.unwrap_or_else(|| {
-            ToolError::validation(
-                format!("value at `{path}` did not match any allowed schema branch"),
-                format!("Inspect `{tool_name}` inputSchema for accepted types at `{path}`."),
-            )
-        }));
+        if !matched {
+            return Err(last_err.unwrap_or_else(|| {
+                ToolError::validation(
+                    format!("value at `{path}` did not match any allowed schema branch"),
+                    format!("Inspect `{tool_name}` inputSchema for accepted types at `{path}`."),
+                )
+            }));
+        }
     }
 
     // Composition: `oneOf` (exclusive matching)
@@ -197,13 +264,10 @@ fn validate_node(
         let mut matches = 0usize;
         let mut last_err: Option<ToolError> = None;
         for br in branches {
-            match validate_node(tool_name, br, value, path, depth + 1) {
+            match validate_node(tool_name, root_schema, br, value, path, depth + 1) {
                 Ok(()) => matches += 1,
                 Err(e) => last_err = Some(e),
             }
-        }
-        if matches == 1 {
-            return Ok(());
         }
         if matches > 1 {
             return Err(ToolError::validation(
@@ -211,12 +275,31 @@ fn validate_node(
                 "Provide fields matching exactly one variant.",
             ));
         }
-        return Err(last_err.unwrap_or_else(|| {
-            ToolError::validation(
-                format!("value at `{path}` matched 0 branches of `oneOf`"),
-                "Provide fields matching one allowed variant.",
-            )
-        }));
+        if matches == 0 {
+            return Err(last_err.unwrap_or_else(|| {
+                ToolError::validation(
+                    format!("value at `{path}` matched 0 branches of `oneOf`"),
+                    "Provide fields matching one allowed variant.",
+                )
+            }));
+        }
+    }
+
+    // Composition: `allOf`
+    if let Some(branches) = sobj.get("allOf").and_then(Value::as_array) {
+        for br in branches {
+            validate_node(tool_name, root_schema, br, value, path, depth + 1)?;
+        }
+    }
+
+    // Composition: `not`
+    if let Some(not_schema) = sobj.get("not")
+        && validate_node(tool_name, root_schema, not_schema, value, path, depth + 1).is_ok()
+    {
+        return Err(ToolError::validation(
+            format!("value at `{path}` must NOT match negated `not` schema"),
+            format!("Provide a value at `{path}` that satisfies the negated constraint."),
+        ));
     }
 
     // Type check
@@ -312,6 +395,17 @@ fn validate_node(
                 ));
             }
         }
+        if let Some(fmt) = sobj.get("format").and_then(Value::as_str)
+            && !validate_string_format(fmt, s)
+        {
+            return Err(ToolError::validation(
+                format!(
+                    "string `{}` at `{path}` does not match format `{fmt}`",
+                    truncate_echo(s)
+                ),
+                format!("Provide a valid `{fmt}` value for `{path}`."),
+            ));
+        }
     }
 
     // Numeric constraints
@@ -348,6 +442,16 @@ fn validate_node(
                 format!("Pass a value strictly less than {emax} for `{path}`."),
             ));
         }
+        if let Some(mult) = sobj.get("multipleOf").and_then(Value::as_f64)
+            && mult.is_finite()
+            && mult > 0.0
+            && !is_multiple_of(num, mult)
+        {
+            return Err(ToolError::validation(
+                format!("number at `{path}` ({num}) must be a multiple of {mult}"),
+                format!("Pass a multiple of {mult} for `{path}`."),
+            ));
+        }
     }
 
     // Array constraints
@@ -368,10 +472,17 @@ fn validate_node(
                 format!("Provide at most {max_items} element(s) in `{path}`."),
             ));
         }
+        if sobj.get("uniqueItems") == Some(&Value::Bool(true)) && !array_items_unique(arr) {
+            return Err(ToolError::validation(
+                format!("array at `{path}` contains duplicate items (uniqueItems=true)"),
+                format!("Deduplicate elements in `{path}`."),
+            ));
+        }
         if let Some(item_schema) = sobj.get("items") {
             for (idx, item) in arr.iter().enumerate() {
                 validate_node(
                     tool_name,
+                    root_schema,
                     item_schema,
                     item,
                     &format!("{path}[{idx}]"),
@@ -383,6 +494,22 @@ fn validate_node(
 
     // Object constraints
     if let Some(obj) = value.as_object() {
+        if let Some(min_props) = sobj.get("minProperties").and_then(Value::as_u64)
+            && (obj.len() as u64) < min_props
+        {
+            return Err(ToolError::validation(
+                format!("object at `{path}` requires at least {min_props} propert(ies)"),
+                format!("Include at least {min_props} field(s) in `{path}`."),
+            ));
+        }
+        if let Some(max_props) = sobj.get("maxProperties").and_then(Value::as_u64)
+            && (obj.len() as u64) > max_props
+        {
+            return Err(ToolError::validation(
+                format!("object at `{path}` exceeds maxProperties={max_props}"),
+                format!("Provide at most {max_props} field(s) in `{path}`."),
+            ));
+        }
         let props = sobj.get("properties").and_then(Value::as_object);
 
         if let Some(req_arr) = sobj.get("required").and_then(Value::as_array) {
@@ -413,7 +540,7 @@ fn validate_node(
         for (k, v) in obj {
             let child_path = format!("{path}.{k}");
             if let Some(ps) = props.and_then(|p| p.get(k)) {
-                validate_node(tool_name, ps, v, &child_path, depth + 1)?;
+                validate_node(tool_name, root_schema, ps, v, &child_path, depth + 1)?;
             } else {
                 match addl {
                     Some(Value::Bool(false)) => {
@@ -441,7 +568,14 @@ fn validate_node(
                         })));
                     }
                     Some(addl_schema) if addl_schema.is_object() => {
-                        validate_node(tool_name, addl_schema, v, &child_path, depth + 1)?;
+                        validate_node(
+                            tool_name,
+                            root_schema,
+                            addl_schema,
+                            v,
+                            &child_path,
+                            depth + 1,
+                        )?;
                     }
                     _ => {}
                 }
@@ -495,6 +629,18 @@ pub fn classify_runtime_error(tool_name: &str, raw: &str) -> ToolError {
     let clean = sanitize_error_text(trimmed);
     let lower = clean.to_ascii_lowercase();
 
+    // Check timeout BEFORE scanning for validation/not-found keywords so waiting for
+    // user-supplied text like "Invalid password" or "Not found" still classifies as timeout.
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return ToolError {
+            code: ErrorCode::UpstreamTimeout,
+            message: clean,
+            retryable: true,
+            retry_hint: "Check current UI state via `iosmux_observe` or increase `timeout_secs` before retrying.".into(),
+            details: None,
+        };
+    }
+
     if lower.contains("missing required")
         || lower.contains("requires `")
         || lower.contains("invalid ")
@@ -525,16 +671,6 @@ pub fn classify_runtime_error(tool_name: &str, raw: &str) -> ToolError {
             message: clean,
             retryable: false,
             retry_hint: hint.into(),
-            details: None,
-        };
-    }
-
-    if lower.contains("timed out") || lower.contains("timeout") {
-        return ToolError {
-            code: ErrorCode::UpstreamTimeout,
-            message: clean,
-            retryable: true,
-            retry_hint: "Check current UI state via `iosmux_observe` or increase `timeout_secs` before retrying.".into(),
             details: None,
         };
     }
@@ -661,4 +797,189 @@ fn levenshtein(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut curr);
     }
     prev[bv.len()]
+}
+
+fn is_multiple_of(num: f64, mult: f64) -> bool {
+    if !num.is_finite() || !mult.is_finite() || mult <= 0.0 {
+        return false;
+    }
+    let ratio = num / mult;
+    let rounded = ratio.round();
+    if !rounded.is_finite() {
+        return false;
+    }
+    let eps = 1e-9_f64.max(1e-9 * ratio.abs());
+    (ratio - rounded).abs() <= eps
+}
+
+fn json_values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(na), Value::Number(nb)) => match (na.as_f64(), nb.as_f64()) {
+            (Some(fa), Some(fb)) => fa == fb,
+            _ => na == nb,
+        },
+        (Value::Array(aa), Value::Array(ab)) => {
+            aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(x, y)| json_values_equal(x, y))
+        }
+        (Value::Object(oa), Value::Object(ob)) => {
+            oa.len() == ob.len()
+                && oa
+                    .iter()
+                    .all(|(k, va)| ob.get(k).is_some_and(|vb| json_values_equal(va, vb)))
+        }
+        _ => a == b,
+    }
+}
+
+fn array_items_unique(arr: &[Value]) -> bool {
+    for i in 0..arr.len() {
+        for j in (i + 1)..arr.len() {
+            if json_values_equal(&arr[i], &arr[j]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn validate_string_format(fmt: &str, s: &str) -> bool {
+    match fmt {
+        "date" => {
+            if !s.is_ascii() || s.len() != 10 {
+                return false;
+            }
+            let b = s.as_bytes();
+            b[4] == b'-'
+                && b[7] == b'-'
+                && b[0..4].iter().all(u8::is_ascii_digit)
+                && b[5..7].iter().all(u8::is_ascii_digit)
+                && b[8..10].iter().all(u8::is_ascii_digit)
+                && (1..=12).contains(&s[5..7].parse::<u32>().unwrap_or(0))
+                && (1..=31).contains(&s[8..10].parse::<u32>().unwrap_or(0))
+        }
+        "time" => validate_rfc3339_time(s),
+        "date-time" => {
+            if !s.is_ascii() || s.len() < 20 {
+                return false;
+            }
+            let b = s.as_bytes();
+            (b[10] == b'T' || b[10] == b't')
+                && validate_string_format("date", &s[..10])
+                && validate_rfc3339_time(&s[11..])
+        }
+        "duration" => {
+            if !s.is_ascii() || s.len() < 2 || !s.starts_with('P') {
+                return false;
+            }
+            s.bytes().skip(1).all(|c| {
+                c.is_ascii_digit()
+                    || matches!(c, b'Y' | b'M' | b'W' | b'D' | b'T' | b'H' | b'S' | b'.')
+            })
+        }
+        "email" => {
+            let Some((local, domain)) = s.split_once('@') else {
+                return false;
+            };
+            !local.is_empty()
+                && !local.chars().any(char::is_whitespace)
+                && !domain.chars().any(char::is_whitespace)
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+        }
+        "hostname" => {
+            if !s.is_ascii() || s.is_empty() || s.len() > 253 {
+                return false;
+            }
+            s.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+        }
+        "uri" => {
+            let Some((scheme, rest)) = s.split_once(':') else {
+                return false;
+            };
+            !rest.is_empty()
+                && !s.chars().any(char::is_whitespace)
+                && scheme.is_ascii()
+                && scheme
+                    .bytes()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+                && scheme
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+        }
+        "uuid" => {
+            if !s.is_ascii() || s.len() != 36 {
+                return false;
+            }
+            let b = s.as_bytes();
+            b[8] == b'-'
+                && b[13] == b'-'
+                && b[18] == b'-'
+                && b[23] == b'-'
+                && b.iter()
+                    .enumerate()
+                    .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+        }
+        "ipv4" => s.parse::<std::net::Ipv4Addr>().is_ok(),
+        "ipv6" => s.parse::<std::net::Ipv6Addr>().is_ok(),
+        _ => true,
+    }
+}
+
+fn validate_rfc3339_time(s: &str) -> bool {
+    if !s.is_ascii() || s.len() < 9 {
+        return false;
+    }
+    let b = s.as_bytes();
+    if !(b[2] == b':'
+        && b[5] == b':'
+        && b[0..2].iter().all(u8::is_ascii_digit)
+        && b[3..5].iter().all(u8::is_ascii_digit)
+        && b[6..8].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let hh = s[0..2].parse::<u32>().unwrap_or(99);
+    let mm = s[3..5].parse::<u32>().unwrap_or(99);
+    let ss = s[6..8].parse::<u32>().unwrap_or(99);
+    if hh > 23 || mm > 59 || ss > 60 {
+        return false;
+    }
+    let mut rest = &s[8..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return false;
+        }
+        rest = &after_dot[frac_len..];
+    }
+    if rest == "Z" || rest == "z" {
+        return true;
+    }
+    if rest.len() == 6 {
+        let rb = rest.as_bytes();
+        let sign_ok = rb[0] == b'+' || rb[0] == b'-';
+        let digits_ok = rb[3] == b':'
+            && rb[1..3].iter().all(u8::is_ascii_digit)
+            && rb[4..6].iter().all(u8::is_ascii_digit);
+        if sign_ok && digits_ok {
+            let oh = rest[1..3].parse::<u32>().unwrap_or(99);
+            let om = rest[4..6].parse::<u32>().unwrap_or(99);
+            return oh <= 23 && om <= 59;
+        }
+    }
+    false
 }

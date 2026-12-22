@@ -238,7 +238,20 @@ pub fn tool_schemas() -> Value {
             "lat": { "type": "number", "minimum": -90, "maximum": 90 },
             "lon": { "type": "number", "minimum": -180, "maximum": 180 },
             "clear": { "type": "boolean" },
-            "scenario": { "type": "string" }
+            "scenario": { "type": "string" },
+            "waypoints": {
+                "type": "array",
+                "items": {
+                    "type": "array",
+                    "items": { "type": "number" },
+                    "minItems": 2,
+                    "maxItems": 2
+                }
+            },
+            "speed_mps": { "type": "number", "minimum": 0 },
+            "interval_secs": { "type": "number", "minimum": 0.1 },
+            "button": { "type": "string", "enum": ["shake", "memory_warning", "app_switcher", "lock", "side", "volume_up", "volume_down", "siri", "action_button", "wallet", "mute"] },
+            "content_size": { "type": "string" }
         },
         "required": ["op"],
         "additionalProperties": false
@@ -265,7 +278,7 @@ pub fn tool_schemas() -> Value {
             "duration_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
             "secret": { "type": "boolean" },
             "key": { "type": "string" },
-            "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+            "direction": { "type": "string" },
             "ratio": { "type": "number", "minimum": 0.05, "maximum": 1.0 },
             "url": { "type": "string" },
             "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 },
@@ -284,7 +297,9 @@ pub fn tool_schemas() -> Value {
             "clear": { "type": "boolean" },
             "out_path": { "type": "string" },
             "max_errors": { "type": "integer", "minimum": 0 },
-            "submit": { "type": "boolean" }
+            "fields": { "type": "object", "additionalProperties": { "type": "string" } },
+            "submit": { "type": "boolean" },
+            "payload": { "type": "object", "additionalProperties": {} }
         },
         "required": ["op"],
         "additionalProperties": false
@@ -437,7 +452,6 @@ pub fn tool_schemas() -> Value {
                     "remote_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
                     "udid": { "type": "string", "minLength": 1 },
                     "dir": { "type": "string", "minLength": 1, "description": "Project dir for peek." },
-                    "peek_action": { "type": "string", "minLength": 1, "default": "dev" },
                     "no_tunnel": { "type": "boolean", "default": false },
                     "prune_dead": { "type": "boolean", "default": false },
                     "path": { "type": "string", "description": "HTTP probe path, e.g. / or /json." },
@@ -1418,8 +1432,7 @@ pub fn tool_schemas() -> Value {
                     "phone": { "type": "string", "minLength": 1, "description": "x86sim phone ID for save/restore." },
                     "sizes": { "type": "boolean", "default": true, "description": "Include disk sizes in action=list." },
                     "force": { "type": "boolean", "default": false, "description": "Overwrite existing snapshot or running device state." },
-                    "dry_run": { "type": "boolean", "default": true, "description": "Preview deletions without modifying disk for device_prune." },
-                    "stale_only": { "type": "boolean", "default": false, "description": "Restrict pruning to stale devices." }
+                    "dry_run": { "type": "boolean", "default": true, "description": "Preview deletions without modifying disk for device_prune." }
                 },
                 "required": ["action"],
                 "additionalProperties": false

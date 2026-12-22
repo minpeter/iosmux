@@ -613,4 +613,283 @@ async fn runtime_validator_and_actionable_errors_enforce_source_contract() {
     let to = classify_runtime_error("iosmux_wait_for", "wait_for timed out after 15s");
     assert_eq!(to.code, ErrorCode::UpstreamTimeout);
     assert!(to.retryable);
+
+    // Timeout classification must take precedence over user-supplied text containing "Invalid" or "Not found".
+    let to_invalid = classify_runtime_error(
+        "iosmux_wait_for",
+        "wait_for timed out after 15s waiting for text \"Invalid password\"",
+    );
+    assert_eq!(to_invalid.code, ErrorCode::UpstreamTimeout);
+    assert!(to_invalid.retryable);
+
+    let to_not_found = classify_runtime_error(
+        "iosmux_wait_for",
+        "wait_for timed out after 15s waiting for \"Page not found\"",
+    );
+    assert_eq!(to_not_found.code, ErrorCode::UpstreamTimeout);
+}
+
+#[tokio::test]
+async fn hidden_tools_are_blocked_in_tools_call_under_agent_and_group_profiles() {
+    // Agent profile hides `iosmux_host_lifecycle` and `iosmux_saved`
+    let agent_srv = make_server(McpProfile::Agent);
+    let resp = agent_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_host_lifecycle",
+                "arguments": { "host": "macbox", "action": "stop" }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(resp["result"]["isError"], true);
+    let body: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "AUTH_SCOPE_DENIED");
+    assert_eq!(body["error"]["retryable"], false);
+
+    // Group-filtered server hides tools outside the configured group
+    let group_srv = make_server(McpProfile::Full).with_tool_groups(vec!["session".into()]);
+    let hidden_call = group_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_saved",
+                "arguments": { "action": "device_prune", "dry_run": false }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(hidden_call["result"]["isError"], true);
+    let gbody: Value = serde_json::from_str(
+        hidden_call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(gbody["error"]["code"], "AUTH_SCOPE_DENIED");
+}
+
+#[test]
+fn flow_and_batch_step_schemas_accept_valid_executor_fields_and_reject_removed_noops() {
+    let srv = make_server(McpProfile::Full);
+
+    // Inline flow steps with `fields` (op="fill"), `payload` (op="push"), and `edge_swipe` `direction`
+    let flow_args = json!({
+        "flow": {
+            "name": "login-and-push",
+            "steps": [
+                {
+                    "op": "fill",
+                    "fields": { "Email": "user@example.com", "Password": "${PASS}" },
+                    "submit": true
+                },
+                {
+                    "op": "push",
+                    "bundle_id": "com.example.app",
+                    "payload": { "aps": { "alert": "Hello", "badge": 1 } }
+                },
+                {
+                    "op": "edge_swipe",
+                    "direction": "control_center"
+                }
+            ]
+        }
+    });
+    assert!(
+        srv.validate_tool_call("iosmux_flow", &flow_args).is_ok(),
+        "valid inline flow with fields/payload/edge_swipe must validate"
+    );
+
+    // Batch steps with location waypoints/speed_mps/interval_secs, hardware `button`, and `content_size`
+    let batch_args = json!({
+        "steps": [
+            {
+                "op": "location",
+                "waypoints": [[37.5665, 126.9780], [37.5700, 126.9820]],
+                "speed_mps": 5.0,
+                "interval_secs": 0.5
+            },
+            { "op": "hardware", "button": "shake" },
+            { "op": "content_size", "content_size": "extra-large" }
+        ]
+    });
+    assert!(
+        srv.validate_tool_call("iosmux_batch", &batch_args).is_ok(),
+        "valid batch steps with waypoints/button/content_size must validate"
+    );
+
+    // Removed misleading / no-op parameters must be rejected
+    let stale_prune = srv.validate_tool_call(
+        "iosmux_saved",
+        &json!({ "action": "device_prune", "dry_run": false, "stale_only": true }),
+    );
+    assert!(
+        stale_prune.is_err(),
+        "stale_only must be rejected so dry_run=false never runs an unrestricted prune"
+    );
+
+    let peek_action_svc = srv.validate_tool_call(
+        "iosmux_service",
+        &json!({ "action": "start", "backend": "peek", "peek_action": "build" }),
+    );
+    assert!(
+        peek_action_svc.is_err(),
+        "no-op peek_action must be rejected on iosmux_service"
+    );
+}
+
+#[test]
+fn compiler_depth_guard_and_layer4_ref_and_runtime_keywords() {
+    // Deeply nested schema (> 32 levels) must trigger SCHEMA_DEPTH_EXCEEDED without stack overflow.
+    let mut deep = json!({ "type": "string" });
+    for _ in 0..40 {
+        deep = json!({
+            "type": "object",
+            "properties": { "nested": deep },
+            "required": ["nested"],
+            "additionalProperties": false
+        });
+    }
+    let res = compile_schema(&deep, TargetProfile::StrictMcp);
+    assert!(res.wire_schema.is_none());
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "SCHEMA_DEPTH_EXCEEDED")
+    );
+
+    // Layer-4 local $ref resolution + Draft 2020-12 siblings + Runtime-enforced keywords
+    let schema = json!({
+        "type": "object",
+        "$defs": {
+            "Item": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "format": "uuid" },
+                    "when": { "type": "string", "format": "date-time" },
+                    "step": { "type": "number", "multipleOf": 0.5 }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        "properties": {
+            "item": {
+                "$ref": "#/$defs/Item",
+                "minProperties": 2,
+                "maxProperties": 3
+            },
+            "tags": {
+                "type": "array",
+                "items": { "type": "string" },
+                "uniqueItems": true
+            },
+            "forbidden": {
+                "not": { "const": "bad" }
+            }
+        },
+        "required": ["item"],
+        "additionalProperties": false
+    });
+
+    // Valid payload passes
+    assert!(
+        validate_tool_arguments(
+            "test_l4",
+            &schema,
+            &json!({
+                "item": {
+                    "id": "550e8400-e29b-41d4-a716-446655440000",
+                    "when": "2026-12-22T10:30:00Z",
+                    "step": 1.5
+                },
+                "tags": ["a", "b"],
+                "forbidden": "good"
+            })
+        )
+        .is_ok()
+    );
+
+    // $ref bypass closed: invalid UUID or extra field inside $ref target is rejected
+    assert!(
+        validate_tool_arguments(
+            "test_l4",
+            &schema,
+            &json!({ "item": { "id": "not-a-uuid", "step": 1.0 } })
+        )
+        .is_err()
+    );
+    // Multi-byte UTF-8 in date-time must return Err cleanly without panicking
+    assert!(
+        validate_tool_arguments(
+            "test_l4",
+            &schema,
+            &json!({
+                "item": {
+                    "id": "550e8400-e29b-41d4-a716-446655440000",
+                    "when": "한글날짜시간테스트입니다T10:30:00Z"
+                }
+            })
+        )
+        .is_err()
+    );
+    // Sibling minProperties on $ref enforced (only 1 property fails minProperties=2)
+    assert!(
+        validate_tool_arguments(
+            "test_l4",
+            &schema,
+            &json!({ "item": { "id": "550e8400-e29b-41d4-a716-446655440000" } })
+        )
+        .is_err()
+    );
+    // multipleOf enforced
+    assert!(
+        validate_tool_arguments(
+            "test_l4",
+            &schema,
+            &json!({
+                "item": {
+                    "id": "550e8400-e29b-41d4-a716-446655440000",
+                    "step": 1.3
+                }
+            })
+        )
+        .is_err()
+    );
+    // uniqueItems enforced
+    assert!(
+        validate_tool_arguments(
+            "test_l4",
+            &schema,
+            &json!({
+                "item": {
+                    "id": "550e8400-e29b-41d4-a716-446655440000",
+                    "step": 1.0
+                },
+                "tags": ["dup", "dup"]
+            })
+        )
+        .is_err()
+    );
+    // not enforced
+    assert!(
+        validate_tool_arguments(
+            "test_l4",
+            &schema,
+            &json!({
+                "item": {
+                    "id": "550e8400-e29b-41d4-a716-446655440000",
+                    "step": 1.0
+                },
+                "forbidden": "bad"
+            })
+        )
+        .is_err()
+    );
 }

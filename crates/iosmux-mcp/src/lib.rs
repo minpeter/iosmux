@@ -339,12 +339,19 @@ impl McpServer {
         self.filtered_tool_schemas()
     }
 
-    /// Validate a `tools/call` invocation strictly against the semantic source contract
-    /// before handler dispatch.
+    /// Validate a `tools/call` invocation strictly against the active filtered tool catalog
+    /// and its semantic source contract before handler dispatch.
     pub fn validate_tool_call(&self, name: &str, args: &Value) -> Result<(), ToolError> {
-        let Some(tool_def) = tool_schema_by_name(name) else {
-            let all = all_tool_definitions();
-            let known: Vec<&str> = all
+        let allowed = self.filtered_tool_schemas();
+        let allowed_slice = allowed.as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let Some(tool_def) = allowed_slice
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+        else {
+            if tool_schema_by_name(name).is_some() {
+                return Err(ToolError::hidden_tool(name));
+            }
+            let known: Vec<&str> = allowed_slice
                 .iter()
                 .filter_map(|t| t.get("name").and_then(Value::as_str))
                 .collect();
@@ -1930,6 +1937,17 @@ impl McpServer {
     }
 
     async fn dev_tool(&self, args: Value) -> Result<ToolOutput, String> {
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(300)
+            .clamp(5, 3600);
+        tokio::time::timeout(Duration::from_secs(timeout_secs), self.dev_tool_inner(args))
+            .await
+            .map_err(|_| format!("iosmux_dev timed out after {timeout_secs}s"))?
+    }
+
+    async fn dev_tool_inner(&self, args: Value) -> Result<ToolOutput, String> {
         let started = Instant::now();
         let target = args.get("target").and_then(Value::as_str).ok_or_else(|| {
             "`iosmux_dev` requires `target` (SwiftPM/xtool dir, .app, .ipa, or bundle_id)"

@@ -2,6 +2,21 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.10.0] — 2026-12-23
+
+### Highlights — Remote Hybrid Fleet Driver, `x86sim` Scale Hardening & MCP Catalog Slimming
+
+- **Remote Hybrid Fleet Client Driver (`iosmux-driver-fleet`, `driver = "fleet"`) & Orchestrator (`infra/cf-do-fleet/`)**:
+  - Added the `iosmux-driver-fleet` Rust `IosDriver` crate wired into `iosmux` CLI and MCP (`iosmux_lease`, `iosmux_session`, `iosmux doctor`, `iosmux exec`), supporting cross-process `flock` lease persistence (`0o700`/`0o600`, `O_NOFOLLOW`), strict URL/SSRF & redirect guards (`Policy::none()`), secret redaction, bounded 100 MiB uploads/streaming proxy, and automatic stale-lease recovery.
+  - Added the MIT-licensed hybrid fleet control plane in `infra/cf-do-fleet/` (`FleetCoordinatorDO` with O(1) incremental SQLite persistence, monotonic fencing tokens, circuit breakers, slot-scoped HTTP/WS proxy isolation, `BurstSimulatorContainer` `$0`-sleep burst overflow, and bare-metal `node-agent` with lease-bound `/slot/:id/*` data-plane actions); architecture documented in `docs/HYBRID-DO-FLEET.md`.
+- **`x86sim` Linux Scale Optimizations, Host Stability Guards & Jetsam Profiling (`docs/BENCHMARK-300-SCALE.md`, `docs/JETSAM-PROFILING-AND-PATCH.md`)**:
+  - **Direct Raw Launcher Bypass**: `X86SimDriver` invokes the native `x86sim` Rust launcher directly (bypassing the Python wrapper), cutting per-call startup overhead by ~410–453 ms (`iosmux device list` median `2,135.9 ms` → `1,313.4 ms`, −38.5%).
+  - **Host RAM Headroom & Boot Serialization (`iosmux-core::sim_guard`, `HostPhaseManager`)**: Added pre-boot `min_free_ram_pct` admission gating (Linux `/proc/meminfo` + macOS `vm_stat`), serialized per-host cold-boot `flock`, CoreSimulator `dyld_shared_cache` sharing checks, and disabled-daemon log diagnostics (`iosmux doctor --diagnose-logs`).
+  - **Bloat Watchdog & TOCTOU-Safe Stale Jetsam Mark Pruner**: Added per-slot `darlingserver` PSS+SwapPss rotation (`darling_max_mem_mb`), live-PID-aware `openat(O_DIRECTORY|O_NOFOLLOW)` / `fstatat` / `unlinkat` pruning for dead `x86sim-{jetsam,suspended}` marks, and the upstream cgroup v2 event-driven jetsam patch (`docs/patches/x86sim-jetsam-cgroupv2.patch`, >11,300× idle `read()` reduction).
+  - **3-Tier SwiftUI Preview Ladder**: Extended `iosmux preview` / `iosmux_preview` and `iosmux ecosystem` with Tier 0 `simless`, Tier 1 `xcode-mcp` (`swiftui-preview-cli`/`mcpbridge`) & `prefire`, and Tier 2 streaming/CDP bridges.
+- **MCP Schema Contract Hardening & Catalog Slimming (#3, #4)**:
+  - Hardened Layer-4 runtime argument validator and tool-call profile gating (`#3`), slimmed the 49-tool full catalog from 83.9 KB to ~54 KB with explicit empty `properties: {}` (`#4`), and dropped Intel macOS (`darwin-x86_64`) from the release matrix (`c07cab8`).
+
 ## [0.9.0] — 2026-12-22
 
 ### Highlights — MCP 2025-11-25 Schema Compiler, USB Daemon IPC & Mission Control Redesign

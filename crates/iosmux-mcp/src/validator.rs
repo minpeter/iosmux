@@ -1,0 +1,664 @@
+//! Strict runtime source-contract validator and structured actionable MCP errors.
+//!
+//! Validates every incoming `tools/call` payload against the semantic source contract
+//! BEFORE handler dispatch (Rule #6 & §1.7), enforcing:
+//! - object root, closed objects (`additionalProperties: false`) with did-you-mean hints,
+//! - required fields, explicit nullability, strict integer/number/string/boolean/array/object types,
+//! - enum membership with allowed-value enumeration,
+//! - numeric/string/array bounds and regex `pattern` (size-bounded against ReDoS),
+//! - bounded nesting depth and payload byte size (C33 DoS guard),
+//! - sanitized error messages (strips ANSI/bidi/control sequences and truncates echoed input <= 40 chars).
+
+use regex::RegexBuilder;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::schema::canonical_json_string;
+
+const MAX_ARGUMENT_BYTES: usize = 512 * 1024;
+const MAX_VALIDATION_DEPTH: usize = 16;
+const MAX_ECHO_CHARS: usize = 40;
+
+/// Small stable MCP error code vocabulary for actionable model recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    ValidationError,
+    UnknownTool,
+    NotFound,
+    AuthScopeDenied,
+    RateLimited,
+    Conflict,
+    UpstreamTimeout,
+    UpstreamUnavailable,
+    PreconditionFailed,
+    ExecutionError,
+}
+
+/// Structured model-visible execution or validation error returned with `isError: true`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub retryable: bool,
+    pub retry_hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+impl ToolError {
+    pub fn validation(message: impl Into<String>, retry_hint: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::ValidationError,
+            message: sanitize_error_text(&message.into()),
+            retryable: true,
+            retry_hint: sanitize_error_text(&retry_hint.into()),
+            details: None,
+        }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    pub fn unknown_tool(tool_name: &str, known_tools: &[&str]) -> Self {
+        let safe_name = truncate_echo(tool_name);
+        let suggestion = closest_match(tool_name, known_tools);
+        let hint = match suggestion {
+            Some(best) => format!(
+                "Did you mean `{best}`? Call tools/list to inspect available iosmux_* tools."
+            ),
+            None => "Call tools/list to inspect available iosmux_* tools.".into(),
+        };
+        Self {
+            code: ErrorCode::UnknownTool,
+            message: format!("unknown tool `{safe_name}`"),
+            retryable: true,
+            retry_hint: hint,
+            details: suggestion.map(|s| json!({ "did_you_mean": s })),
+        }
+    }
+
+    /// Serialize to canonical compact JSON envelope `{ "error": ..., "success": false }`.
+    pub fn to_mcp_json_string(&self) -> String {
+        canonical_json_string(&json!({
+            "success": false,
+            "error": self,
+        }))
+    }
+}
+
+/// Strip ANSI escape codes, bidi overrides/isolates, zero-width characters, and C0/C1 controls
+/// from untrusted strings before returning them in error responses (C30).
+pub fn sanitize_error_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // Strip ANSI CSI/OSC sequences
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for nc in chars.by_ref() {
+                    if ('@'..='~').contains(&nc) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let code = c as u32;
+        let is_bidi_or_zw = matches!(
+            code,
+            0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF
+        );
+        if is_bidi_or_zw {
+            continue;
+        }
+        if c.is_control() && c != '\n' && c != '\t' {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Sanitize and truncate untrusted echoed values to at most 40 characters.
+pub fn truncate_echo(input: &str) -> String {
+    let clean = sanitize_error_text(input);
+    let count = clean.chars().count();
+    if count <= MAX_ECHO_CHARS {
+        clean
+    } else {
+        let prefix: String = clean.chars().take(MAX_ECHO_CHARS).collect();
+        format!("{prefix}...")
+    }
+}
+
+/// Validate `args` strictly against the semantic source `inputSchema` before dispatch.
+pub fn validate_tool_arguments(
+    tool_name: &str,
+    schema: &Value,
+    args: &Value,
+) -> Result<(), ToolError> {
+    let payload_bytes = serde_json::to_string(args).map(|s| s.len()).unwrap_or(0);
+    if payload_bytes > MAX_ARGUMENT_BYTES {
+        return Err(ToolError::validation(
+            format!("arguments payload for `{tool_name}` exceeds {MAX_ARGUMENT_BYTES} byte limit"),
+            "Reduce payload size (e.g., pass a file path instead of inline data).",
+        ));
+    }
+    if !args.is_object() {
+        return Err(ToolError::validation(
+            format!("arguments for `{tool_name}` must be a JSON object"),
+            "Pass a JSON object matching the tool's inputSchema.",
+        ));
+    }
+    validate_node(tool_name, schema, args, "$", 0)
+}
+
+fn validate_node(
+    tool_name: &str,
+    schema: &Value,
+    value: &Value,
+    path: &str,
+    depth: usize,
+) -> Result<(), ToolError> {
+    if depth > MAX_VALIDATION_DEPTH {
+        return Err(ToolError::validation(
+            format!("argument nesting depth exceeds maximum of {MAX_VALIDATION_DEPTH} at `{path}`"),
+            "Flatten nested arguments to match the tool schema.",
+        ));
+    }
+
+    let Some(sobj) = schema.as_object() else {
+        return Ok(());
+    };
+
+    // Composition: `anyOf`
+    if let Some(branches) = sobj.get("anyOf").and_then(Value::as_array) {
+        let mut last_err: Option<ToolError> = None;
+        for br in branches {
+            match validate_node(tool_name, br, value, path, depth + 1) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        return Err(last_err.unwrap_or_else(|| {
+            ToolError::validation(
+                format!("value at `{path}` did not match any allowed schema branch"),
+                format!("Inspect `{tool_name}` inputSchema for accepted types at `{path}`."),
+            )
+        }));
+    }
+
+    // Composition: `oneOf` (exclusive matching)
+    if let Some(branches) = sobj.get("oneOf").and_then(Value::as_array) {
+        let mut matches = 0usize;
+        let mut last_err: Option<ToolError> = None;
+        for br in branches {
+            match validate_node(tool_name, br, value, path, depth + 1) {
+                Ok(()) => matches += 1,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if matches == 1 {
+            return Ok(());
+        }
+        if matches > 1 {
+            return Err(ToolError::validation(
+                format!("value at `{path}` matched {matches} branches of exclusive `oneOf`"),
+                "Provide fields matching exactly one variant.",
+            ));
+        }
+        return Err(last_err.unwrap_or_else(|| {
+            ToolError::validation(
+                format!("value at `{path}` matched 0 branches of `oneOf`"),
+                "Provide fields matching one allowed variant.",
+            )
+        }));
+    }
+
+    // Type check
+    if let Some(expected_ty) = sobj.get("type")
+        && !value_matches_type(value, expected_ty)
+    {
+        return Err(ToolError::validation(
+            format!(
+                "invalid type at `{path}` for `{tool_name}`: expected {}, got {}",
+                format_expected_type(expected_ty),
+                json_type_name(value)
+            ),
+            format!(
+                "Provide a valid {} value for `{path}`.",
+                format_expected_type(expected_ty)
+            ),
+        )
+        .with_details(json!({ "path": path, "expected": expected_ty })));
+    }
+
+    // Const check
+    if let Some(expected_const) = sobj.get("const")
+        && value != expected_const
+    {
+        return Err(ToolError::validation(
+            format!("invalid constant value at `{path}`"),
+            format!("Set `{path}` to {expected_const}."),
+        ));
+    }
+
+    // Enum check
+    if let Some(allowed) = sobj.get("enum").and_then(Value::as_array)
+        && !allowed.contains(value)
+    {
+        let allowed_strs: Vec<String> = allowed
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .collect();
+        let got_preview = value
+            .as_str()
+            .map(truncate_echo)
+            .unwrap_or_else(|| truncate_echo(&value.to_string()));
+        let str_refs: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
+        let dym = value
+            .as_str()
+            .and_then(|s| closest_match(s, &str_refs))
+            .map(|s| format!(" Did you mean `{s}`?"))
+            .unwrap_or_default();
+        return Err(ToolError::validation(
+            format!("invalid value `{got_preview}` at `{path}` for `{tool_name}`"),
+            format!("Use one of [{}].{dym}", allowed_strs.join(", ")),
+        )
+        .with_details(json!({ "path": path, "allowed_values": allowed })));
+    }
+
+    // String constraints
+    if let Some(s) = value.as_str() {
+        let char_len = s.chars().count();
+        if let Some(min_len) = sobj.get("minLength").and_then(Value::as_u64)
+            && (char_len as u64) < min_len
+        {
+            return Err(ToolError::validation(
+                format!("string at `{path}` is too short (minLength={min_len})"),
+                format!("Provide a non-empty string with at least {min_len} character(s)."),
+            ));
+        }
+        if let Some(max_len) = sobj.get("maxLength").and_then(Value::as_u64)
+            && (char_len as u64) > max_len
+        {
+            return Err(ToolError::validation(
+                format!("string at `{path}` exceeds maxLength={max_len}"),
+                format!("Shorten `{path}` to at most {max_len} characters."),
+            ));
+        }
+        if let Some(pat) = sobj.get("pattern").and_then(Value::as_str) {
+            let re = RegexBuilder::new(pat)
+                .size_limit(1 << 16)
+                .build()
+                .map_err(|_| {
+                    ToolError::validation(
+                        format!("invalid regex pattern in schema at `{path}`"),
+                        "Contact server maintainer to fix schema pattern.",
+                    )
+                })?;
+            if !re.is_match(s) {
+                return Err(ToolError::validation(
+                    format!("string at `{path}` does not match required pattern `{pat}`"),
+                    format!("Format `{path}` to match `{pat}`."),
+                ));
+            }
+        }
+    }
+
+    // Numeric constraints
+    if let Some(num) = value.as_f64() {
+        if let Some(min) = sobj.get("minimum").and_then(Value::as_f64)
+            && num < min
+        {
+            return Err(ToolError::validation(
+                format!("number at `{path}` ({num}) is below minimum {min}"),
+                format!("Pass a value >= {min} for `{path}`."),
+            ));
+        }
+        if let Some(max) = sobj.get("maximum").and_then(Value::as_f64)
+            && num > max
+        {
+            return Err(ToolError::validation(
+                format!("number at `{path}` ({num}) exceeds maximum {max}"),
+                format!("Pass a value <= {max} for `{path}`."),
+            ));
+        }
+        if let Some(emin) = sobj.get("exclusiveMinimum").and_then(Value::as_f64)
+            && num <= emin
+        {
+            return Err(ToolError::validation(
+                format!("number at `{path}` ({num}) must be > {emin}"),
+                format!("Pass a value strictly greater than {emin} for `{path}`."),
+            ));
+        }
+        if let Some(emax) = sobj.get("exclusiveMaximum").and_then(Value::as_f64)
+            && num >= emax
+        {
+            return Err(ToolError::validation(
+                format!("number at `{path}` ({num}) must be < {emax}"),
+                format!("Pass a value strictly less than {emax} for `{path}`."),
+            ));
+        }
+    }
+
+    // Array constraints
+    if let Some(arr) = value.as_array() {
+        if let Some(min_items) = sobj.get("minItems").and_then(Value::as_u64)
+            && (arr.len() as u64) < min_items
+        {
+            return Err(ToolError::validation(
+                format!("array at `{path}` requires at least {min_items} item(s)"),
+                format!("Include at least {min_items} element(s) in `{path}`."),
+            ));
+        }
+        if let Some(max_items) = sobj.get("maxItems").and_then(Value::as_u64)
+            && (arr.len() as u64) > max_items
+        {
+            return Err(ToolError::validation(
+                format!("array at `{path}` exceeds maxItems={max_items}"),
+                format!("Provide at most {max_items} element(s) in `{path}`."),
+            ));
+        }
+        if let Some(item_schema) = sobj.get("items") {
+            for (idx, item) in arr.iter().enumerate() {
+                validate_node(
+                    tool_name,
+                    item_schema,
+                    item,
+                    &format!("{path}[{idx}]"),
+                    depth + 1,
+                )?;
+            }
+        }
+    }
+
+    // Object constraints
+    if let Some(obj) = value.as_object() {
+        let props = sobj.get("properties").and_then(Value::as_object);
+
+        if let Some(req_arr) = sobj.get("required").and_then(Value::as_array) {
+            for req in req_arr {
+                if let Some(rk) = req.as_str()
+                    && !obj.contains_key(rk)
+                {
+                    let desc_hint = props
+                        .and_then(|p| p.get(rk))
+                        .and_then(|ps| ps.get("description"))
+                        .and_then(Value::as_str)
+                        .map(|d| format!(" ({d})"))
+                        .unwrap_or_default();
+                    return Err(ToolError::validation(
+                        format!("missing required field `{rk}` at `{path}` for `{tool_name}`"),
+                        format!("Include required field `{rk}`{desc_hint} and retry."),
+                    )
+                    .with_details(json!({ "path": path, "missing_field": rk })));
+                }
+            }
+        }
+
+        let addl = sobj.get("additionalProperties");
+        let valid_keys: Vec<&str> = props
+            .map(|p| p.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+
+        for (k, v) in obj {
+            let child_path = format!("{path}.{k}");
+            if let Some(ps) = props.and_then(|p| p.get(k)) {
+                validate_node(tool_name, ps, v, &child_path, depth + 1)?;
+            } else {
+                match addl {
+                    Some(Value::Bool(false)) => {
+                        let safe_k = truncate_echo(k);
+                        let hint = if valid_keys.is_empty() {
+                            format!("`{tool_name}` takes no arguments; pass {{}}.")
+                        } else if let Some(best) = closest_match(k, &valid_keys) {
+                            format!(
+                                "Did you mean `{best}`? Allowed fields: [{}].",
+                                valid_keys.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "Remove `{safe_k}`. Allowed fields: [{}].",
+                                valid_keys.join(", ")
+                            )
+                        };
+                        return Err(ToolError::validation(
+                            format!("unexpected field `{safe_k}` at `{path}` for `{tool_name}`"),
+                            hint,
+                        )
+                        .with_details(json!({
+                            "path": child_path,
+                            "allowed_fields": valid_keys,
+                        })));
+                    }
+                    Some(addl_schema) if addl_schema.is_object() => {
+                        validate_node(tool_name, addl_schema, v, &child_path, depth + 1)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Convert a raw handler error string into a structured, actionable `ToolError`.
+pub fn classify_runtime_error(tool_name: &str, raw: &str) -> ToolError {
+    let trimmed = raw.trim();
+
+    // Preserve structured JSON failure payloads (e.g. iosmux_assert / iosmux_batch / iosmux_flow)
+    // inside `details` while wrapping in the uniform actionable error envelope.
+    if trimmed.starts_with('{')
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+    {
+        if parsed.get("passed") == Some(&Value::Bool(false)) {
+            let summary = parsed
+                .get("failures")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("`{tool_name}` check failed"));
+            return ToolError {
+                code: ErrorCode::ExecutionError,
+                message: sanitize_error_text(&summary),
+                retryable: false,
+                retry_hint: "Inspect `details` and run `iosmux_observe` to verify the live screen state before retrying.".into(),
+                details: Some(parsed),
+            };
+        }
+        if parsed.get("ok") == Some(&Value::Bool(false)) {
+            return ToolError {
+                code: ErrorCode::ExecutionError,
+                message: format!("`{tool_name}` failed during execution"),
+                retryable: false,
+                retry_hint: "Inspect `details.steps` for the failing step and adjust arguments or screen state.".into(),
+                details: Some(parsed),
+            };
+        }
+    }
+
+    let clean = sanitize_error_text(trimmed);
+    let lower = clean.to_ascii_lowercase();
+
+    if lower.contains("missing required")
+        || lower.contains("requires `")
+        || lower.contains("invalid ")
+        || lower.contains("unsupported ")
+        || lower.contains("unknown iosmux_")
+    {
+        return ToolError {
+            code: ErrorCode::ValidationError,
+            message: clean,
+            retryable: true,
+            retry_hint: format!(
+                "Check required/companion fields for `{tool_name}` (or bind defaults via `iosmux_session`) and retry."
+            ),
+            details: None,
+        };
+    }
+
+    if lower.contains("not found") || lower.contains("unknown host") {
+        let hint = if lower.contains("device `") {
+            "Call `iosmux_devices` (action=\"devices\") to list valid device_id values."
+        } else if lower.contains("host") {
+            "Call `iosmux_host_status` to list configured host IDs."
+        } else {
+            "Verify the target identifier or path exists and retry."
+        };
+        return ToolError {
+            code: ErrorCode::NotFound,
+            message: clean,
+            retryable: false,
+            retry_hint: hint.into(),
+            details: None,
+        };
+    }
+
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return ToolError {
+            code: ErrorCode::UpstreamTimeout,
+            message: clean,
+            retryable: true,
+            retry_hint: "Check current UI state via `iosmux_observe` or increase `timeout_secs` before retrying.".into(),
+            details: None,
+        };
+    }
+
+    if lower.contains("lease")
+        && (lower.contains("held by") || lower.contains("busy") || lower.contains("conflict"))
+    {
+        return ToolError {
+            code: ErrorCode::Conflict,
+            message: clean,
+            retryable: true,
+            retry_hint: "Inspect active leases via `iosmux_session` (action=\"lease_list\") or choose another device from `iosmux_devices`.".into(),
+            details: None,
+        };
+    }
+
+    if lower.contains("permission") || lower.contains("denied") || lower.contains("unauthorized") {
+        return ToolError {
+            code: ErrorCode::AuthScopeDenied,
+            message: clean,
+            retryable: false,
+            retry_hint: "Verify host/device permissions or TCC grants via `iosmux_env`.".into(),
+            details: None,
+        };
+    }
+
+    if lower.contains("connection refused")
+        || lower.contains("unreachable")
+        || lower.contains("failed to spawn")
+        || lower.contains("not installed")
+        || lower.contains("broken pipe")
+    {
+        return ToolError {
+            code: ErrorCode::UpstreamUnavailable,
+            message: clean,
+            retryable: true,
+            retry_hint: "Run `iosmux_doctor` or `iosmux_recover` to restore driver connectivity, then retry.".into(),
+            details: None,
+        };
+    }
+
+    ToolError {
+        code: ErrorCode::ExecutionError,
+        message: clean,
+        retryable: false,
+        retry_hint: "Inspect the error message and device state via `iosmux_observe` or `iosmux_doctor` before retrying.".into(),
+        details: None,
+    }
+}
+
+fn value_matches_type(value: &Value, expected: &Value) -> bool {
+    match expected {
+        Value::String(ty) => single_type_match(value, ty),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|ty| single_type_match(value, ty)),
+        _ => true,
+    }
+}
+
+fn single_type_match(value: &Value, ty: &str) -> bool {
+    match ty {
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        // Strict integer check: reject floats like 1.5, strings, booleans.
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        _ => true,
+    }
+}
+
+fn json_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn format_expected_type(expected: &Value) -> String {
+    match expected {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" | "),
+        other => other.to_string(),
+    }
+}
+
+fn closest_match<'a>(needle: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    let mut best: Option<(&'a str, usize)> = None;
+    let n_low = needle.to_ascii_lowercase();
+    for &cand in candidates {
+        let d = levenshtein(&n_low, &cand.to_ascii_lowercase());
+        let max_dist = (cand.len() / 2).clamp(2, 4);
+        if d <= max_dist && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((cand, d));
+        }
+    }
+    best.map(|(s, _)| s)
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bv.len()).collect();
+    let mut curr = vec![0; bv.len() + 1];
+    for (i, &ac) in av.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in bv.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bv.len()]
+}

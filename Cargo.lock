@@ -516,6 +516,7 @@ dependencies = [
  "iosmux-farm",
  "iosmux-host",
  "iosmux-qa",
+ "regex",
  "serde",
  "serde_json",
  "tokio",

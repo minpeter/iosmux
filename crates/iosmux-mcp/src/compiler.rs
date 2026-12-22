@@ -16,6 +16,9 @@ use crate::schema::{CODEX_COMPACTION_LIMIT_BYTES, canonical_json_string, canonic
 /// Date when provider-matrix rules embedded in this compiler were verified.
 pub const MATRIX_VERIFIED_AT: &str = "2026-12-18";
 
+/// Maximum schema nesting depth allowed during compilation (DoS / stack-overflow guard).
+pub const MAX_COMPILE_DEPTH: usize = 32;
+
 /// Versioned tool-input target profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -474,10 +477,24 @@ impl CompileCtx {
             };
         }
 
-        self.compile_node(source, "$")
+        self.compile_node(source, "$", 0)
     }
 
-    fn compile_node(&mut self, node: &Value, path: &str) -> Option<Value> {
+    fn compile_node(&mut self, node: &Value, path: &str, depth: usize) -> Option<Value> {
+        if depth > MAX_COMPILE_DEPTH {
+            self.diagnostics.push(Diagnostic {
+                path: path.into(),
+                code: "SCHEMA_DEPTH_EXCEEDED".into(),
+                fidelity: Fidelity::Unsupported,
+                enforcement: Enforcement::None,
+                distinction_lost: true,
+                message: format!(
+                    "schema nesting depth exceeds maximum bound of {MAX_COMPILE_DEPTH}"
+                ),
+                action: "flatten nested schema definitions".into(),
+            });
+            return None;
+        }
         if node.is_boolean() {
             self.diagnostics.push(Diagnostic {
                 path: path.into(),
@@ -596,7 +613,8 @@ impl CompileCtx {
                     if let Some(dmap) = v.as_object() {
                         let mut compiled_defs = Map::new();
                         for (dk, dv) in dmap {
-                            if let Some(cdv) = self.compile_node(dv, &format!("{path}.$defs.{dk}"))
+                            if let Some(cdv) =
+                                self.compile_node(dv, &format!("{path}.$defs.{dk}"), depth + 1)
                             {
                                 compiled_defs.insert(dk.clone(), cdv);
                             }
@@ -646,7 +664,8 @@ impl CompileCtx {
         if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array) {
             let mut branches = Vec::with_capacity(one_of.len());
             for (idx, br) in one_of.iter().enumerate() {
-                if let Some(cbr) = self.compile_node(br, &format!("{path}.oneOf[{idx}]")) {
+                if let Some(cbr) = self.compile_node(br, &format!("{path}.oneOf[{idx}]"), depth + 1)
+                {
                     branches.push(cbr);
                 }
             }
@@ -687,7 +706,8 @@ impl CompileCtx {
         if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
             let mut branches = Vec::with_capacity(any_of.len());
             for (idx, br) in any_of.iter().enumerate() {
-                if let Some(cbr) = self.compile_node(br, &format!("{path}.anyOf[{idx}]")) {
+                if let Some(cbr) = self.compile_node(br, &format!("{path}.anyOf[{idx}]"), depth + 1)
+                {
                     branches.push(cbr);
                 }
             }
@@ -744,7 +764,8 @@ impl CompileCtx {
         if is_array {
             match obj.get("items") {
                 Some(items) if items.is_object() => {
-                    if let Some(c_items) = self.compile_node(items, &format!("{path}[]")) {
+                    if let Some(c_items) = self.compile_node(items, &format!("{path}[]"), depth + 1)
+                    {
                         out.insert("items".into(), c_items);
                     }
                 }
@@ -767,7 +788,7 @@ impl CompileCtx {
         // Handle object `properties`, `required`, `additionalProperties` (C02..C07)
         let is_object = type_includes(obj.get("type"), "object") || obj.contains_key("properties");
         if is_object {
-            self.compile_object_fields(obj, &mut out, path)?;
+            self.compile_object_fields(obj, &mut out, path, depth)?;
         }
 
         Some(Value::Object(out))
@@ -833,6 +854,7 @@ impl CompileCtx {
         obj: &Map<String, Value>,
         out: &mut Map<String, Value>,
         path: &str,
+        depth: usize,
     ) -> Option<()> {
         let props = obj.get("properties").and_then(Value::as_object);
         let addl = obj.get("additionalProperties");
@@ -901,7 +923,12 @@ impl CompileCtx {
             match self.profile {
                 TargetProfile::StrictMcp | TargetProfile::GeminiJsonSchema => {
                     if let Some(addl_schema) = addl {
-                        out.insert("additionalProperties".into(), addl_schema.clone());
+                        let compiled_addl = self.compile_node(
+                            addl_schema,
+                            &format!("{path}.additionalProperties"),
+                            depth + 1,
+                        )?;
+                        out.insert("additionalProperties".into(), compiled_addl);
                     }
                 }
                 TargetProfile::OpenAiStrict
@@ -967,7 +994,7 @@ impl CompileCtx {
                 let prop_schema = &props_map[k];
                 let prop_path = format!("{path}.{k}");
                 let is_req = req_set.contains(k);
-                let mut compiled_prop = self.compile_node(prop_schema, &prop_path)?;
+                let mut compiled_prop = self.compile_node(prop_schema, &prop_path, depth + 1)?;
 
                 match self.profile {
                     TargetProfile::OpenAiStrict => {
@@ -1058,6 +1085,13 @@ fn type_includes(ty: Option<&Value>, needle: &str) -> bool {
 }
 
 fn schema_allows_null(schema: &Value) -> bool {
+    schema_allows_null_inner(schema, 0)
+}
+
+fn schema_allows_null_inner(schema: &Value, depth: usize) -> bool {
+    if depth > MAX_COMPILE_DEPTH {
+        return false;
+    }
     let Some(obj) = schema.as_object() else {
         return false;
     };
@@ -1074,7 +1108,9 @@ fn schema_allows_null(schema: &Value) -> bool {
     }
     for key in ["anyOf", "oneOf"] {
         if let Some(branches) = obj.get(key).and_then(Value::as_array)
-            && branches.iter().any(schema_allows_null)
+            && branches
+                .iter()
+                .any(|b| schema_allows_null_inner(b, depth + 1))
         {
             return true;
         }
@@ -1129,6 +1165,13 @@ fn make_nullable_for_sentinel(mut schema: Value) -> Value {
 }
 
 fn count_optional_and_unions(schema: &Value) -> (usize, usize) {
+    count_optional_and_unions_inner(schema, 0)
+}
+
+fn count_optional_and_unions_inner(schema: &Value, depth: usize) -> (usize, usize) {
+    if depth > MAX_COMPILE_DEPTH {
+        return (0, 0);
+    }
     let Some(obj) = schema.as_object() else {
         return (0, 0);
     };
@@ -1149,14 +1192,14 @@ fn count_optional_and_unions(schema: &Value) -> (usize, usize) {
             if !req.contains(k.as_str()) {
                 optional += 1;
             }
-            let (co, cu) = count_optional_and_unions(v);
+            let (co, cu) = count_optional_and_unions_inner(v, depth + 1);
             optional += co;
             unions += cu;
         }
     }
 
     if let Some(items) = obj.get("items") {
-        let (co, cu) = count_optional_and_unions(items);
+        let (co, cu) = count_optional_and_unions_inner(items, depth + 1);
         optional += co;
         unions += cu;
     }
@@ -1164,7 +1207,7 @@ fn count_optional_and_unions(schema: &Value) -> (usize, usize) {
     for key in ["anyOf", "oneOf"] {
         if let Some(branches) = obj.get(key).and_then(Value::as_array) {
             for br in branches {
-                let (co, cu) = count_optional_and_unions(br);
+                let (co, cu) = count_optional_and_unions_inner(br, depth + 1);
                 optional += co;
                 unions += cu;
             }

@@ -106,7 +106,7 @@ fn every_tool_satisfies_schema_hygiene_and_strict_mcp_conformance() {
         if matches!(name, "iosmux_doctor" | "iosmux_ecosystem") {
             assert_eq!(
                 canonical_json_string(schema),
-                r#"{"additionalProperties":false,"type":"object"}"#,
+                r#"{"additionalProperties":false,"properties":{},"type":"object"}"#,
                 "{name}: no-arg tool must use exact closed empty object without dummy properties"
             );
         }

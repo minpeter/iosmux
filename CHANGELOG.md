@@ -2,6 +2,17 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.9.0] — 2026-12-22
+
+### Highlights — MCP 2025-11-25 Schema Compiler, USB Daemon IPC & Mission Control Redesign
+
+- **MCP Tool Schema 4-Layer Compiler & Runtime Validator (#2)**:
+  - Upgraded `iosmux-mcp` tool schemas with a 4-layer schema compiler and strict runtime argument validator for safer, higher-precision agent tool execution.
+- **USB Daemon IPC, IPA Forensics, `agent-iphone` Parity & Release Packaging (#1)**:
+  - Added daemon IPC and IPA forensics to `iosmux-driver-usb` / `iosmux-core` with `agent-iphone` feature parity, MCP `2025-11-25` protocol alignment, opt-in trajectory/usage capture, and 4-target release archive packaging.
+- **Mission Control UI Redesign & macOS Fix**:
+  - Redesigned the embedded Mission Control UI and architecture diagram to match the blueprint aesthetic, fixed macOS false-path detection, and kept UDS test socket paths within macOS's 104-byte `SUN_LEN` limit.
+
 ## [0.8.0] — 2026-12-21
 
 ### Highlights — Linux-First Apple Dev Toolkit for Coding Agents

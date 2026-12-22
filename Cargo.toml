@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 license = "MIT"
 authors = ["minpeter"]
@@ -24,15 +24,15 @@ keywords = ["ios", "simulator", "mcp", "automation", "linux"]
 categories = ["command-line-utilities", "development-tools::testing"]
 
 [workspace.dependencies]
-iosmux-core = { path = "crates/iosmux-core", version = "0.8.0" }
-iosmux-host = { path = "crates/iosmux-host", version = "0.8.0" }
-iosmux-farm = { path = "crates/iosmux-farm", version = "0.8.0" }
-iosmux-driver-sim = { path = "crates/iosmux-driver-sim", version = "0.8.0" }
-iosmux-driver-x86sim = { path = "crates/iosmux-driver-x86sim", version = "0.8.0" }
-iosmux-driver-vphone = { path = "crates/iosmux-driver-vphone", version = "0.8.0" }
-iosmux-driver-usb = { path = "crates/iosmux-driver-usb", version = "0.8.0" }
-iosmux-qa = { path = "crates/iosmux-qa", version = "0.8.0" }
-iosmux-mcp = { path = "crates/iosmux-mcp", version = "0.8.0" }
+iosmux-core = { path = "crates/iosmux-core", version = "0.9.0" }
+iosmux-host = { path = "crates/iosmux-host", version = "0.9.0" }
+iosmux-farm = { path = "crates/iosmux-farm", version = "0.9.0" }
+iosmux-driver-sim = { path = "crates/iosmux-driver-sim", version = "0.9.0" }
+iosmux-driver-x86sim = { path = "crates/iosmux-driver-x86sim", version = "0.9.0" }
+iosmux-driver-vphone = { path = "crates/iosmux-driver-vphone", version = "0.9.0" }
+iosmux-driver-usb = { path = "crates/iosmux-driver-usb", version = "0.9.0" }
+iosmux-qa = { path = "crates/iosmux-qa", version = "0.9.0" }
+iosmux-mcp = { path = "crates/iosmux-mcp", version = "0.9.0" }
 
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"

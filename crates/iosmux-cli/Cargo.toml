@@ -20,6 +20,7 @@ iosmux-host = { workspace = true }
 iosmux-farm = { workspace = true }
 iosmux-driver-sim = { workspace = true }
 iosmux-driver-x86sim = { workspace = true }
+iosmux-driver-fleet = { workspace = true }
 iosmux-driver-vphone = { workspace = true }
 iosmux-driver-usb = { workspace = true }
 iosmux-qa = { workspace = true }

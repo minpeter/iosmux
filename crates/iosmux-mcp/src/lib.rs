@@ -729,7 +729,26 @@ impl McpServer {
                         Err(err) => json!({ "error": err }),
                     })
                     .collect();
-                Ok(ToolOutput::json_val(&json!({ "reports": vals })))
+                let host_locks: Vec<Value> = self
+                    .config
+                    .hosts
+                    .keys()
+                    .map(|h| {
+                        let phase = iosmux_core::HostPhaseManager::probe_host_lock(h);
+                        let boot = iosmux_core::HostPhaseManager::probe_cold_boot_lock(h);
+                        json!({
+                            "host": phase.host,
+                            "lock_state": phase.state,
+                            "cold_boot_lock": boot.state,
+                        })
+                    })
+                    .collect();
+                let local_memory = iosmux_core::read_local_linux_memory();
+                Ok(ToolOutput::json_val(&json!({
+                    "reports": vals,
+                    "host_locks": host_locks,
+                    "local_memory": local_memory,
+                })))
             }
             "iosmux_host_status" => {
                 let target_host = args.get("host").and_then(Value::as_str);
@@ -1370,7 +1389,7 @@ impl McpServer {
                     .and_then(Value::as_u64)
                     .unwrap_or(180);
                 let extra = string_array(&args, "args");
-                let (cmd, url) = match backend {
+                let (cmd, url, cwd) = match backend {
                     "peek" => (
                         iosmux_core::build_peek_command(
                             args.get("peek_action")
@@ -1380,18 +1399,54 @@ impl McpServer {
                             &extra,
                         ),
                         None,
+                        None,
+                    ),
+                    "simless" => (
+                        iosmux_core::build_simless_command(
+                            args.get("simless_action")
+                                .and_then(Value::as_str)
+                                .unwrap_or("status"),
+                            &extra,
+                        ),
+                        None,
+                        dir.map(PathBuf::from),
+                    ),
+                    "xcode-mcp" => (
+                        iosmux_core::build_xcode_mcp_preview_command(
+                            args.get("preview_file").and_then(Value::as_str),
+                            args.get("preview_device").and_then(Value::as_str),
+                            args.get("preview_variant").and_then(Value::as_str),
+                            args.get("preview_out").and_then(Value::as_str),
+                            args.get("xcode_mcp_bin").and_then(Value::as_str),
+                            &extra,
+                        ),
+                        None,
+                        dir.map(PathBuf::from),
+                    ),
+                    "prefire" => (
+                        iosmux_core::build_prefire_command(
+                            args.get("prefire_action")
+                                .and_then(Value::as_str)
+                                .unwrap_or("mcp"),
+                            &extra,
+                        ),
+                        None,
+                        dir.map(PathBuf::from),
                     ),
                     "serve-sim" => (
                         iosmux_core::build_serve_sim_command(port, udid),
                         Some(format!("http://127.0.0.1:{port}")),
+                        None,
                     ),
                     "tapflow" => (
                         iosmux_core::build_tapflow_command(port),
                         Some(format!("http://127.0.0.1:{port}")),
+                        None,
                     ),
                     "webkit" => (
                         iosmux_core::build_webkit_proxy_command(port, port + 1, port + 100, udid),
                         Some(format!("http://127.0.0.1:{port}/json")),
+                        None,
                     ),
                     _ => (
                         vec![
@@ -1402,6 +1457,7 @@ impl McpServer {
                             format!("127.0.0.1:{port}"),
                         ],
                         Some(format!("http://127.0.0.1:{port}/")),
+                        None,
                     ),
                 };
                 if background {
@@ -1410,7 +1466,7 @@ impl McpServer {
                         &cmd,
                         url.clone(),
                         log_path.as_deref(),
-                        None,
+                        cwd.as_deref(),
                         ssh_host,
                     )
                     .map_err(|e| e.to_string())?;
@@ -1429,18 +1485,23 @@ impl McpServer {
                         "probe": probed,
                     })))
                 } else if run_now {
-                    let res = iosmux_core::run_command_vec(&cmd, None, ssh_host, timeout_secs)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let res =
+                        iosmux_core::run_command_vec(&cmd, cwd.as_deref(), ssh_host, timeout_secs)
+                            .await
+                            .map_err(|e| e.to_string())?;
                     Ok(ToolOutput::json_val(
                         &serde_json::to_value(res).unwrap_or(Value::Null),
                     ))
                 } else {
+                    let (tier, tier_note) = iosmux_core::preview_tier_info(backend);
                     Ok(ToolOutput::json_val(&json!({
                         "mode": "plan",
                         "backend": backend,
+                        "tier": tier,
+                        "tier_note": tier_note,
                         "command": cmd,
                         "url": url,
+                        "cwd": cwd.as_ref().map(|p| p.display().to_string()),
                         "ssh_host": ssh_host,
                     })))
                 }
@@ -1489,8 +1550,10 @@ impl McpServer {
                     simfb_copy_threads: 4,
                     io_boot_max: "400M".into(),
                     max_uptime_secs: 82800,
+                    darling_max_mem_mb: 256,
                     x86sim_pool: None,
                     x86sim_pool_needs: Vec::new(),
+                    x86sim_features_preset: None,
                     ignore_load_limit: true,
                     qmp_socket: None,
                     vphone_cli: None,
@@ -1502,6 +1565,15 @@ impl McpServer {
                     bridge_control_lock: false,
                     device_ip: None,
                     prefer_zero_wda_ios27: true,
+                    fleet_url: None,
+                    fleet_id: None,
+                    fleet_token: None,
+                    fleet_token_env: None,
+                    fleet_owner: None,
+                    fleet_bundle_id: None,
+                    fleet_ttl_secs: 300,
+                    fleet_prefer_tier: None,
+                    fleet_allow_insecure_http: false,
                 });
                 let val = match action {
                     "list" => {
@@ -3150,9 +3222,25 @@ impl McpServer {
             .unwrap_or("x86sim");
 
         let mut cli_args: Vec<String> = vec!["pool".into(), "--pool".into(), pool.into()];
+        let mut _cold_boot_permit = None;
         match action {
             "status" => cli_args.extend(["status".into(), "--json".into()]),
             "up" => {
+                _cold_boot_permit =
+                    Some(iosmux_core::HostPhaseManager::acquire_cold_boot_lock("local").await);
+                let min_free = args
+                    .get("min_free_ram_pct")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::from(iosmux_core::DEFAULT_MIN_FREE_RAM_PCT))
+                    .min(95) as u8;
+                if min_free > 0
+                    && let Some(mem) = iosmux_core::read_local_linux_memory()
+                {
+                    let gate = iosmux_core::evaluate_memory_gate(&mem, min_free);
+                    if !gate.allowed {
+                        return Err(format!("`iosmux_pool up` blocked: {}", gate.reason));
+                    }
+                }
                 let count = args.get("count").and_then(Value::as_u64).unwrap_or(2);
                 let preset = args.get("preset").and_then(Value::as_str).unwrap_or("fast");
                 let freeze = args.get("freeze").and_then(Value::as_str).unwrap_or("auto");
@@ -5371,5 +5459,48 @@ mod tests {
         assert_eq!(usage.unchanged_short_circuits, 1);
         assert_eq!(usage.screenshots_captured, 1);
         let _ = std::fs::remove_dir_all(&traj_root);
+
+        // Verify 3-tier `iosmux_preview` plan-mode dispatch (`simless`, `xcode-mcp`, `prefire`)
+        for (backend, expected_tier, extra_args, expected_bin) in [
+            (
+                "simless",
+                "tier0-simless",
+                json!({ "backend": "simless", "simless_action": "render", "dir": "/tmp/demo", "args": ["Home"] }),
+                "simless",
+            ),
+            (
+                "xcode-mcp",
+                "tier1-apple-preview",
+                json!({ "backend": "xcode-mcp", "preview_file": "Sources/HomeView.swift", "preview_device": "iPhone 17 Pro" }),
+                "swiftui-preview-cli",
+            ),
+            (
+                "prefire",
+                "tier1-apple-preview",
+                json!({ "backend": "prefire", "prefire_action": "mcp" }),
+                "prefire",
+            ),
+        ] {
+            let resp = srv
+                .handle_message(json!({
+                    "jsonrpc": "2.0",
+                    "id": 450,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "iosmux_preview",
+                        "arguments": extra_args
+                    }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(resp["result"]["isError"], false, "backend={backend}");
+            let payload: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(payload["mode"], "plan");
+            assert_eq!(payload["backend"], backend);
+            assert_eq!(payload["tier"], expected_tier);
+            assert_eq!(payload["command"][0], expected_bin);
+        }
     }
 }

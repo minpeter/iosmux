@@ -132,6 +132,12 @@ pub struct HostConfig {
     pub simslim_except: Vec<String>,
     #[serde(default = "default_anim_drag")]
     pub animation_drag_coefficient: f32,
+    /// Minimum free/available host RAM percentage required before cold-booting a simulator (0 disables gate).
+    #[serde(default = "default_min_free_ram_pct")]
+    pub min_free_ram_pct: u8,
+    /// Serialize cold simulator boots on this host via cross-process lock to prevent boot storms.
+    #[serde(default = "default_true")]
+    pub serialize_cold_boots: bool,
 }
 
 impl Default for HostConfig {
@@ -167,6 +173,8 @@ impl Default for HostConfig {
             simslim_mode: SimslimMode::Auto,
             simslim_except: default_simslim_except(),
             animation_drag_coefficient: default_anim_drag(),
+            min_free_ram_pct: default_min_free_ram_pct(),
+            serialize_cold_boots: true,
         }
     }
 }
@@ -214,7 +222,7 @@ pub enum X86SimFidelity {
     High,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceConfig {
     pub id: String,
     pub driver: String,
@@ -261,12 +269,18 @@ pub struct DeviceConfig {
     /// Auto-rotate long-lived x86sim instances before upstream's 24h timeout (#763).
     #[serde(default = "default_max_uptime_secs")]
     pub max_uptime_secs: u64,
+    /// Auto-rotate long-lived `darlingserver` instances whose PSS + SwapPss exceeds this MiB limit (`0` disables).
+    #[serde(default = "default_darling_max_mem_mb")]
+    pub darling_max_mem_mb: u64,
     /// Optional x86sim pool name for dynamic lease checkout (`x86sim pool take`).
     #[serde(default)]
     pub x86sim_pool: Option<String>,
     /// Optional capability tags for `x86sim pool take --needs ...` (e.g. `["safari", "assets"]`).
     #[serde(default)]
     pub x86sim_pool_needs: Vec<String>,
+    /// Optional `x86sim aot features preset` applied before cold boot (`full` | `lean` | `minimal`).
+    #[serde(default)]
+    pub x86sim_features_preset: Option<String>,
     /// Bypass `x86sim` host load-average guard (`X86SIM_MAX_LOAD=0`) on busy multi-agent workstations.
     #[serde(default)]
     pub ignore_load_limit: bool,
@@ -299,6 +313,90 @@ pub struct DeviceConfig {
     pub device_ip: Option<String>,
     #[serde(default = "default_true")]
     pub prefer_zero_wda_ios27: bool,
+    // cf-do-fleet remote coordinator fields (`driver = "fleet"`)
+    /// Base URL of the `FleetCoordinatorDO` Worker (e.g. `https://fleet.example.workers.dev`).
+    #[serde(default)]
+    pub fleet_url: Option<String>,
+    /// Coordinator fleet namespace (`x-fleet-id` header, default `"global-fleet"`).
+    #[serde(default)]
+    pub fleet_id: Option<String>,
+    /// Literal `FLEET_API_TOKEN` (prefer `fleet_token_env` so secrets stay out of `iosmux.toml`).
+    #[serde(default, skip_serializing)]
+    pub fleet_token: Option<String>,
+    /// Environment variable holding `FLEET_API_TOKEN` (default tries `IOSMUX_FLEET_TOKEN`, `FLEET_API_TOKEN`).
+    #[serde(default)]
+    pub fleet_token_env: Option<String>,
+    /// Lease owner label sent to `POST /leases/acquire`.
+    #[serde(default)]
+    pub fleet_owner: Option<String>,
+    /// Optional warm-slot affinity bundle ID sent to `POST /leases/acquire`.
+    #[serde(default)]
+    pub fleet_bundle_id: Option<String>,
+    /// Requested fleet lease TTL in seconds (default `300`, allowed `30..=3600`).
+    #[serde(default = "default_fleet_ttl_secs")]
+    pub fleet_ttl_secs: u64,
+    /// Optional tier preference (`"bare-metal"` or `"cf-container"`).
+    #[serde(default)]
+    pub fleet_prefer_tier: Option<String>,
+    /// Allow non-loopback plain `http://` coordinator URLs (default `false`; loopback `http://127.0.0.1` is always allowed).
+    #[serde(default)]
+    pub fleet_allow_insecure_http: bool,
+}
+
+impl std::fmt::Debug for DeviceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceConfig")
+            .field("id", &self.id)
+            .field("driver", &self.driver)
+            .field("kind", &self.kind)
+            .field("enabled", &self.enabled)
+            .field("host", &self.host)
+            .field("udid", &self.udid)
+            .field("pixel_density", &self.pixel_density)
+            .field("agent_device_cmd", &self.agent_device_cmd)
+            .field("sim_backend", &self.sim_backend)
+            .field("split_view_detail_x_ratio", &self.split_view_detail_x_ratio)
+            .field("split_view_min_diff", &self.split_view_min_diff)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("stream_port", &self.stream_port)
+            .field("binary", &self.binary)
+            .field("park_mode", &self.park_mode)
+            .field("fidelity", &self.fidelity)
+            .field("simfb_max_inflight", &self.simfb_max_inflight)
+            .field("darling_rpc_spin", &self.darling_rpc_spin)
+            .field("simfb_surface_lock", &self.simfb_surface_lock)
+            .field("simfb_copy_threads", &self.simfb_copy_threads)
+            .field("io_boot_max", &self.io_boot_max)
+            .field("max_uptime_secs", &self.max_uptime_secs)
+            .field("darling_max_mem_mb", &self.darling_max_mem_mb)
+            .field("x86sim_pool", &self.x86sim_pool)
+            .field("x86sim_pool_needs", &self.x86sim_pool_needs)
+            .field("x86sim_features_preset", &self.x86sim_features_preset)
+            .field("ignore_load_limit", &self.ignore_load_limit)
+            .field("qmp_socket", &self.qmp_socket)
+            .field("vphone_cli", &self.vphone_cli)
+            .field("pregrant_tcc", &self.pregrant_tcc)
+            .field("park_with_qmp_stop", &self.park_with_qmp_stop)
+            .field("agent_iphone_cmd", &self.agent_iphone_cmd)
+            .field("agent_iphone_socket", &self.agent_iphone_socket)
+            .field("agent_iphone_runtime_dir", &self.agent_iphone_runtime_dir)
+            .field("bridge_control_lock", &self.bridge_control_lock)
+            .field("device_ip", &self.device_ip)
+            .field("prefer_zero_wda_ios27", &self.prefer_zero_wda_ios27)
+            .field("fleet_url", &self.fleet_url)
+            .field("fleet_id", &self.fleet_id)
+            .field(
+                "fleet_token",
+                &self.fleet_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("fleet_token_env", &self.fleet_token_env)
+            .field("fleet_owner", &self.fleet_owner)
+            .field("fleet_bundle_id", &self.fleet_bundle_id)
+            .field("fleet_ttl_secs", &self.fleet_ttl_secs)
+            .field("fleet_prefer_tier", &self.fleet_prefer_tier)
+            .field("fleet_allow_insecure_http", &self.fleet_allow_insecure_http)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +446,9 @@ fn default_simslim_except() -> Vec<String> {
 fn default_anim_drag() -> f32 {
     0.01
 }
+fn default_min_free_ram_pct() -> u8 {
+    crate::sim_guard::DEFAULT_MIN_FREE_RAM_PCT
+}
 fn default_true() -> bool {
     true
 }
@@ -389,6 +490,12 @@ fn default_io_boot_max() -> String {
 }
 fn default_max_uptime_secs() -> u64 {
     82_800 // 23h (< upstream 86400s timeout in x86sim#763)
+}
+fn default_darling_max_mem_mb() -> u64 {
+    256
+}
+fn default_fleet_ttl_secs() -> u64 {
+    300
 }
 
 /// Resolve config path in priority order:
@@ -458,6 +565,12 @@ impl IosmuxConfig {
                     "host `{name}` has invalid `build_jobs = 0`"
                 )));
             }
+            if host.min_free_ram_pct > 95 {
+                return Err(IosmuxError::Config(format!(
+                    "host `{name}` has invalid `min_free_ram_pct = {}` (expected 0..=95)",
+                    host.min_free_ram_pct
+                )));
+            }
             match host.provider {
                 HostProviderKind::Proxmox
                     if host.vmid.is_none() && host.template_vmid.is_none() =>
@@ -506,9 +619,182 @@ impl IosmuxConfig {
                     dev.id
                 )));
             }
+            if let Some(preset) = dev
+                .x86sim_features_preset
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !matches!(preset, "full" | "lean" | "minimal")
+            {
+                return Err(IosmuxError::Config(format!(
+                    "device `{}` has invalid `x86sim_features_preset = \"{preset}\"` (expected `full`, `lean`, or `minimal`)",
+                    dev.id
+                )));
+            }
+            if dev.driver == "fleet" {
+                let raw_url = dev
+                    .fleet_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        IosmuxError::Config(format!(
+                            "device `{}` uses driver `fleet` without `fleet_url`",
+                            dev.id
+                        ))
+                    })?;
+                validate_fleet_coordinator_url(&dev.id, raw_url, dev.fleet_allow_insecure_http)?;
+                if !(30..=3600).contains(&dev.fleet_ttl_secs) {
+                    return Err(IosmuxError::Config(format!(
+                        "device `{}` has invalid `fleet_ttl_secs = {}` (expected 30..=3600)",
+                        dev.id, dev.fleet_ttl_secs
+                    )));
+                }
+                if let Some(tier) = dev
+                    .fleet_prefer_tier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !matches!(tier, "bare-metal" | "cf-container")
+                {
+                    return Err(IosmuxError::Config(format!(
+                        "device `{}` has invalid `fleet_prefer_tier = \"{tier}\"` (expected `bare-metal` or `cf-container`)",
+                        dev.id
+                    )));
+                }
+                if let Some(fid) = dev
+                    .fleet_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && (fid.len() > 64
+                        || !fid
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+                {
+                    return Err(IosmuxError::Config(format!(
+                        "device `{}` has invalid `fleet_id = \"{fid}\"` (expected 1..=64 ASCII [A-Za-z0-9._-])",
+                        dev.id
+                    )));
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// Validate a `FleetCoordinatorDO` base URL (`https://`, or loopback `http://`, or `http://` when explicitly opted in).
+pub fn validate_fleet_coordinator_url(
+    device_id: &str,
+    raw_url: &str,
+    allow_insecure_http: bool,
+) -> Result<()> {
+    let trimmed = raw_url.trim();
+    let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
+        IosmuxError::Config(format!(
+            "device `{device_id}` has invalid `fleet_url` (missing http:// or https:// scheme)"
+        ))
+    })?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "https" && scheme_lower != "http" {
+        return Err(IosmuxError::Config(format!(
+            "device `{device_id}` has unsupported `fleet_url` scheme `{scheme}` (expected https or http)"
+        )));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || trimmed.contains('\\')
+    {
+        return Err(IosmuxError::Config(format!(
+            "device `{device_id}` has invalid `fleet_url` containing whitespace, control chars, or backslashes"
+        )));
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err(IosmuxError::Config(format!(
+            "device `{device_id}` `fleet_url` must be a base URL without query or fragment"
+        )));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(IosmuxError::Config(format!(
+            "device `{device_id}` has invalid `fleet_url` authority (empty or embedded credentials forbidden)"
+        )));
+    }
+
+    let validate_port = |port_str: &str| -> Result<()> {
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().ok().is_none_or(|p| p == 0)
+        {
+            return Err(IosmuxError::Config(format!(
+                "device `{device_id}` has invalid port `{port_str}` in `fleet_url`"
+            )));
+        }
+        Ok(())
+    };
+
+    let is_loopback = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((ipv6_str, after)) = bracketed.split_once(']') else {
+            return Err(IosmuxError::Config(format!(
+                "device `{device_id}` has malformed bracketed IPv6 host in `fleet_url`"
+            )));
+        };
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return Err(IosmuxError::Config(format!(
+                    "device `{device_id}` has unexpected trailing authority characters after `]` in `fleet_url`"
+                )));
+            };
+            validate_port(port_str)?;
+        }
+        let ip = ipv6_str.parse::<std::net::Ipv6Addr>().map_err(|_| {
+            IosmuxError::Config(format!(
+                "device `{device_id}` has invalid IPv6 address `{ipv6_str}` in `fleet_url`"
+            ))
+        })?;
+        ip.is_loopback()
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(IosmuxError::Config(format!(
+                "device `{device_id}` has malformed brackets in `fleet_url` authority"
+            )));
+        }
+        let host_part = if let Some((h, port_str)) = authority.split_once(':') {
+            if port_str.contains(':') {
+                return Err(IosmuxError::Config(format!(
+                    "device `{device_id}` has unbracketed IPv6 or extra `:` in `fleet_url` authority"
+                )));
+            }
+            validate_port(port_str)?;
+            h
+        } else {
+            authority
+        };
+        if host_part.is_empty()
+            || host_part.starts_with('.')
+            || host_part.contains("..")
+            || !host_part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return Err(IosmuxError::Config(format!(
+                "device `{device_id}` has invalid host `{host_part}` in `fleet_url`"
+            )));
+        }
+        let host_lower = host_part.to_ascii_lowercase();
+        host_lower == "localhost"
+            || host_part
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    };
+
+    if scheme_lower == "http" && !is_loopback && !allow_insecure_http {
+        return Err(IosmuxError::Config(format!(
+            "device `{device_id}` refuses non-loopback plain `http://` fleet_url `{trimmed}`; use `https://` or set `fleet_allow_insecure_http = true`"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -533,5 +819,196 @@ simslim_except = ["pim", "photos"]
         let cfg: IosmuxConfig = toml::from_str(raw).unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.devices.len(), 5);
+    }
+
+    #[test]
+    fn validates_x86sim_features_preset() {
+        let ok_raw = r#"
+[[devices]]
+id = "x86-min"
+driver = "x86sim"
+kind = "x86sim"
+udid = "bench"
+x86sim_features_preset = "minimal"
+"#;
+        let ok_cfg: IosmuxConfig = toml::from_str(ok_raw).unwrap();
+        ok_cfg.validate().unwrap();
+        assert_eq!(
+            ok_cfg.devices[0].x86sim_features_preset.as_deref(),
+            Some("minimal")
+        );
+
+        let bad_raw = r#"
+[[devices]]
+id = "x86-bad"
+driver = "x86sim"
+kind = "x86sim"
+udid = "bench"
+x86sim_features_preset = "ultra"
+"#;
+        let bad_cfg: IosmuxConfig = toml::from_str(bad_raw).unwrap();
+        assert!(bad_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validates_darling_max_mem_mb_default_and_override() {
+        let default_raw = r#"
+[[devices]]
+id = "x86-default"
+driver = "x86sim"
+kind = "x86sim"
+udid = "bench"
+"#;
+        let default_cfg: IosmuxConfig = toml::from_str(default_raw).unwrap();
+        default_cfg.validate().unwrap();
+        assert_eq!(default_cfg.devices[0].darling_max_mem_mb, 256);
+
+        let override_raw = r#"
+[[devices]]
+id = "x86-custom"
+driver = "x86sim"
+kind = "x86sim"
+udid = "bench"
+darling_max_mem_mb = 512
+
+[[devices]]
+id = "x86-disabled"
+driver = "x86sim"
+kind = "x86sim"
+udid = "bench2"
+darling_max_mem_mb = 0
+"#;
+        let override_cfg: IosmuxConfig = toml::from_str(override_raw).unwrap();
+        override_cfg.validate().unwrap();
+        assert_eq!(override_cfg.devices[0].darling_max_mem_mb, 512);
+        assert_eq!(override_cfg.devices[1].darling_max_mem_mb, 0);
+    }
+
+    #[test]
+    fn validates_host_min_free_ram_pct() {
+        let ok_raw = r#"
+[hosts.macbox]
+transport = "ssh"
+ssh_target = "macbox"
+min_free_ram_pct = 20
+serialize_cold_boots = true
+"#;
+        let ok_cfg: IosmuxConfig = toml::from_str(ok_raw).unwrap();
+        ok_cfg.validate().unwrap();
+        assert_eq!(ok_cfg.hosts["macbox"].min_free_ram_pct, 20);
+        assert!(ok_cfg.hosts["macbox"].serialize_cold_boots);
+
+        let bad_raw = r#"
+[hosts.macbox]
+transport = "ssh"
+ssh_target = "macbox"
+min_free_ram_pct = 99
+"#;
+        let bad_cfg: IosmuxConfig = toml::from_str(bad_raw).unwrap();
+        assert!(bad_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validates_fleet_driver_config() {
+        let ok_raw = r#"
+[[devices]]
+id = "fleet-1"
+driver = "fleet"
+kind = "x86sim"
+fleet_url = "https://fleet.example.workers.dev"
+fleet_id = "prod-fleet"
+fleet_token_env = "FLEET_API_TOKEN"
+fleet_ttl_secs = 600
+fleet_prefer_tier = "bare-metal"
+
+[[devices]]
+id = "fleet-local"
+driver = "fleet"
+kind = "x86sim"
+fleet_url = "http://127.0.0.1:8787"
+"#;
+        let ok_cfg: IosmuxConfig = toml::from_str(ok_raw).unwrap();
+        ok_cfg.validate().unwrap();
+        assert_eq!(ok_cfg.devices[0].fleet_ttl_secs, 600);
+        assert_eq!(ok_cfg.devices[1].fleet_ttl_secs, 300);
+
+        // Non-loopback plain http without opt-in MUST fail closed.
+        let insecure_raw = r#"
+[[devices]]
+id = "fleet-insecure"
+driver = "fleet"
+kind = "x86sim"
+fleet_url = "http://fleet.internal.example:8787"
+"#;
+        let insecure_cfg: IosmuxConfig = toml::from_str(insecure_raw).unwrap();
+        assert!(insecure_cfg.validate().is_err());
+
+        // Missing fleet_url MUST fail closed.
+        let missing_raw = r#"
+[[devices]]
+id = "fleet-missing"
+driver = "fleet"
+kind = "x86sim"
+"#;
+        let missing_cfg: IosmuxConfig = toml::from_str(missing_raw).unwrap();
+        assert!(missing_cfg.validate().is_err());
+
+        // Invalid tier MUST fail closed.
+        let bad_tier_raw = r#"
+[[devices]]
+id = "fleet-bad-tier"
+driver = "fleet"
+kind = "x86sim"
+fleet_url = "https://fleet.example.workers.dev"
+fleet_prefer_tier = "ec2"
+"#;
+        let bad_tier_cfg: IosmuxConfig = toml::from_str(bad_tier_raw).unwrap();
+        assert!(bad_tier_cfg.validate().is_err());
+
+        // Loopback spoofing, malformed authority, backslashes, credentials, and query/fragment MUST fail closed (H1).
+        for bad_url in [
+            "http://127.0.0.1.attacker.tld",
+            "http://127.evil.com:8787",
+            "http://[::1]attacker.tld",
+            "http://127.0.0.1\\attacker.com",
+            "http://user:pass@127.0.0.1:8787",
+            "http://127.0.0.1:8787?leak=1",
+            "http://127.0.0.1:8787#frag",
+            "http://[::1]:0",
+        ] {
+            assert!(
+                validate_fleet_coordinator_url("fleet-spoof", bad_url, false).is_err(),
+                "expected URL to fail closed: {bad_url}"
+            );
+        }
+        // Genuine loopback URLs MUST pass.
+        for good_url in [
+            "http://127.0.0.1:8787",
+            "http://127.0.0.2:9000/v1",
+            "http://localhost:8787",
+            "http://[::1]:8787",
+            "https://fleet.example.workers.dev",
+        ] {
+            assert!(
+                validate_fleet_coordinator_url("fleet-ok", good_url, false).is_ok(),
+                "expected valid URL to pass: {good_url}"
+            );
+        }
+
+        // DeviceConfig Debug & Serialize MUST NOT leak `fleet_token` (L3).
+        let secret_raw = r#"
+[[devices]]
+id = "fleet-secret"
+driver = "fleet"
+kind = "x86sim"
+fleet_url = "https://fleet.example.workers.dev"
+fleet_token = "SUPER_SECRET_FLEET_TOKEN_42"
+"#;
+        let secret_cfg: IosmuxConfig = toml::from_str(secret_raw).unwrap();
+        let dbg = format!("{:?}", secret_cfg.devices[0]);
+        assert!(!dbg.contains("SUPER_SECRET_FLEET_TOKEN_42"));
+        assert!(dbg.contains("[REDACTED]"));
+        let serialized = serde_json::to_string(&secret_cfg.devices[0]).unwrap();
+        assert!(!serialized.contains("SUPER_SECRET_FLEET_TOKEN_42"));
     }
 }

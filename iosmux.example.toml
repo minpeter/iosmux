@@ -13,6 +13,9 @@ build_jobs = 2
 simslim_mode = "auto"
 simslim_except = ["pim", "apps", "search"]
 animation_drag_coefficient = 0.01
+# Pre-boot RAM headroom gate (0 disables) & serialized cold-boot lock:
+min_free_ram_pct = 15
+serialize_cold_boots = true
 
 # Optional Proxmox VE macOS KVM / Linux x86sim VM host:
 # [hosts.pve-macos]
@@ -81,12 +84,31 @@ simfb_surface_lock = false
 simfb_copy_threads = 4
 io_boot_max = "400M"
 max_uptime_secs = 82800  # 23h auto-rotation (< upstream 24h timeout #763)
+# darling_max_mem_mb = 256 # auto-rotate bloated darlingserver (PSS + SwapPss MiB; 0 disables)
 timeout_secs = 150
 stream_port = 7070
 # Optional dynamic pool lease checkout (`x86sim pool take`):
 # x86sim_pool = "pool"
 # x86sim_pool_needs = ["safari", "assets"]
+# Optional daemon slimming preset applied before cold boot (`full` | `lean` | `minimal`):
+# x86sim_features_preset = "minimal"
 enabled = false
+
+# Optional remote Hybrid Cloudflare DO + bare-metal x86sim + CF Containers burst fleet (`infra/cf-do-fleet/`):
+# [[devices]]
+# id = "fleet-ios-1"
+# driver = "fleet"
+# kind = "x86sim"
+# fleet_url = "https://iosmux-fleet.example.workers.dev"
+# fleet_id = "global-fleet"
+# fleet_token_env = "FLEET_API_TOKEN"
+# fleet_owner = "iosmux-agent"
+# fleet_ttl_secs = 300
+# fleet_prefer_tier = "bare-metal"  # bare-metal | cf-container
+# pixel_density = 3
+# fidelity = "fast"
+# timeout_secs = 180
+# enabled = true
 
 [[devices]]
 id = "vphone-local"

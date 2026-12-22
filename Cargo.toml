@@ -6,6 +6,7 @@ members = [
     "crates/iosmux-farm",
     "crates/iosmux-driver-sim",
     "crates/iosmux-driver-x86sim",
+    "crates/iosmux-driver-fleet",
     "crates/iosmux-driver-vphone",
     "crates/iosmux-driver-usb",
     "crates/iosmux-qa",
@@ -29,6 +30,7 @@ iosmux-host = { path = "crates/iosmux-host", version = "0.9.0" }
 iosmux-farm = { path = "crates/iosmux-farm", version = "0.9.0" }
 iosmux-driver-sim = { path = "crates/iosmux-driver-sim", version = "0.9.0" }
 iosmux-driver-x86sim = { path = "crates/iosmux-driver-x86sim", version = "0.9.0" }
+iosmux-driver-fleet = { path = "crates/iosmux-driver-fleet", version = "0.9.0" }
 iosmux-driver-vphone = { path = "crates/iosmux-driver-vphone", version = "0.9.0" }
 iosmux-driver-usb = { path = "crates/iosmux-driver-usb", version = "0.9.0" }
 iosmux-qa = { path = "crates/iosmux-qa", version = "0.9.0" }
@@ -50,3 +52,4 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 flate2 = "1"
 md5 = "0.7"
 libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }

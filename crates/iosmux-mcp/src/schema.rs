@@ -528,7 +528,7 @@ pub fn tool_schemas() -> Value {
                     },
                     "driver": {
                         "type": "string",
-                        "enum": ["sim", "x86sim", "vphone", "usb"]
+                        "enum": ["sim", "x86sim", "fleet", "vphone", "usb"]
                     },
                     "kind": {
                         "type": "string",
@@ -706,7 +706,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_ecosystem",
-            "description": "Probe 27+ Apple/iOS open-source ecosystem tools (`xtool`, `peek`, `simbox`, `go-ios`, `lume`, etc.) across hosts with zero args. Do not use for simulator health (`iosmux_doctor`) or device listing (`iosmux_devices`). Returns JSON binary/version inventory per host.",
+            "description": "Probe 28+ Apple/iOS open-source ecosystem tools (`xtool`, `peek`, `simless`, `simslim`, `simbox`, `go-ios`, `lume`, etc.) across hosts with zero args. Do not use for simulator health (`iosmux_doctor`) or device listing (`iosmux_devices`). Returns JSON binary/version inventory per host.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -728,20 +728,27 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_preview",
-            "description": "Plan, run, or background-spawn SwiftUI/simulator preview or WebKit CDP bridges (`x86sim-hub`, `peek`, `serve-sim`, `tapflow`, `webkit`). Do not use for managed tunnels/logs (`iosmux_service`). Returns JSON plan or process info; plan-only unless `run=true` or `background=true`.",
+            "description": "Plan, run, or spawn 3-tier SwiftUI/simulator preview or WebKit CDP bridges (`simless`, `xcode-mcp`, `prefire`, `peek`, `serve-sim`, `tapflow`, `x86sim-hub`, `webkit`). Do not use for managed tunnels/logs (`iosmux_service`). Returns JSON plan with `tier` or process info; plan-only unless `run=true` or `background=true`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "backend": {
                         "type": "string",
-                        "enum": ["x86sim-hub", "peek", "serve-sim", "tapflow", "webkit"],
+                        "enum": ["x86sim-hub", "peek", "simless", "xcode-mcp", "prefire", "serve-sim", "tapflow", "webkit"],
                         "default": "x86sim-hub",
-                        "description": "Preview or CDP bridge backend."
+                        "description": "Preview or CDP bridge backend across Tier 0/1/2."
                     },
                     "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 7380 },
                     "udid": { "type": "string", "minLength": 1 },
                     "dir": { "type": "string", "minLength": 1 },
                     "peek_action": { "type": "string", "minLength": 1, "default": "dev" },
+                    "simless_action": { "type": "string", "minLength": 1, "default": "status" },
+                    "prefire_action": { "type": "string", "minLength": 1, "default": "mcp" },
+                    "preview_file": { "type": "string", "minLength": 1 },
+                    "preview_device": { "type": "string", "minLength": 1 },
+                    "preview_variant": { "type": "string", "minLength": 1 },
+                    "preview_out": { "type": "string", "minLength": 1 },
+                    "xcode_mcp_bin": { "type": "string", "minLength": 1, "default": "swiftui-preview-cli" },
                     "args": { "type": "array", "items": { "type": "string" } },
                     "run": { "type": "boolean", "default": false },
                     "background": { "type": "boolean", "default": false },
@@ -968,7 +975,8 @@ pub fn tool_schemas() -> Value {
                     "needs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
                     "phone": { "type": "string", "minLength": 1 },
                     "delete": { "type": "boolean", "default": false },
-                    "mode": { "type": "string", "minLength": 1, "default": "status" }
+                    "mode": { "type": "string", "minLength": 1, "default": "status" },
+                    "min_free_ram_pct": { "type": "integer", "minimum": 0, "maximum": 95, "default": 15 }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -1455,7 +1463,7 @@ pub fn tool_schemas() -> Value {
                     "device_id": { "type": "string", "minLength": 1 },
                     "bundle_id": { "type": "string", "minLength": 1 },
                     "target": { "type": "string", "minLength": 1, "description": "Device ID or lease ID for lease_release." },
-                    "driver": { "type": "string", "enum": ["sim", "x86sim", "vphone", "usb"] },
+                    "driver": { "type": "string", "enum": ["sim", "x86sim", "fleet", "vphone", "usb"] },
                     "kind": { "type": "string", "minLength": 1 },
                     "owner": { "type": "string", "minLength": 1 },
                     "ttl_secs": { "type": "integer", "minimum": 10, "maximum": 86400, "default": 600 },

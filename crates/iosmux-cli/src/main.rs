@@ -11,19 +11,21 @@ use clap::{Parser, Subcommand, ValueEnum};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use iosmux_core::{
-    A11ySettings, AppArtifact, Appearance, BiometricAction, BiometricKind, DevLoopMode,
-    DevLoopReport, DeviceConfig, DeviceOrientation, DiffMask, DynamicTypeSize, HardwareAction,
-    HealthReport, HealthStatus, HostConfig, HostPhaseManager, HostTransport, IosDriver,
-    IosmuxConfig, KeyAction, LeaseManager, LocationSpec, PrivacyAction, ProxyMockRule,
-    ProxyStartSpec, ResignOptions, RgbFrame, RouteRequest, ScrollDir, ServiceBackend,
-    ServiceStartSpec, ShipDestination, ShipOptions, ShrinkOptions, StatusBarSpec, TapTarget,
-    TaskRouter, VisualDiffOptions, apply_ecosystem_installs, build_peek_command,
-    build_serve_sim_command, build_tapflow_command, build_webkit_proxy_command,
-    build_xctest_command, classify_dev_target, compare_rgb_frames, downscale_rgb,
-    export_maestro_yaml, import_maestro_yaml, inspect_artifact_for_lanes, list_managed_services,
-    list_proxy_sidecars, load_flow_file, load_mock_rules_file, pack_app_to_ipa,
-    parse_xctest_counts, plan_ecosystem_installs, plan_xctest_shards, probe_ecosystem_multi_host,
-    probe_http_get_text, probe_managed_service, read_managed_service_logs, render_flow_toml,
+    A11ySettings, AppArtifact, Appearance, BiometricAction, BiometricKind,
+    DEFAULT_MIN_FREE_RAM_PCT, DevLoopMode, DevLoopReport, DeviceConfig, DeviceOrientation,
+    DiffMask, DynamicTypeSize, HardwareAction, HealthReport, HealthStatus, HostConfig,
+    HostPhaseManager, HostTransport, IosDriver, IosmuxConfig, KeyAction, LeaseManager,
+    LocationSpec, PrivacyAction, ProxyMockRule, ProxyStartSpec, ResignOptions, RgbFrame,
+    RouteRequest, ScrollDir, ServiceBackend, ServiceStartSpec, ShipDestination, ShipOptions,
+    ShrinkOptions, StatusBarSpec, TapTarget, TaskRouter, VisualDiffOptions,
+    apply_ecosystem_installs, build_peek_command, build_prefire_command, build_serve_sim_command,
+    build_simless_command, build_tapflow_command, build_webkit_proxy_command,
+    build_xcode_mcp_preview_command, build_xctest_command, classify_dev_target, compare_rgb_frames,
+    downscale_rgb, evaluate_memory_gate, export_maestro_yaml, import_maestro_yaml,
+    inspect_artifact_for_lanes, list_managed_services, list_proxy_sidecars, load_flow_file,
+    load_mock_rules_file, pack_app_to_ipa, parse_xctest_counts, plan_ecosystem_installs,
+    plan_xctest_shards, preview_tier_info, probe_ecosystem_multi_host, probe_http_get_text,
+    probe_managed_service, read_local_linux_memory, read_managed_service_logs, render_flow_toml,
     render_som_overlay, resign_artifact, resolve_config_path, resolve_remote_build_options,
     run_argent, run_command_vec, run_dev_build_stage_with_options, run_ship_pipeline, run_xtool,
     shrink_flow_on_driver, simbox_diff, simbox_doctor, simbox_exec, simbox_fork, simbox_setup,
@@ -31,6 +33,7 @@ use iosmux_core::{
     start_managed_service, start_proxy_sidecar, stop_managed_service, stop_proxy_sidecar,
     unpack_ipa_to_app,
 };
+use iosmux_driver_fleet::FleetDriver;
 use iosmux_driver_sim::{SimDriver, run_host_shell_with, shutdown_all_simulators};
 use iosmux_driver_usb::UsbDriver;
 use iosmux_driver_vphone::VphoneDriver;
@@ -104,6 +107,10 @@ enum Commands {
         /// Optional comma-separated tool IDs/binaries to restrict `--fix` to (e.g. `simbox,go-ios`)
         #[arg(long, value_delimiter = ',')]
         tools: Vec<String>,
+
+        /// Scan recent booted iOS Simulator error logs for disabled-daemon failures (`simslim_except` / `x86sim --needs` hints)
+        #[arg(long)]
+        diagnose_logs: bool,
     },
 
     /// Route an app target (.ipa, .app, Git URL, or bundle ID) to the best driver(s)
@@ -228,7 +235,7 @@ enum Commands {
         action: XtoolAction,
     },
 
-    /// Live SwiftUI preview & browser streaming launchers (`peek`, `serve-sim`, `tapflow`, `x86sim` Hub)
+    /// Live SwiftUI preview & browser streaming launchers (`peek`, `simless`, `serve-sim`, `tapflow`, `x86sim` Hub)
     Preview {
         /// Execute the preview/check command synchronously (e.g. `peek doctor`, `peek build`)
         #[arg(long)]
@@ -1435,6 +1442,51 @@ enum PreviewAction {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Tier 0: Simulator-free headless SwiftUI renderer, ~2s hot-reload & test runner (`abacusai/simless`, Apple Silicon Mac)
+    Simless {
+        /// Simless subcommand (`init`, `up`, `render`, `reload`, `test`, `calibrate`, `status`, `doctor`, `down`, `clean`)
+        #[arg(default_value = "status")]
+        action: String,
+        /// App repository directory containing `.simless.json` / `.xcodeproj`
+        #[arg(long)]
+        dir: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Tier 1: Pixel-exact Apple Xcode 26.3+/27.2+ headless MCP `#Preview` renderer (`swiftui-preview-cli` or `xcrun mcpbridge`)
+    XcodeMcp {
+        /// Swift file containing `#Preview` (passed as `--file` to `swiftui-preview-cli`)
+        #[arg(long)]
+        file: Option<String>,
+        /// Target device name (e.g. `iPhone 17 Pro`)
+        #[arg(long)]
+        device: Option<String>,
+        /// Preview variant (e.g. `Color Scheme=Dark Appearance`)
+        #[arg(long)]
+        variant: Option<String>,
+        /// Output PNG path
+        #[arg(long)]
+        out: Option<String>,
+        /// Wrapper binary (`swiftui-preview-cli` by default, or `mcpbridge` for raw `xcrun mcpbridge`)
+        #[arg(long)]
+        bin: Option<String>,
+        /// Project working directory
+        #[arg(long)]
+        dir: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Tier 1: `#Preview`/`@Previewable` MCP renderer & snapshot generator (`BarredEwe/Prefire`)
+    Prefire {
+        /// Prefire subcommand (`mcp`, `tests`, `playbooks`, `--version`)
+        #[arg(default_value = "mcp")]
+        action: String,
+        /// Project working directory
+        #[arg(long)]
+        dir: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// 60fps browser simulator streaming command (`EvanBacon/serve-sim`)
     ServeSim {
         #[arg(long, default_value_t = 3200)]
@@ -1505,13 +1557,19 @@ enum MaestroAction {
 enum PoolAction {
     /// Show current pool members and lease state
     Status,
-    /// Boot/clone N warm pool members (defaults to lean preset + cgroup freeze)
+    /// Boot/clone N warm pool members (defaults to lean preset + cgroup freeze, guarded by cold-boot lock & RAM gate)
     Up {
         count: u32,
         #[arg(long, default_value = "lean")]
         preset: String,
         #[arg(long, default_value = "on")]
         freeze: String,
+        /// Minimum free/available host RAM % required before starting pool members (0 disables gate)
+        #[arg(long, default_value_t = DEFAULT_MIN_FREE_RAM_PCT)]
+        min_free_ram_pct: u8,
+        /// Skip the cross-process serialized cold-boot lock on this host
+        #[arg(long)]
+        no_boot_lock: bool,
     },
     /// Lease one free pool member
     Take {
@@ -1592,6 +1650,7 @@ fn build_driver(dev: &DeviceConfig, cfg: &IosmuxConfig) -> Result<Arc<dyn IosDri
             Arc::new(SimDriver::new(dev.clone(), host))
         }
         "x86sim" => Arc::new(X86SimDriver::new(dev.clone())),
+        "fleet" => Arc::new(FleetDriver::new(dev.clone())),
         "vphone" => Arc::new(VphoneDriver::new(dev.clone())),
         "usb" => Arc::new(UsbDriver::new(dev.clone())),
         other => bail!("unknown driver `{other}` for device `{}`", dev.id),
@@ -3093,6 +3152,7 @@ async fn main() -> Result<()> {
             fix,
             apply,
             tools,
+            diagnose_logs,
         } => {
             let drivers = build_drivers(&cfg, all)?;
             let reports = run_doctor_reports(&drivers).await?;
@@ -3101,9 +3161,44 @@ async fn main() -> Result<()> {
                 .keys()
                 .map(|h| {
                     let probe = HostPhaseManager::probe_host_lock(h);
-                    json!({ "host": probe.host, "lock_state": probe.state })
+                    let boot_probe = HostPhaseManager::probe_cold_boot_lock(h);
+                    json!({
+                        "host": probe.host,
+                        "lock_state": probe.state,
+                        "cold_boot_lock": boot_probe.state,
+                    })
                 })
                 .collect();
+            let local_memory = read_local_linux_memory();
+
+            let daemon_diagnoses = if diagnose_logs {
+                let mut diags = Vec::new();
+                for dev in &cfg.devices {
+                    if dev.driver != "sim" || (!all && !dev.enabled) {
+                        continue;
+                    }
+                    let host = dev
+                        .host
+                        .as_deref()
+                        .and_then(|h| cfg.hosts.get(h))
+                        .cloned()
+                        .unwrap_or_default();
+                    let sim_drv = SimDriver::new(dev.clone(), host);
+                    match sim_drv.diagnose_disabled_daemons(120).await {
+                        Ok(d) => diags.push(json!({
+                            "device_id": dev.id,
+                            "diagnosis": d,
+                        })),
+                        Err(e) => diags.push(json!({
+                            "device_id": dev.id,
+                            "error": e.to_string(),
+                        })),
+                    }
+                }
+                Some(diags)
+            } else {
+                None
+            };
 
             let (fix_plan, fix_results) = if fix {
                 let eco = probe_ecosystem_multi_host(&cfg.hosts).await;
@@ -3123,8 +3218,10 @@ async fn main() -> Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "config": cfg_path,
+                        "local_memory": local_memory,
                         "host_locks": host_locks,
                         "reports": reports,
+                        "daemon_diagnoses": daemon_diagnoses,
                         "fix_plan": fix_plan,
                         "fix_results": fix_results,
                     }))?
@@ -3132,6 +3229,14 @@ async fn main() -> Result<()> {
             } else {
                 if let Some(p) = &cfg_path {
                     eprintln!("[config: {}]", p.display());
+                }
+                if let Some(ref mem) = local_memory {
+                    println!(
+                        "Local Host RAM: {:.1}% available ({}/{} MiB)\n",
+                        mem.free_pct,
+                        mem.available_mb(),
+                        mem.total_mb()
+                    );
                 }
                 println!("{:<18} {:<14} {:<13} SUMMARY", "DEVICE", "KIND", "STATUS");
                 println!("{}", "-".repeat(84));
@@ -3154,13 +3259,39 @@ async fn main() -> Result<()> {
                     }
                 }
                 if !host_locks.is_empty() {
-                    println!("\nHost 2-Phase Locks:");
+                    println!("\nHost 2-Phase & Cold-Boot Locks:");
                     for hl in &host_locks {
                         println!(
-                            "  - {:<14} {}",
+                            "  - {:<14} phase={:<14} cold_boot={}",
                             hl["host"].as_str().unwrap_or("-"),
-                            hl["lock_state"].as_str().unwrap_or("-")
+                            hl["lock_state"].as_str().unwrap_or("-"),
+                            hl["cold_boot_lock"].as_str().unwrap_or("-")
                         );
+                    }
+                }
+                if let Some(ref diags) = daemon_diagnoses {
+                    println!("\nDisabled-Daemon Log Diagnosis (last 120s):");
+                    if diags.is_empty() {
+                        println!("  No enabled `sim` devices configured.");
+                    } else {
+                        for entry in diags {
+                            let did = entry["device_id"].as_str().unwrap_or("-");
+                            if let Some(err) = entry["error"].as_str() {
+                                println!("  - {did}: error ({err})");
+                            } else {
+                                let sum = entry["diagnosis"]["summary"].as_str().unwrap_or("ok");
+                                println!("  - {did}: {sum}");
+                                if let Some(arr) = entry["diagnosis"]["findings"].as_array() {
+                                    for f in arr {
+                                        println!(
+                                            "      • [{}] {}",
+                                            f["service_group"].as_str().unwrap_or("-"),
+                                            f["remediation"].as_str().unwrap_or("-")
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if let Some(ref plan) = fix_plan {
@@ -4188,8 +4319,10 @@ async fn main() -> Result<()> {
                 simfb_copy_threads: 4,
                 io_boot_max: "400M".into(),
                 max_uptime_secs: 82800,
+                darling_max_mem_mb: 256,
                 x86sim_pool: None,
                 x86sim_pool_needs: Vec::new(),
+                x86sim_features_preset: None,
                 ignore_load_limit: false,
                 qmp_socket: None,
                 vphone_cli: None,
@@ -4201,6 +4334,15 @@ async fn main() -> Result<()> {
                 bridge_control_lock: false,
                 device_ip: None,
                 prefer_zero_wda_ios27: true,
+                fleet_url: None,
+                fleet_id: None,
+                fleet_token: None,
+                fleet_token_env: None,
+                fleet_owner: None,
+                fleet_bundle_id: None,
+                fleet_ttl_secs: 300,
+                fleet_prefer_tier: None,
+                fleet_allow_insecure_http: false,
             };
             let drv = X86SimDriver::new(dcfg);
             let val = match action {
@@ -4238,8 +4380,10 @@ async fn main() -> Result<()> {
                 simfb_copy_threads: 4,
                 io_boot_max: "400M".into(),
                 max_uptime_secs: 82800,
+                darling_max_mem_mb: 256,
                 x86sim_pool: None,
                 x86sim_pool_needs: Vec::new(),
+                x86sim_features_preset: None,
                 ignore_load_limit: true,
                 qmp_socket: None,
                 vphone_cli: None,
@@ -4251,6 +4395,15 @@ async fn main() -> Result<()> {
                 bridge_control_lock: false,
                 device_ip: None,
                 prefer_zero_wda_ios27: true,
+                fleet_url: None,
+                fleet_id: None,
+                fleet_token: None,
+                fleet_token_env: None,
+                fleet_owner: None,
+                fleet_bundle_id: None,
+                fleet_ttl_secs: 300,
+                fleet_prefer_tier: None,
+                fleet_allow_insecure_http: false,
             };
             let drv = X86SimDriver::new(dcfg);
             let val = drv.pair_watch(&watch, &phone).await?;
@@ -4286,21 +4439,57 @@ async fn main() -> Result<()> {
             timeout,
             action,
         } => {
-            let (backend, cmd, url) = match action {
+            let (backend, cmd, url, cwd) = match action {
                 PreviewAction::Peek { action, dir, args } => (
                     "peek",
                     build_peek_command(&action, dir.as_deref(), &args),
                     None,
+                    None,
+                ),
+                PreviewAction::Simless { action, dir, args } => (
+                    "simless",
+                    build_simless_command(&action, &args),
+                    None,
+                    dir.map(PathBuf::from),
+                ),
+                PreviewAction::XcodeMcp {
+                    file,
+                    device,
+                    variant,
+                    out,
+                    bin,
+                    dir,
+                    args,
+                } => (
+                    "xcode-mcp",
+                    build_xcode_mcp_preview_command(
+                        file.as_deref(),
+                        device.as_deref(),
+                        variant.as_deref(),
+                        out.as_deref(),
+                        bin.as_deref(),
+                        &args,
+                    ),
+                    None,
+                    dir.map(PathBuf::from),
+                ),
+                PreviewAction::Prefire { action, dir, args } => (
+                    "prefire",
+                    build_prefire_command(&action, &args),
+                    None,
+                    dir.map(PathBuf::from),
                 ),
                 PreviewAction::ServeSim { port, udid } => (
                     "serve-sim",
                     build_serve_sim_command(port, udid.as_deref()),
                     Some(format!("http://127.0.0.1:{port}")),
+                    None,
                 ),
                 PreviewAction::Tapflow { port } => (
                     "tapflow",
                     build_tapflow_command(port),
                     Some(format!("http://127.0.0.1:{port}")),
+                    None,
                 ),
                 PreviewAction::Hub { port } => (
                     "x86sim-hub",
@@ -4312,6 +4501,7 @@ async fn main() -> Result<()> {
                         format!("127.0.0.1:{port}"),
                     ],
                     Some(format!("http://127.0.0.1:{port}/")),
+                    None,
                 ),
             };
             if background {
@@ -4320,7 +4510,7 @@ async fn main() -> Result<()> {
                     &cmd,
                     url.clone(),
                     log.as_deref(),
-                    None,
+                    cwd.as_deref(),
                     ssh.as_deref(),
                 )?;
                 if cli.json {
@@ -4334,7 +4524,7 @@ async fn main() -> Result<()> {
                     println!("command: {}", info.command.join(" "));
                 }
             } else if run {
-                let res = run_command_vec(&cmd, None, ssh.as_deref(), timeout).await?;
+                let res = run_command_vec(&cmd, cwd.as_deref(), ssh.as_deref(), timeout).await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else {
@@ -4349,19 +4539,27 @@ async fn main() -> Result<()> {
                     std::process::exit(res.exit_code.max(1));
                 }
             } else if cli.json {
+                let (tier, tier_note) = preview_tier_info(backend);
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "backend": backend,
+                        "tier": tier,
+                        "tier_note": tier_note,
                         "command": cmd,
                         "url": url,
+                        "cwd": cwd.as_ref().map(|p| p.display().to_string()),
                         "ssh_host": ssh,
                     }))?
                 );
             } else {
-                println!("backend: {backend}");
+                let (tier, tier_note) = preview_tier_info(backend);
+                println!("backend: {backend} ({tier}: {tier_note})");
                 if let Some(u) = url {
                     println!("url:     {u}");
+                }
+                if let Some(d) = &cwd {
+                    println!("cwd:     {}", d.display());
                 }
                 if let Some(h) = ssh {
                     println!("ssh:     {h}");
@@ -5006,6 +5204,7 @@ async fn main() -> Result<()> {
                 })
                 .unwrap_or_else(|| "x86sim".into());
             let mut args = vec!["pool".to_string(), "--pool".into(), pool];
+            let mut _cold_boot_permit = None;
             match action {
                 PoolAction::Status => {
                     args.push("status".into());
@@ -5017,7 +5216,21 @@ async fn main() -> Result<()> {
                     count,
                     preset,
                     freeze,
+                    min_free_ram_pct,
+                    no_boot_lock,
                 } => {
+                    if !no_boot_lock {
+                        _cold_boot_permit =
+                            Some(HostPhaseManager::acquire_cold_boot_lock("local").await);
+                    }
+                    if min_free_ram_pct > 0
+                        && let Some(mem) = read_local_linux_memory()
+                    {
+                        let gate = evaluate_memory_gate(&mem, min_free_ram_pct);
+                        if !gate.allowed {
+                            bail!("`iosmux pool up` blocked: {}", gate.reason);
+                        }
+                    }
                     args.extend([
                         "up".into(),
                         count.to_string(),

@@ -1,0 +1,27 @@
+# MIT License — Copyright (c) 2026 minpeter
+#
+# Cloudflare Tunnel (`cloudflared`) ingress template for a bare-metal Linux x86sim node.
+# Allows `FleetCoordinatorDO` (on Cloudflare Edge) to reach `node-agent` behind NAT/firewalls
+# over HTTPS + WebSocket without exposing any public inbound ports on the bare-metal host.
+#
+# Usage:
+#   1. Create tunnel: `cloudflared tunnel create iosmux-bm-node01`
+#   2. Copy credentials JSON to `/etc/cloudflared/<TUNNEL_UUID>.json` (chmod 0600)
+#   3. Route DNS: `cloudflared tunnel route dns iosmux-bm-node01 bm-node01.fleet.example.com`
+#   4. Keep `FLEET_AGENT_HOST=127.0.0.1` and `FLEET_NODE_ENDPOINT_URL=https://bm-node01.fleet.example.com`
+#   5. Enable `REQUIRE_HTTPS_ENDPOINTS=true` in Cloudflare Worker `wrangler.jsonc`
+
+tunnel: REPLACE_WITH_TUNNEL_UUID
+credentials-file: /etc/cloudflared/REPLACE_WITH_TUNNEL_UUID.json
+
+ingress:
+  - hostname: bm-node01.fleet.example.com
+    service: http://127.0.0.1:8788
+    originRequest:
+      connectTimeout: 10s
+      noTLSVerify: false
+      keepAliveConnections: 64
+      keepAliveTimeout: 90s
+      # Preserve WebSocket Upgrade headers for `/proxy/:leaseId/ws/...` streams.
+      disableChunkedEncoding: false
+  - service: http_status:404

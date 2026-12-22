@@ -1,0 +1,78 @@
+{
+  // Hybrid Cloudflare Durable Objects Fleet Coordinator for iOS x86sim + Containers Burst.
+  // MIT License. Strictly local-only by default — do NOT commit account_id or secrets.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "iosmux-cf-do-fleet",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  "observability": {
+    "enabled": true
+  },
+
+  // Durable Objects:
+  // 1. FleetCoordinatorDO: Single-writer SQLite coordinator (O(1) incremental row writes).
+  // 2. BurstSimulatorContainer: Priority-2 Cloudflare Containers overflow slot ($0 when sleeping).
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "FLEET_COORDINATOR",
+        "class_name": "FleetCoordinatorDO"
+      },
+      {
+        "name": "BURST_CONTAINER",
+        "class_name": "BurstSimulatorContainer"
+      }
+    ]
+  },
+
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["FleetCoordinatorDO", "BurstSimulatorContainer"]
+    }
+  ],
+
+  // Optional Cloudflare Containers overflow runtime binding (priority-2 burst pool, $0 when sleeping).
+  // `image_build_context: ".."` sets Docker build context to `infra/cf-do-fleet/` so
+  // `COPY node-agent/src/agent.ts` and `COPY worker/containers/burst-sim/entrypoint.sh` resolve cleanly.
+  // Uncomment when enabling live container burst in an authorized Cloudflare account with Docker:
+  //
+  // "containers": [
+  //   {
+  //     "class_name": "BurstSimulatorContainer",
+  //     "image": "./containers/burst-sim/Dockerfile",
+  //     "image_build_context": "..",
+  //     "instance_type": "standard-3",
+  //     "max_instances": 100
+  //   }
+  // ],
+
+  // Non-secret runtime defaults.
+  // Authentication FAILS CLOSED by default: set `FLEET_API_TOKEN` and `FLEET_AGENT_TOKEN` via
+  // `wrangler secret put` or local `.dev.vars` (never commit secrets). For local-only smoke dev
+  // without tokens, explicitly set `ALLOW_INSECURE_NO_AUTH=true` in `.dev.vars`.
+  "vars": {
+    "ALLOWED_FLEET_IDS": "global-fleet",
+    "DEFAULT_MIN_FREE_RAM_PCT": "15",
+    "DEFAULT_LEASE_TTL_MS": "300000",
+    "MAX_LEASE_TTL_MS": "3600000",
+    "HEARTBEAT_STALE_MS": "90000",
+    "CIRCUIT_BREAKER_THRESHOLD": "2",
+    "CIRCUIT_BREAKER_COOLDOWN_MS": "30000",
+    "DISPATCH_TIMEOUT_MS": "15000",
+    "COLD_BOOT_DISPATCH_TIMEOUT_MS": "180000",
+    "COLD_BOOT_TIMEOUT_MS": "180000",
+    // Leave unset by default so burst wake budget auto-aligns with readiness + boot
+    // (195000 ms local/volume or 300000 ms when X86SIM_RUNTIME_BUCKET_URL / ARCHIVE_URL is set).
+    // "BURST_WAKE_DISPATCH_TIMEOUT_MS": "300000",
+    "MAX_ACQUIRE_ATTEMPTS": "3",
+    "DISPATCH_NODE_ACTIONS": "false",
+    "REQUIRE_HTTPS_ENDPOINTS": "true",
+    "BURST_CONTAINER_PORT": "8788",
+    "BURST_SLEEP_AFTER_MS": "120000",
+    // Leave unset by default so BurstSimulatorContainer auto-scales readiness timeout:
+    // 15000 ms for local/volume images, 120000 ms when X86SIM_RUNTIME_BUCKET_URL / ARCHIVE_URL is set.
+    // "BURST_READY_TIMEOUT_MS": "15000",
+    "BURST_INSTANCE_TYPE": "standard-3"
+  }
+}

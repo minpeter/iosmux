@@ -1,0 +1,16 @@
+{
+  "name": "@iosmux/cf-do-fleet",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Hybrid Cloudflare Durable Objects Fleet Coordinator + Bare-Metal Linux x86sim Worker Pool + Cloudflare Containers Burst",
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "agent:dry-run": "FLEET_DRY_RUN=1 FLEET_AGENT_TOKEN=dev-local-token node node-agent/src/agent.ts",
+    "worker:dev:local": "wrangler dev --local --config worker/wrangler.jsonc"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

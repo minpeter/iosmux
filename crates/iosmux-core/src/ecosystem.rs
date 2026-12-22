@@ -186,13 +186,46 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "iosmux preview peek --run / iosmux_preview",
         ),
         tool(
-            "carryseed",
+            "simless",
             EcosystemCategory::LinuxSwiftBuild,
+            "simless",
+            "https://github.com/abacusai/simless",
+            "Apache-2.0",
+            &["macos-arm64"],
+            "Tier 0 simulator-free headless SwiftUI accessibility tree & PNG renderer + ~2s hot-reload & XCUITest runner (~30 MB/host on Apple Silicon Mac)",
+            "git clone https://github.com/abacusai/simless && cd simless && swift build -c release && ln -s \"$PWD/.build/release/simless\" ~/.local/bin/simless",
+            "iosmux preview simless --run / iosmux_preview (backend=simless)",
+        ),
+        tool(
+            "swiftui-preview-cli",
+            EcosystemCategory::LivePreviewStreaming,
+            "swiftui-preview-cli",
+            "https://github.com/appcoda/swiftui-preview-cli",
+            "MIT",
+            &["macos"],
+            "Tier 1 code-signed CLI wrapper around Apple Xcode 26.3+/27.2+ headless MCP (`xcrun mcpbridge` `RenderPreview`) for pixel-exact `#Preview` PNG snapshots",
+            "Build from https://github.com/appcoda/swiftui-preview-cli (or use `xcrun mcpbridge` on Xcode 26.3+/27.2+)",
+            "iosmux preview xcode-mcp / iosmux_preview (backend=xcode-mcp)",
+        ),
+        tool(
+            "prefire",
+            EcosystemCategory::LivePreviewStreaming,
+            "prefire",
+            "https://github.com/BarredEwe/Prefire",
+            "Apache-2.0",
+            &["macos"],
+            "Tier 1 `#Preview`/`@Previewable` snapshot & accessibility generator with built-in AI-agent MCP server (`prefire mcp`)",
+            "brew install barredewe/prefire/prefire",
+            "iosmux preview prefire / iosmux_preview (backend=prefire)",
+        ),
+        tool(
+            "carryseed",
+            EcosystemCategory::SimulatorRuntime,
             "carryseed",
             "https://github.com/everettjf/carryseed",
             "GPL-3.0 (process-isolated)",
             &["macos-arm64"],
-            "Apple Silicon live SwiftUI preview engine for iOS, watchOS, visionOS, and macOS",
+            "Apple Silicon unmodified iOS firmware userspace runtime (ikernel XNU shim + libkrun ARM64 Linux VM + Metal passthrough)",
             "Apple Silicon Mac only: https://github.com/everettjf/carryseed",
             "macOS host reference",
         ),
@@ -855,6 +888,104 @@ pub fn build_peek_command(
     cmd
 }
 
+/// Build the CLI command for `simless` (`abacusai/simless` simulator-free headless SwiftUI renderer & test runner).
+/// Note: `simless` operates on `.simless.json` in the working directory, so pass `cwd` to [`run_command_vec`] / [`spawn_background_command`].
+pub fn build_simless_command(action: &str, extra_args: &[String]) -> Vec<String> {
+    let trimmed = action.trim();
+    let act = if trimmed.is_empty() {
+        "status"
+    } else {
+        trimmed
+    };
+    let mut cmd = vec!["simless".to_string()];
+    // Support two-word subcommands such as `"test ui"` or `"skill install"`.
+    for part in act.split_whitespace() {
+        cmd.push(part.to_string());
+    }
+    cmd.extend(extra_args.iter().cloned());
+    cmd
+}
+
+/// Return the 3-tier preview ladder classification (`tier_id`, `description`) for an `iosmux preview` backend.
+pub fn preview_tier_info(backend: &str) -> (&'static str, &'static str) {
+    match backend {
+        "simless" => (
+            "tier0-simless",
+            "~2s, ~30 MB simulator-free AX tree + PNG + hot-reload (Apple Silicon Mac)",
+        ),
+        "xcode-mcp" => (
+            "tier1-apple-preview",
+            "Pixel-exact Apple Xcode 26.3+/27.2+ headless MCP RenderPreview (`swiftui-preview-cli` / `xcrun mcpbridge`)",
+        ),
+        "prefire" => (
+            "tier1-apple-preview",
+            "Pixel-exact `#Preview`/`@Previewable` MCP renderer & snapshot generator (`BarredEwe/Prefire`)",
+        ),
+        "peek" => (
+            "tier2-linux-device",
+            "Linux -> real iPhone 1-2s signed `.dylib` `#Preview` hot-reload (`kimikr/peek`)",
+        ),
+        "serve-sim" | "tapflow" | "x86sim-hub" | "webkit" => (
+            "tier2-live-sim",
+            "Full simulator live streaming / WebKit CDP inspection",
+        ),
+        _ => ("custom", "Custom preview backend"),
+    }
+}
+
+/// Build the CLI command for Tier 1 Apple Xcode 26.3+/27.2+ headless MCP `#Preview` rendering
+/// via `swiftui-preview-cli` (default) or raw `xcrun mcpbridge` (`cli_bin = Some("mcpbridge" | "xcrun")`).
+pub fn build_xcode_mcp_preview_command(
+    file: Option<&str>,
+    device: Option<&str>,
+    variant: Option<&str>,
+    out: Option<&str>,
+    cli_bin: Option<&str>,
+    extra_args: &[String],
+) -> Vec<String> {
+    let bin = cli_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("swiftui-preview-cli");
+    if bin.eq_ignore_ascii_case("mcpbridge") || bin.eq_ignore_ascii_case("xcrun") {
+        let mut cmd = vec!["xcrun".to_string(), "mcpbridge".to_string()];
+        cmd.extend(extra_args.iter().cloned());
+        return cmd;
+    }
+    let mut cmd = vec![bin.to_string()];
+    if let Some(f) = file.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.push("--file".to_string());
+        cmd.push(f.to_string());
+    }
+    if let Some(d) = device.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.push("--device".to_string());
+        cmd.push(d.to_string());
+    }
+    if let Some(v) = variant.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.push("--variant".to_string());
+        cmd.push(v.to_string());
+    }
+    if let Some(o) = out.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.push("--out".to_string());
+        cmd.push(o.to_string());
+    }
+    cmd.extend(extra_args.iter().cloned());
+    cmd
+}
+
+/// Build the CLI command for Tier 1 `prefire` (`BarredEwe/Prefire` `#Preview` MCP server & snapshot generator).
+/// Defaults to `prefire mcp` when `action` is empty.
+pub fn build_prefire_command(action: &str, extra_args: &[String]) -> Vec<String> {
+    let trimmed = action.trim();
+    let act = if trimmed.is_empty() { "mcp" } else { trimmed };
+    let mut cmd = vec!["prefire".to_string()];
+    for part in act.split_whitespace() {
+        cmd.push(part.to_string());
+    }
+    cmd.extend(extra_args.iter().cloned());
+    cmd
+}
+
 /// Build the launch command for `serve-sim` (`EvanBacon/serve-sim` 60fps browser simulator stream).
 pub fn build_serve_sim_command(port: u16, udid: Option<&str>) -> Vec<String> {
     let mut cmd = vec![
@@ -981,6 +1112,9 @@ pub fn plan_ecosystem_installs(
             ("axe", _, _, host) if host != "local" || is_macos => {
                 Some("brew install cameroncooke/axe/axe".to_string())
             }
+            ("prefire", _, _, host) if host != "local" || is_macos => {
+                Some("brew install barredewe/prefire/prefire".to_string())
+            }
             ("serve-sim", _, _, host) if host != "local" || is_macos => {
                 Some("npm i -g serve-sim".to_string())
             }
@@ -1081,6 +1215,9 @@ mod tests {
             "simbox",
             "xtool",
             "peek",
+            "simless",
+            "swiftui-preview-cli",
+            "prefire",
             "simslim",
             "serve-sim",
             "tapflow",
@@ -1105,6 +1242,51 @@ mod tests {
             build_peek_command("dev", Some("./MyApp"), &["--language".into(), "ko".into()]),
             vec!["peek", "dev", "./MyApp", "--language", "ko"]
         );
+        assert_eq!(
+            build_simless_command(
+                "render",
+                &["Settings".into(), "--png".into(), "out/".into()]
+            ),
+            vec!["simless", "render", "Settings", "--png", "out/"]
+        );
+        assert_eq!(
+            build_simless_command("test ui", &["--device".into(), "iphone".into()]),
+            vec!["simless", "test", "ui", "--device", "iphone"]
+        );
+        assert_eq!(
+            build_xcode_mcp_preview_command(
+                Some("Sources/HomeView.swift"),
+                Some("iPhone 17 Pro"),
+                Some("Color Scheme=Dark Appearance"),
+                Some("/tmp/home.png"),
+                None,
+                &[],
+            ),
+            vec![
+                "swiftui-preview-cli",
+                "--file",
+                "Sources/HomeView.swift",
+                "--device",
+                "iPhone 17 Pro",
+                "--variant",
+                "Color Scheme=Dark Appearance",
+                "--out",
+                "/tmp/home.png",
+            ]
+        );
+        assert_eq!(
+            build_xcode_mcp_preview_command(None, None, None, None, Some("mcpbridge"), &[]),
+            vec!["xcrun", "mcpbridge"]
+        );
+        assert_eq!(build_prefire_command("", &[]), vec!["prefire", "mcp"]);
+        assert_eq!(
+            build_prefire_command("tests", &["--target".into(), "MyAppTests".into()]),
+            vec!["prefire", "tests", "--target", "MyAppTests"]
+        );
+        assert_eq!(preview_tier_info("simless").0, "tier0-simless");
+        assert_eq!(preview_tier_info("xcode-mcp").0, "tier1-apple-preview");
+        assert_eq!(preview_tier_info("prefire").0, "tier1-apple-preview");
+        assert_eq!(preview_tier_info("peek").0, "tier2-linux-device");
         assert_eq!(
             build_serve_sim_command(3200, Some("UDID-1")),
             vec!["serve-sim", "--port", "3200", "UDID-1"]

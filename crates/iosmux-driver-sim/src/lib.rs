@@ -8,10 +8,13 @@ use async_trait::async_trait;
 use chrono::Utc;
 use iosmux_core::{
     A11ySettings, AppArtifact, Appearance, AxNode, AxSnapshot, AxSource, BiometricAction,
-    BiometricKind, DeviceConfig, DeviceKind, DriverCapabilities, DynamicTypeSize, FrameMeta,
-    HealthReport, HealthStatus, HostConfig, HostTransport, InstalledApp, IosDriver, IosmuxError,
-    KeyAction, LaunchOptions, LocationSpec, PrivacyAction, RecoverResult, RectF32, Result,
-    RgbFrame, ScrollDir, SettleResult, SimBackend, SimslimMode, StatusBarSpec, TapTarget,
+    BiometricKind, DaemonLogDiagnosis, DeviceConfig, DeviceKind, DriverCapabilities,
+    DyldCacheStatus, DynamicTypeSize, FrameMeta, HealthReport, HealthStatus, HostConfig,
+    HostPhaseManager, HostTransport, InstalledApp, IosDriver, IosmuxError, KeyAction,
+    LaunchOptions, LocationSpec, MACOS_DYLD_CACHE_PROBE_SHELL, MACOS_MEMORY_PROBE_SHELL,
+    PrivacyAction, RecoverResult, RectF32, Result, RgbFrame, ScrollDir, SettleResult, SimBackend,
+    SimslimMode, StatusBarSpec, TapTarget, analyze_dyld_shared_cache_probe,
+    diagnose_disabled_daemon_logs, evaluate_memory_gate, parse_macos_memory_probe,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -304,6 +307,43 @@ impl SimDriver {
     /// Run a shell command on the simulator's host (local macOS or SSH `macbox`).
     pub async fn run_host_shell(&self, script: &str) -> Result<String> {
         run_host_shell_with_timeout(&self.host, script, self.cmd_timeout(), None).await
+    }
+
+    fn host_lock_key(&self) -> &str {
+        self.cfg
+            .host
+            .as_deref()
+            .or(self.host.ssh_target.as_deref())
+            .unwrap_or("local")
+    }
+
+    /// Inspect recent simulator error/fault logs for disabled-daemon failure signatures
+    /// (`SimPilot`-style post-failure diagnosis) and suggest `simslim_except` / `x86sim --needs` updates.
+    pub async fn diagnose_disabled_daemons(
+        &self,
+        lookback_secs: u64,
+    ) -> Result<DaemonLogDiagnosis> {
+        let udid = self.udid()?;
+        let secs = lookback_secs.clamp(10, 3600);
+        let u = shell_escape(udid);
+        let script = format!(
+            "xcrun simctl spawn {u} log show --last {secs}s --style compact --predicate 'messageType >= 16' 2>/dev/null | tail -n 250 || true"
+        );
+        let raw = self.run_host_shell(&script).await?;
+        Ok(diagnose_disabled_daemon_logs(
+            &raw,
+            &self.host.simslim_except,
+        ))
+    }
+
+    async fn enrich_simslim_error(&self, err: IosmuxError, lookback_secs: u64) -> IosmuxError {
+        if self.host.simslim_mode == SimslimMode::Off {
+            return err;
+        }
+        match self.diagnose_disabled_daemons(lookback_secs).await {
+            Ok(diag) if !diag.findings.is_empty() => append_daemon_diagnosis_to_error(err, &diag),
+            _ => err,
+        }
     }
 
     /// Run a shell command on the simulator's host with an explicit display string / secret redaction.
@@ -1294,7 +1334,8 @@ fn parse_axe_serve_envelope(line: &str, display_cmd: &str) -> Result<String> {
     })
 }
 
-fn build_simslim_cmd(mode: SimslimMode, except: &[String]) -> String {
+fn build_simslim_cmd(udid: &str, mode: SimslimMode, except: &[String]) -> String {
+    let u = shell_escape(udid);
     let except_csv = except
         .iter()
         .map(|s| s.trim())
@@ -1307,11 +1348,13 @@ fn build_simslim_cmd(mode: SimslimMode, except: &[String]) -> String {
         format!(" --except {}", shell_escape(&except_csv))
     };
     match mode {
+        // `simslim auto <udid>` (iOS 18.5+) starts services on demand & supports fast offline
+        // disabled.plist patching; fall back to in-place `simslim on <udid> --no-reboot` on older runtimes.
         SimslimMode::Auto => format!(
-            "simslim auto --no-reboot 2>/dev/null || simslim on --no-reboot{except_flag} 2>/dev/null || true"
+            "simslim auto {u}{except_flag} 2>/dev/null || simslim on {u} --no-reboot{except_flag} 2>/dev/null || true"
         ),
         SimslimMode::Manual => {
-            format!("simslim on --no-reboot{except_flag} 2>/dev/null || true")
+            format!("simslim on {u} --no-reboot{except_flag} 2>/dev/null || true")
         }
         SimslimMode::Off => "true".to_string(),
     }
@@ -2143,34 +2186,19 @@ impl IosDriver for SimDriver {
         };
 
         let probe = format!(
-            "xcrun simctl list devices | grep -F {u} || true; echo '---'; \
-             (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---'; \
-             df -h / | tail -n 1",
-            u = shell_escape(udid)
+            "xcrun simctl list devices | grep -F {u} || true; echo '---IOSMUX_SEP---'; \
+             (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; \
+             df -h / | tail -n 1; echo '---IOSMUX_SEP---'; \
+             {mem_probe}; echo '---IOSMUX_SEP---'; \
+             {dyld_probe}",
+            u = shell_escape(udid),
+            mem_probe = MACOS_MEMORY_PROBE_SHELL,
+            dyld_probe = MACOS_DYLD_CACHE_PROBE_SHELL,
         );
         match self.run_host_shell(&probe).await {
             Ok(out) => {
-                let parts: Vec<&str> = out.split("---").map(str::trim).collect();
-                let dev_line = parts.first().copied().unwrap_or("");
-                let simslim_line = parts.get(1).copied().unwrap_or("");
-                let disk_line = parts.get(2).copied().unwrap_or("");
-
-                let (status, summary) = if dev_line.is_empty() {
-                    (
-                        HealthStatus::Unavailable,
-                        format!("UDID {udid} not found on host"),
-                    )
-                } else if dev_line.contains("(Booted)") {
-                    (HealthStatus::Ready, format!("Booted ({dev_line})"))
-                } else {
-                    (HealthStatus::Parked, format!("Shutdown/idle ({dev_line})"))
-                };
-
-                let mut details = vec![
-                    format!("backend={:?}", self.cfg.sim_backend),
-                    format!("simslim={simslim_line}"),
-                    format!("disk={disk_line}"),
-                ];
+                let (status, summary, mut details) =
+                    parse_sim_health_probe(&out, udid, &self.cfg, &self.host);
                 if self.cfg.kind.is_ipad() {
                     details.push(format!(
                         "split_view_x>={:.2}, min_diff={:.2}",
@@ -2200,17 +2228,79 @@ impl IosDriver for SimDriver {
 
     async fn prepare(&self) -> Result<()> {
         let udid = self.udid()?;
-        let simslim_cmd = build_simslim_cmd(self.host.simslim_mode, &self.host.simslim_except);
         let u = shell_escape(udid);
+
+        // Detect whether this is a cold boot so we only serialize + apply the pre-boot RAM gate
+        // when transitioning a shutdown simulator to Booted (never blocking already-booted sims).
+        let state_check = format!("xcrun simctl list devices | grep -F {u} || true");
+        let already_booted = self
+            .run_host_shell(&state_check)
+            .await
+            .map(|out| out.contains("(Booted)"))
+            .unwrap_or(false);
+
+        let _cold_boot_permit = if !already_booted && self.host.serialize_cold_boots {
+            Some(HostPhaseManager::acquire_cold_boot_lock(self.host_lock_key()).await)
+        } else {
+            None
+        };
+
+        if !already_booted
+            && self.host.min_free_ram_pct > 0
+            && let Ok(mem_out) = self.run_host_shell(MACOS_MEMORY_PROBE_SHELL).await
+            && let Some(snap) = parse_macos_memory_probe(&mem_out)
+        {
+            let gate = evaluate_memory_gate(&snap, self.host.min_free_ram_pct);
+            if !gate.allowed {
+                return Err(IosmuxError::CommandFailed {
+                    cmd: format!("prepare({udid}): pre-boot RAM headroom gate"),
+                    stderr: gate.reason,
+                });
+            }
+        }
+
+        let simslim_cmd =
+            build_simslim_cmd(udid, self.host.simslim_mode, &self.host.simslim_except);
+        let boot_and_slim = match self.host.simslim_mode {
+            // In `auto` mode, invoke `simslim auto <udid>` before `simctl boot` so shutdown
+            // simulators get fast offline `disabled.plist` slimming without a double reboot.
+            // If `simslim` is absent or the runtime lacks persistent overrides, boot normally
+            // and fall back to in-place `--no-reboot` slimming.
+            SimslimMode::Auto => format!(
+                "(command -v simslim >/dev/null 2>&1 && simslim auto {u}{except_flag} 2>/dev/null) || {{ xcrun simctl boot {u} 2>/dev/null || true; xcrun simctl bootstatus {u} -b; {simslim_cmd}; }}; \
+                 xcrun simctl boot {u} 2>/dev/null || true; \
+                 xcrun simctl bootstatus {u} -b",
+                except_flag = {
+                    let csv = self
+                        .host
+                        .simslim_except
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    if csv.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" --except {}", shell_escape(&csv))
+                    }
+                }
+            ),
+            SimslimMode::Manual | SimslimMode::Off => format!(
+                "xcrun simctl boot {u} 2>/dev/null || true; \
+                 xcrun simctl bootstatus {u} -b; \
+                 {simslim_cmd}"
+            ),
+        };
         let script = format!(
-            "xcrun simctl boot {u} 2>/dev/null || true; \
-             xcrun simctl bootstatus {u} -b; \
-             {simslim_cmd}; \
+            "{boot_and_slim}; \
              defaults write com.apple.iphonesimulator UIAnimationDragCoefficient -float {drag}; \
              xcrun simctl status_bar {u} override --time 9:41 --dataNetwork 5g --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
             drag = self.host.animation_drag_coefficient,
         );
-        self.run_host_shell(&script).await?;
+        if let Err(err) = self.run_host_shell(&script).await {
+            return Err(self.enrich_simslim_error(err, 120).await);
+        }
         Ok(())
     }
 
@@ -2247,10 +2337,14 @@ impl IosDriver for SimDriver {
                 shell_escape(udid),
                 shell_escape(bundle_id)
             );
-            self.run_host_shell(&script).await?;
+            if let Err(err) = self.run_host_shell(&script).await {
+                return Err(self.enrich_simslim_error(err, 60).await);
+            }
             return Ok(());
         }
-        self.run_ui_op(UiOp::Open(bundle_id), None).await?;
+        if let Err(err) = self.run_ui_op(UiOp::Open(bundle_id), None).await {
+            return Err(self.enrich_simslim_error(err, 60).await);
+        }
         Ok(())
     }
 
@@ -3077,6 +3171,80 @@ fn is_missing_backend_error(err: &IosmuxError) -> bool {
     }
 }
 
+fn parse_sim_health_probe(
+    raw: &str,
+    udid: &str,
+    cfg: &DeviceConfig,
+    host: &HostConfig,
+) -> (HealthStatus, String, Vec<String>) {
+    let parts: Vec<&str> = raw.split("---IOSMUX_SEP---").map(str::trim).collect();
+    let dev_line = parts.first().copied().unwrap_or("");
+    let simslim_line = parts.get(1).copied().unwrap_or("");
+    let disk_line = parts.get(2).copied().unwrap_or("");
+    let mem_section = parts.get(3).copied().unwrap_or("");
+    let dyld_section = parts.get(4).copied().unwrap_or("");
+
+    let (mut status, mut summary) = if dev_line.is_empty() {
+        (
+            HealthStatus::Unavailable,
+            format!("UDID {udid} not found on host"),
+        )
+    } else if dev_line.contains("(Booted)") {
+        (HealthStatus::Ready, format!("Booted ({dev_line})"))
+    } else {
+        (HealthStatus::Parked, format!("Shutdown/idle ({dev_line})"))
+    };
+
+    let mut details = vec![
+        format!("backend={:?}", cfg.sim_backend),
+        format!("simslim={simslim_line}"),
+        format!("disk={disk_line}"),
+    ];
+
+    if let Some(mem) = parse_macos_memory_probe(mem_section) {
+        let gate = evaluate_memory_gate(&mem, host.min_free_ram_pct);
+        details.push(format!(
+            "ram_free={:.1}% ({}/{} MiB, gate>={}%)",
+            gate.free_pct, gate.available_mb, gate.total_mb, gate.min_free_ram_pct
+        ));
+        if !gate.allowed {
+            details.push(format!("WARN: {}", gate.reason));
+            if status == HealthStatus::Ready {
+                status = HealthStatus::Degraded;
+                summary.push_str(" [low host RAM]");
+            }
+        }
+    }
+
+    let dyld = analyze_dyld_shared_cache_probe(dyld_section);
+    details.push(format!("dyld_shared_cache={}", dyld.detail));
+    if let Some(warn) = dyld.warning {
+        details.push(warn);
+        if dyld.status == DyldCacheStatus::MissingOrUnshared && status == HealthStatus::Ready {
+            status = HealthStatus::Degraded;
+            summary.push_str(" [dyld_shared_cache missing/unshared]");
+        }
+    }
+
+    (status, summary, details)
+}
+
+fn append_daemon_diagnosis_to_error(err: IosmuxError, diag: &DaemonLogDiagnosis) -> IosmuxError {
+    if diag.findings.is_empty() {
+        return err;
+    }
+    match err {
+        IosmuxError::CommandFailed { cmd, stderr } => IosmuxError::CommandFailed {
+            cmd,
+            stderr: format!("{stderr}\n[simslim-log-diagnosis] {}", diag.summary),
+        },
+        other => IosmuxError::CommandFailed {
+            cmd: "sim-driver".into(),
+            stderr: format!("{other}\n[simslim-log-diagnosis] {}", diag.summary),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3219,27 +3387,38 @@ mod tests {
 
     #[test]
     fn simslim_cmd_interpolates_except_list_in_auto_and_manual() {
+        let udid = "11111111-2222-3333-4444-555555555555";
         let custom = vec![
             "pim".to_string(),
             "search".to_string(),
             "cloudkit".to_string(),
         ];
-        let auto_cmd = build_simslim_cmd(SimslimMode::Auto, &custom);
-        assert!(auto_cmd.starts_with("simslim auto --no-reboot 2>/dev/null || "));
-        assert!(auto_cmd.contains("simslim on --no-reboot --except pim,search,cloudkit"));
-        assert!(!auto_cmd.contains("pim,apps,search"));
+        let auto_cmd = build_simslim_cmd(udid, SimslimMode::Auto, &custom);
+        assert!(auto_cmd.starts_with(
+            "simslim auto 11111111-2222-3333-4444-555555555555 --except pim,search,cloudkit 2>/dev/null || "
+        ));
+        assert!(auto_cmd.contains(
+            "simslim on 11111111-2222-3333-4444-555555555555 --no-reboot --except pim,search,cloudkit"
+        ));
+        assert!(!auto_cmd.contains("simslim auto --no-reboot"));
 
-        let auto_empty = build_simslim_cmd(SimslimMode::Auto, &[]);
-        assert!(auto_empty.contains("simslim on --no-reboot 2>/dev/null || true"));
+        let auto_empty = build_simslim_cmd(udid, SimslimMode::Auto, &[]);
+        assert!(
+            auto_empty
+                .starts_with("simslim auto 11111111-2222-3333-4444-555555555555 2>/dev/null || ")
+        );
+        assert!(auto_empty.contains(
+            "simslim on 11111111-2222-3333-4444-555555555555 --no-reboot 2>/dev/null || true"
+        ));
         assert!(!auto_empty.contains("--except"));
 
-        let manual_cmd = build_simslim_cmd(SimslimMode::Manual, &custom);
+        let manual_cmd = build_simslim_cmd(udid, SimslimMode::Manual, &custom);
         assert_eq!(
             manual_cmd,
-            "simslim on --no-reboot --except pim,search,cloudkit 2>/dev/null || true"
+            "simslim on 11111111-2222-3333-4444-555555555555 --no-reboot --except pim,search,cloudkit 2>/dev/null || true"
         );
 
-        assert_eq!(build_simslim_cmd(SimslimMode::Off, &custom), "true");
+        assert_eq!(build_simslim_cmd(udid, SimslimMode::Off, &custom), "true");
     }
 
     #[test]
@@ -3844,5 +4023,72 @@ mod tests {
             cmd: "axe".into(),
             stderr: "invalid coordinate".into(),
         }));
+    }
+
+    #[test]
+    fn health_probe_parses_ram_headroom_and_dyld_shared_cache_warning() {
+        let dcfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "sim-iphone",
+            "driver": "sim",
+            "kind": "iphone_sim",
+            "udid": "UDID-1"
+        }))
+        .unwrap();
+        let host = HostConfig {
+            min_free_ram_pct: 15,
+            ..Default::default()
+        };
+
+        // Case 1: Booted + healthy RAM (20%) + missing dyld_shared_cache -> Degraded with warning
+        let raw_missing_dyld = "\
+    iPhone 17 Pro (UDID-1) (Booted)
+---IOSMUX_SEP---
+simslim 0.18.0
+---IOSMUX_SEP---
+/dev/disk3s1 228Gi 110Gi 100Gi 53% /
+---IOSMUX_SEP---
+17179869184
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free: 50000.
+Pages inactive: 150000.
+Pages speculative: 9715.
+---IOSMUX_SEP---
+DYLD_CACHE_FILES=missing
+";
+        let (status, summary, details) =
+            parse_sim_health_probe(raw_missing_dyld, "UDID-1", &dcfg, &host);
+        assert_eq!(status, HealthStatus::Degraded);
+        assert!(summary.contains("dyld_shared_cache"));
+        assert!(details.iter().any(|d| d.contains("ram_free=20.0%")));
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("dyld_shared_cache update --all"))
+        );
+
+        // Case 2: Booted + healthy RAM + present dyld_shared_cache -> Ready
+        let raw_ok =
+            raw_missing_dyld.replace("DYLD_CACHE_FILES=missing", "DYLD_CACHE_FILES=present");
+        let (status_ok, _, details_ok) = parse_sim_health_probe(&raw_ok, "UDID-1", &dcfg, &host);
+        assert_eq!(status_ok, HealthStatus::Ready);
+        assert!(details_ok.iter().any(|d| d == "dyld_shared_cache=present"));
+    }
+
+    #[test]
+    fn enriches_errors_with_disabled_daemon_diagnosis() {
+        let diag = diagnose_disabled_daemon_logs(
+            "Error: XPC connection to com.apple.storekitd invalidated",
+            &["pim".into()],
+        );
+        let enriched = append_daemon_diagnosis_to_error(
+            IosmuxError::CommandFailed {
+                cmd: "simctl launch".into(),
+                stderr: "exit 1".into(),
+            },
+            &diag,
+        );
+        let msg = enriched.to_string();
+        assert!(msg.contains("[simslim-log-diagnosis]"));
+        assert!(msg.contains("store"));
     }
 }

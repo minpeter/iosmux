@@ -10,7 +10,10 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static PACK_STAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -833,6 +836,35 @@ fn extract_plist_string(xml: &str, key: &str) -> Option<String> {
     }
 }
 
+/// Create a unique, private (`0o700` on Unix) temporary staging directory without clobbering
+/// concurrent callers in the same process.
+fn create_unique_private_stage_dir(prefix: &str) -> Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = PACK_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = base.join(format!("{prefix}-{pid}-{seq}-{nanos}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(IosmuxError::Config(format!(
+        "failed to create unique staging directory for `{prefix}`"
+    )))
+}
+
 /// Pack a `.app` directory into a valid `Payload/<Name>.app` `.ipa` archive using `zip`.
 pub async fn pack_app_to_ipa(app_dir: &Path, out_ipa: &Path) -> Result<PathBuf> {
     if !app_dir.is_dir() {
@@ -845,14 +877,14 @@ pub async fn pack_app_to_ipa(app_dir: &Path, out_ipa: &Path) -> Result<PathBuf> 
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| IosmuxError::Config("invalid .app directory name".into()))?;
-    let stage = std::env::temp_dir().join(format!("iosmux-pack-{}", std::process::id()));
+    let stage = create_unique_private_stage_dir("iosmux-pack")?;
     let payload_dir = stage.join("Payload");
-    let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir_all(&payload_dir)?;
+    std::fs::create_dir(&payload_dir)?;
 
-    // Copy .app into Payload/ using `cp -R` to preserve symlinks and permissions.
+    // Copy .app into Payload/ using `cp -R --` to preserve symlinks/permissions and block flag injection.
     let cp_out = Command::new("cp")
         .arg("-R")
+        .arg("--")
         .arg(app_dir)
         .arg(payload_dir.join(app_name))
         .output()
@@ -879,7 +911,7 @@ pub async fn pack_app_to_ipa(app_dir: &Path, out_ipa: &Path) -> Result<PathBuf> 
 
     let zip_out = Command::new("zip")
         .current_dir(&stage)
-        .args(["-qry", &abs_out.display().to_string(), "Payload"])
+        .args(["-qry", &abs_out.display().to_string(), "--", "Payload"])
         .output()
         .await
         .map_err(|e| IosmuxError::spawn_failed("zip", e))?;

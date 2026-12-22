@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{
-    OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore,
+    Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit,
+    RwLock, Semaphore,
 };
 
 /// Cross-process advisory `flock` guard (Unix). Released automatically on `Drop`.
@@ -21,7 +22,7 @@ impl FileFlockGuard {
         base.join("iosmux").join("locks")
     }
 
-    fn lock_path(host: &str) -> PathBuf {
+    fn lock_path_with_suffix(host: &str, suffix: &str) -> PathBuf {
         let safe: String = host
             .chars()
             .map(|c| {
@@ -32,13 +33,13 @@ impl FileFlockGuard {
                 }
             })
             .collect();
-        Self::lock_dir().join(format!("{safe}.phase.lock"))
+        Self::lock_dir().join(format!("{safe}.{suffix}.lock"))
     }
 
-    fn acquire(host: &str, exclusive: bool, nonblocking: bool) -> Option<Self> {
+    fn acquire_kind(host: &str, suffix: &str, exclusive: bool, nonblocking: bool) -> Option<Self> {
         let dir = Self::lock_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let path = Self::lock_path(host);
+        let path = Self::lock_path_with_suffix(host, suffix);
         let file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -58,6 +59,28 @@ impl FileFlockGuard {
         let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
         if rc == 0 { Some(Self { file }) } else { None }
     }
+
+    fn acquire(host: &str, exclusive: bool, nonblocking: bool) -> Option<Self> {
+        Self::acquire_kind(host, "phase", exclusive, nonblocking)
+    }
+}
+
+fn cold_boot_mutex_for(host: &str) -> Arc<Mutex<()>> {
+    static REGISTRY: OnceLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().expect("cold boot lock registry poisoned");
+    guard
+        .entry(host.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Exclusive per-host cold-boot guard serializing concurrent simulator boots across
+/// both async tasks in the same process and separate `iosmux` CLI/MCP processes.
+pub struct ColdBootPermit {
+    pub host: String,
+    _inproc: OwnedMutexGuard<()>,
+    _flock: Option<FileFlockGuard>,
 }
 
 impl Drop for FileFlockGuard {
@@ -135,6 +158,58 @@ impl HostPhaseManager {
                 })
             })
             .clone()
+    }
+
+    /// Acquire an exclusive per-host serialized cold-boot permit (in-process Mutex + cross-process `flock`).
+    pub async fn acquire_cold_boot_lock(host: &str) -> ColdBootPermit {
+        let mtx = cold_boot_mutex_for(host);
+        let inproc = mtx.lock_owned().await;
+        let h = host.to_string();
+        let flock = tokio::task::spawn_blocking(move || {
+            FileFlockGuard::acquire_kind(&h, "coldboot", true, false)
+        })
+        .await
+        .ok()
+        .flatten();
+        ColdBootPermit {
+            host: host.to_string(),
+            _inproc: inproc,
+            _flock: flock,
+        }
+    }
+
+    /// Non-blocking attempt to acquire the per-host serialized cold-boot permit.
+    pub fn try_acquire_cold_boot_lock(host: &str) -> Option<ColdBootPermit> {
+        let mtx = cold_boot_mutex_for(host);
+        let inproc = mtx.try_lock_owned().ok()?;
+        let flock = FileFlockGuard::acquire_kind(host, "coldboot", true, true)?;
+        Some(ColdBootPermit {
+            host: host.to_string(),
+            _inproc: inproc,
+            _flock: Some(flock),
+        })
+    }
+
+    /// Non-blocking probe of the per-host cold-boot lock state (`idle` | `cold_booting`).
+    pub fn probe_cold_boot_lock(host: &str) -> HostLockProbe {
+        let mtx = cold_boot_mutex_for(host);
+        let Ok(inproc) = mtx.try_lock() else {
+            return HostLockProbe {
+                host: host.to_string(),
+                state: "cold_booting",
+            };
+        };
+        let state = if let Some(ex) = FileFlockGuard::acquire_kind(host, "coldboot", true, true) {
+            drop(ex);
+            "idle"
+        } else {
+            "cold_booting"
+        };
+        drop(inproc);
+        HostLockProbe {
+            host: host.to_string(),
+            state,
+        }
     }
 
     /// Non-blocking probe of cross-process `flock` state for a host.
@@ -256,5 +331,25 @@ mod tests {
         );
         drop(b);
         assert_eq!(HostPhaseManager::probe_host_lock(&host).state, "idle");
+    }
+
+    #[tokio::test]
+    async fn cold_boot_lock_serializes_concurrent_boots_and_reports_probe_state() {
+        let host = format!("test-coldboot-{}", std::process::id());
+        assert_eq!(HostPhaseManager::probe_cold_boot_lock(&host).state, "idle");
+
+        let permit = HostPhaseManager::acquire_cold_boot_lock(&host).await;
+        assert_eq!(
+            HostPhaseManager::probe_cold_boot_lock(&host).state,
+            "cold_booting"
+        );
+        assert!(
+            HostPhaseManager::try_acquire_cold_boot_lock(&host).is_none(),
+            "second concurrent cold boot on same host must be blocked"
+        );
+
+        drop(permit);
+        assert_eq!(HostPhaseManager::probe_cold_boot_lock(&host).state, "idle");
+        assert!(HostPhaseManager::try_acquire_cold_boot_lock(&host).is_some());
     }
 }

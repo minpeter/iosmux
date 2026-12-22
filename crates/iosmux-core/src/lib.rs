@@ -22,6 +22,7 @@ pub mod selector;
 pub mod sessions;
 pub mod ship;
 pub mod shrink;
+pub mod sim_guard;
 pub mod simbox;
 pub mod som;
 pub mod telemetry;
@@ -59,10 +60,11 @@ pub use driver::IosDriver;
 pub use ecosystem::{
     EcosystemCategory, EcosystemFixAction, EcosystemFixExecution, EcosystemReport,
     EcosystemToolProbe, EcosystemToolSpec, ExternalToolOutput, SpawnedProcessInfo,
-    apply_ecosystem_installs, build_peek_command, build_serve_sim_command, build_tapflow_command,
-    build_webkit_proxy_command, ecosystem_catalog, find_binary_in_path, plan_ecosystem_installs,
-    probe_ecosystem, probe_ecosystem_multi_host, probe_http_get_text, run_argent, run_command_vec,
-    run_xtool, spawn_background_command,
+    apply_ecosystem_installs, build_peek_command, build_prefire_command, build_serve_sim_command,
+    build_simless_command, build_tapflow_command, build_webkit_proxy_command,
+    build_xcode_mcp_preview_command, ecosystem_catalog, find_binary_in_path,
+    plan_ecosystem_installs, preview_tier_info, probe_ecosystem, probe_ecosystem_multi_host,
+    probe_http_get_text, run_argent, run_command_vec, run_xtool, spawn_background_command,
 };
 pub use error::{IosmuxError, Result};
 pub use flow::{
@@ -74,7 +76,9 @@ pub use inspect::{AppCategoryBreakdown, AppFileEntry, AppInspectionReport, inspe
 pub use launch::{LaunchBenchReport, LaunchSample, measure_cold_launch};
 pub use lease::{DeviceLease, LeaseManager};
 pub use maestro::{export_maestro_yaml, import_maestro_yaml};
-pub use phase_lock::{BuildPermit, CrawlPermit, HostLockProbe, HostPhaseGuard, HostPhaseManager};
+pub use phase_lock::{
+    BuildPermit, ColdBootPermit, CrawlPermit, HostLockProbe, HostPhaseGuard, HostPhaseManager,
+};
 pub use proxy::{
     ProxyMockRule, ProxySession, ProxyStartSpec, generate_mitm_addon_py, list_proxy_sidecars,
     load_mock_rules_file, start_proxy_sidecar, stop_proxy_sidecar,
@@ -100,6 +104,12 @@ pub use ship::{
 };
 pub use shrink::{
     ShrinkOptions, ShrinkReport, ddmin_indices, shrink_flow_on_driver, shrink_flow_with_predicate,
+};
+pub use sim_guard::{
+    DEFAULT_MIN_FREE_RAM_PCT, DaemonLogDiagnosis, DaemonMissingFinding, DyldCacheHealth,
+    DyldCacheStatus, HostMemorySnapshot, MACOS_DYLD_CACHE_PROBE_SHELL, MACOS_MEMORY_PROBE_SHELL,
+    MemoryGateResult, analyze_dyld_shared_cache_probe, diagnose_disabled_daemon_logs,
+    evaluate_memory_gate, parse_linux_meminfo, parse_macos_memory_probe, read_local_linux_memory,
 };
 pub use simbox::{
     SimboxCommandResult, build_setup_args, build_simbox_env, extract_json_tolerant,

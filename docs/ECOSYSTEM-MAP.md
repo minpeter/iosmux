@@ -10,10 +10,14 @@ All external tools are invoked **strictly out-of-process** over CLI / SSH / QMP 
 
 | Tool | Repo | Stars (Dec 2026) | License | Host OS | Role | `iosmux` Integration |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
-| **`x86sim`** | `x86sim/x86sim` | ★753+ | GPL-3.0 (isolated) | Linux x86_64 | VM-less Apple 27.x Simulators (**iOS, iPadOS, watchOS, visionOS, tvOS, Duo**) via ARM64→x86_64 AOT + Darling + Vulkan `mtlvk` | `X86SimDriver`, `iosmux runtime`, `iosmux pair`, `iosmux pool` |
-| **`simslim`** | `MobAI-App/simslim` | ★5,087 | MIT | macOS | Disables ~180 unneeded simulator background daemons (~4× less RAM per sim across iOS/watchOS/tvOS/visionOS) | `SimDriver` (`simslim_mode = "auto"`) |
+| **`x86sim`** | `x86sim/x86sim` | ★784 | GPL-3.0 (isolated) | Linux x86_64 | VM-less Apple 27.x Simulators (**iOS, iPadOS, watchOS, visionOS, tvOS, Duo**) via ARM64→x86_64 AOT + Darling + Vulkan `mtlvk` + feature presets (`full`/`lean`/`minimal`) + KSM + cgroup freeze | `X86SimDriver`, `iosmux runtime`, `iosmux pair`, `iosmux pool` |
+| **`simslim`** | `MobAI-App/simslim` | ★5,108 | MIT | macOS | Disables ~180 unneeded simulator background daemons (~4× less RAM per sim across iOS/watchOS/tvOS/visionOS) | `SimDriver` (`simslim_mode = "auto"`) |
+| **`Carryseed`** | `everettjf/carryseed` | ★533 | GPL-3.0 (isolated) | Apple Silicon Mac | Runs unmodified iPhone iOS firmware userspace (`ikernel` XNU shim + `libkrun` ARM64 Linux VM + Metal passthrough, <10s boot) | Tracked (Apple Silicon Mac only) |
 | **`vphone-cli`** | `Lakr233/vphone-cli` | — | MIT / GPL-2.0 | Linux / macOS ARM64 | Virtualized ARM64 iOS (`vresearch101`) with `vphone-cli` (v3.1.1+) + QEMU QMP | `VphoneDriver` |
 | **`isim`** | `kolabs-dev/isim` | — | MIT | Linux x86_64 / ARM64 | Clean-room MIT Linux iOS Simulator runtime (pure-Rust Mach-O/dyld loader + UIKit/SwiftUI harness) | Cataloged clean-room MIT lane |
+| **`XCLoom`** | `xcloom/xcloom` | ★2 | FSL-1.1 / Apache-2.0 | macOS / Linux (7 SDK-free tools) | Rust Xcode replacement with app-aware `--for` simulator slimming (150 daemons, -63% RAM), APFS `clonefile` CAS & `.dylib` hot patching | Reference (app-aware slimming & Linux tools) |
+| **`simx` / `sim-guard` / `SimPilot` / `simflock`** | `namvox/simx`, `annayal-consumerxai/sim-guard`, `haithamassoli/SimPilot`, `danmunoz/simflock` | ★22 / ★16 / ★0 / ★3 | MIT | macOS | Multi-agent `simslim` pool/lease peers: TTL leases + WS streaming (`simx`), `MIN_FREE_PCT` RAM guard (`sim-guard`), static analyzer + post-run log validator (`SimPilot`), warm `--app` affinity (`simflock`) | Reference patterns for `iosmux pool` / `SimDriver` |
+| **`avdslim`** | `kdbhalala/avdslim` | ★398 | MIT | macOS / Linux / Win | Android AVD counterpart to `simslim` (QEMU `-lowram`, `-gpu host`, 45+ daemon disable, -71% RAM) | Cross-ref (`agent-android`) |
 
 ## 2. Linux-Native Swift / iOS Build & Live Preview Toolchains
 
@@ -21,7 +25,12 @@ All external tools are invoked **strictly out-of-process** over CLI / SSH / QMP 
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
 | **`xtool`** | `xtool-org/xtool` | ★19,089 | MIT | Linux / macOS / Win | Cross-platform Xcode replacement: build, sign & deploy SwiftPM iOS apps on Linux | `iosmux xtool`, `iosmux_xtool` MCP |
 | **`peek`** | `kimikr/peek` | ★30 (Dec 2026 new) | MIT | Linux → real iPhone | Live SwiftUI `#Preview` / `@main` hot-reload (1–2s signed `.dylib` → `dlopen`) + `peek test` on real iPhone without a Mac | `iosmux preview peek`, `iosmux_preview` MCP |
-| **`Carryseed`** | `everettjf/carryseed` | ★455 | GPL-3.0 (isolated) | Apple Silicon Mac | Live SwiftUI previews for iOS, watchOS, visionOS, and macOS | Tracked (Apple Silicon Mac only) |
+| **`simless`** | `abacusai/simless` | ★58 (Dec 2026) | Apache-2.0 | Apple Silicon Mac | **Tier 0** simulator-free headless SwiftUI accessibility tree & PNG renderer, ~2s hot-reload, unit & XCUITest runner (~30 MB/host) | `iosmux preview simless`, `iosmux_preview` (`backend="simless"`) |
+| **Xcode 27.2+ Headless MCP (`RenderPreview`)** | Apple `xcrun mcp-server`/`mcpbridge`, `appcoda/swiftui-preview-cli`, `artemnovichkov/xcode-mods` | ★0 / ★36 | Proprietary / MIT wrappers | macOS (Xcode 26.3+/27.2+) | **Tier 1** official pixel-exact `#Preview` headless MCP rendering (`RenderPreview`) with signed CLI & Claude Code Canvas wrappers | `iosmux preview xcode-mcp`, `iosmux_preview` (`backend="xcode-mcp"`) |
+| **`Prefire`** | `BarredEwe/Prefire` | ★544 | Apache-2.0 | macOS | **Tier 1** `#Preview`/`@Previewable` snapshot/a11y generator + built-in AI-agent MCP server (`prefire mcp`) | `iosmux preview prefire`, `iosmux_preview` (`backend="prefire"`) |
+| **`SnapshotPreviews`** | `getsentry/SnapshotPreviews` | ★633 | MIT | macOS | Zero-boilerplate runtime discovery & PNG/JSON snapshot export of SwiftUI/UIKit `#Preview` across all 5 Apple OSes (ex-Emerge Tools) | Reference (CI visual-regression feeder) |
+| **`InjectionNext` / `Inject`** | `johnno1962/InjectionNext`, `krzysztofzablocki/Inject` | ★454 / ★3,500 | MIT | macOS | Sub-second `.dylib` hot-swapping inside running Simulator/device apps (`InjectionNext` v2.0.1+ includes MCP server for screenshots + touch replay) | Reference (inner-loop hot reload) |
+| **`swiftui-rune-preview`** | `timsonner/swiftui-rune-preview` | ★0 (Dec 2026) | MIT | Linux (Vulkan / `lavapipe`) | Clean-room pure-Linux SwiftUI hot-reload (~2s) + headless PNG & JSON tree renderer (`SwiftUILinux` + Rust/Rune) | Tracked clean-room Linux lane |
 | **`zsign`** | `zhlynn/zsign` | ★3,000+ | MIT | Linux / macOS | Cross-platform Mach-O & `.ipa` signing with `.p12` + `.mobileprovision` | `iosmux artifact resign` |
 | **`isideload`** | `nab138/isideload` | — | MIT | Linux / macOS / Win | Pure-Rust cross-platform iOS `.ipa` signer & sideloader (free & paid Apple ID provisioning) | Cataloged in `iosmux ecosystem` |
 | **`rxctools`** | `kmagiera/rxctools` | — | MIT | Linux / macOS | Pure-Rust open-source `actool` / `ibtool` / `momc` / `mapc` asset & CoreData compiler for Linux | Cataloged in `iosmux ecosystem` |
@@ -50,7 +59,7 @@ All external tools are invoked **strictly out-of-process** over CLI / SSH / QMP 
 | Tool | Repo | Stars (Dec 2026) | License | Host OS | Role | `iosmux` Integration |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
 | **`agent-iphone`** | `minpeter/agent-iphone` | — | MIT | Linux / macOS / Win | Pure-Rust zero-WDA CoreDevice RSD physical iOS 17–27+ daemon (`v0.4.19+`, USB-C, Wi-Fi, Tailscale, clipboard, alerts, `ax-action`, `control-lock`) | `UsbDriver` |
-| **`MobileBuildMCP`** | `getsentry/MobileBuildMCP` | — | MIT | macOS / Linux | Sentry MCP server for structured mobile build diagnostics & project automation | Cataloged in `iosmux ecosystem` |
+| **`MobileBuildMCP`** | `getsentry/MobileBuildMCP` | ★6,682 | MIT | macOS / Linux | Sentry MCP server for structured mobile build diagnostics & project automation | Cataloged in `iosmux ecosystem` |
 | **`argent`** | `software-mansion/argent` | ★3,413 | MIT | macOS / Linux | Token-efficient AI agent toolkit for iOS, Android, web, macOS & TV (drive UI, E2E, profile) | Cataloged in `iosmux ecosystem` |
 | **`baguette`** | `tddworks/baguette` | ★2,383 | Apache-2.0 | macOS | Headless control for simulators & real iPhones with 60fps streaming, 3D models & multi-finger gestures | `SimDriver` (`sim_backend = "baguette"`) |
 | **`sim-use`** | `lycorp-jp/sim-use` | ★1,600 | Apache-2.0 | macOS | AI agent eyes & hands on iOS Simulator & Android | `SimDriver` (`sim_backend = "sim-use"`) |

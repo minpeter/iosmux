@@ -4,11 +4,12 @@
 // Zero-dependency Bare-Metal Linux `x86sim` Node Agent (Node 22+ built-ins only).
 // Invokes `x86sim` strictly out-of-process via `child_process.execFile` (never links GPL code).
 //
-// Production-hardened & aligned with real `x86sim v0.18.0` CLI + Track 1A / Track 2 findings:
+// Production-hardened & aligned with `x86sim v0.18.0`–`v0.19.1` CLI + Track 1A / Track 2 findings:
 // - Semver-ordered raw launcher resolution (`<dataHome>/x86sim/app/<ver>/tools/launcher/target/release/x86sim`)
-// - Exact raw launcher env injection (`X86SIM_ROOT`, `X86SIM_SCRATCH`, `<appVer>/bin` in `PATH`)
-// - Real `x86sim v0.18.0` lifecycle commands: `resume <id>`, `pause <id>`, `stop <id>`,
+// - Raw launcher env injection (`X86SIM_ROOT`, `X86SIM_APP`, `X86SIM_VERSION`, `X86SIM_SCRATCH`, `<appVer>/bin` in `PATH`; kept as `<0.19.0` fallback alongside `#812`)
+// - Real `x86sim` lifecycle commands: `resume <id>`, `pause <id>`, `stop <id>`,
 //   `start <id> --wait 45` + `--phone <id> wait home 120`, `device list --json`, `limits --json`
+// - Version-aware `#843` shared JIT/AOT autosave guard (`<0.19.1` guarded on multi-slot; `>=0.19.1` live autosave allowed via `#844` + `dynarmic#19`/`#851`)
 // - Startup slot discovery & native background idle-slot rotation (<24h `x86sim#763` + darling bloat)
 // - Safe `try/catch` rotation failure recovery (best-effort `stop` -> `sleeping`, never wedged)
 // - Per-slot `darlingserver` PSS+SwapPss attribution via `/proc/<pid>/cmdline` & `smaps_rollup`
@@ -214,10 +215,15 @@ export interface NodeAgentConfig {
   /** Retry `x86sim restart` + `wait home` once if pass-1 cold boot stalls on a fresh data dir. */
   bootRetryOnce: boolean;
   /**
-   * Disable shared host JIT cache autosave (`X86SIM_A64_JITCACHE_AUTOSAVE=0`, `X86SIM_A64_AOT_LIVE=0`)
-   * on multi-slot nodes (`maxActiveSlots > 1`) unless explicitly overridden in env.
-   * Prevents concurrent PID-namespace `.tmp.<pid>` corruption on stock `x86sim` binaries and removes
-   * redundant `.bin`/`.live` write amplification across concurrent simulators.
+   * Controls whether shared host JIT/AOT cache autosave (`X86SIM_A64_JITCACHE_AUTOSAVE=0`,
+   * `X86SIM_A64_AOT_LIVE=0`) is disabled when spawning `x86sim`:
+   * - `undefined` (default / auto): single-slot nodes (`maxActiveSlots <= 1`) allow live JIT/AOT
+   *   training; multi-slot nodes (`maxActiveSlots > 1`) inspect `x86sim --version` and keep the
+   *   guard active on `< 0.19.1` (or unparseable versions, preventing `#843` `.tmp.<pid>`
+   *   cross-PID-namespace collisions) while re-enabling live autosave on `>= 0.19.1`
+   *   (fixed upstream by `#844` + `x86sim/dynarmic#19` / `#851`).
+   * - `true`: always disable shared autosave unless explicitly overridden in `process.env`.
+   * - `false`: always allow live autosave.
    */
   disableSharedJitCacheAutosave?: boolean;
   /** Optional custom directories to search for `SIMFB` SHM ring files (defaults to `/dev/shm`, `$XDG_RUNTIME_DIR`, `/run/user/$uid`). */
@@ -284,31 +290,157 @@ export function parseEnvFloat(
   return Number.isFinite(parsed) && parsed >= min ? parsed : fallback;
 }
 
+export interface X86SimVersion {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string | null;
+}
+
+/** First `x86sim` release containing `#844` + `x86sim/dynarmic#19` / `#851` (closes `#843`). */
+export const PIDNS_JITCACHE_FIX_MIN_VERSION: Readonly<X86SimVersion> = Object.freeze({
+  major: 0,
+  minor: 19,
+  patch: 1,
+  prerelease: null,
+});
+
 /**
- * Compare version directory names numerically (e.g. `0.18.0` > `0.12.9` > `0.9.0`,
+ * Parse an `x86sim --version` banner or version token (e.g. `x86Sim 0.19.1 (Darling ...)` or `v0.20.0`).
+ * Returns `null` when the string does not start with a valid `MAJOR.MINOR.PATCH` version.
+ */
+export function parseX86SimVersion(raw: string): X86SimVersion | null {
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return null;
+
+  const strippedPrefix = firstLine.replace(/^x86sim\s+/i, "");
+  const token = strippedPrefix.split(/\s+/)[0]?.replace(/^v/i, "").replace(/[,;)]+$/, "");
+  if (!token) return null;
+
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(
+    token,
+  );
+  if (!match) return null;
+
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  const patch = Number.parseInt(match[3], 10);
+  if (
+    !Number.isSafeInteger(major) ||
+    !Number.isSafeInteger(minor) ||
+    !Number.isSafeInteger(patch)
+  ) {
+    return null;
+  }
+
+  return {
+    major,
+    minor,
+    patch,
+    prerelease: match[4] ?? null,
+  };
+}
+
+/**
+ * Returns `true` iff `version` includes the cross-PID-namespace `O_EXCL` random-suffix JIT/AOT
+ * cache temp-file fix (`x86sim >= 0.19.1`, upstream `#844` + `dynarmic#19` / `#851`).
+ * Prereleases such as `0.19.1-rc1` and unknown/`null` versions fail safe (`false`).
+ * Local checkout suffixes like `0.19.1-dirty` are treated as `0.19.1`.
+ */
+export function hasPidnsJitCacheTmpFix(
+  version: X86SimVersion | null | undefined,
+): boolean {
+  if (!version) return false;
+  const min = PIDNS_JITCACHE_FIX_MIN_VERSION;
+  if (version.major !== min.major) return version.major > min.major;
+  if (version.minor !== min.minor) return version.minor > min.minor;
+  if (version.patch !== min.patch) return version.patch > min.patch;
+  return version.prerelease === null || version.prerelease.toLowerCase() === "dirty";
+}
+
+/**
+ * Resolve whether `X86SIM_A64_JITCACHE_AUTOSAVE=0` / `X86SIM_A64_AOT_LIVE=0` should be injected.
+ * Explicit `true`/`false` overrides always win; otherwise single-slot nodes (`maxActiveSlots <= 1`)
+ * allow live JIT training and multi-slot nodes guard only `< 0.19.1` (or unknown versions).
+ */
+export function shouldDisableSharedJitCacheAutosave(options: {
+  explicit?: boolean;
+  maxActiveSlots?: number;
+  version?: X86SimVersion | null;
+}): boolean {
+  if (typeof options.explicit === "boolean") {
+    return options.explicit;
+  }
+  if ((options.maxActiveSlots ?? 1) <= 1) {
+    return false;
+  }
+  return !hasPidnsJitCacheTmpFix(options.version ?? null);
+}
+
+/**
+ * Probe the installed `x86sim` binary version via `x86sim --version` (bounded timeout, fail-safe `null`).
+ */
+export async function detectX86SimVersion(
+  binary: X86SimBinaryResolution,
+  options?: { baseEnv?: NodeJS.ProcessEnv; timeoutMs?: number },
+): Promise<X86SimVersion | null> {
+  const env: NodeJS.ProcessEnv = { ...(options?.baseEnv ?? process.env) };
+  if (binary.context) {
+    if (!env.X86SIM_ROOT) env.X86SIM_ROOT = binary.context.x86simRoot;
+    if (!env.X86SIM_APP) env.X86SIM_APP = binary.context.appVersionDir;
+    if (!env.X86SIM_VERSION) env.X86SIM_VERSION = binary.context.version;
+  }
+  try {
+    const out = await execFileAsync(
+      binary.path,
+      ["--version"],
+      env,
+      options?.timeoutMs ?? 3_000,
+    );
+    return parseX86SimVersion(out.stdout) ?? parseX86SimVersion(out.stderr);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Compare version directory names numerically (e.g. `0.19.1` > `0.19.1-rc1` > `0.19.0` > `0.18.0`,
  * matching Track 1A `compare_version_names`), falling back to lexicographic order.
  */
 export function compareVersionNames(a: string, b: string): number {
-  const parseParts = (raw: string): number[] | null => {
+  const parseParts = (
+    raw: string,
+  ): { nums: number[]; prerelease: string | null } | null => {
     const stripped = raw.replace(/^v/i, "");
-    const parts = stripped.split(".");
+    const dashIdx = stripped.indexOf("-");
+    const core = dashIdx === -1 ? stripped : stripped.slice(0, dashIdx);
+    const prerelease = dashIdx === -1 ? null : stripped.slice(dashIdx + 1);
+    const parts = core.split(".");
     if (parts.length === 0) return null;
     const nums: number[] = [];
     for (const p of parts) {
       if (!/^\d+$/.test(p)) return null;
       nums.push(Number.parseInt(p, 10));
     }
-    return nums;
+    return { nums, prerelease };
   };
 
   const pa = parseParts(a);
   const pb = parseParts(b);
   if (pa && pb) {
-    const len = Math.max(pa.length, pb.length);
+    const len = Math.max(pa.nums.length, pb.nums.length);
     for (let i = 0; i < len; i += 1) {
-      const va = pa[i] ?? 0;
-      const vb = pb[i] ?? 0;
+      const va = pa.nums[i] ?? 0;
+      const vb = pb.nums[i] ?? 0;
       if (va !== vb) return va - vb;
+    }
+    if (pa.prerelease === null && pb.prerelease !== null) return 1;
+    if (pa.prerelease !== null && pb.prerelease === null) return -1;
+    if (pa.prerelease !== null && pb.prerelease !== null) {
+      return pa.prerelease.localeCompare(pb.prerelease);
     }
     return 0;
   }
@@ -1537,6 +1669,8 @@ export async function resolveRawX86SimBinary(options?: {
  * Build the exact execution environment for raw `x86sim` invocations
  * (matches Track 1A `X86SimDriver::run_cli_raw()` so `check`/`limits`/`start`/`pause`/`resume`
  * produce byte-identical behavior to the AppImage wrapper).
+ * Note: `x86sim >= v0.19.0` (#812) auto-discovers its data dir when run directly, while keeping
+ * `X86SIM_ROOT`/`X86SIM_APP`/`X86SIM_VERSION`/`X86SIM_SCRATCH` here preserves `< 0.19.0` support.
  */
 export async function buildX86SimSpawnEnv(
   binary: X86SimBinaryResolution,
@@ -1546,12 +1680,20 @@ export async function buildX86SimSpawnEnv(
     xdgCacheHome?: string;
     x86simScratch?: string;
     disableSharedJitCacheAutosave?: boolean;
+    detectedVersion?: X86SimVersion | null;
+    maxActiveSlots?: number;
   },
 ): Promise<{ fullEnv: NodeJS.ProcessEnv; injected: Record<string, string> }> {
   const baseEnv = options.baseEnv ?? process.env;
   const injected: Record<string, string> = { ...TUNED_X86SIM_ENV };
 
-  if (options.disableSharedJitCacheAutosave) {
+  const shouldDisableAutosave = shouldDisableSharedJitCacheAutosave({
+    explicit: options.disableSharedJitCacheAutosave,
+    maxActiveSlots: options.maxActiveSlots,
+    version: options.detectedVersion,
+  });
+
+  if (shouldDisableAutosave) {
     if (baseEnv.X86SIM_A64_JITCACHE_AUTOSAVE === undefined) {
       injected.X86SIM_A64_JITCACHE_AUTOSAVE = "0";
     }
@@ -2514,9 +2656,8 @@ export function createNodeAgentServer(
     deviceModel: partialConfig.deviceModel?.trim() || "iPhone 17 Pro",
     burstTuning: partialConfig.burstTuning ?? false,
     bootRetryOnce: partialConfig.bootRetryOnce ?? false,
-    disableSharedJitCacheAutosave:
-      partialConfig.disableSharedJitCacheAutosave ??
-      (partialConfig.maxActiveSlots ?? 50) > 1,
+    // `undefined` => auto/version-aware (live on single-slot & `>= 0.19.1`, guarded on multi-slot `< 0.19.1`).
+    disableSharedJitCacheAutosave: partialConfig.disableSharedJitCacheAutosave,
     simfbDirs: partialConfig.simfbDirs,
     initialSlots: partialConfig.initialSlots,
     fetchImpl: partialConfig.fetchImpl,
@@ -2543,6 +2684,8 @@ export function createNodeAgentServer(
   const transitioningSlots = new Set<string>();
   const slotLocks = new Map<string, Promise<void>>();
   const wsSocketsBySlot = new Map<string, Set<Duplex>>();
+  /** Cached `x86sim --version` probes keyed by resolved binary path (avoids per-call subprocess overhead). */
+  const detectedX86SimVersions = new Map<string, X86SimVersion | null>();
 
   function getMinSlotFence(slotId: string): number {
     return Math.max(
@@ -2859,11 +3002,29 @@ export function createNodeAgentServer(
       envX86SimRoot: config.envX86SimRoot,
       envBin: config.envX86SimBin,
     });
+    let detectedVersion: X86SimVersion | null = null;
+    if (
+      config.disableSharedJitCacheAutosave === undefined &&
+      config.maxActiveSlots > 1
+    ) {
+      if (detectedX86SimVersions.has(binary.path)) {
+        detectedVersion = detectedX86SimVersions.get(binary.path) ?? null;
+      } else {
+        detectedVersion = config.dryRun
+          ? binary.context?.version
+            ? parseX86SimVersion(binary.context.version)
+            : null
+          : await detectX86SimVersion(binary);
+        detectedX86SimVersions.set(binary.path, detectedVersion);
+      }
+    }
     const { fullEnv, injected } = await buildX86SimSpawnEnv(binary, {
       homeDir: config.homeDir,
       xdgCacheHome: hasExplicitXdgCache ? config.xdgCacheHome : undefined,
       x86simScratch: scratchDir(),
       disableSharedJitCacheAutosave: config.disableSharedJitCacheAutosave,
+      detectedVersion,
+      maxActiveSlots: config.maxActiveSlots,
     });
     const t0 = performance.now();
     const command = [binary.path, ...args];
@@ -5067,11 +5228,13 @@ async function main(): Promise<void> {
     bootRetryOnce:
       process.env.X86SIM_BOOT_RETRY_ONCE === "1" ||
       process.env.X86SIM_BOOT_RETRY_ONCE === "true",
-    disableSharedJitCacheAutosave:
-      process.env.FLEET_DISABLE_SHARED_JITCACHE_AUTOSAVE !== undefined
-        ? process.env.FLEET_DISABLE_SHARED_JITCACHE_AUTOSAVE === "1" ||
-          process.env.FLEET_DISABLE_SHARED_JITCACHE_AUTOSAVE === "true"
-        : undefined,
+    disableSharedJitCacheAutosave: (() => {
+      const raw = process.env.FLEET_DISABLE_SHARED_JITCACHE_AUTOSAVE?.trim().toLowerCase();
+      if (!raw || raw === "auto") return undefined;
+      if (raw === "1" || raw === "true") return true;
+      if (raw === "0" || raw === "false") return false;
+      return undefined;
+    })(),
     dryRun,
   });
 

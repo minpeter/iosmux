@@ -34,9 +34,13 @@ import {
   buildX86SimSpawnEnv,
   compareVersionNames,
   createNodeAgentServer,
+  detectX86SimVersion,
+  hasPidnsJitCacheTmpFix,
   inspectDarlingProcesses,
   parseEnvFloat,
   parseEnvInt,
+  parseX86SimVersion,
+  shouldDisableSharedJitCacheAutosave,
   parseProcMeminfo,
   pruneStaleJetsamMarks,
   resolveRawX86SimBinary,
@@ -1995,7 +1999,95 @@ exit 0
     }
   });
 
-  it("disables shared JIT cache autosave by default on multi-slot nodes while preserving single-slot training & explicit overrides", async () => {
+  it("applies version-aware shared JIT cache autosave guard (<0.19.1 vs >=0.19.1), respects explicit overrides, and preserves single-slot training", async () => {
+    // 1. Version parser unit coverage (0.18.0, 0.19.0, 0.19.1, 0.19.1-rc1, 0.19.1-dirty, 0.20.0, unparseable)
+    const v18 = parseX86SimVersion(
+      "x86Sim 0.18.0 (Darling 57010625717bcd4a, userns mode)\ndata /home/u/.local/share/x86sim\n",
+    );
+    assert.deepEqual(v18, { major: 0, minor: 18, patch: 0, prerelease: null });
+    assert.equal(hasPidnsJitCacheTmpFix(v18), false);
+
+    const v190 = parseX86SimVersion("x86Sim 0.19.0 (Darling abc, userns mode)");
+    assert.deepEqual(v190, { major: 0, minor: 19, patch: 0, prerelease: null });
+    assert.equal(hasPidnsJitCacheTmpFix(v190), false);
+
+    const v191Rc = parseX86SimVersion("x86Sim 0.19.1-rc1 (Darling abc, userns mode)");
+    assert.deepEqual(v191Rc, {
+      major: 0,
+      minor: 19,
+      patch: 1,
+      prerelease: "rc1",
+    });
+    assert.equal(hasPidnsJitCacheTmpFix(v191Rc), false);
+
+    const v191 = parseX86SimVersion("x86Sim 0.19.1 (Darling abc, userns mode)");
+    assert.deepEqual(v191, { major: 0, minor: 19, patch: 1, prerelease: null });
+    assert.equal(hasPidnsJitCacheTmpFix(v191), true);
+
+    const v191Dirty = parseX86SimVersion("x86Sim 0.19.1-dirty (checkout)");
+    assert.equal(hasPidnsJitCacheTmpFix(v191Dirty), true);
+
+    const v200 = parseX86SimVersion("v0.20.0");
+    assert.deepEqual(v200, { major: 0, minor: 20, patch: 0, prerelease: null });
+    assert.equal(hasPidnsJitCacheTmpFix(v200), true);
+
+    for (const bad of [
+      "",
+      "x86Sim dev (checkout)",
+      "0.19",
+      "data /home/u/.local/share/x86sim/app/0.19.1/x86sim",
+      "error: unknown flag",
+    ]) {
+      assert.equal(parseX86SimVersion(bad), null, `expected null for ${bad}`);
+    }
+    assert.equal(hasPidnsJitCacheTmpFix(null), false);
+
+    // Semver ordering keeps stable release ahead of prerelease
+    assert.ok(compareVersionNames("0.19.1", "0.19.1-rc1") > 0);
+    assert.ok(compareVersionNames("0.19.1-rc1", "0.19.0") > 0);
+
+    // 2. Policy override precedence: explicit true/false > auto (single-slot vs multi-slot version check)
+    assert.equal(
+      shouldDisableSharedJitCacheAutosave({ explicit: true, maxActiveSlots: 1, version: v200 }),
+      true,
+    );
+    assert.equal(
+      shouldDisableSharedJitCacheAutosave({ explicit: false, maxActiveSlots: 50, version: v18 }),
+      false,
+    );
+    assert.equal(
+      shouldDisableSharedJitCacheAutosave({ explicit: false, maxActiveSlots: 50, version: null }),
+      false,
+    );
+    assert.equal(
+      shouldDisableSharedJitCacheAutosave({ explicit: undefined, maxActiveSlots: 1, version: v18 }),
+      false,
+    );
+    assert.equal(
+      shouldDisableSharedJitCacheAutosave({ explicit: undefined, maxActiveSlots: 16, version: v18 }),
+      true,
+    );
+    assert.equal(
+      shouldDisableSharedJitCacheAutosave({ explicit: undefined, maxActiveSlots: 16, version: v190 }),
+      true,
+    );
+    assert.equal(
+      shouldDisableSharedJitCacheAutosave({ explicit: undefined, maxActiveSlots: 16, version: v191Rc }),
+      true,
+    );
+    assert.equal(
+      shouldDisableSharedJitCacheAutosave({ explicit: undefined, maxActiveSlots: 16, version: null }),
+      true,
+    );
+    assert.equal(
+      shouldDisableSharedJitCacheAutosave({ explicit: undefined, maxActiveSlots: 16, version: v191 }),
+      false,
+    );
+    assert.equal(
+      shouldDisableSharedJitCacheAutosave({ explicit: undefined, maxActiveSlots: 16, version: v200 }),
+      false,
+    );
+
     const fakeBinary = {
       path: "/usr/local/bin/x86sim",
       appImageBypassed: false,
@@ -2004,7 +2096,7 @@ exit 0
       context: null,
     };
 
-    // Multi-slot protection enabled -> injects X86SIM_A64_JITCACHE_AUTOSAVE=0 and X86SIM_A64_AOT_LIVE=0
+    // 3. buildX86SimSpawnEnv explicit & version-aware checks
     const protectedEnv = await buildX86SimSpawnEnv(fakeBinary, {
       baseEnv: {},
       homeDir: "/tmp",
@@ -2014,6 +2106,33 @@ exit 0
     assert.equal(protectedEnv.injected.X86SIM_A64_AOT_LIVE, "0");
     assert.equal(protectedEnv.fullEnv.X86SIM_A64_JITCACHE_AUTOSAVE, "0");
     assert.equal(protectedEnv.fullEnv.X86SIM_A64_AOT_LIVE, "0");
+
+    const autoPreFix = await buildX86SimSpawnEnv(fakeBinary, {
+      baseEnv: {},
+      homeDir: "/tmp",
+      detectedVersion: v190,
+      maxActiveSlots: 16,
+    });
+    assert.equal(autoPreFix.injected.X86SIM_A64_JITCACHE_AUTOSAVE, "0");
+    assert.equal(autoPreFix.injected.X86SIM_A64_AOT_LIVE, "0");
+
+    const autoUnknown = await buildX86SimSpawnEnv(fakeBinary, {
+      baseEnv: {},
+      homeDir: "/tmp",
+      detectedVersion: null,
+      maxActiveSlots: 16,
+    });
+    assert.equal(autoUnknown.injected.X86SIM_A64_JITCACHE_AUTOSAVE, "0");
+    assert.equal(autoUnknown.injected.X86SIM_A64_AOT_LIVE, "0");
+
+    const autoFixed = await buildX86SimSpawnEnv(fakeBinary, {
+      baseEnv: {},
+      homeDir: "/tmp",
+      detectedVersion: v191,
+      maxActiveSlots: 16,
+    });
+    assert.equal(autoFixed.injected.X86SIM_A64_JITCACHE_AUTOSAVE, undefined);
+    assert.equal(autoFixed.injected.X86SIM_A64_AOT_LIVE, undefined);
 
     // Explicit caller override in baseEnv is respected
     const overridden = await buildX86SimSpawnEnv(fakeBinary, {
@@ -2026,23 +2145,115 @@ exit 0
     assert.equal(overridden.fullEnv.X86SIM_A64_JITCACHE_AUTOSAVE, "1");
     assert.equal(overridden.fullEnv.X86SIM_A64_AOT_LIVE, "1");
 
-    // Server config defaults: multi-slot -> true, single-slot burst -> false
-    const multiAgent = createNodeAgentServer({
-      nodeId: "bm-multi-jit",
-      authToken: "tok",
-      maxActiveSlots: 16,
-      dryRun: true,
-    });
-    assert.equal(multiAgent.config.disableSharedJitCacheAutosave, true);
-    await multiAgent.close();
+    // 4. Live end-to-end `--version` detection via node-agent HTTP server
+    const tmpRoot = await mkdtemp(join(tmpdir(), "iosmux-jit-ver-"));
+    try {
+      const makeFakeBin = async (name: string, versionBanner: string) => {
+        const p = join(tmpRoot, name);
+        await writeFile(
+          p,
+          `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "${versionBanner}"
+  exit 0
+fi
+printf '{"autosave":"%s","aot_live":"%s"}\\n' "\${X86SIM_A64_JITCACHE_AUTOSAVE:-unset}" "\${X86SIM_A64_AOT_LIVE:-unset}"
+`,
+        );
+        await chmod(p, 0o755);
+        return p;
+      };
 
-    const burstAgent = createNodeAgentServer({
-      nodeId: "cf-single-jit",
-      authToken: "tok",
-      maxActiveSlots: 1,
-      dryRun: true,
-    });
-    assert.equal(burstAgent.config.disableSharedJitCacheAutosave, false);
-    await burstAgent.close();
+      const bin0190 = await makeFakeBin(
+        "x86sim-0190",
+        "x86Sim 0.19.0 (Darling abc, userns mode)",
+      );
+      const bin0191 = await makeFakeBin(
+        "x86sim-0191",
+        "x86Sim 0.19.1 (Darling abc, userns mode)",
+      );
+      const binUnparseable = await makeFakeBin(
+        "x86sim-bad",
+        "x86Sim custom-dev-build",
+      );
+
+      assert.deepEqual(
+        await detectX86SimVersion({ ...fakeBinary, path: bin0191 }),
+        v191,
+      );
+      assert.equal(
+        await detectX86SimVersion({ ...fakeBinary, path: binUnparseable }),
+        null,
+      );
+
+      const probeGuardEnv = async (opts: {
+        envX86SimBin: string;
+        maxActiveSlots: number;
+        disableSharedJitCacheAutosave?: boolean;
+      }) => {
+        const agent = createNodeAgentServer({
+          nodeId: "bm-ver-probe",
+          host: "127.0.0.1",
+          port: 0,
+          authToken: "tok",
+          dryRun: false,
+          ...opts,
+        });
+        await new Promise<void>((res) => agent.server.listen(0, "127.0.0.1", res));
+        try {
+          const resp = await fetch(`${agent.getAddressUrl()}/x86sim/limits`, {
+            headers: { authorization: "Bearer tok" },
+          });
+          assert.equal(resp.status, 200);
+          const body = (await resp.json()) as {
+            limits: { autosave: string; aot_live: string };
+          };
+          return body.limits;
+        } finally {
+          await agent.close();
+        }
+      };
+
+      // Auto + multi-slot on 0.19.0 -> guarded
+      assert.deepEqual(
+        await probeGuardEnv({ envX86SimBin: bin0190, maxActiveSlots: 16 }),
+        { autosave: "0", aot_live: "0" },
+      );
+      // Auto + multi-slot on unparseable -> fail-safe guarded
+      assert.deepEqual(
+        await probeGuardEnv({ envX86SimBin: binUnparseable, maxActiveSlots: 16 }),
+        { autosave: "0", aot_live: "0" },
+      );
+      // Auto + multi-slot on 0.19.1 -> live autosave allowed
+      assert.deepEqual(
+        await probeGuardEnv({ envX86SimBin: bin0191, maxActiveSlots: 16 }),
+        { autosave: "unset", aot_live: "unset" },
+      );
+      // Auto + single-slot burst on 0.19.0 -> live training allowed
+      assert.deepEqual(
+        await probeGuardEnv({ envX86SimBin: bin0190, maxActiveSlots: 1 }),
+        { autosave: "unset", aot_live: "unset" },
+      );
+      // Explicit true on 0.19.1 -> guarded
+      assert.deepEqual(
+        await probeGuardEnv({
+          envX86SimBin: bin0191,
+          maxActiveSlots: 16,
+          disableSharedJitCacheAutosave: true,
+        }),
+        { autosave: "0", aot_live: "0" },
+      );
+      // Explicit false on 0.19.0 -> unguarded
+      assert.deepEqual(
+        await probeGuardEnv({
+          envX86SimBin: bin0190,
+          maxActiveSlots: 16,
+          disableSharedJitCacheAutosave: false,
+        }),
+        { autosave: "unset", aot_live: "unset" },
+      );
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

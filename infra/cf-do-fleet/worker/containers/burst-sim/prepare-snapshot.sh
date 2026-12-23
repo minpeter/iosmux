@@ -92,6 +92,9 @@ if [[ "${STOP_SIMULATORS}" == "1" ]]; then
 
     # Optional Stage-2 native CPU AOT pre-translation (e.g. AMD EPYC 9684X AVX-512)
     # bounded by `--budget <MB>` while SquashFS runtime is still mounted.
+    # Note: x86sim >= v0.19.1 (#850) packs ~1,718 libraries (~2.9 GB default vs ~2.5 GB / 115 libs
+    # in v0.19.0) into the first AOT image, so `--budget` cleanly bounds disk footprint on 16 GB
+    # `standard-3` microVMs while capturing the fuller library set.
     if [[ "${AOT_UPDATE_BUDGET_MB}" =~ ^[1-9][0-9]*$ ]]; then
       AOT_WORKERS="$(nproc 2>/dev/null || echo 4)"
       echo "[prepare-snapshot] running native x86sim aot update --budget ${AOT_UPDATE_BUDGET_MB} --workers ${AOT_WORKERS}..." >&2

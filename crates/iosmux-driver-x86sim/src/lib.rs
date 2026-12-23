@@ -15,7 +15,8 @@ use iosmux_core::{
     HealthStatus, InstalledApp, IosDriver, IosmuxError, KeyAction, LaunchOptions, LocationSpec,
     NetworkAction, PoolLease, PrivacyAction, RecordAction, RecoverResult, RectF32, Result,
     RgbFrame, SavedStateInfo, ScrollDir, SensorAction, SettleResult, StatusBarSpec, TapTarget,
-    X86SimFidelity, X86SimParkMode, audit_ax_snapshot,
+    X86SimFidelity, X86SimParkMode, X86SimVersion, audit_ax_snapshot,
+    detect_x86sim_version_with_env, should_disable_shared_jitcache_autosave,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -30,6 +31,7 @@ use tokio::process::Command;
 pub struct X86SimDriver {
     cfg: DeviceConfig,
     resolved_bin: OnceLock<String>,
+    detected_version: OnceLock<Option<X86SimVersion>>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +45,7 @@ impl X86SimDriver {
         Self {
             cfg,
             resolved_bin: OnceLock::new(),
+            detected_version: OnceLock::new(),
         }
     }
 
@@ -53,6 +56,30 @@ impl X86SimDriver {
     fn bin(&self) -> &str {
         self.resolved_bin
             .get_or_init(|| resolve_preferred_x86sim_binary(self.cfg.binary.as_deref()))
+    }
+
+    /// Detect the installed `x86sim` version via `<bin> --version` (cached once per driver).
+    pub fn detected_version(&self) -> Option<&X86SimVersion> {
+        self.detected_version
+            .get_or_init(|| {
+                let bin = self.bin();
+                let mut extra_env: Vec<(&str, std::ffi::OsString)> = Vec::new();
+                if let Some(ctx) = raw_launcher_context(Path::new(bin)) {
+                    if std::env::var_os("X86SIM_ROOT").is_none() {
+                        extra_env.push(("X86SIM_ROOT", ctx.x86sim_root.into_os_string()));
+                    }
+                    if std::env::var_os("X86SIM_APP").is_none() {
+                        extra_env.push(("X86SIM_APP", ctx.app_version_dir.into_os_string()));
+                    }
+                    if std::env::var_os("X86SIM_VERSION").is_none() {
+                        extra_env.push(("X86SIM_VERSION", ctx.version.into()));
+                    }
+                }
+                let env_refs: Vec<(&str, &std::ffi::OsStr)> =
+                    extra_env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+                detect_x86sim_version_with_env(bin, &env_refs)
+            })
+            .as_ref()
     }
 
     fn phone_name(&self) -> Option<&str> {
@@ -74,8 +101,11 @@ impl X86SimDriver {
             .unwrap_or("pool")
     }
 
-    /// Build Linux x86_64 performance tuning env vars (Polaris/RDNA Vulkan + Darling RPC + I/O cap).
-    pub fn tuned_env_pairs(&self) -> Vec<(&'static str, String)> {
+    /// Build Linux x86_64 performance tuning env vars for a given detected `x86sim` version.
+    pub fn tuned_env_pairs_for_version(
+        &self,
+        detected_version: Option<&X86SimVersion>,
+    ) -> Vec<(&'static str, String)> {
         let mut pairs = vec![
             (
                 "SIMFB_MAX_INFLIGHT",
@@ -101,14 +131,28 @@ impl X86SimDriver {
         if self.cfg.ignore_load_limit {
             pairs.push(("X86SIM_MAX_LOAD", "0".to_string()));
         }
-        if self.cfg.disable_shared_jitcache_autosave {
-            // Pre-merge guard for unpatched `x86sim` hosts (x86sim/x86sim#843, fixed upstream in
-            // x86sim/x86sim#844 + x86sim/dynarmic#19): prevents concurrent PID-namespace
-            // `.tmp.<getpid()>` cache corruption while keeping `.aot`/`.bin` cache loads fast.
+        if should_disable_shared_jitcache_autosave(
+            self.cfg.disable_shared_jitcache_autosave,
+            detected_version,
+        ) {
+            // Version-aware guard for `x86sim < 0.19.1` (or unparseable / explicit `true`):
+            // prevents cross-PID-namespace `.tmp.<getpid()>` shared JIT/AOT cache corruption
+            // (`x86sim/x86sim#843`, fixed upstream in `v0.19.1` via `#844` + `dynarmic#19` / `#851`)
+            // while keeping read-only `.aot`/`.bin` cache loads fast.
             pairs.push(("X86SIM_A64_JITCACHE_AUTOSAVE", "0".to_string()));
             pairs.push(("X86SIM_A64_AOT_LIVE", "0".to_string()));
         }
         pairs
+    }
+
+    /// Build Linux x86_64 performance tuning env vars (Polaris/RDNA Vulkan + Darling RPC + I/O cap).
+    pub fn tuned_env_pairs(&self) -> Vec<(&'static str, String)> {
+        let version = if self.cfg.disable_shared_jitcache_autosave.is_some() {
+            None
+        } else {
+            self.detected_version()
+        };
+        self.tuned_env_pairs_for_version(version)
     }
 
     async fn run_cli_raw(
@@ -130,8 +174,17 @@ impl X86SimDriver {
             })
             .kill_on_drop(true);
         if let Some(ctx) = raw_launcher_context(Path::new(bin)) {
+            // Upstream x86sim >= 0.19.0 (#812) auto-discovers its data dir from payload copies,
+            // but we retain X86SIM_ROOT / X86SIM_APP / X86SIM_VERSION / X86SIM_SCRATCH fallbacks
+            // for < 0.19.0 compatibility and consistent AppRun parity.
             if std::env::var_os("X86SIM_ROOT").is_none() {
                 cmd.env("X86SIM_ROOT", &ctx.x86sim_root);
+            }
+            if std::env::var_os("X86SIM_APP").is_none() {
+                cmd.env("X86SIM_APP", &ctx.app_version_dir);
+            }
+            if std::env::var_os("X86SIM_VERSION").is_none() {
+                cmd.env("X86SIM_VERSION", &ctx.version);
             }
             if std::env::var_os("X86SIM_SCRATCH").is_none()
                 && let Some(scratch) = default_x86sim_scratch_dir()
@@ -617,9 +670,28 @@ impl IosDriver for X86SimDriver {
             .open("/dev/udmabuf")
             .is_ok();
 
+        let detected_ver = self.detected_version();
+        let jitcache_guard_on = should_disable_shared_jitcache_autosave(
+            self.cfg.disable_shared_jitcache_autosave,
+            detected_ver,
+        );
+        let jitcache_guard_label = match (self.cfg.disable_shared_jitcache_autosave, detected_ver) {
+            (Some(true), _) => "on (explicit)".to_string(),
+            (Some(false), _) => "off (explicit)".to_string(),
+            (None, Some(v)) if !jitcache_guard_on => format!("off (auto, x86sim {v} >= 0.19.1)"),
+            (None, Some(v)) => format!("on (auto, x86sim {v} < 0.19.1)"),
+            (None, None) => "on (auto, version unknown)".to_string(),
+        };
+
         let mut details = vec![
             "mode=process-isolated CLI + zero-copy SIMFB SHM (MIT-clean)".into(),
             binary_detail,
+            format!(
+                "x86sim_version={}, jitcache_autosave_guard={jitcache_guard_label}",
+                detected_ver
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "unknown".into()),
+            ),
             format!(
                 "tuning=fidelity:{:?}, park:{:?}, inflight:{}, rpc_spin:{}, io_boot:{}, max_uptime:{}s, darling_max_mem:{}MiB, udmabuf_rw:{}",
                 self.cfg.fidelity,
@@ -2645,11 +2717,13 @@ pub fn resolve_raw_launcher_from_paths(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RawLauncherContext {
     x86sim_root: PathBuf,
+    app_version_dir: PathBuf,
     app_bin_dir: PathBuf,
+    version: String,
 }
 
-/// Extract `<x86sim_root>` and `<app_version_dir>/bin` from a raw launcher path shaped like
-/// `<x86sim_root>/app/<version>/tools/launcher/target/release/x86sim`.
+/// Extract `<x86sim_root>`, `<app_version_dir>`, `<version>`, and `<app_version_dir>/bin`
+/// from a raw launcher path shaped like `<x86sim_root>/app/<version>/tools/launcher/target/release/x86sim`.
 fn raw_launcher_context(bin: &Path) -> Option<RawLauncherContext> {
     if bin.file_name()?.to_str()? != "x86sim" {
         return None;
@@ -2671,6 +2745,7 @@ fn raw_launcher_context(bin: &Path) -> Option<RawLauncherContext> {
         return None;
     }
     let version_dir = tools_dir.parent()?;
+    let version = version_dir.file_name()?.to_str()?.to_string();
     let app_dir = version_dir.parent()?;
     if app_dir.file_name()?.to_str()? != "app" {
         return None;
@@ -2678,7 +2753,9 @@ fn raw_launcher_context(bin: &Path) -> Option<RawLauncherContext> {
     let x86sim_root = app_dir.parent()?;
     Some(RawLauncherContext {
         x86sim_root: x86sim_root.to_path_buf(),
+        app_version_dir: version_dir.to_path_buf(),
         app_bin_dir: version_dir.join("bin"),
+        version,
     })
 }
 
@@ -4693,31 +4770,77 @@ device bench-ocr · 402x874 pt · front com.apple.Preferences
 
         cfg.ignore_load_limit = true;
         let drv_override = X86SimDriver::new(cfg.clone());
+        let v18 = iosmux_core::parse_x86sim_version("0.18.0").unwrap();
+        let v19_0 = iosmux_core::parse_x86sim_version("0.19.0").unwrap();
+        let v19_1_rc = iosmux_core::parse_x86sim_version("0.19.1-rc1").unwrap();
+        let v19_1 = iosmux_core::parse_x86sim_version("0.19.1").unwrap();
+        let v20 = iosmux_core::parse_x86sim_version("0.20.0").unwrap();
+
         assert!(
             drv_override
-                .tuned_env_pairs()
+                .tuned_env_pairs_for_version(Some(&v18))
                 .iter()
                 .any(|(k, v)| *k == "X86SIM_MAX_LOAD" && v == "0")
         );
-        // Shared JIT cache autosave guard is enabled by default for unpatched x86sim hosts (#843).
+
+        // Auto (None): guard ON for < 0.19.1, 0.19.1-rc1, and unparseable/unknown versions (#843).
+        for ver in [None, Some(&v18), Some(&v19_0), Some(&v19_1_rc)] {
+            let pairs = drv_override.tuned_env_pairs_for_version(ver);
+            assert!(
+                pairs
+                    .iter()
+                    .any(|(k, v)| *k == "X86SIM_A64_JITCACHE_AUTOSAVE" && v == "0"),
+                "expected guard ON for version {ver:?}"
+            );
+            assert!(
+                pairs
+                    .iter()
+                    .any(|(k, v)| *k == "X86SIM_A64_AOT_LIVE" && v == "0"),
+                "expected AOT_LIVE guard ON for version {ver:?}"
+            );
+        }
+
+        // Auto (None): live autosave allowed on >= 0.19.1 (#844 + dynarmic#19 / #851).
+        for ver in [Some(&v19_1), Some(&v20)] {
+            let pairs = drv_override.tuned_env_pairs_for_version(ver);
+            assert!(
+                !pairs
+                    .iter()
+                    .any(|(k, _)| *k == "X86SIM_A64_JITCACHE_AUTOSAVE"
+                        || *k == "X86SIM_A64_AOT_LIVE"),
+                "expected live autosave allowed for version {ver:?}"
+            );
+        }
+
+        // Explicit Some(true): always guards, even on >= 0.19.1.
+        let mut cfg_force_on = cfg.clone();
+        cfg_force_on.disable_shared_jitcache_autosave = Some(true);
+        let drv_force_on = X86SimDriver::new(cfg_force_on);
         assert!(
-            drv_override
-                .tuned_env_pairs()
+            drv_force_on
+                .tuned_env_pairs_for_version(Some(&v19_1))
                 .iter()
                 .any(|(k, v)| *k == "X86SIM_A64_JITCACHE_AUTOSAVE" && v == "0")
         );
         assert!(
-            drv_override
-                .tuned_env_pairs()
+            drv_force_on
+                .tuned_env_pairs_for_version(Some(&v20))
                 .iter()
                 .any(|(k, v)| *k == "X86SIM_A64_AOT_LIVE" && v == "0")
         );
 
-        cfg.disable_shared_jitcache_autosave = false;
+        // Explicit Some(false): always disables guard, even on < 0.19.1 or unknown.
+        cfg.disable_shared_jitcache_autosave = Some(false);
         let drv_opt_out = X86SimDriver::new(cfg);
         assert!(
             !drv_opt_out
-                .tuned_env_pairs()
+                .tuned_env_pairs_for_version(Some(&v18))
+                .iter()
+                .any(|(k, _)| *k == "X86SIM_A64_JITCACHE_AUTOSAVE" || *k == "X86SIM_A64_AOT_LIVE")
+        );
+        assert!(
+            !drv_opt_out
+                .tuned_env_pairs_for_version(None)
                 .iter()
                 .any(|(k, _)| *k == "X86SIM_A64_JITCACHE_AUTOSAVE" || *k == "X86SIM_A64_AOT_LIVE")
         );
@@ -4725,6 +4848,107 @@ device bench-ocr · 402x874 pt · front com.apple.Preferences
         assert!(format_inotify_instance_warning(1024).is_some());
         assert!(format_inotify_instance_warning(4096).is_none());
         assert!(format_inotify_instance_warning(8192).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_detects_installed_x86sim_version_for_jitcache_guard() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "iosmux-x86sim-ver-probe-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let make_fake_x86sim = |name: &str, banner: &str| -> PathBuf {
+            let p = root.join(name);
+            let script = format!("#!/bin/sh\necho '{}'\n", banner.replace('\'', "'\\''"));
+            std::fs::write(&p, script).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let cases = [
+            ("v018", "x86Sim 0.18.0 (Darling abc, userns mode)", true),
+            ("v0190", "x86Sim 0.19.0 (Darling abc, userns mode)", true),
+            (
+                "v0191rc1",
+                "x86Sim 0.19.1-rc1 (Darling abc, userns mode)",
+                true,
+            ),
+            ("v0191", "x86Sim 0.19.1 (Darling abc, userns mode)", false),
+            ("v0200", "x86Sim 0.20.0 (Darling abc, userns mode)", false),
+            ("garbage", "x86Sim unknown-dev-build", true),
+        ];
+
+        for (name, banner, expect_guard) in cases {
+            let bin = make_fake_x86sim(name, banner);
+            let cfg: DeviceConfig = serde_json::from_value(json!({
+                "id": format!("x86-{name}"),
+                "driver": "x86sim",
+                "kind": "x86sim",
+                "udid": "phone",
+                "binary": bin.to_string_lossy(),
+            }))
+            .unwrap();
+            let drv = X86SimDriver::new(cfg);
+            let pairs = drv.tuned_env_pairs();
+            assert_eq!(
+                pairs
+                    .iter()
+                    .any(|(k, v)| *k == "X86SIM_A64_JITCACHE_AUTOSAVE" && v == "0"),
+                expect_guard,
+                "JITCACHE_AUTOSAVE mismatch for {name} ({banner})"
+            );
+            assert_eq!(
+                pairs
+                    .iter()
+                    .any(|(k, v)| *k == "X86SIM_A64_AOT_LIVE" && v == "0"),
+                expect_guard,
+                "AOT_LIVE mismatch for {name} ({banner})"
+            );
+        }
+
+        // Verify explicit override wins over probed version in end-to-end driver.
+        let bin_191 = root.join("v0191");
+        let cfg_force_true: DeviceConfig = serde_json::from_value(json!({
+            "id": "x86-force-true",
+            "driver": "x86sim",
+            "kind": "x86sim",
+            "udid": "phone",
+            "binary": bin_191.to_string_lossy(),
+            "disable_shared_jitcache_autosave": true,
+        }))
+        .unwrap();
+        assert!(
+            X86SimDriver::new(cfg_force_true)
+                .tuned_env_pairs()
+                .iter()
+                .any(|(k, v)| *k == "X86SIM_A64_JITCACHE_AUTOSAVE" && v == "0")
+        );
+
+        let bin_180 = root.join("v018");
+        let cfg_force_false: DeviceConfig = serde_json::from_value(json!({
+            "id": "x86-force-false",
+            "driver": "x86sim",
+            "kind": "x86sim",
+            "udid": "phone",
+            "binary": bin_180.to_string_lossy(),
+            "disable_shared_jitcache_autosave": false,
+        }))
+        .unwrap();
+        assert!(
+            !X86SimDriver::new(cfg_force_false)
+                .tuned_env_pairs()
+                .iter()
+                .any(|(k, _)| *k == "X86SIM_A64_JITCACHE_AUTOSAVE" || *k == "X86SIM_A64_AOT_LIVE")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

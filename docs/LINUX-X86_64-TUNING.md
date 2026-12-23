@@ -6,7 +6,15 @@ Practical tuning notes for running `iosmux` on Linux x86_64 workstations (for ex
 
 ---
 
-## 1. `x86sim v0.18.0+` Performance & Stability Tuning
+## 1. `x86sim v0.19.1+` (and `v0.18.0`) Performance & Stability Tuning
+
+### Key Upstream Improvements in `x86sim v0.19.0` / `v0.19.1`
+
+- **Cross-PID-namespace JIT/AOT cache safety (`#844` + `dynarmic#19` + `#851`, `v0.19.1`, closes `#843`):** All JIT/AOT cache writers now use `O_EXCL` random-suffixed temp files instead of colliding on container-local `.tmp.<pid>`. `iosmux` (`X86SimDriver`, `simbox`, and `cf-do-fleet` `node-agent`) automatically probes `x86sim --version`: it keeps `X86SIM_A64_JITCACHE_AUTOSAVE=0` / `X86SIM_A64_AOT_LIVE=0` active on `< 0.19.1` (or unparseable versions) and re-enables live autosave on `>= 0.19.1` unless explicitly overridden via `disable_shared_jitcache_autosave` or `FLEET_DISABLE_SHARED_JITCACHE_AUTOSAVE`.
+- **Fuller first AOT image (`#850`, `v0.19.1`):** Tightened `HOT_BYTES_PER_BLOCK` (260 -> 125) so the first AOT image holds ~1,718 libraries / 11.3M blocks (~2.9 GB vs 115 libs in `v0.19.0`). Always run `x86sim aot update` after upgrading to `v0.19.1`, and watch disk budgets on constrained containers (16 GB `standard-3`).
+- **Higher default disk I/O cap (`#825`, `v0.19.0`):** Default per-phone cgroup disk I/O limit increased from `40M / 4000 IOPS` to `400M / 40000 IOPS`. `X86SIM_IO_BOOT_MAX=400M` / `X86SIM_IO_TEST_MAX=400M` remain safe (no-op at 400M on `>= 0.19.0`, still lifts `< 0.19.0`). On dense shared-disk hosts booting many phones at once, consider capping `io_max` explicitly if disk latency spikes.
+- **Auto-lavapipe fallback (`#775`, `v0.19.0`) & 5× faster PNG screenshots (`#779`, `v0.19.0`):** `mtlvk` automatically selects its bundled lavapipe ICD when the host lacks a usable Vulkan GPU (`MTLVK_AUTO_CPU` removed), and CLI `x86sim screenshot` uses fast `fdeflate` PNG encoding (~5× faster fallback when `SIMFB` SHM is unavailable).
+- **Runtime stability (`#771`, `#831`, `#838`–`#842`, `#847`, `#848`):** Faster process startup, ~25% lower library-loading CPU, `diagnosticd` log streaming fix, AOT lock release fix, `darlingserver` crash & zombie-daemon fixes. Note that `jetsam.rs` stale-mark scanning remains open in `v0.19.1` — see [JETSAM-PROFILING-AND-PATCH.md](./JETSAM-PROFILING-AND-PATCH.md).
 
 ### AOT Cache & Graphics Fidelity
 
@@ -48,10 +56,10 @@ export SIMFB_MAX_INFLIGHT=1       # Bound framebuffer queue depth to 1 frame (el
 export DARLING_RPC_SPIN=256       # Cap user-space RPC spin count (prevents Threadripper core burn under load)
 export SIMFB_SURFACE_LOCK=0       # Disable redundant surface lock contention during high-rate capture
 export SIMFB_COPY_THREADS=4       # Cap CPU copy worker threads if a fallback copy path is triggered
-export X86SIM_IO_BOOT_MAX=400M    # Raise cgroup boot I/O cap from default 40 MB/s to 400 MB/s for NVMe hosts
+export X86SIM_IO_BOOT_MAX=400M    # Matches v0.19.0+ default (#825); lifts <0.19.0's 40 MB/s boot cap on NVMe hosts
 ```
 
-**Why `X86SIM_IO_BOOT_MAX=400M` matters:** `x86sim` applies a conservative default `40M` (40 MB/s) cgroup I/O throttle during simulator boot to protect desktop responsiveness on SATA/shared disks. On NVMe-backed Threadripper workstations, raising this to `400M` cuts cold-boot time dramatically without starving the host.
+**Why `X86SIM_IO_BOOT_MAX=400M` matters:** Prior to `x86sim v0.19.0` (`#825`), `x86sim` applied a conservative `40M` (40 MB/s) cgroup I/O throttle during simulator boot. Keeping `400M` configured ensures fast NVMe cold boots on `< 0.19.0` while matching the `v0.19.0+` default (`400M / 40000 IOPS`).
 
 ### Memory Hygiene: `zram`-Only Swap (No Disk Swap)
 

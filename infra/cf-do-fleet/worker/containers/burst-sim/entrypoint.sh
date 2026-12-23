@@ -141,7 +141,10 @@ elif [[ ( -n "${X86SIM_RUNTIME_BUCKET_URL:-}" || -n "${X86SIM_RUNTIME_ARCHIVE_UR
   fi
 fi
 
-# 8. Export complete x86sim AppRun environment + probe Darling mode (userns vs system setuid)
+# 8. Export complete x86sim AppRun environment + probe Darling mode (userns vs system setuid).
+# Note: x86sim >= v0.19.0 auto-discovers its data dir (#812) and auto-picks bundled lavapipe on
+# GPU-less microVMs (#775); exporting X86SIM_ROOT/X86SIM_APP/X86SIM_VERSION keeps `< v0.19.0`
+# compatibility and ensures deterministic AppRun parity across versions.
 APP_DIR="$(find_latest_app_dir || true)"
 if [[ -n "${APP_DIR}" ]]; then
   export X86SIM_APP="${APP_DIR}"

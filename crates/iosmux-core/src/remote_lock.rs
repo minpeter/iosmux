@@ -3,8 +3,9 @@
 //! When multiple Linux workstations or CI runners share a single remote macOS host
 //! (e.g. `macbox`), local `flock` files only synchronize processes on the same Linux
 //! machine. `RemoteHostLock` places an authoritative lock directory on the remote
-//! macOS host (`/tmp/iosmux-locks/<sanitized-host>/`) coordinated atomically via
-//! POSIX `fcntl.flock` + lease JSON metadata:
+//! macOS host (`/tmp/iosmux-locks/host/` by default for SSH hosts, independent of
+//! local `iosmux.toml` aliases) coordinated atomically via POSIX `fcntl.flock` +
+//! lease JSON metadata:
 //! - **Phase A (`build`)**: exclusive against other builds and all Phase B crawl slots.
 //! - **Phase B (`crawl`)**: bounded by `max_concurrent_sims` remote slots (`0..N-1`),
 //!   mutually exclusive with Phase A builds.
@@ -28,6 +29,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::ecosystem::run_command_vec;
@@ -36,6 +38,9 @@ use crate::error::{IosmuxError, Result};
 pub const DEFAULT_REMOTE_LEASE_TTL_SECS: u64 = 90;
 pub const DEFAULT_REMOTE_HEARTBEAT_INTERVAL_SECS: u64 = 30;
 pub const DEFAULT_REMOTE_LOCK_BASE_DIR: &str = "/tmp/iosmux-locks";
+/// Canonical remote lock directory segment on the macOS host so workstations using
+/// different local `iosmux.toml` aliases (`macbox`, `studio`, etc.) share one lock dir.
+pub const DEFAULT_REMOTE_LOCK_KEY: &str = "host";
 
 static LOCK_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -195,11 +200,11 @@ pub fn local_hostname() -> String {
     "localhost".to_string()
 }
 
-fn generate_lock_id(host_key: &str, phase: RemoteLockPhase) -> String {
+fn generate_lock_id(client_host: &str, phase: RemoteLockPhase) -> String {
     let seq = LOCK_ID_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
-    let safe = sanitize_lock_segment(host_key);
+    let safe = sanitize_lock_segment(client_host);
     format!("rlk-{safe}-{}-{pid}-{nanos:x}-{seq}", phase.as_str())
 }
 
@@ -839,6 +844,7 @@ impl RemoteLockTransport for InMemoryRemoteLockTransport {
 /// Authoritative remote Mac host lock client supporting bounded waiting, stale expiry, and heartbeats.
 #[derive(Clone)]
 pub struct RemoteHostLock {
+    host_label: String,
     host_key: String,
     transport: Arc<dyn RemoteLockTransport>,
     lease_ttl: Duration,
@@ -851,6 +857,7 @@ pub struct RemoteHostLock {
 impl fmt::Debug for RemoteHostLock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteHostLock")
+            .field("host_label", &self.host_label)
             .field("host_key", &self.host_key)
             .field("lease_ttl", &self.lease_ttl)
             .field("heartbeat_interval", &self.heartbeat_interval)
@@ -861,8 +868,17 @@ impl fmt::Debug for RemoteHostLock {
 
 impl RemoteHostLock {
     /// Construct a remote lock backed by SSH (`SshRemoteLockTransport`).
-    pub fn for_ssh(host_key: impl Into<String>, ssh_target: impl Into<String>) -> Self {
-        Self::with_transport(host_key, Arc::new(SshRemoteLockTransport::new(ssh_target)))
+    ///
+    /// Uses the canonical remote lock key [`DEFAULT_REMOTE_LOCK_KEY`] (`/tmp/iosmux-locks/host`)
+    /// on the macOS machine so workstations naming the same Mac differently in their local
+    /// `iosmux.toml` (`macbox` vs `studio`) coordinate on the exact same lock directory,
+    /// while preserving `host_alias` as the local diagnostic label.
+    pub fn for_ssh(host_alias: impl Into<String>, ssh_target: impl Into<String>) -> Self {
+        Self::with_transport(
+            DEFAULT_REMOTE_LOCK_KEY,
+            Arc::new(SshRemoteLockTransport::new(ssh_target)),
+        )
+        .with_host_label(host_alias)
     }
 
     /// Construct a remote lock with a custom/mock [`RemoteLockTransport`].
@@ -870,8 +886,10 @@ impl RemoteHostLock {
         host_key: impl Into<String>,
         transport: Arc<dyn RemoteLockTransport>,
     ) -> Self {
+        let key = host_key.into();
         Self {
-            host_key: host_key.into(),
+            host_label: key.clone(),
+            host_key: key,
             transport,
             lease_ttl: Duration::from_secs(DEFAULT_REMOTE_LEASE_TTL_SECS),
             heartbeat_interval: Duration::from_secs(DEFAULT_REMOTE_HEARTBEAT_INTERVAL_SECS),
@@ -883,6 +901,20 @@ impl RemoteHostLock {
 
     pub fn host_key(&self) -> &str {
         &self.host_key
+    }
+
+    pub fn host_label(&self) -> &str {
+        &self.host_label
+    }
+
+    pub fn with_host_label(mut self, label: impl Into<String>) -> Self {
+        self.host_label = label.into();
+        self
+    }
+
+    pub fn with_remote_lock_key(mut self, host_key: impl Into<String>) -> Self {
+        self.host_key = host_key.into();
+        self
     }
 
     pub fn with_lease_ttl(mut self, ttl: Duration) -> Self {
@@ -915,7 +947,7 @@ impl RemoteHostLock {
     ) -> Result<Option<RemoteLockLease>> {
         let req = RemoteAcquireRequest {
             host_key: self.host_key.clone(),
-            lock_id: generate_lock_id(&self.host_key, phase),
+            lock_id: generate_lock_id(&self.client_host, phase),
             client_host: self.client_host.clone(),
             pid: std::process::id(),
             op: op.to_string(),
@@ -939,7 +971,7 @@ impl RemoteHostLock {
         timeout: Duration,
     ) -> Result<RemoteLockLease> {
         let deadline = Instant::now() + timeout;
-        let lock_id = generate_lock_id(&self.host_key, phase);
+        let lock_id = generate_lock_id(&self.client_host, phase);
         let req = RemoteAcquireRequest {
             host_key: self.host_key.clone(),
             lock_id,
@@ -970,7 +1002,7 @@ impl RemoteHostLock {
                                 .join("; ")
                         };
                         return Err(IosmuxError::PhaseViolation {
-                            host: self.host_key.clone(),
+                            host: self.host_label.clone(),
                             detail: format!(
                                 "timed out after {:.1}s acquiring remote `{phase}` lock (op={op}): {reason} | holders: [{holder_diag}]",
                                 timeout.as_secs_f64()
@@ -998,6 +1030,7 @@ impl RemoteHostLock {
     fn start_lease(&self, metadata: RemoteLockMetadata) -> RemoteLockLease {
         let released = Arc::new(AtomicBool::new(false));
         let lost = Arc::new(AtomicBool::new(false));
+        let (lost_tx, lost_rx) = watch::channel(false);
         let heartbeat_handle = if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let transport = Arc::clone(&self.transport);
             let host_key = self.host_key.clone();
@@ -1006,20 +1039,48 @@ impl RemoteHostLock {
             let interval = self.heartbeat_interval;
             let released_bg = Arc::clone(&released);
             let lost_bg = Arc::clone(&lost);
+            let mut current_expires_at = metadata.expires_at;
+            let initial_ttl = (metadata.expires_at - metadata.acquired_at)
+                .to_std()
+                .unwrap_or(Duration::from_secs(ttl_secs));
+            let mut local_deadline = tokio::time::Instant::now() + initial_ttl;
             Some(handle.spawn(async move {
+                let mut next_sleep = interval;
                 loop {
-                    tokio::time::sleep(interval).await;
+                    tokio::time::sleep(next_sleep).await;
                     if released_bg.load(Ordering::Acquire) {
                         break;
                     }
-                    match transport.renew(&host_key, &lock_id, ttl_secs).await {
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
+                    let attempt_started = tokio::time::Instant::now();
+                    let renew_outcome = tokio::select! {
+                        biased;
+                        res = transport.renew(&host_key, &lock_id, ttl_secs) => Some(res),
+                        _ = tokio::time::sleep_until(local_deadline) => None,
+                    };
+                    if released_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match renew_outcome {
+                        Some(Ok(Some(meta))) => {
+                            current_expires_at = meta.expires_at;
+                            local_deadline = attempt_started + Duration::from_secs(ttl_secs);
+                            next_sleep = interval;
+                        }
+                        Some(Ok(None)) | None => {
                             lost_bg.store(true, Ordering::Release);
+                            let _ = lost_tx.send(true);
                             break;
                         }
-                        Err(_) => {
-                            // Transient SSH/network hiccup: keep retrying until TTL expires or released.
+                        Some(Err(_)) => {
+                            let now_inst = tokio::time::Instant::now();
+                            if Utc::now() >= current_expires_at || now_inst >= local_deadline {
+                                lost_bg.store(true, Ordering::Release);
+                                let _ = lost_tx.send(true);
+                                break;
+                            }
+                            // Transient SSH/network hiccup: retry before the remote lease expires.
+                            let remaining = local_deadline.saturating_duration_since(now_inst);
+                            next_sleep = interval.min(remaining);
                         }
                     }
                 }
@@ -1034,6 +1095,7 @@ impl RemoteHostLock {
             transport: Arc::clone(&self.transport),
             released,
             lost,
+            lost_rx,
             heartbeat_handle,
         }
     }
@@ -1047,6 +1109,7 @@ pub struct RemoteLockLease {
     transport: Arc<dyn RemoteLockTransport>,
     released: Arc<AtomicBool>,
     lost: Arc<AtomicBool>,
+    lost_rx: watch::Receiver<bool>,
     heartbeat_handle: Option<JoinHandle<()>>,
 }
 
@@ -1080,6 +1143,27 @@ impl RemoteLockLease {
 
     pub fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
+    }
+
+    /// Resolves as soon as the remote lease is confirmed lost (either evicted/missing
+    /// on the remote coordinator or renewal errors persisted past `expires_at`).
+    /// Pends forever while the lease remains healthy or is released normally.
+    pub async fn wait_lost(&self) {
+        if self.is_lost() {
+            return;
+        }
+        let mut rx = self.lost_rx.clone();
+        loop {
+            if *rx.borrow_and_update() || self.is_lost() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                if self.is_lost() {
+                    return;
+                }
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     /// Explicitly stop the heartbeat and release the remote lock lease synchronously with await.
@@ -1423,6 +1507,131 @@ mod tests {
         c2.release().await.unwrap();
         assert!(lock_a.inspect().await.unwrap().is_empty());
 
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn remote_lock_loss_propagates_on_eviction_and_sustained_renewal_errors() {
+        // Case 1: Remote eviction (`renew` returns `Ok(None)`) triggers `wait_lost()` + `is_lost()`.
+        let transport = Arc::new(InMemoryRemoteLockTransport::new());
+        let client = RemoteHostLock::with_transport("macbox", transport.clone())
+            .with_client_host("linux-a")
+            .with_lease_ttl(Duration::from_secs(5))
+            .with_heartbeat_interval(Duration::from_millis(20));
+
+        let lease = client
+            .acquire(
+                RemoteLockPhase::Build,
+                2,
+                "xcodebuild",
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert!(!lease.is_lost());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), lease.wait_lost())
+                .await
+                .is_err(),
+            "healthy lease must not fire wait_lost()"
+        );
+
+        client.break_stale(true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), lease.wait_lost())
+            .await
+            .expect("evicted lease must resolve wait_lost()");
+        assert!(lease.is_lost());
+        let _ = lease.release().await;
+
+        // Case 2: Transient renewal error before `expires_at` recovers, while sustained errors
+        // past `expires_at` mark the lease lost and resolve `wait_lost()`.
+        let transport2 = Arc::new(InMemoryRemoteLockTransport::new());
+        let client2 = RemoteHostLock::with_transport("macbox", transport2.clone())
+            .with_client_host("linux-b")
+            .with_lease_ttl(Duration::from_secs(1))
+            .with_heartbeat_interval(Duration::from_millis(25));
+
+        let lease2 = client2
+            .acquire(RemoteLockPhase::Build, 2, "archive", Duration::from_secs(1))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(transport2.renew_count() >= 1);
+
+        // Brief transient outage (< 1s TTL) must NOT mark the lease lost.
+        transport2.set_transport_error(Some("ssh: temporary glitch".into()));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        transport2.set_transport_error(None);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !lease2.is_lost(),
+            "transient renew error must recover before expiry"
+        );
+
+        // Sustained outage past the 1s TTL MUST mark the lease lost and resolve wait_lost().
+        transport2.set_transport_error(Some("ssh: Broken pipe".into()));
+        tokio::time::timeout(Duration::from_secs(3), lease2.wait_lost())
+            .await
+            .expect("sustained renew failure past expires_at must trigger wait_lost()");
+        assert!(lease2.is_lost());
+        let _ = lease2.release().await;
+    }
+
+    #[tokio::test]
+    async fn for_ssh_shares_canonical_remote_lock_dir_across_local_aliases() {
+        let ssh_macbox = RemoteHostLock::for_ssh("macbox", "10.0.0.10");
+        let ssh_studio = RemoteHostLock::for_ssh("studio", "10.0.0.10");
+        assert_eq!(ssh_macbox.host_key(), DEFAULT_REMOTE_LOCK_KEY);
+        assert_eq!(ssh_studio.host_key(), DEFAULT_REMOTE_LOCK_KEY);
+        assert_eq!(ssh_macbox.host_label(), "macbox");
+        assert_eq!(ssh_studio.host_label(), "studio");
+
+        // End-to-end check on the Python flock coordinator: two aliases sharing DEFAULT_REMOTE_LOCK_KEY
+        // coordinate in `<base_dir>/host` while reporting their respective local alias in diagnostics.
+        let base_dir =
+            std::env::temp_dir().join(format!("iosmux-remote-alias-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let transport = Arc::new(SshRemoteLockTransport::local_with_base_dir(
+            base_dir.display().to_string(),
+        ));
+        let lock_a = RemoteHostLock::with_transport(DEFAULT_REMOTE_LOCK_KEY, transport.clone())
+            .with_host_label("macbox")
+            .with_client_host("workstation-a")
+            .with_backoff(Duration::from_millis(10), Duration::from_millis(25));
+        let lock_b = RemoteHostLock::with_transport(DEFAULT_REMOTE_LOCK_KEY, transport)
+            .with_host_label("studio")
+            .with_client_host("workstation-b")
+            .with_backoff(Duration::from_millis(10), Duration::from_millis(25));
+
+        let build = lock_a
+            .acquire(
+                RemoteLockPhase::Build,
+                2,
+                "xcodebuild",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert!(base_dir.join(DEFAULT_REMOTE_LOCK_KEY).is_dir());
+
+        let err = lock_b
+            .acquire(
+                RemoteLockPhase::Crawl,
+                2,
+                "sim-qa",
+                Duration::from_millis(80),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            IosmuxError::PhaseViolation { host, detail } => {
+                assert_eq!(host, "studio");
+                assert!(detail.contains("workstation-a"), "detail={detail}");
+            }
+            other => panic!("expected PhaseViolation across aliases, got {other:?}"),
+        }
+
+        build.release().await.unwrap();
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

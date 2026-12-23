@@ -651,12 +651,62 @@ pub async fn probe_ecosystem_multi_host(hosts: &HashMap<String, HostConfig>) -> 
     report
 }
 
-async fn run_external(
+/// Terminate an entire Unix process group spawned with `process_group(0)` (`SIGKILL`).
+/// No-op on non-Unix platforms or invalid PIDs.
+pub fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return;
+        }
+        // SAFETY: `pid` is the process-group leader PID returned by `Child::id()` after
+        // `Command::process_group(0)`. Passing `-pgid` to `kill(2)` kills the entire group.
+        unsafe {
+            let pgid = pid as libc::pid_t;
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            kill_process_group(pid);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+async fn run_external_with_timeout(
     program: &str,
     args: &[String],
     cwd: Option<&Path>,
-    timeout_secs: u64,
+    timeout: Duration,
+    reported_timeout_secs: u64,
 ) -> Result<ExternalToolOutput> {
+    use tokio::io::AsyncReadExt;
+
     let started = Instant::now();
     let cmd_desc = format!("{} {}", program, args.join(" "));
     let mut cmd = Command::new(program);
@@ -665,29 +715,86 @@ async fn run_external(
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| IosmuxError::spawn_failed(program, e))?;
-    let out = tokio::time::timeout(
+    // Declare `pg_guard` AFTER `child` so on cancellation it drops BEFORE `child` is reaped.
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            pg_guard.disarm();
+            status
+        }
+        Ok(Err(e)) => {
+            pg_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(IosmuxError::Io(e));
+        }
+        Err(_) => {
+            pg_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(IosmuxError::Timeout {
+                cmd: cmd_desc,
+                timeout_secs: reported_timeout_secs,
+            });
+        }
+    };
+
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+    Ok(ExternalToolOutput {
+        ok: status.success(),
+        command: cmd_desc,
+        exit_code: status.code().unwrap_or(-1),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        stdout: String::from_utf8_lossy(&stdout).to_string(),
+        stderr: String::from_utf8_lossy(&stderr).to_string(),
+    })
+}
+
+async fn run_external(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout_secs: u64,
+) -> Result<ExternalToolOutput> {
+    run_external_with_timeout(
+        program,
+        args,
+        cwd,
         Duration::from_secs(timeout_secs.max(5)),
-        child.wait_with_output(),
+        timeout_secs,
     )
     .await
-    .map_err(|_| IosmuxError::Timeout {
-        cmd: cmd_desc.clone(),
-        timeout_secs,
-    })??;
-    Ok(ExternalToolOutput {
-        ok: out.status.success(),
-        command: cmd_desc,
-        exit_code: out.status.code().unwrap_or(-1),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-    })
 }
 
 /// Execute `xtool` (`xtool-org/xtool`) for Linux-native SwiftPM iOS app builds & deploys.
@@ -1343,6 +1450,48 @@ mod tests {
         assert_eq!(
             rust_plan[0].command.as_deref(),
             Some("cargo install agent-iphone")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_entire_process_group() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "iosmux-ecosystem-pgkill-{}.pid",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        let script = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
+        let args = vec!["-c".to_string(), script];
+
+        let err = run_external_with_timeout("/bin/sh", &args, None, Duration::from_millis(350), 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IosmuxError::Timeout { .. }));
+
+        let raw_pid = std::fs::read_to_string(&pid_file).expect("grandchild pid written");
+        let grandchild_pid: libc::pid_t = raw_pid.trim().parse().expect("valid grandchild pid");
+        let _ = std::fs::remove_file(&pid_file);
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut dead = false;
+        while Instant::now() < deadline {
+            // SAFETY: signal 0 checks process liveness without delivering a signal.
+            if unsafe { libc::kill(grandchild_pid, 0) } != 0 {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !dead {
+            // Best-effort cleanup so a failing test never leaks a background sleep.
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            dead,
+            "grandchild process {grandchild_pid} survived timeout after process-group kill"
         );
     }
 }

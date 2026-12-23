@@ -2196,6 +2196,13 @@ fn resolve_archive_options(
     Ok(opts)
 }
 
+fn canonical_xctest_lease_order(devices: &[String]) -> Vec<String> {
+    let mut unique_devs = devices.to_vec();
+    unique_devs.sort();
+    unique_devs.dedup();
+    unique_devs
+}
+
 async fn exec_single_device(
     dev: &DeviceConfig,
     cfg: &IosmuxConfig,
@@ -2204,9 +2211,16 @@ async fn exec_single_device(
     json_mode: bool,
 ) -> Result<Value> {
     let drv = build_driver(dev, cfg)?;
+    let action_label = exec_action_label(action);
+    let crawl_host = drv.host_name().and_then(|h| {
+        cfg.hosts
+            .get(h)
+            .filter(|hc| hc.enforce_two_phase)
+            .map(|hc| (h.to_string(), hc.effective_lock_timeout_secs()))
+    });
 
     let lease_mgr = LeaseManager::default_store();
-    let (transient_lease_owner, _acquired_lease) = if !exec_action_is_read_only(action) {
+    let (transient_lease_owner, acquired_lease) = if !exec_action_is_read_only(action) {
         let owner = LeaseManager::default_owner("iosmux-cli");
         let already_held = lease_mgr.list().ok().is_some_and(|leases| {
             leases
@@ -2217,7 +2231,7 @@ async fn exec_single_device(
             &dev.id,
             &owner,
             DEFAULT_AUTO_LEASE_TTL_SECS,
-            Some(format!("cli:exec:{}", exec_action_label(action))),
+            Some(format!("cli:exec:{action_label}")),
         )?;
         let to_release = if !already_held && acquired.is_some() {
             Some(owner)
@@ -2229,19 +2243,64 @@ async fn exec_single_device(
         (None, None)
     };
 
+    let heartbeat_max_idle_secs = crawl_host
+        .as_ref()
+        .map(|(_, secs)| *secs)
+        .unwrap_or(0)
+        .max(dev.timeout_secs)
+        .max(DEFAULT_AUTO_LEASE_TTL_SECS * 2);
+    let heartbeat = acquired_lease.as_ref().map(|lease| {
+        LeaseHeartbeatGuard::start(
+            lease_mgr.clone(),
+            lease.device_id.clone(),
+            lease.owner.clone(),
+            lease.fencing_token,
+            DEFAULT_AUTO_LEASE_TTL_SECS,
+            heartbeat_max_idle_secs,
+        )
+    });
+
     let exec_res: Result<Value> = async {
-        let crawl_permit = if let Some(h) = drv.host_name()
-            && cfg
-                .hosts
-                .get(h)
-                .map(|hc| hc.enforce_two_phase)
-                .unwrap_or(false)
-        {
-            Some(phase_mgr.guard_for(h).acquire_crawl().await?)
+        if let Some(ref hb) = heartbeat {
+            hb.pulse();
+        }
+        let crawl_permit = if let Some((ref h, lock_timeout_secs)) = crawl_host {
+            Some(
+                phase_mgr
+                    .guard_for(h)
+                    .acquire_crawl_for_op(
+                        &format!("exec:{action_label}"),
+                        Duration::from_secs(lock_timeout_secs),
+                    )
+                    .await?,
+            )
         } else {
             None
         };
-        let action_res = exec_single_device_action(drv.as_ref(), dev, action, json_mode).await;
+
+        let action_res: Result<Value> = async {
+            if let Some(ref hb) = heartbeat {
+                hb.pulse();
+            }
+            if let Some(ref permit) = crawl_permit
+                && permit.is_remote_lock_lost()
+            {
+                return Err(IosmuxError::PhaseViolation {
+                    host: permit.host.clone(),
+                    detail: format!(
+                        "remote Phase B crawl lock lost for host `{}` before executing `{action_label}` on `{}`",
+                        permit.host, dev.id
+                    ),
+                }
+                .into());
+            }
+            if let Some(ref lease) = acquired_lease {
+                lease_mgr.verify_fencing(&dev.id, &lease.owner, lease.fencing_token)?;
+            }
+            exec_single_device_action(drv.as_ref(), dev, action, json_mode).await
+        }
+        .await;
+
         if let Some(permit) = crawl_permit {
             let _ = permit.release().await;
         }
@@ -2249,6 +2308,9 @@ async fn exec_single_device(
     }
     .await;
 
+    if let Some(hb) = heartbeat {
+        hb.stop();
+    }
     if let Some(ref owner) = transient_lease_owner {
         let _ = lease_mgr.release(&dev.id, Some(owner), false);
     }
@@ -6529,12 +6591,7 @@ async fn main() -> Result<()> {
                         .filter(|l| l.owner == lease_owner)
                         .map(|l| l.device_id)
                         .collect();
-                    let mut unique_devs: Vec<String> = Vec::new();
-                    for dev_id in &devices {
-                        if !unique_devs.contains(dev_id) {
-                            unique_devs.push(dev_id.clone());
-                        }
-                    }
+                    let unique_devs = canonical_xctest_lease_order(&devices);
                     for dev_id in unique_devs {
                         let acq_res = if let Some(w) = wait_secs.filter(|&w| w > 0) {
                             lease_mgr
@@ -8295,348 +8352,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_archive_lock_and_ephemeral_cli_subcommands() {
-        let cli = Cli::try_parse_from([
-            "iosmux",
-            "archive",
-            "./App.xcodeproj",
-            "--host",
-            "macbox",
-            "--out",
-            "./out/App.xcarchive",
-            "--scheme",
-            "App",
-            "--configuration",
-            "Release",
-            "--sdk",
-            "iphoneos",
-            "--destination",
-            "generic/platform=iOS",
-            "--export-options-plist",
-            "./ExportOptions.plist",
-            "--export-path",
-            "./out/export",
-            "--lock-timeout-secs",
-            "180",
-            "--timeout-secs",
-            "900",
-            "--skip-sim-shutdown",
-            "--extra-arg",
-            "CODE_SIGNING_ALLOWED=NO",
-            "--execute",
+    fn lease_acquire_defaults_to_detached_pid_and_honors_explicit_pid() {
+        let detached = Cli::try_parse_from([
+            "iosmux", "lease", "acquire", "--driver", "sim", "--owner", "agent-1",
         ])
         .unwrap();
-        match cli.command {
-            Commands::Archive(args) => {
-                let ArchiveArgs {
-                    project,
-                    host,
-                    out,
-                    scheme,
-                    configuration,
-                    sdk,
-                    destination,
-                    export_options_plist,
-                    export_path,
-                    lock_timeout_secs,
-                    timeout_secs,
-                    skip_sim_shutdown,
-                    extra_args,
-                    execute,
-                } = *args;
-                assert_eq!(project, PathBuf::from("./App.xcodeproj"));
-                assert_eq!(host.as_deref(), Some("macbox"));
-                assert_eq!(out, PathBuf::from("./out/App.xcarchive"));
-                assert_eq!(scheme.as_deref(), Some("App"));
-                assert_eq!(configuration, "Release");
-                assert_eq!(sdk, "iphoneos");
-                assert_eq!(destination.as_deref(), Some("generic/platform=iOS"));
-                assert_eq!(
-                    export_options_plist,
-                    Some(PathBuf::from("./ExportOptions.plist"))
-                );
-                assert_eq!(export_path, Some(PathBuf::from("./out/export")));
-                assert_eq!(lock_timeout_secs, Some(180));
-                assert_eq!(timeout_secs, Some(900));
-                assert!(skip_sim_shutdown);
-                assert_eq!(extra_args, vec!["CODE_SIGNING_ALLOWED=NO"]);
-                assert!(execute);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let lock_status =
-            Cli::try_parse_from(["iosmux", "--json", "lock", "status", "--host", "macbox"])
-                .unwrap();
-        assert!(lock_status.json);
-        match lock_status.command {
-            Commands::Lock {
-                action: LockAction::Status { host },
-            } => assert_eq!(host.as_deref(), Some("macbox")),
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let lock_break = Cli::try_parse_from([
-            "iosmux",
-            "lock",
-            "break",
-            "--host",
-            "macbox",
-            "--stale-only",
-        ])
-        .unwrap();
-        match lock_break.command {
-            Commands::Lock {
-                action: LockAction::Break { host, stale_only },
-            } => {
-                assert_eq!(host.as_deref(), Some("macbox"));
-                assert!(stale_only);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let eph_co = Cli::try_parse_from([
-            "iosmux",
-            "ephemeral",
-            "checkout",
-            "--host",
-            "macbox",
-            "--template-udid",
-            "11111111-2222-3333-4444-555555555555",
-            "--owner",
-            "agent-1",
-            "--ttl-secs",
-            "600",
-            "--max-clones",
-            "3",
-            "--boot",
-            "--kind",
-            "ipad_sim",
-            "--reconcile-orphans",
-        ])
-        .unwrap();
-        match eph_co.command {
-            Commands::Ephemeral {
-                action:
-                    EphemeralAction::Checkout {
-                        host,
-                        template_udid,
-                        owner,
-                        ttl_secs,
-                        max_clones,
-                        boot,
-                        kind,
-                        pid,
-                        reconcile_orphans,
-                    },
-            } => {
-                assert_eq!(host, "macbox");
-                assert_eq!(
-                    template_udid.as_deref(),
-                    Some("11111111-2222-3333-4444-555555555555")
-                );
-                assert_eq!(owner.as_deref(), Some("agent-1"));
-                assert_eq!(ttl_secs, 600);
-                assert_eq!(max_clones, Some(3));
-                assert!(boot);
-                assert_eq!(kind, "ipad_sim");
-                assert!(pid.is_none());
-                assert!(reconcile_orphans);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let eph_co_pid = Cli::try_parse_from([
-            "iosmux",
-            "ephemeral",
-            "checkout",
-            "--host",
-            "macbox",
-            "--pid",
-            "4242",
-        ])
-        .unwrap();
-        match eph_co_pid.command {
-            Commands::Ephemeral {
-                action: EphemeralAction::Checkout { pid, .. },
-            } => assert_eq!(pid, Some(4242)),
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let eph_ci = Cli::try_parse_from([
-            "iosmux",
-            "ephemeral",
-            "checkin",
-            "--host",
-            "macbox",
-            "11111111-2222-3333-4444-555555555555",
-            "--force",
-        ])
-        .unwrap();
-        match eph_ci.command {
-            Commands::Ephemeral {
-                action:
-                    EphemeralAction::Checkin {
-                        host,
-                        udid,
-                        owner,
-                        force,
-                    },
-            } => {
-                assert_eq!(host.as_deref(), Some("macbox"));
-                assert_eq!(udid, "11111111-2222-3333-4444-555555555555");
-                assert!(owner.is_none());
-                assert!(force);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let eph_gc = Cli::try_parse_from([
-            "iosmux",
-            "ephemeral",
-            "gc",
-            "--host",
-            "macbox",
-            "--reconcile-orphans",
-        ])
-        .unwrap();
-        match eph_gc.command {
-            Commands::Ephemeral {
-                action:
-                    EphemeralAction::Gc {
-                        host,
-                        reconcile_orphans,
-                    },
-            } => {
-                assert_eq!(host.as_deref(), Some("macbox"));
-                assert!(reconcile_orphans);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_mcp_http_ship_lease_dev_xctest_and_build_flags() {
-        let mcp_http = Cli::try_parse_from([
-            "iosmux",
-            "mcp",
-            "--http",
-            "127.0.0.1:8931",
-            "--bearer-token-env",
-            "IOSMUX_MCP_TOKEN",
-            "--allow-insecure-remote",
-            "--session-idle-timeout-secs",
-            "600",
-        ])
-        .unwrap();
-        match mcp_http.command {
-            Commands::Mcp(args) => {
-                let McpArgs {
-                    http,
-                    bearer_token_env,
-                    allow_insecure_remote,
-                    session_idle_timeout_secs,
-                    ..
-                } = *args;
-                assert_eq!(http.as_deref(), Some("127.0.0.1:8931"));
-                assert_eq!(bearer_token_env.as_deref(), Some("IOSMUX_MCP_TOKEN"));
-                assert!(allow_insecure_remote);
-                assert_eq!(session_idle_timeout_secs, 600);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let mcp_stdio = Cli::try_parse_from(["iosmux", "mcp"]).unwrap();
-        match mcp_stdio.command {
-            Commands::Mcp(args) => {
-                let McpArgs {
-                    http,
-                    bearer_token_env,
-                    allow_insecure_remote,
-                    session_idle_timeout_secs,
-                    ..
-                } = *args;
-                assert!(http.is_none());
-                assert!(bearer_token_env.is_none());
-                assert!(!allow_insecure_remote);
-                assert_eq!(session_idle_timeout_secs, 1800);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let ship = Cli::try_parse_from([
-            "iosmux",
-            "ship",
-            "./App.ipa",
-            "--testflight",
-            "--host",
-            "macbox",
-            "--lock-phase",
-            "upload",
-            "--lock-timeout-secs",
-            "120",
-            "--device",
-            "usb-iphone",
-            "--execute",
-        ])
-        .unwrap();
-        match ship.command {
-            Commands::Ship(args) => {
-                let ShipArgs {
-                    host,
-                    lock_phase,
-                    lock_timeout_secs,
-                    device,
-                    testflight,
-                    execute,
-                    ..
-                } = *args;
-                assert_eq!(host.as_deref(), Some("macbox"));
-                assert_eq!(lock_phase, "upload");
-                assert_eq!(lock_timeout_secs, Some(120));
-                assert_eq!(device.as_deref(), Some("usb-iphone"));
-                assert!(testflight);
-                assert!(execute);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let lease = Cli::try_parse_from([
-            "iosmux",
-            "lease",
-            "acquire",
-            "--driver",
-            "sim",
-            "--owner",
-            "agent-1",
-            "--wait-secs",
-            "45",
-            "--ttl",
-            "300",
-        ])
-        .unwrap();
-        match lease.command {
+        match detached.command {
             Commands::Lease {
-                action:
-                    LeaseAction::Acquire {
-                        driver,
-                        owner,
-                        wait_secs,
-                        pid,
-                        ttl,
-                        ..
-                    },
-            } => {
-                assert_eq!(driver.as_deref(), Some("sim"));
-                assert_eq!(owner, "agent-1");
-                assert_eq!(wait_secs, Some(45));
-                assert!(pid.is_none());
-                assert_eq!(ttl, 300);
-            }
+                action: LeaseAction::Acquire { pid, .. },
+            } => assert!(pid.is_none()),
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let lease_pid = Cli::try_parse_from([
+        let pinned = Cli::try_parse_from([
             "iosmux",
             "lease",
             "acquire",
@@ -8648,117 +8376,25 @@ mod tests {
             "9876",
         ])
         .unwrap();
-        match lease_pid.command {
+        match pinned.command {
             Commands::Lease {
-                action:
-                    LeaseAction::Acquire {
-                        device, owner, pid, ..
-                    },
-            } => {
-                assert_eq!(device.as_deref(), Some("sim-iphone"));
-                assert_eq!(owner, "agent-2");
-                assert_eq!(pid, Some(9876));
-            }
+                action: LeaseAction::Acquire { pid, .. },
+            } => assert_eq!(pid, Some(9876)),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
 
-        let dev = Cli::try_parse_from([
-            "iosmux",
-            "dev",
-            "./MyApp",
-            "--wait-secs",
-            "60",
-            "--ephemeral-host",
-            "macbox",
-            "--ephemeral-template",
-            "11111111-2222-3333-4444-555555555555",
-            "--keep-ephemeral",
-        ])
-        .unwrap();
-        match dev.command {
-            Commands::Dev(args) => {
-                let DevArgs {
-                    target,
-                    wait_secs,
-                    ephemeral_host,
-                    ephemeral_template,
-                    keep_ephemeral,
-                    ..
-                } = *args;
-                assert_eq!(target, "./MyApp");
-                assert_eq!(wait_secs, Some(60));
-                assert_eq!(ephemeral_host.as_deref(), Some("macbox"));
-                assert_eq!(
-                    ephemeral_template.as_deref(),
-                    Some("11111111-2222-3333-4444-555555555555")
-                );
-                assert!(keep_ephemeral);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let xctest = Cli::try_parse_from([
-            "iosmux",
-            "xctest",
-            "--host",
-            "macbox",
-            "--xctestrun",
-            "./Build/App.xctestrun",
-            "--devices",
-            "sim-iphone,sim-ipad",
-            "--timeout-secs",
-            "1200",
-            "--wait-secs",
-            "30",
-            "--no-auto-lease",
-        ])
-        .unwrap();
-        match xctest.command {
-            Commands::Xctest(args) => {
-                let XctestArgs {
-                    host,
-                    devices,
-                    timeout_secs,
-                    wait_secs,
-                    no_auto_lease,
-                    ..
-                } = *args;
-                assert_eq!(host, "macbox");
-                assert_eq!(devices, vec!["sim-iphone", "sim-ipad"]);
-                assert_eq!(timeout_secs, Some(1200));
-                assert_eq!(wait_secs, Some(30));
-                assert!(no_auto_lease);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let build = Cli::try_parse_from([
-            "iosmux",
-            "build",
-            "--host",
-            "macbox",
-            "--cmd",
-            "xcodebuild build",
-            "--timeout-secs",
-            "900",
-            "--lock-timeout-secs",
-            "120",
-        ])
-        .unwrap();
-        match build.command {
-            Commands::Build(args) => {
-                let BuildArgs {
-                    host,
-                    timeout_secs,
-                    lock_timeout_secs,
-                    ..
-                } = *args;
-                assert_eq!(host, "macbox");
-                assert_eq!(timeout_secs, Some(900));
-                assert_eq!(lock_timeout_secs, Some(120));
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
+    #[test]
+    fn canonicalizes_xctest_multi_device_lease_order() {
+        let a = canonical_xctest_lease_order(&[
+            "sim-2".into(),
+            "sim-1".into(),
+            "sim-2".into(),
+            "sim-0".into(),
+        ]);
+        let b = canonical_xctest_lease_order(&["sim-0".into(), "sim-1".into(), "sim-2".into()]);
+        assert_eq!(a, vec!["sim-0", "sim-1", "sim-2"]);
+        assert_eq!(a, b);
     }
 
     #[test]

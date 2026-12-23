@@ -19,7 +19,9 @@ use chrono::{DateTime, Duration, Utc};
 use iosmux_core::sessions::{
     is_local_pid_alive_strict, local_hostname, read_local_process_start_ticks,
 };
-use iosmux_core::{DeviceConfig, DeviceKind, HostConfig, IosmuxError, Result, SimBackend};
+use iosmux_core::{
+    DeviceConfig, DeviceKind, HostConfig, HostPhaseManager, IosmuxError, Result, SimBackend,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -348,8 +350,15 @@ impl EphemeralSimPool {
             .gc_stale_with_options(host_name, host, spec.reconcile_orphans)
             .await?;
 
+        let resolved_host_machine = spec.host_machine.clone().or_else(current_host_machine);
+        let clone_host_prefix = resolved_host_machine
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ephemeral_name_prefix_for_host)
+            .unwrap_or_else(local_ephemeral_name_prefix);
         let short_id = generate_short_id(host_name, template_udid, owner);
-        let clone_name = format!("{EPHEMERAL_NAME_PREFIX}{short_id}");
+        let clone_name = format!("{clone_host_prefix}{short_id}");
         validate_clone_name(&clone_name)?;
 
         // Atomically verify capacity and reserve `clone_name` BEFORE `simctl clone` starts.
@@ -407,7 +416,6 @@ impl EphemeralSimPool {
         } else {
             ttl
         };
-        let resolved_host_machine = spec.host_machine.clone().or_else(current_host_machine);
         let is_local_record = resolved_host_machine
             .as_deref()
             .is_none_or(|h| h == local_hostname());
@@ -462,8 +470,53 @@ impl EphemeralSimPool {
         }
 
         if spec.boot {
+            let cold_boot_permit = if host.serialize_cold_boots {
+                match HostPhaseManager::acquire_cold_boot_lock_for_host(host_name, host).await {
+                    Ok(permit) => Some(permit),
+                    Err(lock_err) => {
+                        self.rollback_delete(host, &clone_udid).await;
+                        let _ = self.with_exclusive_registry(true, |registry, _| {
+                            registry.records.retain(|r| r.clone_udid != clone_udid);
+                            Ok(())
+                        });
+                        return Err(lock_err);
+                    }
+                }
+            } else {
+                None
+            };
+
             let boot_script = format!("xcrun simctl boot {}", shell_escape(&clone_udid));
-            if let Err(boot_err) = self.runner.run(host, &boot_script, boot_timeout).await {
+            let boot_res = match cold_boot_permit.as_ref() {
+                Some(permit) => {
+                    tokio::select! {
+                        biased;
+                        _ = permit.wait_remote_lock_lost() => {
+                            Err(IosmuxError::PhaseViolation {
+                                host: host_name.to_string(),
+                                detail: "remote cold_boot lock was lost while booting ephemeral simulator".into(),
+                            })
+                        }
+                        res = self.runner.run(host, &boot_script, boot_timeout) => {
+                            if permit.is_remote_lock_lost() {
+                                Err(IosmuxError::PhaseViolation {
+                                    host: host_name.to_string(),
+                                    detail: "remote cold_boot lock was lost while booting ephemeral simulator".into(),
+                                })
+                            } else {
+                                res
+                            }
+                        }
+                    }
+                }
+                None => self.runner.run(host, &boot_script, boot_timeout).await,
+            };
+
+            if let Some(permit) = cold_boot_permit {
+                let _ = permit.release().await;
+            }
+
+            if let Err(boot_err) = boot_res {
                 self.rollback_delete(host, &clone_udid).await;
                 let _ = self.with_exclusive_registry(true, |registry, _| {
                     registry.records.retain(|r| r.clone_udid != clone_udid);
@@ -745,8 +798,11 @@ impl EphemeralSimPool {
                     Ok((udids, names))
                 })?;
 
+            let local_prefix = local_ephemeral_name_prefix();
             for (orphan_udid, orphan_name) in host_ephemerals {
-                if protected_udids.contains(&orphan_udid) || protected_names.contains(&orphan_name)
+                if protected_udids.contains(&orphan_udid)
+                    || protected_names.contains(&orphan_name)
+                    || !orphan_name.starts_with(&local_prefix)
                 {
                     continue;
                 }
@@ -905,6 +961,54 @@ pub fn validate_udid(udid: &str) -> Result<&str> {
         )));
     }
     Ok(udid)
+}
+
+/// Sanitize a workstation hostname into a hyphen-free `[a-z0-9_]` segment (max 24 chars)
+/// embedded in `iosmux-ephemeral-<host_seg>-<short_id>` so orphan reconciliation never
+/// collides across workstations sharing a remote Mac.
+pub fn sanitize_ephemeral_host_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        return "local".to_string();
+    }
+    if trimmed.len() <= 24 {
+        return trimmed.to_string();
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let prefix: String = trimmed.chars().take(15).collect();
+    let prefix = prefix.trim_end_matches('_');
+    if prefix.is_empty() {
+        format!("h_{:08x}", (h & 0xffff_ffff) as u32)
+    } else {
+        format!("{prefix}_{:08x}", (h & 0xffff_ffff) as u32)
+    }
+}
+
+/// Return the workstation-scoped clone name prefix (`iosmux-ephemeral-<host_seg>-`).
+pub fn ephemeral_name_prefix_for_host(host_machine: &str) -> String {
+    format!(
+        "{EPHEMERAL_NAME_PREFIX}{}-",
+        sanitize_ephemeral_host_segment(host_machine)
+    )
+}
+
+/// Return the clone name prefix owned by the current local workstation.
+pub fn local_ephemeral_name_prefix() -> String {
+    ephemeral_name_prefix_for_host(&local_hostname())
 }
 
 /// Validate a generated ephemeral simulator clone name.
@@ -1578,6 +1682,7 @@ mod tests {
         let user_sim_udid = "FFFFFFFF-0000-0000-0000-000000000001";
         let template_udid = "11111111-2222-3333-4444-555555555555";
 
+        let local_orphan_name = format!("{}orphan99", local_ephemeral_name_prefix());
         let simctl_list_json = json!({
             "devices": {
                 "com.apple.CoreSimulator.SimRuntime.iOS-18-5": [
@@ -1601,7 +1706,7 @@ mod tests {
                     },
                     {
                         "udid": orphan_udid,
-                        "name": "iosmux-ephemeral-orphan99",
+                        "name": local_orphan_name,
                         "state": "Shutdown",
                         "isAvailable": true
                     }
@@ -2127,10 +2232,11 @@ mod tests {
                     } else {
                         "BBBBBBBB-CAFE-BABE-0000-000000000002"
                     };
+                    let local_prefix = local_ephemeral_name_prefix();
                     let orphan_name = if phase == "clone" {
-                        "iosmux-ephemeral-deadbeef"
+                        format!("{local_prefix}deadbeef")
                     } else {
-                        "iosmux-ephemeral-cafebabe"
+                        format!("{local_prefix}cafebabe")
                     };
                     return Ok(json!({
                         "devices": {
@@ -2302,5 +2408,119 @@ mod tests {
         assert_eq!(reg.records[0].clone_udid, in_flight_udid);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reconcile_orphans_is_workstation_scoped_and_checkout_serializes_cold_boots() {
+        // 1. Host segment sanitization prevents prefix collisions (e.g., `dev` vs `dev-2`).
+        let dev_prefix = ephemeral_name_prefix_for_host("dev");
+        let dev2_prefix = ephemeral_name_prefix_for_host("dev-2");
+        assert_eq!(dev_prefix, "iosmux-ephemeral-dev-");
+        assert_eq!(dev2_prefix, "iosmux-ephemeral-dev_2-");
+        assert!(!dev2_prefix.starts_with(&dev_prefix));
+
+        // 2. Cross-workstation orphan isolation: only untracked clones matching THIS workstation's
+        //    prefix are reaped; another workstation's live clones and legacy clones stay untouched.
+        let local_orphan_udid = "11111111-AAAA-0000-0000-000000000001";
+        let peer_ws_udid = "22222222-BBBB-0000-0000-000000000002";
+        let legacy_udid = "33333333-CCCC-0000-0000-000000000003";
+        let local_orphan_name = format!("{}local01", local_ephemeral_name_prefix());
+        let peer_ws_name = format!(
+            "{}peer0001",
+            ephemeral_name_prefix_for_host("other-workstation-9999")
+        );
+        let simctl_list_json = json!({
+            "devices": {
+                "com.apple.CoreSimulator.SimRuntime.iOS-18-5": [
+                    { "udid": local_orphan_udid, "name": local_orphan_name },
+                    { "udid": peer_ws_udid, "name": peer_ws_name },
+                    { "udid": legacy_udid, "name": "iosmux-ephemeral-legacy99" }
+                ]
+            }
+        })
+        .to_string();
+
+        let mock = MockSimctlRunner::new();
+        mock.set_handler(move |script, _| {
+            if script == "xcrun simctl list devices -j" {
+                Ok(simctl_list_json.clone())
+            } else {
+                Ok(String::new())
+            }
+        });
+        let (dir, pool) = temp_pool("ws-scope", mock.clone());
+        let host = HostConfig::default();
+        let report = pool.reconcile_orphans("macbox", &host).await.unwrap();
+        assert_eq!(report.reaped_orphans, vec![local_orphan_udid.to_string()]);
+        let scripts = mock.scripts();
+        assert!(scripts.iter().any(|s| s.contains(local_orphan_udid)));
+        assert!(
+            !scripts.iter().any(|s| s.contains(peer_ws_udid)),
+            "must never delete another workstation's ephemeral clone"
+        );
+        assert!(
+            !scripts.iter().any(|s| s.contains(legacy_udid)),
+            "must not reap unscoped legacy clones from other workstations"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. `checkout(..., boot: true)` honors `host.serialize_cold_boots`, rolls back on lock
+        //    contention, and releases the cold-boot lock unconditionally after boot succeeds.
+        let unique_host = format!(
+            "test-ephemeral-cb-{}-{}",
+            std::process::id(),
+            unique_nanos()
+        );
+        let cb_host = HostConfig {
+            serialize_cold_boots: true,
+            lock_timeout_secs: Some(1),
+            ..Default::default()
+        };
+        let blocked_udid = "44444444-1111-2222-3333-444444444444";
+        let ok_udid = "55555555-1111-2222-3333-444444444444";
+        let cb_mock = MockSimctlRunner::new();
+        // Attempt 1: clone succeeds -> cold-boot lock times out -> rollback delete runs.
+        cb_mock.push_ok(format!("{blocked_udid}\n"));
+        cb_mock.push_ok("");
+        // Attempt 2 (after lock released): clone succeeds -> boot succeeds.
+        cb_mock.push_ok(format!("{ok_udid}\n"));
+        cb_mock.push_ok("");
+
+        let (dir2, pool2) = temp_pool("coldboot-lock", cb_mock.clone());
+        let spec = EphemeralCheckoutSpec {
+            template_udid: "11111111-2222-3333-4444-555555555555".into(),
+            owner: "agent-cb".into(),
+            boot: true,
+            ..Default::default()
+        };
+
+        let held_permit = HostPhaseManager::acquire_cold_boot_lock_for_host(&unique_host, &cb_host)
+            .await
+            .unwrap();
+        let err = pool2
+            .checkout(&unique_host, &cb_host, &spec)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IosmuxError::PhaseViolation { .. }));
+        assert!(
+            cb_mock
+                .scripts()
+                .iter()
+                .any(|s| s.contains(&format!("simctl delete {blocked_udid}"))),
+            "clone must be rolled back when cold-boot lock acquisition fails"
+        );
+        assert!(pool2.list(Some(&unique_host)).unwrap().is_empty());
+
+        held_permit.release().await.unwrap();
+
+        let (rec, _) = pool2.checkout(&unique_host, &cb_host, &spec).await.unwrap();
+        assert_eq!(rec.clone_udid, ok_udid);
+        assert!(rec.name.starts_with(&local_ephemeral_name_prefix()));
+        assert_eq!(
+            HostPhaseManager::probe_cold_boot_lock(&unique_host).state,
+            "idle"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

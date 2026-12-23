@@ -14,10 +14,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use iosmux_core::lease::LeaseHeartbeatGuard;
 use iosmux_core::{AxSnapshot, LeaseManager, TrajectoryCollector, TrajectoryConfig};
 use serde::Serialize;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 /// Canonical default session ID used by un-scoped stdio MCP calls.
 pub const DEFAULT_SESSION_ID: &str = "default";
+
+/// Bounded wait window for in-flight JSON-RPC requests to drain before `release_session`
+/// tears down heartbeats, releases leases, and checks in ephemeral clones.
+pub const DEFAULT_SESSION_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 static FALLBACK_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -75,11 +79,14 @@ pub fn generate_session_id() -> String {
 }
 
 /// Derive a session-scoped lease owner identifier compatible with `LeaseManager`'s structured
-/// PID + legacy `iosmux-mcp:<pid>[:<session_id>]` dead-PID parser.
+/// PID + legacy `iosmux-mcp:<pid>[:<tag>]` dead-PID parser.
 ///
+/// Non-default session IDs are hashed with SHA-256 (`s-<hash16>`) so raw bearer `Mcp-Session-Id`
+/// headers are never exposed through `lease_list` or lease files:
 /// - If `IOSMUX_LEASE_OWNER` is set and non-empty: uses `<owner>` for the default session and
-///   `<owner>:<session_id>` for non-default sessions so concurrent sessions never collide.
-/// - Otherwise: returns `iosmux-mcp:<pid>:<session_id>`.
+///   `<owner>:s-<hash16>` for non-default sessions.
+/// - Otherwise: returns `iosmux-mcp:<pid>:default` for the default session and
+///   `iosmux-mcp:<pid>:s-<hash16>` for non-default sessions.
 pub fn session_lease_owner(session_id: &str) -> String {
     let env_val = std::env::var("IOSMUX_LEASE_OWNER").ok();
     session_lease_owner_with_env(session_id, env_val.as_deref())
@@ -88,13 +95,38 @@ pub fn session_lease_owner(session_id: &str) -> String {
 /// Deterministic helper for testing `session_lease_owner` without mutating process env vars.
 pub fn session_lease_owner_with_env(session_id: &str, env_owner: Option<&str>) -> String {
     let sid = sanitize_session_id(session_id).unwrap_or_else(|| DEFAULT_SESSION_ID.to_string());
-    if let Some(base) = env_owner.map(str::trim).filter(|s| !s.is_empty()) {
-        if sid == DEFAULT_SESSION_ID {
+    if sid == DEFAULT_SESSION_ID {
+        if let Some(base) = env_owner.map(str::trim).filter(|s| !s.is_empty()) {
             return base.to_string();
         }
-        return format!("{base}:{sid}");
+        return format!("iosmux-mcp:{}:{DEFAULT_SESSION_ID}", std::process::id());
     }
-    format!("iosmux-mcp:{}:{sid}", std::process::id())
+    let digest = iosmux_core::sha256_hex(sid.as_bytes());
+    let short = &digest[..16.min(digest.len())];
+    if let Some(base) = env_owner.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("{base}:s-{short}");
+    }
+    format!("iosmux-mcp:{}:s-{short}", std::process::id())
+}
+
+/// Derive a filesystem-safe, collision-free trajectory subdirectory name for a non-default
+/// `session_id` (`session-<safe_prefix>-<hash12>`), ensuring distinct raw IDs such as `a:b`
+/// and `a?b` never collide after character sanitization.
+pub fn trajectory_dir_name_for_session(session_id: &str) -> String {
+    let safe_prefix: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let digest = iosmux_core::sha256_hex(session_id.as_bytes());
+    let suffix = &digest[..12.min(digest.len())];
+    format!("session-{safe_prefix}-{suffix}")
 }
 
 /// Fully isolated mutable state belonging to a single MCP session.
@@ -119,8 +151,16 @@ pub struct SessionState {
     pub active_heartbeat_guards: HashMap<String, Arc<LeaseHeartbeatGuard>>,
     /// Devices leased by this session during its lifetime (ensures cleanup on release).
     pub leased_devices: HashSet<String>,
+    /// Ephemeral simulator clones `(host_name, clone_udid)` checked out by this session.
+    pub ephemeral_clones: Vec<(String, String)>,
     /// Whether this session is eligible for HTTP idle-timeout eviction.
     pub idle_evictable: bool,
+    /// Number of JSON-RPC requests currently executing inside this session.
+    pub in_flight_requests: usize,
+    /// Monotonic flag set when `release_session` / eviction begins closing this session.
+    pub closing: bool,
+    /// Signaled whenever `in_flight_requests` drops so `release_session` drains cleanly.
+    pub drain_notify: Arc<Notify>,
 }
 
 impl SessionState {
@@ -141,7 +181,11 @@ impl SessionState {
             fencing_tokens: HashMap::new(),
             active_heartbeat_guards: HashMap::new(),
             leased_devices: HashSet::new(),
+            ephemeral_clones: Vec::new(),
             idle_evictable,
+            in_flight_requests: 0,
+            closing: false,
+            drain_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -159,12 +203,42 @@ impl SessionState {
         self.leased_devices.insert(dev);
     }
 
+    /// Clear a stale fencing token (and stop any stale heartbeat guard) after a fencing
+    /// failure so the failing call catches stale state once without trapping the session.
+    pub fn clear_fencing_token(&mut self, device_id: &str) {
+        self.fencing_tokens.remove(device_id);
+        if let Some(hb) = self.active_heartbeat_guards.remove(device_id) {
+            hb.stop();
+        }
+    }
+
     pub fn clear_lease(&mut self, device_id: &str) {
         self.fencing_tokens.remove(device_id);
         self.leased_devices.remove(device_id);
         if let Some(hb) = self.active_heartbeat_guards.remove(device_id) {
             hb.stop();
         }
+    }
+
+    pub fn record_ephemeral_clone(
+        &mut self,
+        host_name: impl Into<String>,
+        clone_udid: impl Into<String>,
+    ) {
+        let host = host_name.into();
+        let udid = clone_udid.into();
+        if !self
+            .ephemeral_clones
+            .iter()
+            .any(|(h, u)| h == &host && u == &udid)
+        {
+            self.ephemeral_clones.push((host, udid));
+        }
+    }
+
+    pub fn remove_ephemeral_clone(&mut self, host_name: &str, clone_udid: &str) {
+        self.ephemeral_clones
+            .retain(|(h, u)| !(h == host_name && u == clone_udid));
     }
 
     pub fn register_heartbeat(
@@ -176,6 +250,24 @@ impl SessionState {
         if let Some(prev) = self.active_heartbeat_guards.insert(dev, guard) {
             prev.stop();
         }
+    }
+
+    pub fn pulse_heartbeat(&self, device_id: &str) -> bool {
+        if let Some(hb) = self.active_heartbeat_guards.get(device_id) {
+            if hb.is_stopped() {
+                return false;
+            }
+            hb.pulse();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_heartbeat_stopped(&self, device_id: &str) -> bool {
+        self.active_heartbeat_guards
+            .get(device_id)
+            .is_some_and(|hb| hb.is_stopped())
     }
 
     pub fn clear_heartbeat(
@@ -200,6 +292,62 @@ impl SessionState {
     }
 }
 
+/// RAII guard tracking one active in-flight JSON-RPC request inside a [`SessionState`].
+///
+/// Prevents idle eviction and `DELETE /mcp` / `release_session` from tearing down heartbeats
+/// or revoking leases while a mutation is still executing.
+pub struct SessionRequestGuard {
+    state: Arc<Mutex<SessionState>>,
+    active: bool,
+}
+
+impl SessionRequestGuard {
+    /// Deterministically decrement `in_flight_requests`, refresh `last_active_at`, and notify
+    /// any waiting `release_session` drainer before returning.
+    pub async fn finish(mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let notify = {
+            let mut st = self.state.lock().await;
+            st.in_flight_requests = st.in_flight_requests.saturating_sub(1);
+            st.touch();
+            Arc::clone(&st.drain_notify)
+        };
+        notify.notify_waiters();
+    }
+}
+
+impl Drop for SessionRequestGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Ok(mut st) = self.state.try_lock() {
+            st.in_flight_requests = st.in_flight_requests.saturating_sub(1);
+            st.touch();
+            let notify = Arc::clone(&st.drain_notify);
+            drop(st);
+            notify.notify_waiters();
+        } else {
+            let state = Arc::clone(&self.state);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let notify = {
+                        let mut st = state.lock().await;
+                        st.in_flight_requests = st.in_flight_requests.saturating_sub(1);
+                        st.touch();
+                        Arc::clone(&st.drain_notify)
+                    };
+                    notify.notify_waiters();
+                });
+            }
+        }
+    }
+}
+
 /// Summary returned when an MCP session is explicitly closed or evicted for idleness.
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionReleaseReport {
@@ -207,6 +355,8 @@ pub struct SessionReleaseReport {
     pub owner: String,
     pub existed: bool,
     pub released_devices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked_in_ephemeral_clones: Vec<String>,
 }
 
 /// Registry holding isolated per-session `SessionState` instances and per-device mutation locks.
@@ -217,6 +367,13 @@ pub struct SessionRegistry {
     lease_manager: LeaseManager,
     default_trajectory: Arc<StdMutex<TrajectoryCollector>>,
     trajectory_root: Arc<StdMutex<Option<TrajectoryConfig>>>,
+}
+
+/// Result of attempting to enter a session via [`SessionRegistry::try_enter_or_create_session`].
+pub enum SessionEnter {
+    Entered(SessionRequestGuard),
+    Missing,
+    Closing,
 }
 
 impl SessionRegistry {
@@ -277,19 +434,10 @@ impl SessionRegistry {
         let Some(cfg) = cfg_opt else {
             return TrajectoryCollector::disabled();
         };
-        let safe_sid: String = session_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .take(64)
-            .collect();
         let isolated_cfg = TrajectoryConfig {
-            root_dir: cfg.root_dir.join(format!("session-{safe_sid}")),
+            root_dir: cfg
+                .root_dir
+                .join(trajectory_dir_name_for_session(session_id)),
             source: cfg.source,
         };
         let owner = session_lease_owner(session_id);
@@ -334,6 +482,111 @@ impl SessionRegistry {
         guard.contains_key(session_id)
     }
 
+    /// Returns `true` iff `session_id` exists and is not currently closing.
+    pub async fn has_active_session(&self, session_id: &str) -> bool {
+        let Some(state_arc) = self.get_existing_session(session_id) else {
+            return false;
+        };
+        !state_arc.lock().await.closing
+    }
+
+    /// Atomically enter a pre-existing, non-closing session (used by HTTP `POST /mcp`),
+    /// incrementing `in_flight_requests` and refreshing `last_active_at`.
+    pub async fn try_enter_existing_session(
+        &self,
+        session_id: &str,
+    ) -> Option<SessionRequestGuard> {
+        let state_arc = self.get_existing_session(session_id)?;
+        let mut st = state_arc.lock().await;
+        if st.closing {
+            return None;
+        }
+        st.in_flight_requests += 1;
+        st.touch();
+        drop(st);
+        Some(SessionRequestGuard {
+            state: state_arc,
+            active: true,
+        })
+    }
+
+    /// Enter a session for stdio / programmatic callers.
+    ///
+    /// - Returns [`SessionEnter::Closing`] if the session exists and is currently `closing`.
+    /// - Returns [`SessionEnter::Missing`] if `create_if_missing` is `false` and the session does not exist.
+    /// - Otherwise increments `in_flight_requests`, refreshes `last_active_at`, and returns
+    ///   [`SessionEnter::Entered`] wrapping an RAII [`SessionRequestGuard`].
+    pub async fn try_enter_or_create_session(
+        &self,
+        session_id: &str,
+        create_if_missing: bool,
+    ) -> SessionEnter {
+        let sid = sanitize_session_id(session_id).unwrap_or_else(|| DEFAULT_SESSION_ID.to_string());
+        let state_arc = if let Some(existing) = self.get_existing_session(&sid) {
+            existing
+        } else if create_if_missing {
+            self.get_or_create_session(&sid)
+        } else {
+            return SessionEnter::Missing;
+        };
+        let mut st = state_arc.lock().await;
+        if st.closing {
+            return SessionEnter::Closing;
+        }
+        st.in_flight_requests += 1;
+        st.touch();
+        drop(st);
+        SessionEnter::Entered(SessionRequestGuard {
+            state: state_arc,
+            active: true,
+        })
+    }
+
+    /// Pulse the active lease heartbeat guard for `(session_id, device_id)`.
+    ///
+    /// Returns `Ok(true)` if pulsed, `Ok(false)` if no heartbeat guard is active (e.g., an
+    /// unmanaged device), or `Err(...)` if the heartbeat guard stopped (fencing/lease lost).
+    pub async fn pulse_device_heartbeat(
+        &self,
+        session_id: &str,
+        device_id: &str,
+    ) -> Result<bool, String> {
+        let Some(sess_arc) = self.get_existing_session(session_id) else {
+            return Ok(false);
+        };
+        let mut guard = sess_arc.lock().await;
+        if guard.is_heartbeat_stopped(device_id) {
+            guard.clear_fencing_token(device_id);
+            return Err(format!(
+                "fencing check failed for `{device_id}`: lease heartbeat stopped (lease expired or superseded)"
+            ));
+        }
+        Ok(guard.pulse_heartbeat(device_id))
+    }
+
+    /// Returns `true` if a heartbeat guard is registered for `(session_id, device_id)` and stopped.
+    pub async fn is_device_heartbeat_stopped(&self, session_id: &str, device_id: &str) -> bool {
+        let Some(sess_arc) = self.get_existing_session(session_id) else {
+            return false;
+        };
+        sess_arc.lock().await.is_heartbeat_stopped(device_id)
+    }
+
+    /// Retrieve the active `LeaseHeartbeatGuard` for `(session_id, device_id)` if any.
+    pub async fn device_heartbeat_guard(
+        &self,
+        session_id: &str,
+        device_id: &str,
+    ) -> Option<Arc<LeaseHeartbeatGuard>> {
+        let sess_arc = self.get_existing_session(session_id)?;
+        sess_arc
+            .lock()
+            .await
+            .active_heartbeat_guards
+            .get(device_id)
+            .cloned()
+    }
+
     pub fn active_session_count(&self) -> usize {
         self.sessions
             .lock()
@@ -354,18 +607,50 @@ impl SessionRegistry {
             .clone()
     }
 
-    /// Release all active `LeaseManager` leases held by `session_id`'s owner, stop all
-    /// heartbeat guards, finalize per-session trajectory, and remove its `SessionState`.
-    pub async fn release_session(&self, session_id: &str) -> SessionReleaseReport {
+    /// Release all active `LeaseManager` leases held by `session_id`'s owner, wait for active
+    /// in-flight mutations to drain, stop all heartbeat guards, finalize per-session trajectory,
+    /// invoke `cleanup_ephemerals` for any session-owned ephemeral clones, and remove its
+    /// `SessionState`.
+    pub(crate) async fn release_session_with_cleanup<F, Fut>(
+        &self,
+        session_id: &str,
+        expected_residual_in_flight: usize,
+        drain_timeout: Duration,
+        cleanup_ephemerals: F,
+    ) -> SessionReleaseReport
+    where
+        F: FnOnce(String, Vec<(String, String)>) -> Fut,
+        Fut: std::future::Future<Output = Vec<String>>,
+    {
         let sid = sanitize_session_id(session_id).unwrap_or_else(|| DEFAULT_SESSION_ID.to_string());
         let owner = session_lease_owner(&sid);
-        let removed = {
-            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&sid)
-        };
+        let state_arc_opt = self.get_existing_session(&sid);
 
         let mut candidate_devices: HashSet<String> = HashSet::new();
-        let existed = if let Some(state_arc) = removed {
+        let mut drained_clones: Vec<(String, String)> = Vec::new();
+        let existed = if let Some(ref state_arc) = state_arc_opt {
+            let drain_notify = {
+                let mut state = state_arc.lock().await;
+                state.closing = true;
+                Arc::clone(&state.drain_notify)
+            };
+
+            let deadline = tokio::time::Instant::now() + drain_timeout;
+            loop {
+                let notified = drain_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let state = state_arc.lock().await;
+                    if state.in_flight_requests <= expected_residual_in_flight {
+                        break;
+                    }
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    break;
+                }
+            }
+
             let mut state = state_arc.lock().await;
             state.stop_all_heartbeats();
             if state.trajectory.is_enabled() {
@@ -378,6 +663,7 @@ impl SessionRegistry {
                 candidate_devices.insert(dev.clone());
             }
             state.fencing_tokens.clear();
+            drained_clones = std::mem::take(&mut state.ephemeral_clones);
             true
         } else {
             false
@@ -406,17 +692,43 @@ impl SessionRegistry {
             }
         }
 
+        let checked_in_ephemeral_clones = cleanup_ephemerals(owner.clone(), drained_clones).await;
+
+        if let Some(ref state_arc) = state_arc_opt {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(&sid)
+                .is_some_and(|cur| Arc::ptr_eq(cur, state_arc))
+            {
+                guard.remove(&sid);
+            }
+        }
+
         SessionReleaseReport {
             session_id: sid,
             owner,
             existed,
             released_devices,
+            checked_in_ephemeral_clones,
         }
     }
 
-    /// Evict all idle HTTP sessions whose `last_active_at` exceeds `idle_timeout`, releasing
-    /// their active leases and cleaning up their state.
-    pub async fn evict_idle_sessions(&self, idle_timeout: Duration) -> Vec<SessionReleaseReport> {
+    /// Release all active `LeaseManager` leases held by `session_id`'s owner, wait for in-flight
+    /// requests to drain, stop all heartbeat guards, finalize per-session trajectory, and remove
+    /// its `SessionState`.
+    pub async fn release_session(&self, session_id: &str) -> SessionReleaseReport {
+        self.release_session_with_cleanup(
+            session_id,
+            0,
+            DEFAULT_SESSION_DRAIN_TIMEOUT,
+            |_, _| async { Vec::new() },
+        )
+        .await
+    }
+
+    /// Atomically mark idle HTTP sessions with zero in-flight requests as `closing = true` and
+    /// return their IDs for eviction.
+    pub(crate) fn collect_idle_evictable_sessions(&self, idle_timeout: Duration) -> Vec<String> {
         let snapshot: Vec<(String, Arc<Mutex<SessionState>>)> = {
             let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             guard
@@ -427,14 +739,23 @@ impl SessionRegistry {
 
         let mut expired_ids = Vec::new();
         for (id, st_arc) in snapshot {
-            if let Ok(st) = st_arc.try_lock()
+            if let Ok(mut st) = st_arc.try_lock()
                 && st.idle_evictable
+                && !st.closing
+                && st.in_flight_requests == 0
                 && st.last_active_at.elapsed() >= idle_timeout
             {
+                st.closing = true;
                 expired_ids.push(id);
             }
         }
+        expired_ids
+    }
 
+    /// Evict all idle HTTP sessions whose `last_active_at` exceeds `idle_timeout` and have zero
+    /// in-flight requests, releasing their active leases and cleaning up their state.
+    pub async fn evict_idle_sessions(&self, idle_timeout: Duration) -> Vec<SessionReleaseReport> {
+        let expired_ids = self.collect_idle_evictable_sessions(idle_timeout);
         let mut reports = Vec::with_capacity(expired_ids.len());
         for id in expired_ids {
             reports.push(self.release_session(&id).await);

@@ -28,8 +28,9 @@ use crate::config::{
     DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_LOCK_TIMEOUT_SECS, HostConfig, HostTransport,
 };
 use crate::devloop::{
-    build_rsync_push_command, extract_default_scheme_from_list_json, remote_build_slug,
-    resolve_xcode_project_layout, rewrite_remote_build_paths, summarize_xcodebuild_errors,
+    build_rsync_push_command, extract_default_scheme_from_list_json, project_build_slug,
+    remote_build_slug, resolve_xcode_project_layout, rewrite_remote_build_paths,
+    summarize_xcodebuild_errors,
 };
 use crate::ecosystem::{find_binary_in_path, run_command_vec};
 use crate::error::{IosmuxError, Result};
@@ -589,6 +590,28 @@ fn configure_ship_phase_manager(opts: &ShipOptions, host: &str) -> (HostPhaseMan
     }
 }
 
+async fn wait_optional_remote_lock_lost(
+    build: Option<&BuildPermit>,
+    upload: Option<&UploadPermit>,
+) {
+    match (build, upload) {
+        (Some(b), Some(u)) => {
+            tokio::select! {
+                _ = b.wait_remote_lock_lost() => {}
+                _ = u.wait_remote_lock_lost() => {}
+            }
+        }
+        (Some(b), None) => b.wait_remote_lock_lost().await,
+        (None, Some(u)) => u.wait_remote_lock_lost().await,
+        (None, None) => std::future::pending().await,
+    }
+}
+
+fn any_remote_lock_lost(build: Option<&BuildPermit>, upload: Option<&UploadPermit>) -> bool {
+    build.is_some_and(BuildPermit::is_remote_lock_lost)
+        || upload.is_some_and(UploadPermit::is_remote_lock_lost)
+}
+
 /// Execute (or dry-run plan) the full `iosmux ship` pipeline.
 pub async fn run_ship_pipeline(opts: &ShipOptions) -> Result<ShipReport> {
     let lease_mgr = LeaseManager::default_store();
@@ -672,8 +695,10 @@ pub async fn run_ship_pipeline_with_lease_manager(
         ShipLockPhase::Auto | ShipLockPhase::None => {}
     }
 
-    // Wrap the pipeline body so EVERY `?` error path releases any acquired global permit cleanly.
-    let pipeline_res: Result<ShipReport> = async {
+    // Wrap the pipeline body so EVERY `?` error path releases any acquired global permit cleanly,
+    // and race execution against remote SSH lock loss when holding a global permit.
+    let global_lock_host = resolved_host.clone().unwrap_or_else(|| "local".to_string());
+    let pipeline_fut = async {
         // Stage 1: Inspect input artifact
         let initial_report = inspect_artifact_for_lanes(&opts.input)?;
         let is_sim_binary = initial_report
@@ -843,7 +868,25 @@ pub async fn run_ship_pipeline_with_lease_manager(
                     codesign_identity: opts.codesign_identity.clone(),
                     zsign_bin: None,
                 };
-                let resign_res = resign_artifact(&resign_opts).await;
+                let resign_res = tokio::select! {
+                    biased;
+                    _ = wait_optional_remote_lock_lost(auto_sign_permit.as_ref(), None) => {
+                        Err(IosmuxError::PhaseViolation {
+                            host: resolved_host.clone().unwrap_or_else(|| "local".to_string()),
+                            detail: "remote Phase A build lock was lost during codesign".into(),
+                        })
+                    }
+                    res = resign_artifact(&resign_opts) => {
+                        if any_remote_lock_lost(auto_sign_permit.as_ref(), None) {
+                            Err(IosmuxError::PhaseViolation {
+                                host: resolved_host.clone().unwrap_or_else(|| "local".to_string()),
+                                detail: "remote Phase A build lock was lost during codesign".into(),
+                            })
+                        } else {
+                            res
+                        }
+                    }
+                };
                 if let Some(permit) = auto_sign_permit {
                     let _ = permit.release().await;
                 }
@@ -1010,7 +1053,7 @@ pub async fn run_ship_pipeline_with_lease_manager(
                         None
                     };
 
-                    let upload_res: Result<ShipStageResult> = async {
+                    let upload_fut = async {
                         // If uploading through a remote SSH Mac host, first rsync the .ipa to a sanitized isolated path in /tmp on the Mac.
                         let upload_cmd = if let Some(ref ssh) = *ssh_host {
                             let raw_fname = current_ipa
@@ -1026,7 +1069,6 @@ pub async fn run_ship_pipeline_with_lease_manager(
                             let sync = vec![
                                 "rsync".into(),
                                 "-az".into(),
-                                "-s".into(),
                                 current_ipa.display().to_string(),
                                 format!("{ssh}:{remote_ipa}"),
                             ];
@@ -1061,8 +1103,27 @@ pub async fn run_ship_pipeline_with_lease_manager(
                                 format!("altool upload failed: {}", out.stderr.trim())
                             },
                         })
-                    }
-                    .await;
+                    };
+
+                    let upload_res: Result<ShipStageResult> = tokio::select! {
+                        biased;
+                        _ = wait_optional_remote_lock_lost(None, auto_upload_permit.as_ref()) => {
+                            Err(IosmuxError::PhaseViolation {
+                                host: tf_host.clone(),
+                                detail: "remote upload lock was lost during TestFlight upload".into(),
+                            })
+                        }
+                        res = upload_fut => {
+                            if any_remote_lock_lost(None, auto_upload_permit.as_ref()) {
+                                Err(IosmuxError::PhaseViolation {
+                                    host: tf_host.clone(),
+                                    detail: "remote upload lock was lost during TestFlight upload".into(),
+                                })
+                            } else {
+                                res
+                            }
+                        }
+                    };
 
                     if let Some(permit) = auto_upload_permit {
                         let _ = permit.release().await;
@@ -1114,8 +1175,27 @@ pub async fn run_ship_pipeline_with_lease_manager(
             stages,
             next_steps,
         })
-    }
-    .await;
+    };
+
+    let pipeline_res: Result<ShipReport> = tokio::select! {
+        biased;
+        _ = wait_optional_remote_lock_lost(global_build_permit.as_ref(), global_upload_permit.as_ref()) => {
+            Err(IosmuxError::PhaseViolation {
+                host: global_lock_host,
+                detail: "remote host lock was lost during ship pipeline execution".into(),
+            })
+        }
+        res = pipeline_fut => {
+            if any_remote_lock_lost(global_build_permit.as_ref(), global_upload_permit.as_ref()) {
+                Err(IosmuxError::PhaseViolation {
+                    host: global_lock_host,
+                    detail: "remote host lock was lost during ship pipeline execution".into(),
+                })
+            } else {
+                res
+            }
+        }
+    };
 
     if let Some(permit) = global_build_permit {
         let _ = permit.release().await;
@@ -1140,18 +1220,15 @@ pub async fn run_archive_pipeline(opts: &ArchiveOptions) -> Result<ArchiveReport
         "-project"
     };
 
+    let base_slug = project_build_slug(&local_root);
     let client_host_owned = if opts.ssh_target.is_some() {
         Some(local_hostname())
     } else {
         None
     };
-    let slug = remote_build_slug(
-        &local_root,
-        client_host_owned.as_deref(),
-        opts.session_id.as_deref(),
-    );
+    let slug = remote_build_slug(&local_root, client_host_owned.as_deref(), None);
     let remote_src = format!("/tmp/iosmux-archive-src/{slug}");
-    let remote_dd = format!("/tmp/iosmux-archive-dd/{slug}");
+    let remote_dd = format!("/tmp/iosmux-archive-dd/{base_slug}");
     let raw_archive_name = opts
         .archive_path
         .file_name()
@@ -1286,8 +1363,9 @@ pub async fn run_archive_pipeline(opts: &ArchiveOptions) -> Result<ArchiveReport
         }
     };
 
-    // Wrap the entire locked archive execution so EVERY `?` / early return awaits `permit.release().await`.
-    let archive_res: Result<ArchiveReport> = async {
+    // Wrap the entire locked archive execution so EVERY `?` / early return awaits `permit.release().await`,
+    // and race execution against remote SSH lock loss so archives abort if the remote lock drops.
+    let archive_fut = async {
         // 1. Stage source onto remote Mac INSIDE Phase A lock if SSH host.
         let (build_root, target_archive, target_dd) = if let Some(ref ssh) = opts.ssh_target {
             let out_parent = format!("/tmp/iosmux-archive-out/{slug}");
@@ -1441,7 +1519,6 @@ pub async fn run_archive_pipeline(opts: &ArchiveOptions) -> Result<ArchiveReport
                 let sync_plist = vec![
                     "rsync".into(),
                     "-az".into(),
-                    "-s".into(),
                     plist.display().to_string(),
                     format!("{ssh}:{remote_plist}"),
                 ];
@@ -1484,7 +1561,6 @@ pub async fn run_archive_pipeline(opts: &ArchiveOptions) -> Result<ArchiveReport
                     let pull_exp = vec![
                         "rsync".into(),
                         "-az".into(),
-                        "-s".into(),
                         "--delete".into(),
                         format!("{ssh}:{remote_export}/"),
                         format!("{}/", local_exp_dir.display()),
@@ -1511,7 +1587,6 @@ pub async fn run_archive_pipeline(opts: &ArchiveOptions) -> Result<ArchiveReport
             let pull_arch = vec![
                 "rsync".into(),
                 "-az".into(),
-                "-s".into(),
                 "--delete".into(),
                 format!("{ssh}:{remote_archive}/"),
                 format!("{}/", opts.archive_path.display()),
@@ -1544,8 +1619,27 @@ pub async fn run_archive_pipeline(opts: &ArchiveOptions) -> Result<ArchiveReport
             stages,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
-    }
-    .await;
+    };
+
+    let archive_res: Result<ArchiveReport> = tokio::select! {
+        biased;
+        _ = permit.wait_remote_lock_lost() => {
+            Err(IosmuxError::PhaseViolation {
+                host: opts.host_name.clone(),
+                detail: "remote Phase A build lock was lost during archive execution".into(),
+            })
+        }
+        res = archive_fut => {
+            if permit.is_remote_lock_lost() {
+                Err(IosmuxError::PhaseViolation {
+                    host: opts.host_name.clone(),
+                    detail: "remote Phase A build lock was lost during archive execution".into(),
+                })
+            } else {
+                res
+            }
+        }
+    };
 
     let _ = permit.release().await;
     archive_res

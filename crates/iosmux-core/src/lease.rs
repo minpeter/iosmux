@@ -5,6 +5,7 @@
 //! `flock`-protected JSON state file so concurrent T3 Code threads or CI jobs
 //! never collide on the same device.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -111,12 +112,20 @@ impl DeviceLease {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct DeviceLastHolder {
+    owner: String,
+    fencing_token: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct LeaseStore {
     #[serde(default)]
     next_fencing_token: u64,
     #[serde(default)]
     leases: Vec<DeviceLease>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    device_last_holder: HashMap<String, DeviceLastHolder>,
 }
 
 impl LeaseStore {
@@ -127,7 +136,17 @@ impl LeaseStore {
             .map(|l| l.fencing_token)
             .max()
             .unwrap_or(0);
-        let next = self.next_fencing_token.max(max_existing).saturating_add(1);
+        let max_last = self
+            .device_last_holder
+            .values()
+            .map(|h| h.fencing_token)
+            .max()
+            .unwrap_or(0);
+        let next = self
+            .next_fencing_token
+            .max(max_existing)
+            .max(max_last)
+            .saturating_add(1);
         self.next_fencing_token = next;
         next
     }
@@ -456,6 +475,13 @@ impl LeaseManager {
         let host = crate::sessions::local_hostname();
         let proc_start_ticks = pid.and_then(crate::sessions::read_local_process_start_ticks);
         let fencing_token = store.alloc_fencing_token();
+        store.device_last_holder.insert(
+            device_id.to_string(),
+            DeviceLastHolder {
+                owner: owner.to_string(),
+                fencing_token,
+            },
+        );
         DeviceLease {
             lease_id: generate_lease_id(device_id, now, fencing_token),
             device_id: device_id.to_string(),
@@ -471,18 +497,58 @@ impl LeaseManager {
         }
     }
 
+    fn compute_refreshed_expiry(
+        existing: &DeviceLease,
+        ttl_secs: i64,
+        now: DateTime<Utc>,
+        extend_only: bool,
+    ) -> DateTime<Utc> {
+        let candidate = now + Duration::seconds(ttl_secs);
+        if extend_only && let Ok(current) = DateTime::parse_from_rfc3339(&existing.expires_at) {
+            return current.with_timezone(&Utc).max(candidate);
+        }
+        candidate
+    }
+
     fn refresh_existing_lease(
         existing: &mut DeviceLease,
         ttl_secs: i64,
         note: Option<String>,
         now: DateTime<Utc>,
+        extend_only: bool,
     ) {
-        existing.expires_at = (now + Duration::seconds(ttl_secs)).to_rfc3339();
+        existing.expires_at =
+            Self::compute_refreshed_expiry(existing, ttl_secs, now, extend_only).to_rfc3339();
         existing.last_heartbeat_at = Some(now);
         if note.is_some() {
             existing.note = note;
         }
         // Never stamp a short-lived caller's PID onto an existing detached (`pid: None`) lease.
+    }
+
+    fn ensure_no_fifo_waiter_ahead(
+        &self,
+        device_id: &str,
+        owner: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let (live_tickets, _) = self.scan_and_prune_queue_unlocked(now, None)?;
+        let waiters: Vec<&QueueTicket> = live_tickets
+            .iter()
+            .map(|(_, t)| t)
+            .filter(|t| t.owner != owner && t.candidate_device_ids.iter().any(|d| d == device_id))
+            .collect();
+        if !waiters.is_empty() {
+            return Err(IosmuxError::PhaseViolation {
+                host: device_id.to_string(),
+                detail: format!(
+                    "device `{device_id}` has {} earlier waiter(s) ahead in FIFO queue (next: `{}`)",
+                    waiters.len(),
+                    waiters[0].owner
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Scan `lease-queue/*.json` in strict chronological FIFO filename order, reaping stale
@@ -631,8 +697,8 @@ impl LeaseManager {
     /// Guard a mutating device operation with an automatic TTL lease.
     ///
     /// - Returns `Ok(None)` when `IOSMUX_AUTO_LEASE=0`.
-    /// - Idempotently renews if `owner` already holds the device.
-    /// - Acquires a fresh lease if the device is unleased.
+    /// - Idempotently extends (never shortens!) if `owner` already holds the device.
+    /// - Acquires a fresh lease if the device is unleased and no FIFO waiter is ahead.
     /// - Returns `Err(IosmuxError::PhaseViolation)` if another owner holds an active lease.
     pub fn ensure_auto_lease(
         &self,
@@ -641,10 +707,93 @@ impl LeaseManager {
         ttl_secs: u64,
         note: Option<String>,
     ) -> Result<Option<DeviceLease>> {
+        self.ensure_auto_lease_fenced(device_id, owner, None, ttl_secs, note)
+    }
+
+    /// Atomically verify fencing (when `expected_token` is `Some`), recover cleanly from
+    /// uncontested idle TTL expiry, and extend-only (never shorten) or acquire an auto-lease.
+    ///
+    /// - If an active lease exists for `device_id`:
+    ///   - Same `owner`: verifies `expected_token` (if `Some`), extends with
+    ///     `max(existing_expiry, now + ttl_secs)`, and returns `Ok(Some(lease))`.
+    ///   - Other `owner`: fails closed with `PhaseViolation`.
+    /// - If NO active lease exists for `device_id`:
+    ///   - If `expected_token` is `Some(tok)`: checks `device_last_holder[device_id]`.
+    ///     If it still matches `(owner, tok)` (our own lease idled out with no foreign
+    ///     holder or force-release in between), acquires a fresh lease (`new_token > tok`).
+    ///     Otherwise fails closed with `PhaseViolation("fencing check failed ...")`.
+    ///   - Respects pending live FIFO `lease-queue/` waiters for other owners before acquiring.
+    pub fn ensure_auto_lease_fenced(
+        &self,
+        device_id: &str,
+        owner: &str,
+        expected_token: Option<u64>,
+        ttl_secs: u64,
+        note: Option<String>,
+    ) -> Result<Option<DeviceLease>> {
         if !Self::auto_lease_enabled() {
             return Ok(None);
         }
-        let lease = self.acquire(device_id, owner, ttl_secs, note)?;
+        let ttl = ttl_secs.clamp(1, 86_400) as i64;
+        let pid = Some(default_lease_pid(owner));
+        let lease = self.with_exclusive_store(|store, now, dirty| {
+            if let Some(existing) = store.leases.iter_mut().find(|l| l.device_id == device_id) {
+                if existing.owner == owner {
+                    if let Some(tok) = expected_token
+                        && existing.fencing_token != tok
+                    {
+                        return Err(IosmuxError::PhaseViolation {
+                            host: device_id.to_string(),
+                            detail: format!(
+                                "fencing check failed for `{device_id}`: stale fencing token {tok}, current token is {} (owner `{owner}`)",
+                                existing.fencing_token
+                            ),
+                        });
+                    }
+                    Self::refresh_existing_lease(existing, ttl, note, now, true);
+                    *dirty = true;
+                    return Ok(existing.clone());
+                }
+                return Err(IosmuxError::PhaseViolation {
+                    host: device_id.to_string(),
+                    detail: format!(
+                        "device `{device_id}` is already leased by `{}` ({}s remaining, lease_id={})",
+                        existing.owner,
+                        existing.remaining_secs(now),
+                        existing.lease_id
+                    ),
+                });
+            }
+
+            if let Some(tok) = expected_token {
+                match store.device_last_holder.get(device_id) {
+                    Some(last) if last.owner == owner && last.fencing_token == tok => {}
+                    Some(last) => {
+                        return Err(IosmuxError::PhaseViolation {
+                            host: device_id.to_string(),
+                            detail: format!(
+                                "fencing check failed for `{device_id}`: lease expired and device was subsequently held by `{}` (token {}); expected owner `{owner}` (token {tok})",
+                                last.owner, last.fencing_token
+                            ),
+                        });
+                    }
+                    None => {
+                        return Err(IosmuxError::PhaseViolation {
+                            host: device_id.to_string(),
+                            detail: format!(
+                                "fencing check failed for `{device_id}`: no matching prior lease (expected owner `{owner}`, token {tok}; lease was forcibly released or cleared)"
+                            ),
+                        });
+                    }
+                }
+            }
+
+            self.ensure_no_fifo_waiter_ahead(device_id, owner, now)?;
+            let lease = Self::build_new_lease(store, device_id, owner, ttl, note, pid, now);
+            store.leases.push(lease.clone());
+            *dirty = true;
+            Ok(lease)
+        })?;
         Ok(Some(lease))
     }
 
@@ -683,7 +832,7 @@ impl LeaseManager {
         self.with_exclusive_store(|store, now, dirty| {
             if let Some(existing) = store.leases.iter_mut().find(|l| l.device_id == device_id) {
                 if existing.owner == owner {
-                    Self::refresh_existing_lease(existing, ttl, note, now);
+                    Self::refresh_existing_lease(existing, ttl, note, now, false);
                     *dirty = true;
                     return Ok(existing.clone());
                 }
@@ -697,6 +846,7 @@ impl LeaseManager {
                     ),
                 });
             }
+            self.ensure_no_fifo_waiter_ahead(device_id, owner, now)?;
             let lease = Self::build_new_lease(store, device_id, owner, ttl, note, pid, now);
             store.leases.push(lease.clone());
             *dirty = true;
@@ -767,26 +917,55 @@ impl LeaseManager {
                     .iter_mut()
                     .find(|l| l.device_id == cand.id && l.owner == owner)
                 {
-                    Self::refresh_existing_lease(existing, ttl, note, now);
+                    Self::refresh_existing_lease(existing, ttl, note, now, false);
                     *dirty = true;
                     return Ok(existing.clone());
                 }
             }
-            // Otherwise pick the first unleased candidate
+            // Otherwise pick the first unleased candidate with no live FIFO waiter ahead.
+            let (live_tickets, _) = self.scan_and_prune_queue_unlocked(now, None)?;
+            let mut skipped_for_queue = 0usize;
             for cand in &candidates {
-                if !store.leases.iter().any(|l| l.device_id == cand.id) {
-                    let lease = Self::build_new_lease(store, &cand.id, owner, ttl, note, pid, now);
-                    store.leases.push(lease.clone());
-                    *dirty = true;
-                    return Ok(lease);
+                if store.leases.iter().any(|l| l.device_id == cand.id) {
+                    continue;
                 }
+                let claimed_by_waiter = live_tickets.iter().any(|(_, t)| {
+                    t.owner != owner && t.candidate_device_ids.iter().any(|d| d == &cand.id)
+                });
+                if claimed_by_waiter {
+                    skipped_for_queue += 1;
+                    continue;
+                }
+                let lease = Self::build_new_lease(store, &cand.id, owner, ttl, note, pid, now);
+                store.leases.push(lease.clone());
+                *dirty = true;
+                return Ok(lease);
             }
-            Err(IosmuxError::PhaseViolation {
-                host: "lease-pool".to_string(),
-                detail: format!(
+            let detail = if skipped_for_queue > 0 {
+                let cand_ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
+                let ahead = live_tickets
+                    .iter()
+                    .filter(|(_, t)| {
+                        t.owner != owner
+                            && t.candidate_device_ids
+                                .iter()
+                                .any(|d| cand_ids.contains(d))
+                    })
+                    .count();
+                format!(
+                    "all {} matching device(s) are currently leased or reserved by FIFO waiters: {}",
+                    candidates.len(),
+                    Self::format_busy_summary(store, &cand_ids, now, ahead)
+                )
+            } else {
+                format!(
                     "all {} matching device(s) are currently leased",
                     candidates.len()
-                ),
+                )
+            };
+            Err(IosmuxError::PhaseViolation {
+                host: "lease-pool".to_string(),
+                detail,
             })
         })
     }
@@ -868,7 +1047,8 @@ impl LeaseManager {
                     ),
                 });
             }
-            entry.expires_at = (now + Duration::seconds(ttl)).to_rfc3339();
+            entry.expires_at =
+                Self::compute_refreshed_expiry(entry, ttl, now, true).to_rfc3339();
             entry.last_heartbeat_at = Some(now);
             *dirty = true;
             Ok(entry.clone())
@@ -904,7 +1084,7 @@ impl LeaseManager {
                     ),
                 });
             }
-            entry.expires_at = (now + Duration::seconds(ttl)).to_rfc3339();
+            entry.expires_at = Self::compute_refreshed_expiry(entry, ttl, now, true).to_rfc3339();
             entry.last_heartbeat_at = Some(now);
             *dirty = true;
             Ok(entry.clone())
@@ -940,8 +1120,13 @@ impl LeaseManager {
                     ),
                 });
             }
+            let removed = store.leases.remove(idx);
+            if force {
+                // Tombstone last holder so a forcibly evicted owner cannot silently recover via fencing.
+                store.device_last_holder.remove(&removed.device_id);
+            }
             *dirty = true;
-            Ok(store.leases.remove(idx))
+            Ok(removed)
         })
     }
 
@@ -1158,7 +1343,7 @@ impl LeaseManager {
                     .iter_mut()
                     .find(|l| l.device_id == *dev_id && l.owner == owner)
                 {
-                    Self::refresh_existing_lease(existing, ttl, purpose, now);
+                    Self::refresh_existing_lease(existing, ttl, purpose, now, false);
                     *dirty = true;
                     return Ok(EnqueueOutcome::Acquired(existing.clone()));
                 }
@@ -1255,7 +1440,7 @@ impl LeaseManager {
                     .iter_mut()
                     .find(|l| l.device_id == *dev_id && l.owner == owner)
                 {
-                    Self::refresh_existing_lease(existing, ttl, purpose, now);
+                    Self::refresh_existing_lease(existing, ttl, purpose, now, false);
                     *dirty = true;
                     let _ = std::fs::remove_file(&ticket_path);
                     return Ok(ClaimPollOutcome::Acquired(existing.clone()));
@@ -1967,6 +2152,201 @@ mod tests {
             ino_before, ino_after,
             "read-only lease ops and pending FIFO polls must not rewrite+fsync leases.json"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_auto_lease_and_heartbeat_never_shorten_explicit_long_ttl() {
+        let (dir, mgr) = temp_mgr("extend-only");
+
+        let parse_exp = |l: &DeviceLease| {
+            DateTime::parse_from_rfc3339(&l.expires_at)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let explicit = mgr
+            .acquire_with_pid("sim-long", "agent-a", 3600, Some("manual".into()), None)
+            .unwrap();
+        let initial_expiry = parse_exp(&explicit);
+
+        // Auto-lease renewal with a short TTL (60s) must NEVER shorten the 3600s lease.
+        let after_auto = mgr
+            .ensure_auto_lease("sim-long", "agent-a", 60, Some("exec tap".into()))
+            .unwrap()
+            .expect("auto-lease enabled");
+        assert!(
+            parse_exp(&after_auto) >= initial_expiry,
+            "ensure_auto_lease shortened expiry from {initial_expiry} to {}",
+            after_auto.expires_at
+        );
+        assert!(after_auto.remaining_secs(Utc::now()) > 3000);
+        assert_eq!(after_auto.pid, None);
+
+        // Fenced auto-lease renewal and heartbeat `renew_fenced` must also preserve the longer TTL.
+        let after_fenced = mgr
+            .ensure_auto_lease_fenced(
+                "sim-long",
+                "agent-a",
+                Some(explicit.fencing_token),
+                60,
+                None,
+            )
+            .unwrap()
+            .expect("auto-lease enabled");
+        assert!(parse_exp(&after_fenced) >= initial_expiry);
+
+        let after_hb = mgr
+            .renew_fenced("sim-long", "agent-a", explicit.fencing_token, 60)
+            .unwrap();
+        assert!(parse_exp(&after_hb) >= initial_expiry);
+
+        // A *longer* auto-lease TTL extends forward normally.
+        let extended = mgr
+            .ensure_auto_lease("sim-long", "agent-a", 7200, None)
+            .unwrap()
+            .expect("auto-lease enabled");
+        assert!(parse_exp(&extended) > initial_expiry);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_auto_lease_fenced_idle_recovery_vs_foreign_or_forced_eviction() {
+        let (dir, mgr) = temp_mgr("fenced-idle");
+
+        let expire_device = |device_id: &str| {
+            let mut store = mgr.read_store_unlocked().unwrap();
+            for l in &mut store.leases {
+                if l.device_id == device_id {
+                    l.expires_at = (Utc::now() - Duration::seconds(10)).to_rfc3339();
+                }
+            }
+            mgr.write_store_unlocked(&store).unwrap();
+        };
+
+        // 1. Acquire initial lease and simulate uncontested idle expiry.
+        let l1 = mgr
+            .ensure_auto_lease_fenced("sim-fence", "agent-a", None, 60, Some("init".into()))
+            .unwrap()
+            .expect("auto-lease enabled");
+        expire_device("sim-fence");
+
+        // Same owner with last fencing token recovers cleanly with a strictly higher token!
+        let l2 = mgr
+            .ensure_auto_lease_fenced(
+                "sim-fence",
+                "agent-a",
+                Some(l1.fencing_token),
+                60,
+                Some("idle-recover".into()),
+            )
+            .unwrap()
+            .expect("auto-lease enabled");
+        assert_eq!(l2.owner, "agent-a");
+        assert!(l2.fencing_token > l1.fencing_token);
+
+        // 2. Stale token while same owner already holds a newer active lease MUST fail closed.
+        let stale_err = mgr
+            .ensure_auto_lease_fenced("sim-fence", "agent-a", Some(l1.fencing_token), 60, None)
+            .unwrap_err();
+        assert!(
+            matches!(stale_err, IosmuxError::PhaseViolation { ref detail, .. } if detail.contains("fencing check failed")),
+            "expected fencing check failure, got {stale_err:?}"
+        );
+
+        // 3. Idle expiry followed by foreign acquire + release MUST fail closed for old token.
+        expire_device("sim-fence");
+        let foreign = mgr.acquire("sim-fence", "agent-b", 60, None).unwrap();
+        assert!(foreign.fencing_token > l2.fencing_token);
+        mgr.release("sim-fence", Some("agent-b"), false).unwrap();
+
+        let foreign_err = mgr
+            .ensure_auto_lease_fenced("sim-fence", "agent-a", Some(l2.fencing_token), 60, None)
+            .unwrap_err();
+        assert!(
+            matches!(foreign_err, IosmuxError::PhaseViolation { ref detail, .. } if detail.contains("fencing check failed")),
+            "expected foreign-intervention fencing failure, got {foreign_err:?}"
+        );
+
+        // 4. Explicit force-release tombstones `device_last_holder` so old token fails closed.
+        let l3 = mgr
+            .ensure_auto_lease_fenced("sim-fence", "agent-a", None, 60, None)
+            .unwrap()
+            .expect("auto-lease enabled");
+        mgr.release("sim-fence", None, true).unwrap();
+
+        let force_err = mgr
+            .ensure_auto_lease_fenced("sim-fence", "agent-a", Some(l3.fencing_token), 60, None)
+            .unwrap_err();
+        assert!(
+            matches!(force_err, IosmuxError::PhaseViolation { ref detail, .. } if detail.contains("fencing check failed")),
+            "expected force-release tombstone fencing failure, got {force_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_waiting_acquire_and_auto_lease_respect_fifo_queue() {
+        let (dir, mgr) = temp_mgr("fifo-no-jump");
+        let qdir = mgr.queue_dir();
+        std::fs::create_dir_all(&qdir).unwrap();
+        let now = Utc::now();
+
+        // Plant a live FIFO queue ticket for `waiter-1` waiting on `sim-q`.
+        let ticket = QueueTicket {
+            ticket_id: "00000000000000000001-0000000001-0000000001.json".into(),
+            owner: "waiter-1".into(),
+            candidate_device_ids: vec!["sim-q".into()],
+            pid: std::process::id(),
+            host: crate::sessions::local_hostname(),
+            proc_start_ticks: crate::sessions::read_local_process_start_ticks(std::process::id()),
+            enqueued_at: now - Duration::seconds(1),
+            expires_at: now + Duration::seconds(300),
+        };
+        std::fs::write(
+            qdir.join(&ticket.ticket_id),
+            serde_json::to_string(&ticket).unwrap(),
+        )
+        .unwrap();
+
+        // Non-waiting acquire, auto-lease, and acquire_matching for another owner MUST NOT jump ahead!
+        let err_acq = mgr.acquire("sim-q", "jumper", 60, None).unwrap_err();
+        assert!(
+            matches!(err_acq, IosmuxError::PhaseViolation { ref detail, .. } if detail.contains("waiter-1")),
+            "expected FIFO queue rejection for acquire, got {err_acq:?}"
+        );
+
+        let err_auto = mgr
+            .ensure_auto_lease("sim-q", "jumper", 60, None)
+            .unwrap_err();
+        assert!(
+            matches!(err_auto, IosmuxError::PhaseViolation { ref detail, .. } if detail.contains("waiter-1")),
+            "expected FIFO queue rejection for ensure_auto_lease, got {err_auto:?}"
+        );
+
+        let devices: Vec<DeviceConfig> = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "sim-q",
+                "driver": "sim",
+                "kind": "iphone_sim",
+                "udid": "UDID-Q",
+                "enabled": true
+            }))
+            .unwrap(),
+        ];
+        let err_match = mgr
+            .acquire_matching(&devices, None, None, "jumper", 60, None)
+            .unwrap_err();
+        assert!(
+            matches!(err_match, IosmuxError::PhaseViolation { .. }),
+            "expected FIFO queue rejection for acquire_matching, got {err_match:?}"
+        );
+
+        // The queued waiter itself IS allowed to acquire `sim-q`.
+        let lease = mgr.acquire("sim-q", "waiter-1", 60, None).unwrap();
+        assert_eq!(lease.owner, "waiter-1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

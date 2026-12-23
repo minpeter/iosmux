@@ -358,6 +358,17 @@ impl ColdBootPermit {
         self.remote.as_ref()
     }
 
+    pub fn is_remote_lock_lost(&self) -> bool {
+        self.remote.as_ref().is_some_and(RemoteLockLease::is_lost)
+    }
+
+    pub async fn wait_remote_lock_lost(&self) {
+        match self.remote.as_ref() {
+            Some(remote) => remote.wait_lost().await,
+            None => std::future::pending().await,
+        }
+    }
+
     pub async fn release(mut self) -> Result<()> {
         if let Some(remote) = self.remote.take() {
             let _ = remote.release().await?;
@@ -392,6 +403,17 @@ impl BuildPermit {
 
     pub fn remote_lease(&self) -> Option<&RemoteLockLease> {
         self.remote.as_ref()
+    }
+
+    pub fn is_remote_lock_lost(&self) -> bool {
+        self.remote.as_ref().is_some_and(RemoteLockLease::is_lost)
+    }
+
+    pub async fn wait_remote_lock_lost(&self) {
+        match self.remote.as_ref() {
+            Some(remote) => remote.wait_lost().await,
+            None => std::future::pending().await,
+        }
     }
 
     pub async fn release(mut self) -> Result<()> {
@@ -438,6 +460,17 @@ impl CrawlPermit {
         self.remote.as_ref()
     }
 
+    pub fn is_remote_lock_lost(&self) -> bool {
+        self.remote.as_ref().is_some_and(RemoteLockLease::is_lost)
+    }
+
+    pub async fn wait_remote_lock_lost(&self) {
+        match self.remote.as_ref() {
+            Some(remote) => remote.wait_lost().await,
+            None => std::future::pending().await,
+        }
+    }
+
     pub async fn release(mut self) -> Result<()> {
         if let Some(remote) = self.remote.take() {
             let _ = remote.release().await?;
@@ -473,6 +506,17 @@ impl UploadPermit {
 
     pub fn remote_lease(&self) -> Option<&RemoteLockLease> {
         self.remote.as_ref()
+    }
+
+    pub fn is_remote_lock_lost(&self) -> bool {
+        self.remote.as_ref().is_some_and(RemoteLockLease::is_lost)
+    }
+
+    pub async fn wait_remote_lock_lost(&self) {
+        match self.remote.as_ref() {
+            Some(remote) => remote.wait_lost().await,
+            None => std::future::pending().await,
+        }
     }
 
     pub async fn release(mut self) -> Result<()> {
@@ -918,6 +962,10 @@ impl HostPhaseGuard {
 
     pub fn has_remote_lock(&self) -> bool {
         self.remote_lock.is_some()
+    }
+
+    pub fn remote_lock_key(&self) -> Option<&str> {
+        self.remote_lock.as_ref().map(RemoteHostLock::host_key)
     }
 
     fn check_config(&self) -> Result<()> {
@@ -2101,5 +2149,100 @@ max_concurrent_sims = 1
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn permits_propagate_remote_lock_loss_and_from_config_shares_canonical_key() {
+        // 1. Different local aliases for SSH hosts share the canonical remote lock key.
+        let cfg: IosmuxConfig = toml::from_str(
+            r#"
+[hosts.macbox]
+transport = "ssh"
+ssh_target = "10.0.0.10"
+
+[hosts.studio]
+transport = "ssh"
+ssh_target = "10.0.0.10"
+"#,
+        )
+        .unwrap();
+        let cfg_mgr = HostPhaseManager::from_config(&cfg);
+        assert_eq!(
+            cfg_mgr.guard_for("macbox").remote_lock_key(),
+            Some(crate::remote_lock::DEFAULT_REMOTE_LOCK_KEY)
+        );
+        assert_eq!(
+            cfg_mgr.guard_for("studio").remote_lock_key(),
+            Some(crate::remote_lock::DEFAULT_REMOTE_LOCK_KEY)
+        );
+
+        // 2. Local-only permit never fires wait_remote_lock_lost().
+        let dir = temp_lock_dir("permit-loss");
+        let local_mgr = HostPhaseManager::with_lock_dir(&dir);
+        let local_build = local_mgr.guard_for("local").acquire_build().await.unwrap();
+        assert!(!local_build.is_remote_lock_lost());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(30),
+                local_build.wait_remote_lock_lost()
+            )
+            .await
+            .is_err()
+        );
+        local_build.release().await.unwrap();
+
+        // 3. BuildPermit, CrawlPermit, UploadPermit, and ColdBootPermit all propagate remote lock loss.
+        let transport = Arc::new(InMemoryRemoteLockTransport::new());
+        let remote_mgr = HostPhaseManager::with_lock_dir(&dir);
+        remote_mgr.configure_host_with_remote_lock(
+            "macbox",
+            2,
+            Duration::from_secs(1),
+            Some(
+                RemoteHostLock::with_transport("macbox", transport.clone())
+                    .with_client_host("linux-a")
+                    .with_lease_ttl(Duration::from_secs(5))
+                    .with_heartbeat_interval(Duration::from_millis(20)),
+            ),
+        );
+        let guard = remote_mgr.guard_for("macbox");
+
+        let build = guard.acquire_build().await.unwrap();
+        assert!(!build.is_remote_lock_lost());
+        transport.break_stale("macbox", true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), build.wait_remote_lock_lost())
+            .await
+            .expect("BuildPermit must surface remote lock loss");
+        assert!(build.is_remote_lock_lost());
+        let _ = build.release().await;
+
+        let crawl = guard.acquire_crawl().await.unwrap();
+        transport.break_stale("macbox", true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), crawl.wait_remote_lock_lost())
+            .await
+            .expect("CrawlPermit must surface remote lock loss");
+        assert!(crawl.is_remote_lock_lost());
+        let _ = crawl.release().await;
+
+        let upload = guard.acquire_upload().await.unwrap();
+        transport.break_stale("macbox", true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), upload.wait_remote_lock_lost())
+            .await
+            .expect("UploadPermit must surface remote lock loss");
+        assert!(upload.is_remote_lock_lost());
+        let _ = upload.release().await;
+
+        let cold = guard
+            .acquire_cold_boot_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap();
+        transport.break_stale("macbox", true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), cold.wait_remote_lock_lost())
+            .await
+            .expect("ColdBootPermit must surface remote lock loss");
+        assert!(cold.is_remote_lock_lost());
+        let _ = cold.release().await;
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

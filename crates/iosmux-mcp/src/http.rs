@@ -18,12 +18,13 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::McpServer;
@@ -31,6 +32,7 @@ use crate::McpServer;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 128;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 256;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Configuration options for the Streamable HTTP MCP transport (`McpServer::run_http`).
@@ -719,8 +721,20 @@ async fn handle_mcp_post(server: &McpServer, req: HttpRequest) -> Vec<u8> {
 
     if method == "initialize" {
         let (session_id, _) = server.sessions.create_http_session();
+        let Some(req_guard) = server
+            .sessions
+            .try_enter_existing_session(&session_id)
+            .await
+        else {
+            return json_http_response(
+                500,
+                "Internal Server Error",
+                &[],
+                &json!({ "error": "failed to initialize session" }),
+            );
+        };
         return match server
-            .handle_jsonrpc_for_session(&session_id, payload)
+            .handle_http_jsonrpc_with_guard(&session_id, payload, req_guard)
             .await
         {
             Some(resp) => json_http_response(200, "OK", &[("Mcp-Session-Id", &session_id)], &resp),
@@ -752,7 +766,7 @@ async fn handle_mcp_post(server: &McpServer, req: HttpRequest) -> Vec<u8> {
         );
     };
 
-    if !server.sessions.has_session(session_id) {
+    let Some(req_guard) = server.sessions.try_enter_existing_session(session_id).await else {
         return json_http_response(
             404,
             "Not Found",
@@ -763,9 +777,12 @@ async fn handle_mcp_post(server: &McpServer, req: HttpRequest) -> Vec<u8> {
                 "error": { "code": -32001, "message": "unknown or expired Mcp-Session-Id" }
             }),
         );
-    }
+    };
 
-    match server.handle_jsonrpc_for_session(session_id, payload).await {
+    match server
+        .handle_http_jsonrpc_with_guard(session_id, payload, req_guard)
+        .await
+    {
         Some(resp) => json_http_response(200, "OK", &[("Mcp-Session-Id", session_id)], &resp),
         None => build_http_response(
             202,
@@ -792,7 +809,7 @@ async fn handle_mcp_delete(server: &McpServer, req: HttpRequest) -> Vec<u8> {
         );
     };
 
-    if !server.sessions.has_session(session_id) {
+    if !server.sessions.has_active_session(session_id).await {
         return json_http_response(
             404,
             "Not Found",
@@ -878,36 +895,56 @@ impl McpServer {
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
-        // Background idle-session reaper: evicts expired HTTP sessions and releases their leases.
+        // Background idle-session reaper: evicts expired HTTP sessions and releases their leases
+        // and checked-out ephemeral clones.
         let reaper_srv = self.clone();
         let reaper_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(reaper_interval);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                let _ = reaper_srv.sessions.evict_idle_sessions(idle_timeout).await;
+                let _ = reaper_srv.evict_idle_sessions(idle_timeout).await;
             }
         });
 
+        let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNECTIONS));
         let accept_srv = self.clone();
         let accept_task = tokio::spawn(async move {
             let mut inflight = JoinSet::new();
             loop {
-                tokio::select! {
+                let permit = tokio::select! {
                     biased;
                     _ = &mut shutdown_rx => break,
+                    res = Arc::clone(&conn_semaphore).acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => {
+                        drop(permit);
+                        break;
+                    }
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((stream, _peer)) => {
                                 let srv = accept_srv.clone();
                                 let c = cfg.clone();
                                 inflight.spawn(async move {
+                                    let _conn_permit = permit;
                                     handle_connection(srv, c, stream).await;
                                 });
                                 while inflight.try_join_next().is_some() {}
                             }
-                            Err(e) => {
-                                return Err(e);
+                            Err(_) => {
+                                drop(permit);
+                                tokio::select! {
+                                    biased;
+                                    _ = &mut shutdown_rx => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                }
+                                continue;
                             }
                         }
                     }

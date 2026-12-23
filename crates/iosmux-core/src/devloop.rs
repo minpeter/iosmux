@@ -592,29 +592,38 @@ pub fn remote_build_slug(
 
 /// Resolve `(slug, remote_src_dir, remote_derived_data_dir)` for a build target.
 ///
-/// Remote SSH builds automatically isolate staging paths per client host (and optional
-/// `session_id`) so multiple workstations/agents sharing a single Mac never overwrite each
-/// other's `/tmp/iosmux-build/<slug>` staging tree or DerivedData cache.
+/// `remote_dd` is keyed strictly by [`project_build_slug`] (serialized safely under the
+/// Phase A build lock) so incremental Xcode builds stay warm instead of fragmenting cold
+/// DerivedData directories per random session ID. `remote_src` is bounded per workstation
+/// (never per random `session_id`) and synced safely inside the Phase A lock.
 pub fn resolve_remote_staging_paths(
     project_root: &Path,
     opts: &RemoteBuildOptions,
 ) -> (String, String, String) {
+    let base_slug = project_build_slug(project_root);
     let client_host_owned = if opts.ssh_target.is_some() {
         Some(local_hostname())
     } else {
         None
     };
-    let slug = remote_build_slug(
-        project_root,
-        client_host_owned.as_deref(),
-        opts.session_id.as_deref(),
-    );
-    let remote_src = format!("/tmp/iosmux-build/{slug}");
-    let remote_dd = format!("/tmp/iosmux-dd/{slug}");
-    (slug, remote_src, remote_dd)
+    let src_slug = remote_build_slug(project_root, client_host_owned.as_deref(), None);
+    let remote_src = format!("/tmp/iosmux-build/{src_slug}");
+    let remote_dd = format!("/tmp/iosmux-dd/{base_slug}");
+    (base_slug, remote_src, remote_dd)
+}
+
+fn is_safe_unquoted_remote_rsync_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('-')
+        && !path.contains("..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
 }
 
 /// Build the incremental `rsync` command vector to push local source to a remote macOS host.
+/// Omits `-s` (`--secluded-args`) for stock macOS `/usr/bin/rsync` (2.6.9 / openrsync) compatibility;
+/// callers pass a sanitized `remote_dir` (`[A-Za-z0-9._-/]`).
 pub fn build_rsync_push_command(
     local_root: &Path,
     ssh_target: &str,
@@ -631,7 +640,6 @@ pub fn build_rsync_push_command(
     vec![
         "rsync".into(),
         "-az".into(),
-        "-s".into(),
         "--delete".into(),
         "--exclude".into(),
         ".git".into(),
@@ -645,6 +653,19 @@ pub fn build_rsync_push_command(
         "Pods/.git".into(),
         src,
         dst,
+    ]
+}
+
+fn build_rsync_pull_command(ssh_target: &str, remote_dir: &str, local_dir: &Path) -> Vec<String> {
+    let remote = remote_dir.trim_end_matches('/');
+    let local = local_dir.display().to_string();
+    let local_trimmed = local.trim_end_matches('/');
+    vec![
+        "rsync".into(),
+        "-az".into(),
+        "--delete".into(),
+        format!("{ssh_target}:{remote}/"),
+        format!("{local_trimmed}/"),
     ]
 }
 
@@ -803,12 +824,9 @@ pub async fn run_remote_xcodebuild_bridge(
         .await?;
 
     // Wrap the entire locked body so EVERY early return and `?` error path explicitly awaits
-    // `permit.release().await` instead of stranding remote SSH locks until TTL expiry.
-    let locked_res: Result<(
-        Option<DevBuildStage>,
-        Option<ArtifactPipelineReport>,
-        Option<AppArtifact>,
-    )> = async {
+    // `permit.release().await` instead of stranding remote SSH locks until TTL expiry, and race
+    // execution against remote SSH lock loss so builds abort immediately if the remote lock drops.
+    let locked_fut = async {
         // 2. Incremental rsync push inside the Phase A build lock so no second agent can clobber files mid-build.
         let build_root = if let Some(ref ssh) = opts.ssh_target {
             let mk = run_host(
@@ -991,15 +1009,41 @@ pub async fn run_remote_xcodebuild_bridge(
             let app_name = crate::ship::sanitize_remote_filename(raw_app_name, "App.app");
             let cache_dir = default_local_build_cache_dir(&slug);
             std::fs::create_dir_all(&cache_dir)?;
-            let dst_app = cache_dir.join(app_name);
-            let pull_cmd = vec![
-                "rsync".into(),
-                "-az".into(),
-                "-s".into(),
-                "--delete".into(),
-                format!("{ssh}:{remote_app}/"),
-                format!("{}/", dst_app.display()),
-            ];
+            let dst_app = cache_dir.join(&app_name);
+            // Stock macOS `/usr/bin/rsync` rejects `-s` (`--secluded-args`). If `remote_app`
+            // contains spaces or shell metacharacters, stage a sanitized symlink under the
+            // locked DerivedData dir so the remote rsync path stays strictly `[A-Za-z0-9._-/]`.
+            let remote_pull_src = if is_safe_unquoted_remote_rsync_path(&remote_app) {
+                remote_app.clone()
+            } else {
+                let stage_dir = format!("{remote_dd}/_iosmux_pull");
+                let staged_link = format!("{stage_dir}/{app_name}");
+                let stage_script = format!(
+                    "mkdir -p {d} && rm -rf {l} && ln -s {src} {l}",
+                    d = sh_quote(&stage_dir),
+                    l = sh_quote(&staged_link),
+                    src = sh_quote(&remote_app),
+                );
+                let stage_out = run_host(stage_script, 30).await?;
+                if !stage_out.ok {
+                    return Ok((
+                        Some(DevBuildStage {
+                            tool: format!("xcodebuild ({}:{})", opts.host_name, scheme),
+                            ok: false,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            produced_artifact: None,
+                            summary: format!(
+                                "failed to stage `{remote_app}` for rsync pull: {}",
+                                stage_out.stderr.trim()
+                            ),
+                        }),
+                        None,
+                        None,
+                    ));
+                }
+                staged_link
+            };
+            let pull_cmd = build_rsync_pull_command(ssh, &remote_pull_src, &dst_app);
             let pull_out = run_command_vec(&pull_cmd, None, None, 180).await?;
             if !pull_out.ok {
                 return Ok((
@@ -1041,8 +1085,31 @@ pub async fn run_remote_xcodebuild_bridge(
             rep,
             Some(AppArtifact::AppBundle { path: local_app }),
         ))
-    }
-    .await;
+    };
+
+    let locked_res: Result<(
+        Option<DevBuildStage>,
+        Option<ArtifactPipelineReport>,
+        Option<AppArtifact>,
+    )> = tokio::select! {
+        biased;
+        _ = permit.wait_remote_lock_lost() => {
+            Err(IosmuxError::PhaseViolation {
+                host: opts.host_name.clone(),
+                detail: "remote Phase A build lock was lost during xcodebuild execution".into(),
+            })
+        }
+        res = locked_fut => {
+            if permit.is_remote_lock_lost() {
+                Err(IosmuxError::PhaseViolation {
+                    host: opts.host_name.clone(),
+                    detail: "remote Phase A build lock was lost during xcodebuild execution".into(),
+                })
+            } else {
+                res
+            }
+        }
+    };
 
     let _ = permit.release().await;
     locked_res
@@ -1130,11 +1197,31 @@ mod tests {
             "/tmp/iosmux-build/MyApp-1234",
         );
         assert_eq!(cmd[0], "rsync");
-        assert!(cmd.contains(&"-s".to_string()));
+        // Stock macOS `/usr/bin/rsync` rejects `-s` / `--secluded-args`.
+        assert!(!cmd.contains(&"-s".to_string()));
+        assert!(!cmd.contains(&"--secluded-args".to_string()));
         assert!(cmd.contains(&"--delete".to_string()));
         assert!(cmd.contains(&"DerivedData".to_string()));
         assert_eq!(cmd[cmd.len() - 2], "/home/dev/MyApp/");
         assert_eq!(cmd[cmd.len() - 1], "macbox:/tmp/iosmux-build/MyApp-1234/");
+
+        let pull = build_rsync_pull_command(
+            "macbox",
+            "/tmp/iosmux-dd/MyApp-1234/_iosmux_pull/My_App.app",
+            Path::new("/home/dev/.cache/iosmux/builds/MyApp-1234/My_App.app"),
+        );
+        assert_eq!(pull[0], "rsync");
+        assert!(!pull.contains(&"-s".to_string()));
+        assert!(!pull.contains(&"--secluded-args".to_string()));
+        assert!(is_safe_unquoted_remote_rsync_path(
+            "/tmp/iosmux-dd/MyApp-1234/Build/Products/Debug-iphonesimulator/MyApp.app"
+        ));
+        assert!(!is_safe_unquoted_remote_rsync_path(
+            "/tmp/iosmux-dd/MyApp-1234/Build/Products/Debug-iphonesimulator/My App (Beta).app"
+        ));
+        assert!(!is_safe_unquoted_remote_rsync_path(
+            "/tmp/iosmux-dd/MyApp-1234/MyApp$(whoami).app"
+        ));
     }
 
     #[test]
@@ -1182,12 +1269,18 @@ CompileSwift normal x86_64 ContentView.swift
         };
         let mut opts_2 = opts_1.clone();
         opts_2.session_id = Some("sess-2".into());
-        let (_s1, src1, dd1) = resolve_remote_staging_paths(root, &opts_1);
-        let (_s2, src2, dd2) = resolve_remote_staging_paths(root, &opts_2);
-        assert_ne!(src1, src2);
-        assert_ne!(dd1, dd2);
+        let (s1, src1, dd1) = resolve_remote_staging_paths(root, &opts_1);
+        let (s2, src2, dd2) = resolve_remote_staging_paths(root, &opts_2);
+        // DerivedData stays warm & strictly keyed by project_build_slug (never fragmented by random session_id).
+        assert_eq!(s1, base);
+        assert_eq!(s2, base);
+        assert_eq!(dd1, format!("/tmp/iosmux-dd/{base}"));
+        assert_eq!(dd1, dd2);
+        // Remote source staging is bounded per workstation (not leaked per random session_id).
+        assert_eq!(src1, src2);
         assert!(src1.starts_with("/tmp/iosmux-build/"));
-        assert!(dd1.starts_with("/tmp/iosmux-dd/"));
+        assert!(!src1.contains("sess-1"));
+        assert!(!dd1.contains("sess-1"));
 
         // Local build with no session_id keeps exact default project_build_slug.
         opts_1.ssh_target = None;

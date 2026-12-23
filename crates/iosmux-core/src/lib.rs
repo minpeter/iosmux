@@ -15,6 +15,7 @@ pub mod lease;
 pub mod maestro;
 pub mod phase_lock;
 pub mod proxy;
+pub mod remote_lock;
 pub mod report;
 pub mod resilience;
 pub mod router;
@@ -39,6 +40,7 @@ pub use artifact::{
 };
 pub use audit::{AuditSeverity, AxAuditIssue, AxAuditReport, audit_ax_snapshot};
 pub use config::{
+    DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_LOCK_TIMEOUT_SECS, DEFAULT_XCTEST_TIMEOUT_SECS,
     DeviceConfig, HostConfig, HostProviderKind, HostTransport, IosmuxConfig, QaConfig, SimBackend,
     SimslimMode, X86SimFidelity, X86SimParkMode, resolve_config_path,
 };
@@ -49,9 +51,9 @@ pub use crawler::{
 pub use devloop::{
     DevBuildStage, DevLoopMode, DevLoopReport, DevTargetKind, RemoteBuildOptions,
     build_rsync_push_command, classify_dev_target, extract_default_scheme_from_list_json,
-    project_build_slug, resolve_remote_build_options, resolve_xcode_project_layout,
-    run_dev_build_stage, run_dev_build_stage_with_options, run_remote_xcodebuild_bridge,
-    summarize_xcodebuild_errors,
+    project_build_slug, remote_build_slug, resolve_remote_build_options,
+    resolve_remote_staging_paths, resolve_xcode_project_layout, run_dev_build_stage,
+    run_dev_build_stage_with_options, run_remote_xcodebuild_bridge, summarize_xcodebuild_errors,
 };
 pub use diff::{
     DiffMask, VisualDiffOptions, VisualDiffReport, compare_rgb_frames, resize_rgb_bilinear,
@@ -77,11 +79,19 @@ pub use launch::{LaunchBenchReport, LaunchSample, measure_cold_launch};
 pub use lease::{DeviceLease, LeaseManager};
 pub use maestro::{export_maestro_yaml, import_maestro_yaml};
 pub use phase_lock::{
-    BuildPermit, ColdBootPermit, CrawlPermit, HostLockProbe, HostPhaseGuard, HostPhaseManager,
+    BuildPermit, ColdBootPermit, CrawlPermit, HostLockFileStatus, HostLockInspection,
+    HostLockProbe, HostPhaseGuard, HostPhaseManager, LockHolderInfo, StaleLockCleanupReport,
+    UploadPermit, break_stale_locks, default_lock_dir, inspect_host_locks, probe_host_locks,
 };
 pub use proxy::{
     ProxyMockRule, ProxySession, ProxyStartSpec, generate_mitm_addon_py, list_proxy_sidecars,
     load_mock_rules_file, start_proxy_sidecar, stop_proxy_sidecar,
+};
+pub use remote_lock::{
+    DEFAULT_REMOTE_HEARTBEAT_INTERVAL_SECS, DEFAULT_REMOTE_LEASE_TTL_SECS,
+    DEFAULT_REMOTE_LOCK_BASE_DIR, InMemoryRemoteLockTransport, RemoteAcquireOutcome,
+    RemoteAcquireRequest, RemoteHostLock, RemoteLockLease, RemoteLockMetadata, RemoteLockPhase,
+    RemoteLockTransport, SshRemoteLockTransport, sanitize_lock_segment,
 };
 pub use report::{
     escape_html, inline_jpeg_data_uri, render_crawl_html, render_flow_trace_html,
@@ -99,8 +109,10 @@ pub use sessions::{
     probe_managed_service, read_managed_service_logs, start_managed_service, stop_managed_service,
 };
 pub use ship::{
-    ShipDestination, ShipOptions, ShipReport, ShipStageResult, build_testflight_upload_command,
-    build_usb_install_command, run_ship_pipeline,
+    ArchiveOptions, ArchiveReport, ShipDestination, ShipHostLockInfo, ShipLockPhase, ShipOptions,
+    ShipReport, ShipStageResult, build_archive_command, build_export_archive_command,
+    build_testflight_upload_command, build_usb_install_command, run_archive_pipeline,
+    run_ship_pipeline, run_ship_pipeline_with_lease_manager,
 };
 pub use shrink::{
     ShrinkOptions, ShrinkReport, ddmin_indices, shrink_flow_on_driver, shrink_flow_with_predicate,

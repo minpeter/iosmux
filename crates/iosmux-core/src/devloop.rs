@@ -15,17 +15,20 @@
 //! 6. Optional managed preview/stream service startup (`serve-sim`, `tapflow`, `peek`, `x86sim-hub`)
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::artifact::{ArtifactPipelineReport, inspect_artifact_for_lanes};
-use crate::config::{HostConfig, HostTransport, IosmuxConfig};
+use crate::config::{
+    DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_LOCK_TIMEOUT_SECS, HostConfig, HostTransport, IosmuxConfig,
+};
 use crate::ecosystem::{ExternalToolOutput, build_peek_command, run_command_vec, run_xtool};
 use crate::error::{IosmuxError, Result};
 use crate::lease::DeviceLease;
 use crate::phase_lock::HostPhaseManager;
+use crate::remote_lock::{local_hostname, sanitize_lock_segment};
 use crate::sessions::ManagedService;
 use crate::types::AppArtifact;
 
@@ -84,6 +87,38 @@ pub struct RemoteBuildOptions {
     pub destination: Option<String>,
     /// Extra raw `xcodebuild` arguments.
     pub extra_args: Vec<String>,
+    /// Optional session/agent differentiator isolating remote staging & DerivedData directories.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Optional full [`HostConfig`] propagating remote lock and timeout settings to [`HostPhaseManager`].
+    #[serde(default)]
+    pub host_config: Option<HostConfig>,
+    /// Optional override for `xcodebuild` timeout in seconds (defaults to host config or 600s).
+    #[serde(default)]
+    pub build_timeout_secs: Option<u64>,
+    /// Optional override for Phase A lock acquisition deadline in seconds (defaults to host config or 300s).
+    #[serde(default)]
+    pub lock_timeout_secs: Option<u64>,
+}
+
+impl Default for RemoteBuildOptions {
+    fn default() -> Self {
+        Self {
+            host_name: "local".to_string(),
+            ssh_target: None,
+            scheme: None,
+            configuration: "Debug".to_string(),
+            sdk: "iphonesimulator".to_string(),
+            build_jobs: 2,
+            enforce_two_phase: true,
+            destination: None,
+            extra_args: Vec::new(),
+            session_id: None,
+            host_config: None,
+            build_timeout_secs: None,
+            lock_timeout_secs: None,
+        }
+    }
 }
 
 impl RemoteBuildOptions {
@@ -102,6 +137,54 @@ impl RemoteBuildOptions {
             enforce_two_phase: host.enforce_two_phase,
             destination: None,
             extra_args: Vec::new(),
+            session_id: None,
+            host_config: Some(host.clone()),
+            build_timeout_secs: host.build_timeout_secs,
+            lock_timeout_secs: host.lock_timeout_secs,
+        }
+    }
+
+    pub fn effective_lock_timeout(&self) -> Duration {
+        let secs = self
+            .lock_timeout_secs
+            .or_else(|| self.host_config.as_ref().and_then(|h| h.lock_timeout_secs))
+            .unwrap_or(DEFAULT_LOCK_TIMEOUT_SECS)
+            .max(1);
+        Duration::from_secs(secs)
+    }
+
+    pub fn effective_build_timeout_secs(&self) -> u64 {
+        self.build_timeout_secs
+            .or_else(|| self.host_config.as_ref().and_then(|h| h.build_timeout_secs))
+            .unwrap_or(DEFAULT_BUILD_TIMEOUT_SECS)
+            .max(1)
+    }
+
+    /// Derive a [`HostConfig`] suitable for registering this build host with [`HostPhaseManager`].
+    pub fn effective_host_config(&self) -> HostConfig {
+        if let Some(ref cfg) = self.host_config {
+            let mut merged = cfg.clone();
+            if self.lock_timeout_secs.is_some() {
+                merged.lock_timeout_secs = self.lock_timeout_secs;
+            }
+            if self.build_timeout_secs.is_some() {
+                merged.build_timeout_secs = self.build_timeout_secs;
+            }
+            merged
+        } else {
+            HostConfig {
+                transport: if self.ssh_target.is_some() {
+                    HostTransport::Ssh
+                } else {
+                    HostTransport::Local
+                },
+                ssh_target: self.ssh_target.clone(),
+                enforce_two_phase: self.enforce_two_phase,
+                build_jobs: self.build_jobs.max(1),
+                lock_timeout_secs: self.lock_timeout_secs,
+                build_timeout_secs: self.build_timeout_secs,
+                ..Default::default()
+            }
         }
     }
 }
@@ -479,6 +562,58 @@ pub fn project_build_slug(project_root: &Path) -> String {
     )
 }
 
+/// Compute a filesystem-safe build staging slug isolated by optional client host and session ID.
+///
+/// Preserves the exact [`project_build_slug`] default when both `client_host` and `session_id`
+/// are `None` (or empty), while isolating staging directories when multiple hosts or sessions
+/// target the same remote macOS build machine.
+pub fn remote_build_slug(
+    project_root: &Path,
+    client_host: Option<&str>,
+    session_id: Option<&str>,
+) -> String {
+    let base = project_build_slug(project_root);
+    let host_part = client_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_lock_segment);
+    let session_part = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_lock_segment);
+
+    match (host_part, session_part) {
+        (None, None) => base,
+        (Some(h), None) => format!("{base}-{h}"),
+        (None, Some(s)) => format!("{base}-{s}"),
+        (Some(h), Some(s)) => format!("{base}-{h}-{s}"),
+    }
+}
+
+/// Resolve `(slug, remote_src_dir, remote_derived_data_dir)` for a build target.
+///
+/// Remote SSH builds automatically isolate staging paths per client host (and optional
+/// `session_id`) so multiple workstations/agents sharing a single Mac never overwrite each
+/// other's `/tmp/iosmux-build/<slug>` staging tree or DerivedData cache.
+pub fn resolve_remote_staging_paths(
+    project_root: &Path,
+    opts: &RemoteBuildOptions,
+) -> (String, String, String) {
+    let client_host_owned = if opts.ssh_target.is_some() {
+        Some(local_hostname())
+    } else {
+        None
+    };
+    let slug = remote_build_slug(
+        project_root,
+        client_host_owned.as_deref(),
+        opts.session_id.as_deref(),
+    );
+    let remote_src = format!("/tmp/iosmux-build/{slug}");
+    let remote_dd = format!("/tmp/iosmux-dd/{slug}");
+    (slug, remote_src, remote_dd)
+}
+
 /// Build the incremental `rsync` command vector to push local source to a remote macOS host.
 pub fn build_rsync_push_command(
     local_root: &Path,
@@ -496,6 +631,7 @@ pub fn build_rsync_push_command(
     vec![
         "rsync".into(),
         "-az".into(),
+        "-s".into(),
         "--delete".into(),
         "--exclude".into(),
         ".git".into(),
@@ -605,12 +741,13 @@ fn default_local_build_cache_dir(slug: &str) -> PathBuf {
 }
 
 /// Run the full transparent incremental `xcodebuild` bridge:
-/// 1. Incremental `rsync` source -> remote macOS host (skipped if local macOS)
-/// 2. Acquire cross-process `HostPhaseManager` exclusive build lock + `xcrun simctl shutdown all`
-/// 3. Auto-discover scheme via `xcodebuild -list -json` (if omitted)
-/// 4. Execute `xcodebuild -jobs N -sdk <sdk> -configuration <cfg> -derivedDataPath <dd> build`
-/// 5. Pull built `.app` back to Linux local cache `~/.cache/iosmux/builds/<slug>/<App>.app`
-/// 6. Inspect Mach-O slices and return `AppArtifact::AppBundle` ready for `iosmux dev`
+/// 1. Acquire Phase A exclusive host lock (local + cross-process + optional remote SSH lock)
+/// 2. Incremental `rsync` source -> isolated remote macOS staging dir (INSIDE the Phase A lock!)
+/// 3. Enforce 2-Phase Isolation (`xcrun simctl shutdown all`) when configured
+/// 4. Auto-discover scheme via `xcodebuild -list -json` (if omitted)
+/// 5. Execute `xcodebuild -jobs N -sdk <sdk> -configuration <cfg> -derivedDataPath <dd> build`
+/// 6. Pull built `.app` back to Linux local cache `~/.cache/iosmux/builds/<slug>/<App>.app`
+/// 7. Release Phase A lock cleanly, inspect Mach-O slices, and return `AppArtifact::AppBundle`
 pub async fn run_remote_xcodebuild_bridge(
     target: &str,
     opts: &RemoteBuildOptions,
@@ -622,9 +759,7 @@ pub async fn run_remote_xcodebuild_bridge(
 )> {
     let started = Instant::now();
     let (local_root, proj_rel, is_workspace) = resolve_xcode_project_layout(target)?;
-    let slug = project_build_slug(&local_root);
-    let remote_src = format!("/tmp/iosmux-build/{slug}");
-    let remote_dd = format!("/tmp/iosmux-dd/{slug}");
+    let (slug, remote_src, remote_dd) = resolve_remote_staging_paths(&local_root, opts);
 
     // Helper to execute a shell command on the build host (SSH or local).
     let run_host = |script: String, timeout_secs: u64| {
@@ -647,207 +782,191 @@ pub async fn run_remote_xcodebuild_bridge(
         }
     };
 
-    // 1. Incremental rsync push when building on a remote SSH Mac (e.g. macbox).
-    let build_root = if let Some(ref ssh) = opts.ssh_target {
-        let mk = run_host(
-            format!(
-                "mkdir -p {} {}",
-                sh_quote(&remote_src),
-                sh_quote(&remote_dd)
-            ),
-            30,
-        )
-        .await?;
-        if !mk.ok {
-            return Ok((
-                Some(DevBuildStage {
-                    tool: format!("xcodebuild-bridge ({})", opts.host_name),
-                    ok: false,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    produced_artifact: None,
-                    summary: format!(
-                        "failed to prepare remote staging dir on `{ssh}`: {}",
-                        mk.stderr.trim()
-                    ),
-                }),
-                None,
-                None,
-            ));
-        }
-
-        let rsync_cmd = build_rsync_push_command(&local_root, ssh, &remote_src);
-        let sync_out = run_command_vec(&rsync_cmd, None, None, 180).await?;
-        if !sync_out.ok {
-            return Ok((
-                Some(DevBuildStage {
-                    tool: format!("xcodebuild-bridge ({})", opts.host_name),
-                    ok: false,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    produced_artifact: None,
-                    summary: format!("rsync push failed: {}", sync_out.stderr.trim()),
-                }),
-                None,
-                None,
-            ));
-        }
-        remote_src.clone()
-    } else {
-        local_root.display().to_string()
-    };
-
-    // 2. Acquire Phase A exclusive host lock + shutdown simulators (critical for 16GB macbox!).
+    // 1. Configure HostPhaseManager with host_config / remote_lock settings and acquire Phase A
+    //    BEFORE touching the remote staging dir (fixes mid-build `rsync --delete` clobber race!).
     let owned_mgr;
+    let host_cfg = opts.effective_host_config();
     let mgr = match phase_mgr {
-        Some(m) => m,
+        Some(m) => {
+            m.ensure_host_configured(&opts.host_name, &host_cfg);
+            m
+        }
         None => {
             owned_mgr = HostPhaseManager::new();
+            owned_mgr.configure_host(&opts.host_name, &host_cfg);
             &owned_mgr
         }
     };
     let guard = mgr.guard_for(&opts.host_name);
-    let _permit = guard.acquire_build().await;
+    let permit = guard
+        .acquire_build_for_op("xcodebuild", opts.effective_lock_timeout())
+        .await?;
 
-    if opts.enforce_two_phase {
-        let _ = run_host(
-            "xcrun simctl shutdown all >/dev/null 2>&1 || true".into(),
-            60,
-        )
-        .await;
-    }
+    // Wrap the entire locked body so EVERY early return and `?` error path explicitly awaits
+    // `permit.release().await` instead of stranding remote SSH locks until TTL expiry.
+    let locked_res: Result<(
+        Option<DevBuildStage>,
+        Option<ArtifactPipelineReport>,
+        Option<AppArtifact>,
+    )> = async {
+        // 2. Incremental rsync push inside the Phase A build lock so no second agent can clobber files mid-build.
+        let build_root = if let Some(ref ssh) = opts.ssh_target {
+            let mk = run_host(
+                format!(
+                    "mkdir -p {} {}",
+                    sh_quote(&remote_src),
+                    sh_quote(&remote_dd)
+                ),
+                30,
+            )
+            .await?;
+            if !mk.ok {
+                return Ok((
+                    Some(DevBuildStage {
+                        tool: format!("xcodebuild-bridge ({})", opts.host_name),
+                        ok: false,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        produced_artifact: None,
+                        summary: format!(
+                            "failed to prepare remote staging dir on `{ssh}`: {}",
+                            mk.stderr.trim()
+                        ),
+                    }),
+                    None,
+                    None,
+                ));
+            }
 
-    let proj_flag = if is_workspace {
-        "-workspace"
-    } else {
-        "-project"
-    };
-    let proj_path_on_host = format!("{build_root}/{proj_rel}");
+            let rsync_cmd = build_rsync_push_command(&local_root, ssh, &remote_src);
+            let sync_out = run_command_vec(&rsync_cmd, None, None, 180).await?;
+            if !sync_out.ok {
+                return Ok((
+                    Some(DevBuildStage {
+                        tool: format!("xcodebuild-bridge ({})", opts.host_name),
+                        ok: false,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        produced_artifact: None,
+                        summary: format!("rsync push failed: {}", sync_out.stderr.trim()),
+                    }),
+                    None,
+                    None,
+                ));
+            }
+            remote_src.clone()
+        } else {
+            local_root.display().to_string()
+        };
 
-    // 3. Auto-discover scheme if not explicitly specified.
-    let scheme = if let Some(ref s) = opts.scheme {
-        s.clone()
-    } else {
-        let list_cmd = format!(
-            "cd {} && xcodebuild {} {} -list -json",
-            sh_quote(&build_root),
-            proj_flag,
-            sh_quote(&proj_path_on_host)
-        );
-        let list_out = run_host(list_cmd, 60).await?;
-        if !list_out.ok {
+        if opts.enforce_two_phase {
+            let _ = run_host(
+                "xcrun simctl shutdown all >/dev/null 2>&1 || true".into(),
+                60,
+            )
+            .await;
+        }
+
+        let proj_flag = if is_workspace {
+            "-workspace"
+        } else {
+            "-project"
+        };
+        let proj_path_on_host = format!("{build_root}/{proj_rel}");
+
+        // 3. Auto-discover scheme if not explicitly specified.
+        let scheme = if let Some(ref s) = opts.scheme {
+            s.clone()
+        } else {
+            let list_cmd = format!(
+                "cd {} && xcodebuild {} {} -list -json",
+                sh_quote(&build_root),
+                proj_flag,
+                sh_quote(&proj_path_on_host)
+            );
+            let list_out = run_host(list_cmd, 60).await?;
+            if !list_out.ok {
+                return Ok((
+                    Some(DevBuildStage {
+                        tool: format!("xcodebuild-bridge ({})", opts.host_name),
+                        ok: false,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        produced_artifact: None,
+                        summary: format!(
+                            "xcodebuild -list failed: {}",
+                            summarize_xcodebuild_errors(&list_out.stdout, &list_out.stderr)
+                        ),
+                    }),
+                    None,
+                    None,
+                ));
+            }
+            extract_default_scheme_from_list_json(&list_out.stdout).ok_or_else(|| {
+                IosmuxError::Parse {
+                    context: "xcodebuild -list -json".into(),
+                    detail: "no schemes found in project; pass --scheme <NAME>".into(),
+                }
+            })?
+        };
+
+        // 4. Execute xcodebuild with bounded `-jobs` and deterministic DerivedData path.
+        let mut xb_parts: Vec<String> = vec![
+            format!("cd {}", sh_quote(&build_root)),
+            "&&".into(),
+            "xcodebuild".into(),
+            proj_flag.into(),
+            sh_quote(&proj_path_on_host),
+            "-scheme".into(),
+            sh_quote(&scheme),
+            "-configuration".into(),
+            sh_quote(&opts.configuration),
+            "-sdk".into(),
+            sh_quote(&opts.sdk),
+            "-derivedDataPath".into(),
+            sh_quote(&remote_dd),
+            "-jobs".into(),
+            opts.build_jobs.max(1).to_string(),
+        ];
+        if let Some(ref dest) = opts.destination {
+            xb_parts.push("-destination".into());
+            xb_parts.push(sh_quote(dest));
+        }
+        if opts.sdk.contains("simulator") {
+            xb_parts.push("CODE_SIGNING_ALLOWED=NO".into());
+            xb_parts.push("CODE_SIGNING_REQUIRED=NO".into());
+        }
+        for extra in &opts.extra_args {
+            xb_parts.push(sh_quote(extra));
+        }
+        xb_parts.push("build".into());
+
+        let xb_out = run_host(xb_parts.join(" "), opts.effective_build_timeout_secs()).await?;
+        if !xb_out.ok {
+            let raw_summary = summarize_xcodebuild_errors(&xb_out.stdout, &xb_out.stderr);
+            let summary = rewrite_remote_build_paths(&raw_summary, &build_root, &local_root);
             return Ok((
                 Some(DevBuildStage {
-                    tool: format!("xcodebuild-bridge ({})", opts.host_name),
+                    tool: format!("xcodebuild ({}:{})", opts.host_name, scheme),
                     ok: false,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     produced_artifact: None,
-                    summary: format!(
-                        "xcodebuild -list failed: {}",
-                        summarize_xcodebuild_errors(&list_out.stdout, &list_out.stderr)
-                    ),
+                    summary,
                 }),
                 None,
                 None,
             ));
         }
-        extract_default_scheme_from_list_json(&list_out.stdout).ok_or_else(|| {
-            IosmuxError::Parse {
-                context: "xcodebuild -list -json".into(),
-                detail: "no schemes found in project; pass --scheme <NAME>".into(),
-            }
-        })?
-    };
 
-    // 4. Execute xcodebuild with bounded `-jobs` and deterministic DerivedData path.
-    let mut xb_parts: Vec<String> = vec![
-        format!("cd {}", sh_quote(&build_root)),
-        "&&".into(),
-        "xcodebuild".into(),
-        proj_flag.into(),
-        sh_quote(&proj_path_on_host),
-        "-scheme".into(),
-        sh_quote(&scheme),
-        "-configuration".into(),
-        sh_quote(&opts.configuration),
-        "-sdk".into(),
-        sh_quote(&opts.sdk),
-        "-derivedDataPath".into(),
-        sh_quote(&remote_dd),
-        "-jobs".into(),
-        opts.build_jobs.max(1).to_string(),
-    ];
-    if let Some(ref dest) = opts.destination {
-        xb_parts.push("-destination".into());
-        xb_parts.push(sh_quote(dest));
-    }
-    if opts.sdk.contains("simulator") {
-        xb_parts.push("CODE_SIGNING_ALLOWED=NO".into());
-        xb_parts.push("CODE_SIGNING_REQUIRED=NO".into());
-    }
-    for extra in &opts.extra_args {
-        xb_parts.push(sh_quote(extra));
-    }
-    xb_parts.push("build".into());
-
-    let xb_out = run_host(xb_parts.join(" "), 600).await?;
-    if !xb_out.ok {
-        let raw_summary = summarize_xcodebuild_errors(&xb_out.stdout, &xb_out.stderr);
-        let summary = rewrite_remote_build_paths(&raw_summary, &build_root, &local_root);
-        return Ok((
-            Some(DevBuildStage {
-                tool: format!("xcodebuild ({}:{})", opts.host_name, scheme),
-                ok: false,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                produced_artifact: None,
-                summary,
-            }),
-            None,
-            None,
-        ));
-    }
-
-    // 5. Locate built `.app` bundle inside DerivedData.
-    let products_dir = format!(
-        "{remote_dd}/Build/Products/{}-{}",
-        opts.configuration, opts.sdk
-    );
-    let find_cmd = format!(
-        "ls -1d {}/*.app 2>/dev/null | grep -vE '(-Runner|Tests)\\.app$' | head -n 1",
-        sh_quote(&products_dir)
-    );
-    let find_out = run_host(find_cmd, 30).await?;
-    let remote_app = find_out.stdout.trim().to_string();
-    if remote_app.is_empty() {
-        return Ok((
-            Some(DevBuildStage {
-                tool: format!("xcodebuild ({}:{})", opts.host_name, scheme),
-                ok: false,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                produced_artifact: None,
-                summary: format!("xcodebuild succeeded but no `.app` found in `{products_dir}`"),
-            }),
-            None,
-            None,
-        ));
-    }
-
-    // 6. Pull `.app` back to local Linux cache (or keep direct path if local macOS).
-    let local_app = if let Some(ref ssh) = opts.ssh_target {
-        let app_name = Path::new(&remote_app)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("App.app");
-        let cache_dir = default_local_build_cache_dir(&slug);
-        std::fs::create_dir_all(&cache_dir)?;
-        let dst_app = cache_dir.join(app_name);
-        let pull_cmd = vec![
-            "rsync".into(),
-            "-az".into(),
-            "--delete".into(),
-            format!("{ssh}:{remote_app}/"),
-            format!("{}/", dst_app.display()),
-        ];
-        let pull_out = run_command_vec(&pull_cmd, None, None, 180).await?;
-        if !pull_out.ok {
+        // 5. Locate built `.app` bundle inside DerivedData.
+        let products_dir = format!(
+            "{remote_dd}/Build/Products/{}-{}",
+            opts.configuration, opts.sdk
+        );
+        let find_cmd = format!(
+            "ls -1d {}/*.app 2>/dev/null | grep -vE '(-Runner|Tests)\\.app$' | head -n 1",
+            sh_quote(&products_dir)
+        );
+        let find_out = run_host(find_cmd, 30).await?;
+        let remote_app = find_out.stdout.trim().to_string();
+        if remote_app.is_empty() {
             return Ok((
                 Some(DevBuildStage {
                     tool: format!("xcodebuild ({}:{})", opts.host_name, scheme),
@@ -855,38 +974,78 @@ pub async fn run_remote_xcodebuild_bridge(
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     produced_artifact: None,
                     summary: format!(
-                        "rsync pull of `{remote_app}` failed: {}",
-                        pull_out.stderr.trim()
+                        "xcodebuild succeeded but no `.app` found in `{products_dir}`"
                     ),
                 }),
                 None,
                 None,
             ));
         }
-        dst_app
-    } else {
-        PathBuf::from(&remote_app)
-    };
 
-    let rep = inspect_artifact_for_lanes(&local_app).ok();
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    Ok((
-        Some(DevBuildStage {
-            tool: format!("xcodebuild ({}:{})", opts.host_name, scheme),
-            ok: true,
-            elapsed_ms,
-            produced_artifact: Some(local_app.display().to_string()),
-            summary: format!(
-                "built `{scheme}` ({}/{}) on `{}` -> {}",
-                opts.configuration,
-                opts.sdk,
-                opts.host_name,
-                local_app.display()
-            ),
-        }),
-        rep,
-        Some(AppArtifact::AppBundle { path: local_app }),
-    ))
+        // 6. Pull `.app` back to local Linux cache (or keep direct path if local macOS).
+        let local_app = if let Some(ref ssh) = opts.ssh_target {
+            let raw_app_name = Path::new(&remote_app)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("App.app");
+            let app_name = crate::ship::sanitize_remote_filename(raw_app_name, "App.app");
+            let cache_dir = default_local_build_cache_dir(&slug);
+            std::fs::create_dir_all(&cache_dir)?;
+            let dst_app = cache_dir.join(app_name);
+            let pull_cmd = vec![
+                "rsync".into(),
+                "-az".into(),
+                "-s".into(),
+                "--delete".into(),
+                format!("{ssh}:{remote_app}/"),
+                format!("{}/", dst_app.display()),
+            ];
+            let pull_out = run_command_vec(&pull_cmd, None, None, 180).await?;
+            if !pull_out.ok {
+                return Ok((
+                    Some(DevBuildStage {
+                        tool: format!("xcodebuild ({}:{})", opts.host_name, scheme),
+                        ok: false,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        produced_artifact: None,
+                        summary: format!(
+                            "rsync pull of `{remote_app}` failed: {}",
+                            pull_out.stderr.trim()
+                        ),
+                    }),
+                    None,
+                    None,
+                ));
+            }
+            dst_app
+        } else {
+            PathBuf::from(&remote_app)
+        };
+
+        let rep = inspect_artifact_for_lanes(&local_app).ok();
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok((
+            Some(DevBuildStage {
+                tool: format!("xcodebuild ({}:{})", opts.host_name, scheme),
+                ok: true,
+                elapsed_ms,
+                produced_artifact: Some(local_app.display().to_string()),
+                summary: format!(
+                    "built `{scheme}` ({}/{}) on `{}` -> {}",
+                    opts.configuration,
+                    opts.sdk,
+                    opts.host_name,
+                    local_app.display()
+                ),
+            }),
+            rep,
+            Some(AppArtifact::AppBundle { path: local_app }),
+        ))
+    }
+    .await;
+
+    let _ = permit.release().await;
+    locked_res
 }
 
 fn find_built_app_or_ipa(project_dir: &Path) -> Option<PathBuf> {
@@ -971,6 +1130,7 @@ mod tests {
             "/tmp/iosmux-build/MyApp-1234",
         );
         assert_eq!(cmd[0], "rsync");
+        assert!(cmd.contains(&"-s".to_string()));
         assert!(cmd.contains(&"--delete".to_string()));
         assert!(cmd.contains(&"DerivedData".to_string()));
         assert_eq!(cmd[cmd.len() - 2], "/home/dev/MyApp/");
@@ -994,5 +1154,137 @@ CompileSwift normal x86_64 ContentView.swift
             Path::new("/home/dev/myapp"),
         );
         assert!(local.contains("/home/dev/myapp/ContentView.swift:12:15: error:"));
+    }
+
+    #[test]
+    fn isolated_remote_staging_preserves_default_and_separates_hosts_and_sessions() {
+        let root = Path::new("/home/dev/MyApp");
+        let base = project_build_slug(root);
+        // Preserves deterministic project_build_slug when both differentiators are None.
+        assert_eq!(remote_build_slug(root, None, None), base);
+
+        let host_a = remote_build_slug(root, Some("linux-a"), None);
+        let host_b = remote_build_slug(root, Some("linux-b"), None);
+        assert_ne!(host_a, host_b);
+        assert!(host_a.starts_with(&base));
+        assert!(host_b.starts_with(&base));
+
+        let sess_1 = remote_build_slug(root, Some("linux-a"), Some("agent/1"));
+        let sess_2 = remote_build_slug(root, Some("linux-a"), Some("agent/2"));
+        assert_ne!(sess_1, sess_2);
+        assert!(!sess_1.contains('/'));
+
+        let mut opts_1 = RemoteBuildOptions {
+            host_name: "macbox".into(),
+            ssh_target: Some("macbox".into()),
+            session_id: Some("sess-1".into()),
+            ..Default::default()
+        };
+        let mut opts_2 = opts_1.clone();
+        opts_2.session_id = Some("sess-2".into());
+        let (_s1, src1, dd1) = resolve_remote_staging_paths(root, &opts_1);
+        let (_s2, src2, dd2) = resolve_remote_staging_paths(root, &opts_2);
+        assert_ne!(src1, src2);
+        assert_ne!(dd1, dd2);
+        assert!(src1.starts_with("/tmp/iosmux-build/"));
+        assert!(dd1.starts_with("/tmp/iosmux-dd/"));
+
+        // Local build with no session_id keeps exact default project_build_slug.
+        opts_1.ssh_target = None;
+        opts_1.session_id = None;
+        let (local_slug, _, _) = resolve_remote_staging_paths(root, &opts_1);
+        assert_eq!(local_slug, base);
+    }
+
+    #[tokio::test]
+    async fn remote_xcodebuild_acquires_phase_a_lock_before_remote_mkdir_and_rsync() {
+        let proj_dir =
+            std::env::temp_dir().join(format!("iosmux-devloop-lockorder-{}", std::process::id()));
+        let lock_dir =
+            std::env::temp_dir().join(format!("iosmux-devloop-lockdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proj_dir);
+        let _ = std::fs::remove_dir_all(&lock_dir);
+        std::fs::create_dir_all(proj_dir.join("Demo.xcodeproj")).unwrap();
+
+        let mgr = HostPhaseManager::with_lock_dir(&lock_dir);
+        mgr.register_host("macbox-locktest", 2);
+        // Hold Phase A build permit on this host before calling run_remote_xcodebuild_bridge.
+        let held = mgr
+            .guard_for("macbox-locktest")
+            .acquire_build_for_op("active-build", Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        let opts = RemoteBuildOptions {
+            host_name: "macbox-locktest".into(),
+            // Invalid SSH target: if mkdir/rsync ran BEFORE lock acquisition, this would fail
+            // with an SSH command error instead of PhaseViolation!
+            ssh_target: Some("nonexistent-invalid-ssh-host-must-not-run".into()),
+            lock_timeout_secs: Some(1),
+            ..Default::default()
+        };
+        let err = run_remote_xcodebuild_bridge(&proj_dir.display().to_string(), &opts, Some(&mgr))
+            .await
+            .unwrap_err();
+        match err {
+            IosmuxError::PhaseViolation { host, detail } => {
+                assert_eq!(host, "macbox-locktest");
+                assert!(detail.contains("active-build"));
+            }
+            other => panic!("expected PhaseViolation before rsync/ssh, got {other:?}"),
+        }
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&proj_dir);
+        let _ = std::fs::remove_dir_all(&lock_dir);
+    }
+
+    #[tokio::test]
+    async fn remote_xcodebuild_releases_remote_lock_synchronously_on_early_exit() {
+        use crate::remote_lock::{
+            InMemoryRemoteLockTransport, RemoteHostLock, RemoteLockTransport,
+        };
+        use std::sync::Arc;
+
+        let proj_dir =
+            std::env::temp_dir().join(format!("iosmux-devloop-reltest-{}", std::process::id()));
+        let lock_dir =
+            std::env::temp_dir().join(format!("iosmux-devloop-rellock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proj_dir);
+        let _ = std::fs::remove_dir_all(&lock_dir);
+        std::fs::create_dir_all(proj_dir.join("Demo.xcodeproj")).unwrap();
+
+        let transport = Arc::new(InMemoryRemoteLockTransport::new());
+        let mgr = HostPhaseManager::with_lock_dir(&lock_dir);
+        mgr.configure_host_with_remote_lock(
+            "macbox-rel",
+            2,
+            Duration::from_secs(2),
+            Some(RemoteHostLock::with_transport(
+                "macbox-rel",
+                transport.clone(),
+            )),
+        );
+
+        // Local execution with scheme=None fails early at `xcodebuild -list -json` (no Xcode on Linux / invalid proj).
+        let opts = RemoteBuildOptions {
+            host_name: "macbox-rel".into(),
+            ssh_target: None,
+            scheme: None,
+            enforce_two_phase: false,
+            lock_timeout_secs: Some(2),
+            ..Default::default()
+        };
+        let _ =
+            run_remote_xcodebuild_bridge(&proj_dir.display().to_string(), &opts, Some(&mgr)).await;
+
+        // Remote lock MUST already be released synchronously without waiting for Drop/TTL.
+        assert!(
+            transport.inspect("macbox-rel").await.unwrap().is_empty(),
+            "remote lock must be explicitly released on early return/error paths"
+        );
+
+        let _ = std::fs::remove_dir_all(&proj_dir);
+        let _ = std::fs::remove_dir_all(&lock_dir);
     }
 }

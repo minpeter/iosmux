@@ -163,28 +163,179 @@ fn save_registry(path: &Path, reg: &ServiceRegistryFile) -> Result<()> {
     Ok(())
 }
 
-/// Check if a local Unix PID is currently alive.
-pub fn is_local_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
+/// Resolve the local host's name for scoping local PID liveness checks.
+/// Checks `HOSTNAME`, then `/etc/hostname`, then `libc::gethostname`, falling back to `"localhost"`.
+pub fn local_hostname() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
     }
     #[cfg(unix)]
     {
-        if Path::new(&format!("/proc/{pid}")).exists() {
-            return true;
+        let mut buf = [0u8; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+        if rc == 0 {
+            buf[buf.len() - 1] = 0;
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let s = String::from_utf8_lossy(&buf[..end]);
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
         }
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+    }
+    "localhost".to_string()
+}
+
+/// Parse Linux `/proc/<pid>/stat` content into `(state, starttime_ticks)`.
+///
+/// Correctly handles process `comm` names containing spaces or parentheses by locating the
+/// **last** `)` delimiter before parsing field 3 (`state`) and field 22 (`starttime`).
+pub(crate) fn parse_proc_stat(contents: &str) -> Option<(char, u64)> {
+    let open_paren = contents.find('(')?;
+    let close_paren = contents.rfind(')')?;
+    if close_paren <= open_paren {
+        return None;
+    }
+    let after = contents.get(close_paren + 1..)?.trim_start();
+    let fields: Vec<&str> = after.split_ascii_whitespace().collect();
+    // After `)`, fields[0] is field 3 (state) and fields[19] is field 22 (starttime).
+    let state_field = fields.first().copied()?;
+    if state_field.len() != 1 {
+        return None;
+    }
+    let state = state_field.chars().next()?;
+    let start_ticks = fields.get(19)?.parse::<u64>().ok()?;
+    Some((state, start_ticks))
+}
+
+#[inline]
+fn is_proc_stat_dead_state(state: char) -> bool {
+    matches!(state, 'Z' | 'X' | 'x')
+}
+
+#[cfg(unix)]
+fn kill_zero_alive(pid: u32) -> bool {
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid_t <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalProcState {
+    Dead,
+    Alive { start_ticks: Option<u64> },
+}
+
+fn probe_local_process(pid: u32) -> LocalProcState {
+    if pid == 0 {
+        return LocalProcState::Dead;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(raw) => {
+                if let Some((state, start_ticks)) = parse_proc_stat(&raw) {
+                    if is_proc_stat_dead_state(state) {
+                        LocalProcState::Dead
+                    } else {
+                        LocalProcState::Alive {
+                            start_ticks: Some(start_ticks),
+                        }
+                    }
+                } else if kill_zero_alive(pid) {
+                    LocalProcState::Alive { start_ticks: None }
+                } else {
+                    LocalProcState::Dead
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if Path::new("/proc/self/stat").exists() {
+                    LocalProcState::Dead
+                } else if kill_zero_alive(pid) {
+                    LocalProcState::Alive { start_ticks: None }
+                } else {
+                    LocalProcState::Dead
+                }
+            }
+            Err(_) => {
+                if kill_zero_alive(pid) {
+                    LocalProcState::Alive { start_ticks: None }
+                } else {
+                    LocalProcState::Dead
+                }
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        if kill_zero_alive(pid) {
+            LocalProcState::Alive { start_ticks: None }
+        } else {
+            LocalProcState::Dead
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = pid;
-        false
+        LocalProcState::Dead
+    }
+}
+
+/// Read a local process's start time in kernel clock ticks (`/proc/<pid>/stat` field 22 on Linux).
+/// Returns `None` if the process is dead, zombie (`Z`/`X`), unreadable, or on non-Linux.
+pub fn read_local_process_start_ticks(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (state, start_ticks) = parse_proc_stat(&raw)?;
+        if is_proc_stat_dead_state(state) {
+            return None;
+        }
+        Some(start_ticks)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Check if a local Unix PID is currently alive (rejecting Linux zombie `Z` and dead `X` states).
+pub fn is_local_pid_alive(pid: u32) -> bool {
+    matches!(probe_local_process(pid), LocalProcState::Alive { .. })
+}
+
+/// Strictly check if a local PID is alive and still represents the same process instance.
+///
+/// Returns `false` if the process is dead/zombie, OR if both `expected_start_ticks` and the
+/// current process's `starttime` ticks are available and differ (detecting OS PID reuse).
+pub fn is_local_pid_alive_strict(pid: u32, expected_start_ticks: Option<u64>) -> bool {
+    match probe_local_process(pid) {
+        LocalProcState::Dead => false,
+        LocalProcState::Alive { start_ticks } => match (expected_start_ticks, start_ticks) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => true,
+        },
     }
 }
 
@@ -694,5 +845,98 @@ mod tests {
         let pruned = list_managed_services(Some(&reg_path), true).unwrap();
         assert!(pruned.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_proc_stat_handles_spaces_parens_and_states() {
+        // Synthetic /proc/<pid>/stat with spaces and nested/extra ')' inside comm.
+        // Fields after ')': 3=state(0), 4=ppid(1), ..., 22=starttime(19).
+        let alive_line = "4242 (iosmux (worker) 1) S 1 4242 4242 0 -1 4194304 100 0 0 0 5 2 0 0 20 0 4 0 987654321 123456 42";
+        assert_eq!(parse_proc_stat(alive_line), Some(('S', 987_654_321)));
+
+        let zombie_line = "4243 (defunct ) child) Z 4242 4242 4242 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 11223344 0 0";
+        let (z_state, z_ticks) = parse_proc_stat(zombie_line).unwrap();
+        assert_eq!(z_state, 'Z');
+        assert_eq!(z_ticks, 11_223_344);
+        assert!(is_proc_stat_dead_state(z_state));
+
+        let dead_line = "4244 (exiting proc) X 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 55667788 0 0";
+        let (x_state, x_ticks) = parse_proc_stat(dead_line).unwrap();
+        assert_eq!(x_state, 'X');
+        assert_eq!(x_ticks, 55_667_788);
+        assert!(is_proc_stat_dead_state(x_state));
+        assert!(!is_proc_stat_dead_state('R'));
+        assert!(!is_proc_stat_dead_state('S'));
+
+        // Malformed inputs return None cleanly.
+        assert_eq!(parse_proc_stat(""), None);
+        assert_eq!(parse_proc_stat("1234 no_parens S 1 2 3"), None);
+        assert_eq!(parse_proc_stat("1234 (short) S 1 2 3"), None);
+        assert_eq!(parse_proc_stat("1234 )backwards( S 1 2 3"), None);
+    }
+
+    #[test]
+    fn local_hostname_and_strict_pid_liveness_detect_pid_reuse() {
+        assert!(!local_hostname().trim().is_empty());
+        assert!(!is_local_pid_alive(0));
+        assert!(!is_local_pid_alive(999_999_999));
+        assert!(!is_local_pid_alive_strict(999_999_999, None));
+        assert_eq!(read_local_process_start_ticks(999_999_999), None);
+
+        let self_pid = std::process::id();
+        assert!(is_local_pid_alive(self_pid));
+        assert!(is_local_pid_alive_strict(self_pid, None));
+
+        #[cfg(target_os = "linux")]
+        {
+            let actual_ticks =
+                read_local_process_start_ticks(self_pid).expect("Linux self start ticks");
+            assert!(is_local_pid_alive_strict(self_pid, Some(actual_ticks)));
+            // Mismatched start ticks simulates PID reuse by a newer process.
+            assert!(!is_local_pid_alive_strict(
+                self_pid,
+                Some(actual_ticks.wrapping_add(1))
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_zombie_process_is_treated_as_dead() {
+        // Spawn a short-lived child and leave it unreaped so it becomes a genuine zombie ('Z').
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived child");
+        let child_pid = child.id();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut became_zombie = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(format!("/proc/{child_pid}/stat"))
+                && let Some((state, _)) = parse_proc_stat(&raw)
+                && state == 'Z'
+            {
+                became_zombie = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        if became_zombie {
+            assert!(
+                !is_local_pid_alive(child_pid),
+                "zombie PID {child_pid} must report dead"
+            );
+            assert_eq!(read_local_process_start_ticks(child_pid), None);
+            assert!(!is_local_pid_alive_strict(child_pid, None));
+        }
+
+        // Always reap child cleanly.
+        let _ = child.wait();
+        assert!(became_zombie, "child should have entered zombie state");
     }
 }

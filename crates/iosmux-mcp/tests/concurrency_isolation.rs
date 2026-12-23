@@ -1,0 +1,2020 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use chrono::Utc;
+use iosmux_core::{
+    AppArtifact, Appearance, AxNode, AxSnapshot, AxSource, DeviceCondition, DeviceConfig,
+    DeviceKind, DriverCapabilities, FrameMeta, HealthReport, HealthStatus, HostConfig,
+    HostPhaseManager, HostTransport, IosDriver, IosmuxConfig, LeaseManager, NetworkAction, RectF32,
+    Result as CoreResult, ScrollDir, SensorAction, TapTarget, TaskRouter,
+};
+use iosmux_mcp::schema::all_tool_definitions;
+use iosmux_mcp::{
+    HttpMcpOptions, McpServer, ToolMutationKind, classify_tool_mutation, session_lease_owner,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "iosmux-mcp-iso-{tag}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+struct MockDevice {
+    id: String,
+    host: Option<String>,
+    screen_label: Arc<std::sync::Mutex<String>>,
+    tap_delay_ms: u64,
+    tap_barrier: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>>,
+    inflight: Arc<AtomicUsize>,
+    max_inflight: Arc<AtomicUsize>,
+    global_inflight: Option<Arc<AtomicUsize>>,
+    global_max_inflight: Option<Arc<AtomicUsize>>,
+    mutation_calls: Arc<AtomicUsize>,
+}
+
+impl MockDevice {
+    fn new(id: &str, label: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            host: None,
+            screen_label: Arc::new(std::sync::Mutex::new(label.to_string())),
+            tap_delay_ms: 0,
+            tap_barrier: Arc::new(std::sync::Mutex::new(None)),
+            inflight: Arc::new(AtomicUsize::new(0)),
+            max_inflight: Arc::new(AtomicUsize::new(0)),
+            global_inflight: None,
+            global_max_inflight: None,
+            mutation_calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn set_tap_barrier(&self, barrier: Option<Arc<tokio::sync::Barrier>>) {
+        *self.tap_barrier.lock().unwrap() = barrier;
+    }
+
+    fn with_host(mut self, host: &str) -> Self {
+        self.host = Some(host.to_string());
+        self
+    }
+
+    fn with_delay(mut self, ms: u64) -> Self {
+        self.tap_delay_ms = ms;
+        self
+    }
+
+    fn with_global_counters(
+        mut self,
+        inflight: Arc<AtomicUsize>,
+        max_inflight: Arc<AtomicUsize>,
+    ) -> Self {
+        self.global_inflight = Some(inflight);
+        self.global_max_inflight = Some(max_inflight);
+        self
+    }
+
+    fn set_label(&self, label: &str) {
+        *self.screen_label.lock().unwrap() = label.to_string();
+    }
+
+    fn mutation_count(&self) -> usize {
+        self.mutation_calls.load(Ordering::SeqCst)
+    }
+
+    fn max_concurrent(&self) -> usize {
+        self.max_inflight.load(Ordering::SeqCst)
+    }
+
+    fn record_mutation(&self) {
+        self.mutation_calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl IosDriver for MockDevice {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> DeviceKind {
+        DeviceKind::IphoneSim
+    }
+
+    fn host_name(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            supports_source_build: true,
+            supports_simulator_app: true,
+            native_ax_tree: true,
+            ..Default::default()
+        }
+    }
+
+    async fn health_check(&self) -> CoreResult<HealthReport> {
+        Ok(HealthReport {
+            device_id: self.id.clone(),
+            kind: DeviceKind::IphoneSim,
+            status: HealthStatus::Ready,
+            summary: "mock ready".into(),
+            details: vec![],
+            checked_at: Utc::now(),
+        })
+    }
+
+    async fn prepare(&self) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn install(&self, _: &AppArtifact) -> CoreResult<String> {
+        self.record_mutation();
+        Ok("com.example.app".into())
+    }
+
+    async fn open(&self, _: &str) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+
+    async fn terminate(&self, _: &str) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+
+    async fn snapshot_ax(&self) -> CoreResult<AxSnapshot> {
+        let label = self.screen_label.lock().unwrap().clone();
+        Ok(AxSnapshot {
+            source: AxSource::X86Sim,
+            point_width: 402.0,
+            point_height: 874.0,
+            front_bundle_id: Some("com.apple.Preferences".into()),
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![AxNode {
+                id: format!("node.{label}"),
+                role: "button".into(),
+                label,
+                clickable: true,
+                frame: RectF32 {
+                    x: 20.0,
+                    y: 200.0,
+                    w: 360.0,
+                    h: 44.0,
+                },
+                ..Default::default()
+            }],
+        }
+        .finalize())
+    }
+
+    async fn screenshot(&self, out_path: &Path) -> CoreResult<FrameMeta> {
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([12, 34, 56]));
+        img.save(out_path).unwrap();
+        let bytes = std::fs::metadata(out_path).unwrap().len();
+        Ok(FrameMeta {
+            path: out_path.to_path_buf(),
+            width: 16,
+            height: 16,
+            bytes,
+            captured_at: Utc::now(),
+        })
+    }
+
+    async fn tap(&self, _: f32, _: f32) -> CoreResult<()> {
+        self.record_mutation();
+        let cur = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_inflight.fetch_max(cur, Ordering::SeqCst);
+        if let (Some(g), Some(gm)) = (&self.global_inflight, &self.global_max_inflight) {
+            let gcur = g.fetch_add(1, Ordering::SeqCst) + 1;
+            gm.fetch_max(gcur, Ordering::SeqCst);
+        }
+        let barrier_opt = self.tap_barrier.lock().unwrap().clone();
+        if let Some(barrier) = barrier_opt {
+            tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+                .await
+                .expect("distinct devices must enter tap() concurrently without deadlocking");
+        } else if self.tap_delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.tap_delay_ms)).await;
+        }
+        if let Some(g) = &self.global_inflight {
+            g.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn tap_target(&self, _: &TapTarget) -> CoreResult<()> {
+        self.tap(100.0, 200.0).await
+    }
+
+    async fn long_press(&self, _: &TapTarget, _: u64) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+
+    async fn type_text(&self, _: &str, _: bool) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+
+    async fn press_key(&self, _: &iosmux_core::KeyAction) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+
+    async fn open_url(&self, _: &str) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+
+    async fn wait_still(&self, _: u32) -> CoreResult<iosmux_core::SettleResult> {
+        Ok(iosmux_core::SettleResult {
+            moved: false,
+            settled: true,
+            elapsed_ms: 1,
+            detail: "mock settled".into(),
+        })
+    }
+
+    async fn logs(&self, _: Option<&str>, _: usize) -> CoreResult<String> {
+        Ok("mock-log-line".into())
+    }
+
+    async fn scroll(&self, _: ScrollDir, _: f32) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+
+    async fn set_appearance(&self, _: Appearance) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+
+    async fn set_condition(&self, _: DeviceCondition) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+
+    async fn defaults_read(&self, _: &str, _: Option<&str>) -> CoreResult<Value> {
+        Ok(json!({ "theme": "light" }))
+    }
+
+    async fn defaults_write(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+
+    async fn defaults_delete(&self, _: &str, _: &str) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+
+    async fn clipboard_set(&self, _: &str) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+
+    async fn network_ctl(&self, _: &NetworkAction) -> CoreResult<Value> {
+        self.record_mutation();
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn sensor_ctl(&self, _: &SensorAction) -> CoreResult<Value> {
+        self.record_mutation();
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn recover(&self) -> CoreResult<iosmux_core::RecoverResult> {
+        self.record_mutation();
+        Ok(iosmux_core::RecoverResult {
+            recovered: true,
+            method: "mock-recover".into(),
+            elapsed_ms: 1,
+            detail: format!("recovered {}", self.id),
+        })
+    }
+
+    async fn park(&self) -> CoreResult<()> {
+        self.record_mutation();
+        Ok(())
+    }
+}
+
+fn device_config(id: &str, host: Option<&str>) -> DeviceConfig {
+    let mut cfg: DeviceConfig = serde_json::from_value(json!({
+        "id": id,
+        "driver": "sim",
+        "kind": "iphone_sim",
+        "enabled": true,
+    }))
+    .unwrap();
+    cfg.host = host.map(ToOwned::to_owned);
+    cfg
+}
+
+fn build_test_server(
+    dir: &Path,
+    devices: Vec<Arc<MockDevice>>,
+    hosts: HashMap<String, HostConfig>,
+) -> McpServer {
+    let cfg = IosmuxConfig {
+        hosts,
+        devices: devices
+            .iter()
+            .map(|d| device_config(&d.id, d.host.as_deref()))
+            .collect(),
+        ..Default::default()
+    };
+    let dyn_drivers: Vec<Arc<dyn IosDriver>> = devices
+        .into_iter()
+        .map(|d| d as Arc<dyn IosDriver>)
+        .collect();
+    let router = Arc::new(TaskRouter::new(dyn_drivers));
+    let lease_mgr = LeaseManager::at_dir(dir.join("leases"));
+    let phase_mgr = HostPhaseManager::with_lock_dir(dir.join("locks"));
+    for (name, hcfg) in &cfg.hosts {
+        phase_mgr.configure_host(name.clone(), hcfg);
+    }
+    McpServer::new(cfg, router)
+        .with_lease_manager(lease_mgr)
+        .with_phase_manager(phase_mgr)
+}
+
+fn tool_call_msg(id: i64, name: &str, arguments: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": name,
+            "arguments": arguments,
+        }
+    })
+}
+
+fn parse_tool_json(resp: &Value) -> Value {
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !text.contains('\n'),
+        "MCP tool JSON payload must be compact single-line JSON, got: {text}"
+    );
+    serde_json::from_str(text).unwrap()
+}
+
+struct RawHttpResponse {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+async fn send_raw_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> RawHttpResponse {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\n");
+    let has_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    if !has_host {
+        req.push_str(&format!("Host: {addr}\r\n"));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    req.push_str("Connection: close\r\n\r\n");
+    req.push_str(body);
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    let (head, body_part) = text.split_once("\r\n\r\n").unwrap();
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut resp_headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    RawHttpResponse {
+        status,
+        headers: resp_headers,
+        body: body_part.to_string(),
+    }
+}
+
+#[test]
+fn classify_tool_mutation_covers_all_49_tools_accurately() {
+    let defs = all_tool_definitions();
+    assert_eq!(defs.len(), 49);
+    for def in &defs {
+        let name = def["name"].as_str().unwrap();
+        let _ = classify_tool_mutation(name, &json!({}));
+    }
+
+    // Read-only tools
+    assert_eq!(
+        classify_tool_mutation("iosmux_observe", &json!({})),
+        ToolMutationKind::ReadOnly
+    );
+    assert_eq!(
+        classify_tool_mutation("iosmux_defaults", &json!({ "action": "read" })),
+        ToolMutationKind::ReadOnly
+    );
+    assert_eq!(
+        classify_tool_mutation("iosmux_audit", &json!({ "dynamic_type": false })),
+        ToolMutationKind::ReadOnly
+    );
+    assert_eq!(
+        classify_tool_mutation("iosmux_exec", &json!({ "action": "ax" })),
+        ToolMutationKind::ReadOnly
+    );
+    assert_eq!(
+        classify_tool_mutation(
+            "iosmux_exec",
+            &json!({ "action": "alert", "alert_action": "status" })
+        ),
+        ToolMutationKind::ReadOnly
+    );
+    assert_eq!(
+        classify_tool_mutation("iosmux_system", &json!({ "action": "list_apps" })),
+        ToolMutationKind::ReadOnly
+    );
+    assert_eq!(
+        classify_tool_mutation("iosmux_network", &json!({ "action": "log" })),
+        ToolMutationKind::ReadOnly
+    );
+    assert_eq!(
+        classify_tool_mutation("iosmux_host_lifecycle", &json!({ "action": "lock_status" })),
+        ToolMutationKind::ReadOnly
+    );
+
+    // Mutating device tools (including previously-unguarded tools)
+    for (tool, args) in [
+        ("iosmux_tap", json!({ "text": "Go" })),
+        ("iosmux_type", json!({ "text": "hello" })),
+        ("iosmux_key", json!({ "key": "enter" })),
+        ("iosmux_scroll", json!({ "direction": "down" })),
+        ("iosmux_open_url", json!({ "url": "https://example.com" })),
+        ("iosmux_batch", json!({ "steps": [] })),
+        ("iosmux_gesture", json!({ "action": "long_press" })),
+        (
+            "iosmux_flow",
+            json!({ "flow": { "name": "f", "steps": [] } }),
+        ),
+        ("iosmux_crawl", json!({ "bundle_id": "com.example" })),
+        (
+            "iosmux_defaults",
+            json!({ "action": "write", "key": "k", "value": "v" }),
+        ),
+        ("iosmux_defaults", json!({ "action": "delete", "key": "k" })),
+        ("iosmux_condition", json!({ "condition": "network_3g" })),
+        ("iosmux_env", json!({ "appearance": "dark" })),
+        (
+            "iosmux_system",
+            json!({ "action": "clipboard_set", "text": "x" }),
+        ),
+        ("iosmux_network", json!({ "action": "clear" })),
+        (
+            "iosmux_sensors",
+            json!({ "sensor": "camera", "mode": "image" }),
+        ),
+        ("iosmux_recover", json!({})),
+        ("iosmux_launch_bench", json!({ "bundle_id": "com.example" })),
+        ("iosmux_audit", json!({ "dynamic_type": true })),
+        (
+            "iosmux_dev",
+            json!({ "target": "com.example", "mode": "run" }),
+        ),
+        (
+            "iosmux_exec",
+            json!({ "action": "appearance", "mode": "dark" }),
+        ),
+    ] {
+        assert_eq!(
+            classify_tool_mutation(tool, &args),
+            ToolMutationKind::MutatingDevice,
+            "expected MutatingDevice for {tool} with {args}"
+        );
+    }
+
+    // Host-level tools
+    assert_eq!(
+        classify_tool_mutation("iosmux_build", &json!({ "host": "mac", "cmd": "true" })),
+        ToolMutationKind::HostLevel
+    );
+    assert_eq!(
+        classify_tool_mutation(
+            "iosmux_host_lifecycle",
+            &json!({ "host": "mac", "action": "lock_break" })
+        ),
+        ToolMutationKind::HostLevel
+    );
+}
+
+#[tokio::test]
+async fn concurrent_sessions_isolate_defaults_snapshots_and_record_paths() {
+    let dir = unique_temp_dir("session-iso");
+    let dev_a = Arc::new(MockDevice::new("dev-a", "Alpha-V1"));
+    let dev_b = Arc::new(MockDevice::new("dev-b", "Beta-V1"));
+    let srv = build_test_server(
+        &dir,
+        vec![Arc::clone(&dev_a), Arc::clone(&dev_b)],
+        HashMap::new(),
+    );
+
+    let rec_a = dir.join("rec-a.jsonl");
+    let rec_b = dir.join("rec-b.jsonl");
+
+    // Configure Session A and Session B independently
+    let set_a = srv
+        .handle_jsonrpc_for_session(
+            "sess-a",
+            tool_call_msg(
+                1,
+                "iosmux_session",
+                json!({
+                    "action": "set",
+                    "device_id": "dev-a",
+                    "bundle_id": "com.example.alpha",
+                    "record_path": rec_a.display().to_string(),
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_a["result"]["isError"], false);
+
+    let set_b = srv
+        .handle_jsonrpc_for_session(
+            "sess-b",
+            tool_call_msg(
+                2,
+                "iosmux_session",
+                json!({
+                    "action": "set",
+                    "device_id": "dev-b",
+                    "bundle_id": "com.example.beta",
+                    "record_path": rec_b.display().to_string(),
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_b["result"]["isError"], false);
+
+    // Verify isolated session defaults
+    let get_a = parse_tool_json(
+        &srv.handle_jsonrpc_for_session(
+            "sess-a",
+            tool_call_msg(3, "iosmux_session", json!({ "action": "get" })),
+        )
+        .await
+        .unwrap(),
+    );
+    let get_b = parse_tool_json(
+        &srv.handle_jsonrpc_for_session(
+            "sess-b",
+            tool_call_msg(4, "iosmux_session", json!({ "action": "get" })),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(get_a["device_id"], "dev-a");
+    assert_eq!(get_a["bundle_id"], "com.example.alpha");
+    assert_eq!(get_b["device_id"], "dev-b");
+    assert_eq!(get_b["bundle_id"], "com.example.beta");
+    assert_ne!(get_a["owner"], get_b["owner"]);
+
+    // Session A observes its default device (dev-a -> Alpha-V1)
+    let obs_a1 = srv
+        .handle_jsonrpc_for_session("sess-a", tool_call_msg(5, "iosmux_observe", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(obs_a1["result"]["isError"], false);
+    assert!(
+        obs_a1["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Alpha-V1")
+    );
+
+    // Session B observes dev-a explicitly -> MUST get full AX tree (NOT short-circuited by Session A!)
+    let obs_b_on_a1 = srv
+        .handle_jsonrpc_for_session(
+            "sess-b",
+            tool_call_msg(6, "iosmux_observe", json!({ "device_id": "dev-a" })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(obs_b_on_a1["result"]["isError"], false);
+    let b_txt = obs_b_on_a1["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !b_txt.starts_with("The screen did not change."),
+        "Session B must not inherit Session A's snapshot cache: {b_txt}"
+    );
+    assert!(b_txt.contains("Alpha-V1"));
+
+    // Screen on dev-a changes to Alpha-V2; Session B observes dev-a first (updating ONLY Session B's cache)
+    dev_a.set_label("Alpha-V2");
+    let obs_b_on_a2 = srv
+        .handle_jsonrpc_for_session(
+            "sess-b",
+            tool_call_msg(7, "iosmux_observe", json!({ "device_id": "dev-a" })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        obs_b_on_a2["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Alpha-V2")
+    );
+
+    // Session A now observes dev-a with diff -> MUST still see the transition from Alpha-V1 -> Alpha-V2!
+    let obs_a2 = srv
+        .handle_jsonrpc_for_session(
+            "sess-a",
+            tool_call_msg(8, "iosmux_observe", json!({ "format": "diff" })),
+        )
+        .await
+        .unwrap();
+    let a2_txt = obs_a2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !a2_txt.starts_with("The screen did not change."),
+        "Session B's observe corrupted Session A's diff baseline: {a2_txt}"
+    );
+    assert!(
+        a2_txt.contains("Alpha-V2"),
+        "expected Alpha-V2 in diff: {a2_txt}"
+    );
+
+    // Second consecutive observe by Session A on unchanged Alpha-V2 short-circuits cleanly
+    let obs_a3 = srv
+        .handle_jsonrpc_for_session("sess-a", tool_call_msg(9, "iosmux_observe", json!({})))
+        .await
+        .unwrap();
+    assert!(
+        obs_a3["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("The screen did not change.")
+    );
+
+    // Mutate default devices concurrently in Session A and Session B
+    let (tap_a, tap_b) = tokio::join!(
+        srv.handle_jsonrpc_for_session(
+            "sess-a",
+            tool_call_msg(10, "iosmux_tap", json!({ "text": "Alpha-V2" })),
+        ),
+        srv.handle_jsonrpc_for_session(
+            "sess-b",
+            tool_call_msg(11, "iosmux_tap", json!({ "text": "Beta-V1" })),
+        ),
+    );
+    assert_eq!(tap_a.unwrap()["result"]["isError"], false);
+    assert_eq!(tap_b.unwrap()["result"]["isError"], false);
+
+    // Verify per-session record_path files never cross-contaminate
+    let actions_a = iosmux_core::load_recorded_session_jsonl(&rec_a).unwrap();
+    let actions_b = iosmux_core::load_recorded_session_jsonl(&rec_b).unwrap();
+    assert!(actions_a.iter().any(|r| r.tool == "iosmux_tap"));
+    assert!(
+        actions_a
+            .iter()
+            .all(|r| r.device_id.as_deref() == Some("dev-a"))
+    );
+    assert!(actions_b.iter().any(|r| r.tool == "iosmux_tap"));
+    assert!(
+        actions_b
+            .iter()
+            .filter(|r| r.tool == "iosmux_tap")
+            .all(|r| r.device_id.as_deref() == Some("dev-b"))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn central_mutating_guard_blocks_all_unguarded_tools_and_enforces_fencing() {
+    let dir = unique_temp_dir("central-guard");
+    let dev_a = Arc::new(MockDevice::new("dev-a", "General"));
+    let srv = build_test_server(&dir, vec![Arc::clone(&dev_a)], HashMap::new());
+
+    // Session A observes and taps dev-a (automatically acquires session-scoped lease + fencing token)
+    let obs_a = srv
+        .handle_jsonrpc_for_session(
+            "sess-a",
+            tool_call_msg(1, "iosmux_observe", json!({ "device_id": "dev-a" })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(obs_a["result"]["isError"], false);
+
+    let tap_a = srv
+        .handle_jsonrpc_for_session(
+            "sess-a",
+            tool_call_msg(
+                2,
+                "iosmux_tap",
+                json!({ "device_id": "dev-a", "text": "General" }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tap_a["result"]["isError"], false);
+    let mutations_after_a = dev_a.mutation_count();
+    assert_eq!(mutations_after_a, 1);
+
+    // Verify lease owner uses session-scoped PID format (never "mcp-agent")
+    let leases = srv.lease_manager().list().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].owner, session_lease_owner("sess-a"));
+    assert!(leases[0].owner.contains(&std::process::id().to_string()));
+    assert!(leases[0].fencing_token >= 1);
+
+    // Session B attempts ALL previously-unguarded mutating tools on dev-a -> EVERY ONE MUST BE BLOCKED!
+    let blocked_calls: Vec<(&str, Value)> = vec![
+        (
+            "iosmux_batch",
+            json!({ "device_id": "dev-a", "steps": [{ "op": "tap", "text": "General" }] }),
+        ),
+        (
+            "iosmux_gesture",
+            json!({ "device_id": "dev-a", "action": "long_press", "text": "General" }),
+        ),
+        (
+            "iosmux_flow",
+            json!({
+                "device_id": "dev-a",
+                "flow": { "name": "blocked", "steps": [{ "op": "tap", "text": "General" }] }
+            }),
+        ),
+        (
+            "iosmux_crawl",
+            json!({ "device_id": "dev-a", "bundle_id": "com.apple.Preferences", "max_steps": 1 }),
+        ),
+        (
+            "iosmux_defaults",
+            json!({
+                "device_id": "dev-a",
+                "bundle_id": "com.apple.Preferences",
+                "action": "write",
+                "key": "example-key",
+                "value": "example-val"
+            }),
+        ),
+        (
+            "iosmux_defaults",
+            json!({
+                "device_id": "dev-a",
+                "bundle_id": "com.apple.Preferences",
+                "action": "delete",
+                "key": "example-key"
+            }),
+        ),
+        ("iosmux_recover", json!({ "device_id": "dev-a" })),
+        (
+            "iosmux_condition",
+            json!({ "device_id": "dev-a", "condition": "network_3g" }),
+        ),
+        (
+            "iosmux_env",
+            json!({ "device_id": "dev-a", "appearance": "dark" }),
+        ),
+        (
+            "iosmux_system",
+            json!({ "device_id": "dev-a", "action": "clipboard_set", "text": "blocked" }),
+        ),
+        (
+            "iosmux_network",
+            json!({ "device_id": "dev-a", "action": "clear" }),
+        ),
+        (
+            "iosmux_sensors",
+            json!({ "device_id": "dev-a", "sensor": "camera", "mode": "image", "source": "/tmp/mock.png" }),
+        ),
+        (
+            "iosmux_launch_bench",
+            json!({ "device_id": "dev-a", "bundle_id": "com.apple.Preferences", "runs": 1 }),
+        ),
+        (
+            "iosmux_exec",
+            json!({ "device_id": "dev-a", "action": "appearance", "mode": "dark" }),
+        ),
+        (
+            "iosmux_audit",
+            json!({ "device_id": "dev-a", "dynamic_type": true }),
+        ),
+    ];
+
+    for (idx, (tool, args)) in blocked_calls.into_iter().enumerate() {
+        let resp = srv
+            .handle_jsonrpc_for_session("sess-b", tool_call_msg(100 + idx as i64, tool, args))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "expected Session B `{tool}` to be blocked by central mutating lease guard"
+        );
+        let err_json = parse_tool_json(&resp);
+        assert_eq!(
+            err_json["error"]["code"], "CONFLICT",
+            "expected CONFLICT error code for blocked `{tool}`, got: {err_json}"
+        );
+    }
+
+    // Zero mutating driver calls slipped through from Session B!
+    assert_eq!(dev_a.mutation_count(), mutations_after_a);
+
+    // Read-only observe & defaults read STILL succeed for Session B without corrupting Session A's snapshot
+    let obs_b = srv
+        .handle_jsonrpc_for_session(
+            "sess-b",
+            tool_call_msg(200, "iosmux_observe", json!({ "device_id": "dev-a" })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(obs_b["result"]["isError"], false);
+    assert!(
+        obs_b["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("General")
+    );
+
+    let def_read_b = srv
+        .handle_jsonrpc_for_session(
+            "sess-b",
+            tool_call_msg(
+                201,
+                "iosmux_defaults",
+                json!({ "device_id": "dev-a", "bundle_id": "com.apple.Preferences", "action": "read" }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(def_read_b["result"]["isError"], false);
+
+    // Session A's next observe still detects unchanged screen (unaffected by Session B)
+    let obs_a2 = srv
+        .handle_jsonrpc_for_session(
+            "sess-a",
+            tool_call_msg(202, "iosmux_observe", json!({ "device_id": "dev-a" })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        obs_a2["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("The screen did not change.")
+    );
+
+    // Fencing token enforcement: externally force-release Session A's lease -> Session A's stale token
+    // MUST fail closed even if no new owner took the lease yet!
+    srv.lease_manager().release("dev-a", None, true).unwrap();
+    let stale_tap_a = srv
+        .handle_jsonrpc_for_session(
+            "sess-a",
+            tool_call_msg(
+                203,
+                "iosmux_tap",
+                json!({ "device_id": "dev-a", "text": "General" }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_tap_a["result"]["isError"], true);
+    let err_json = parse_tool_json(&stale_tap_a);
+    assert_eq!(err_json["error"]["code"], "CONFLICT");
+    assert!(
+        err_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("fencing")
+    );
+    assert_eq!(dev_a.mutation_count(), mutations_after_a);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn per_device_mutation_lock_serializes_same_device_and_parallelizes_distinct_devices() {
+    let dir = unique_temp_dir("per-device-lock");
+    let global_inflight = Arc::new(AtomicUsize::new(0));
+    let global_max = Arc::new(AtomicUsize::new(0));
+
+    let dev_a = Arc::new(
+        MockDevice::new("dev-a", "A")
+            .with_delay(120)
+            .with_global_counters(Arc::clone(&global_inflight), Arc::clone(&global_max)),
+    );
+    let dev_b = Arc::new(
+        MockDevice::new("dev-b", "B")
+            .with_delay(120)
+            .with_global_counters(Arc::clone(&global_inflight), Arc::clone(&global_max)),
+    );
+    let srv = build_test_server(
+        &dir,
+        vec![Arc::clone(&dev_a), Arc::clone(&dev_b)],
+        HashMap::new(),
+    );
+
+    // Two concurrent mutating calls to the SAME device inside one process MUST serialize (`max_inflight == 1`).
+    let (r1, r2) = tokio::join!(
+        srv.handle_jsonrpc_for_session(
+            "sess-same",
+            tool_call_msg(
+                1,
+                "iosmux_tap",
+                json!({ "device_id": "dev-a", "text": "A" })
+            ),
+        ),
+        srv.handle_jsonrpc_for_session(
+            "sess-same",
+            tool_call_msg(
+                2,
+                "iosmux_tap",
+                json!({ "device_id": "dev-a", "text": "A" })
+            ),
+        ),
+    );
+    assert_eq!(r1.unwrap()["result"]["isError"], false);
+    assert_eq!(r2.unwrap()["result"]["isError"], false);
+    assert_eq!(
+        dev_a.max_concurrent(),
+        1,
+        "same-device concurrent mutating calls must never overlap"
+    );
+
+    // Release sess-same, then synchronize concurrent mutating calls against DISTINCT devices
+    // using a 2-party Barrier so concurrency is proven deterministically regardless of disk jitter.
+    srv.release_session("sess-same").await;
+    global_max.store(0, Ordering::SeqCst);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    dev_a.set_tap_barrier(Some(Arc::clone(&barrier)));
+    dev_b.set_tap_barrier(Some(Arc::clone(&barrier)));
+
+    let (ra, rb) = tokio::join!(
+        srv.handle_jsonrpc_for_session(
+            "sess-1",
+            tool_call_msg(
+                3,
+                "iosmux_tap",
+                json!({ "device_id": "dev-a", "text": "A" })
+            ),
+        ),
+        srv.handle_jsonrpc_for_session(
+            "sess-2",
+            tool_call_msg(
+                4,
+                "iosmux_tap",
+                json!({ "device_id": "dev-b", "text": "B" })
+            ),
+        ),
+    );
+    dev_a.set_tap_barrier(None);
+    dev_b.set_tap_barrier(None);
+    assert_eq!(ra.unwrap()["result"]["isError"], false);
+    assert_eq!(rb.unwrap()["result"]["isError"], false);
+    assert_eq!(dev_a.max_concurrent(), 1);
+    assert_eq!(dev_b.max_concurrent(), 1);
+    assert_eq!(
+        global_max.load(Ordering::SeqCst),
+        2,
+        "distinct devices should execute concurrently without global serialization"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lease_aware_routing_wait_queue_and_fail_closed_phase_lock() {
+    let dir = unique_temp_dir("route-wait-phase");
+    let mut hosts = HashMap::new();
+    let hcfg = HostConfig {
+        transport: HostTransport::Local,
+        enforce_two_phase: true,
+        max_concurrent_sims: 2,
+        lock_timeout_secs: Some(1),
+        ..Default::default()
+    };
+    hosts.insert("mac-local".to_string(), hcfg);
+
+    let dev_a = Arc::new(MockDevice::new("dev-a", "A").with_host("mac-local"));
+    let dev_b = Arc::new(MockDevice::new("dev-b", "B").with_host("mac-local"));
+    let srv = build_test_server(&dir, vec![Arc::clone(&dev_a), Arc::clone(&dev_b)], hosts);
+
+    // 1. Session A runs iosmux_dev (auto-route) -> picks dev-a & acquires lease
+    let dev_a_resp = srv
+        .handle_jsonrpc_for_session(
+            "sess-a",
+            tool_call_msg(
+                1,
+                "iosmux_dev",
+                json!({ "target": "com.apple.Preferences", "include_image": false }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dev_a_resp["result"]["isError"], false);
+    let dev_a_json = parse_tool_json(&dev_a_resp);
+    let first_device = dev_a_json["device_id"].as_str().unwrap().to_string();
+
+    // 2. Session B runs iosmux_dev (auto-route) -> MUST skip first_device and pick the other device!
+    let dev_b_resp = srv
+        .handle_jsonrpc_for_session(
+            "sess-b",
+            tool_call_msg(
+                2,
+                "iosmux_dev",
+                json!({ "target": "com.apple.Preferences", "include_image": false }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dev_b_resp["result"]["isError"], false);
+    let dev_b_json = parse_tool_json(&dev_b_resp);
+    let second_device = dev_b_json["device_id"].as_str().unwrap().to_string();
+    assert_ne!(first_device, second_device);
+
+    // 3. Session C runs iosmux_dev with wait_secs=0 -> fails because all devices are leased
+    let dev_c_nowait = srv
+        .handle_jsonrpc_for_session(
+            "sess-c",
+            tool_call_msg(
+                3,
+                "iosmux_dev",
+                json!({ "target": "com.apple.Preferences", "include_image": false, "wait_secs": 0 }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dev_c_nowait["result"]["isError"], true);
+
+    // 4. Session C runs iosmux_dev with wait_secs=5 while Session A releases after 150ms -> Session C acquires first_device!
+    let srv_rel = srv.clone();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        srv_rel
+            .handle_jsonrpc_for_session(
+                "sess-a",
+                tool_call_msg(4, "iosmux_session", json!({ "action": "release" })),
+            )
+            .await
+            .unwrap()
+    });
+    let dev_c_wait = srv
+        .handle_jsonrpc_for_session(
+            "sess-c",
+            tool_call_msg(
+                5,
+                "iosmux_dev",
+                json!({ "target": "com.apple.Preferences", "include_image": false, "wait_secs": 5 }),
+            ),
+        )
+        .await
+        .unwrap();
+    let rel_resp = releaser.await.unwrap();
+    assert_eq!(rel_resp["result"]["isError"], false);
+    assert_eq!(dev_c_wait["result"]["isError"], false);
+    let dev_c_json = parse_tool_json(&dev_c_wait);
+    assert_eq!(dev_c_json["device_id"], first_device);
+
+    // 5. iosmux_lease default owner uses session-scoped PID (never "mcp-agent")
+    srv.release_session("sess-b").await;
+    srv.release_session("sess-c").await;
+    let acq = srv
+        .handle_jsonrpc_for_session(
+            "sess-lease",
+            tool_call_msg(
+                6,
+                "iosmux_lease",
+                json!({ "action": "acquire", "device_id": "dev-a" }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(acq["result"]["isError"], false);
+    let acq_json = parse_tool_json(&acq);
+    assert_eq!(acq_json["owner"], session_lease_owner("sess-lease"));
+    assert_ne!(acq_json["owner"], "mcp-agent");
+
+    // 6. Fail-closed phase lock: holding Phase A build permit blocks Phase B observe on mac-local
+    let build_permit = srv
+        .phase_manager
+        .guard_for("mac-local")
+        .acquire_build()
+        .await
+        .unwrap();
+    let blocked_obs = srv
+        .handle_jsonrpc_for_session(
+            "sess-lease",
+            tool_call_msg(7, "iosmux_observe", json!({ "device_id": "dev-a" })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_obs["result"]["isError"], true);
+    let lock_status = srv
+        .handle_jsonrpc_for_session(
+            "sess-lease",
+            tool_call_msg(
+                8,
+                "iosmux_host_lifecycle",
+                json!({ "host": "mac-local", "action": "lock_status" }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lock_status["result"]["isError"], false);
+    let ls_json = parse_tool_json(&lock_status);
+    assert_eq!(ls_json["local"]["phase_state"], "phase_a_build");
+
+    drop(build_permit);
+    let lock_break = srv
+        .handle_jsonrpc_for_session(
+            "sess-lease",
+            tool_call_msg(
+                9,
+                "iosmux_host_lifecycle",
+                json!({ "host": "mac-local", "action": "lock_break" }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lock_break["result"]["isError"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn streamable_http_end_to_end_isolation_security_and_lifecycle() {
+    let dir = unique_temp_dir("http-e2e");
+    let dev_a = Arc::new(MockDevice::new("dev-a", "HttpA-V1"));
+    let dev_b = Arc::new(MockDevice::new("dev-b", "HttpB-V1"));
+    let srv = build_test_server(
+        &dir,
+        vec![Arc::clone(&dev_a), Arc::clone(&dev_b)],
+        HashMap::new(),
+    );
+
+    // 1. Fail-closed security: binding non-loopback without bearer_token and without allow_insecure_remote MUST fail!
+    let insecure_err = srv
+        .bind_http(HttpMcpOptions {
+            bind: "0.0.0.0:0".to_string(),
+            bearer_token: None,
+            allow_insecure_remote: false,
+            session_idle_timeout_secs: 60,
+        })
+        .await;
+    assert!(
+        insecure_err.is_err(),
+        "non-loopback HTTP bind without bearer token must fail closed"
+    );
+
+    // 2. Bind authenticated localhost server on ephemeral port 127.0.0.1:0
+    let test_token = "example-test-placeholder-token";
+    let (addr, handle) = srv
+        .bind_http(HttpMcpOptions {
+            bind: "127.0.0.1:0".to_string(),
+            bearer_token: Some(test_token.to_string()),
+            allow_insecure_remote: false,
+            session_idle_timeout_secs: 60,
+        })
+        .await
+        .unwrap();
+
+    // GET /health -> 200 OK with 0 active sessions
+    let health0 = send_raw_http(addr, "GET", "/health", &[], "").await;
+    assert_eq!(health0.status, 200);
+    let health0_json: Value = serde_json::from_str(&health0.body).unwrap();
+    assert_eq!(health0_json["ok"], true);
+    assert_eq!(health0_json["transport"], "streamable-http");
+    assert_eq!(health0_json["active_sessions"], 0);
+
+    // Invalid Origin rejected (CSRF / cross-site browser protection)
+    let bad_origin = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Origin", "https://evil.example"),
+            ("Authorization", &format!("Bearer {test_token}")),
+        ],
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(bad_origin.status, 403);
+
+    // Null Origin rejected
+    let null_origin = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Origin", "null"),
+            ("Authorization", &format!("Bearer {test_token}")),
+        ],
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(null_origin.status, 403);
+
+    // Invalid Host header on loopback bind rejected (DNS rebinding protection)
+    let bad_host = send_raw_http(
+        addr,
+        "GET",
+        "/health",
+        &[("Host", "rebind.evil.example:8931")],
+        "",
+    )
+    .await;
+    assert_eq!(bad_host.status, 403);
+
+    // Missing or wrong Authorization: Bearer rejected with 401
+    let no_auth = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[],
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(no_auth.status, 401);
+
+    let wrong_auth = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", "Bearer wrong-token-value")],
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(wrong_auth.status, 401);
+
+    let auth_header = format!("Bearer {test_token}");
+
+    // Non-initialize request without Mcp-Session-Id -> 400
+    let missing_sid = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_header)],
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    )
+    .await;
+    assert_eq!(missing_sid.status, 400);
+
+    // Unknown Mcp-Session-Id -> 404
+    let unknown_sid = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Authorization", &auth_header),
+            ("Mcp-Session-Id", "deadbeef000000000000000000000000"),
+        ],
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    )
+    .await;
+    assert_eq!(unknown_sid.status, 404);
+
+    // Initialize Session 1 (with valid localhost Origin) and Session 2
+    let init1 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Authorization", &auth_header),
+            ("Origin", "http://localhost:3000"),
+        ],
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(init1.status, 200);
+    let sid1 = init1.headers.get("mcp-session-id").unwrap().clone();
+    assert_eq!(sid1.len(), 32);
+    assert!(sid1.chars().all(|c| c.is_ascii_hexdigit()));
+
+    let init2 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_header)],
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(init2.status, 200);
+    let sid2 = init2.headers.get("mcp-session-id").unwrap().clone();
+    assert_ne!(sid1, sid2);
+
+    // Health reflects 2 active sessions
+    let health2 = send_raw_http(addr, "GET", "/health", &[], "").await;
+    let health2_json: Value = serde_json::from_str(&health2.body).unwrap();
+    assert_eq!(health2_json["active_sessions"], 2);
+
+    // Notification returns 202 Accepted
+    let notif = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid1)],
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    )
+    .await;
+    assert_eq!(notif.status, 202);
+
+    // Session 1 taps dev-a (acquires lease on dev-a) and observes dev-a
+    let tap1 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid1)],
+        &serde_json::to_string(&tool_call_msg(
+            10,
+            "iosmux_tap",
+            json!({ "device_id": "dev-a", "text": "HttpA-V1" }),
+        ))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(tap1.status, 200);
+    let tap1_v: Value = serde_json::from_str(&tap1.body).unwrap();
+    assert_eq!(tap1_v["result"]["isError"], false);
+
+    // Session 2 trying to mutate dev-a via HTTP MUST be blocked by central lease guard!
+    let blocked2 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid2)],
+        &serde_json::to_string(&tool_call_msg(
+            11,
+            "iosmux_batch",
+            json!({ "device_id": "dev-a", "steps": [{ "op": "tap", "text": "HttpA-V1" }] }),
+        ))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(blocked2.status, 200);
+    let blocked2_v: Value = serde_json::from_str(&blocked2.body).unwrap();
+    assert_eq!(blocked2_v["result"]["isError"], true);
+    let blocked2_err = parse_tool_json(&blocked2_v);
+    assert_eq!(blocked2_err["error"]["code"], "CONFLICT");
+
+    // DELETE /mcp for Session 1 -> 204 No Content and immediately releases dev-a lease!
+    let del1 = send_raw_http(
+        addr,
+        "DELETE",
+        "/mcp",
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid1)],
+        "",
+    )
+    .await;
+    assert_eq!(del1.status, 204);
+
+    // Session 1 ID is now unknown (404)
+    let after_del = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid1)],
+        r#"{"jsonrpc":"2.0","id":12,"method":"ping"}"#,
+    )
+    .await;
+    assert_eq!(after_del.status, 404);
+
+    // Session 2 can now immediately mutate dev-a!
+    let tap2 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_header), ("Mcp-Session-Id", &sid2)],
+        &serde_json::to_string(&tool_call_msg(
+            13,
+            "iosmux_tap",
+            json!({ "device_id": "dev-a", "text": "HttpA-V1" }),
+        ))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(tap2.status, 200);
+    let tap2_v: Value = serde_json::from_str(&tap2.body).unwrap();
+    assert_eq!(tap2_v["result"]["isError"], false);
+
+    handle.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn send_verbatim_http(addr: SocketAddr, raw_request: &str) -> RawHttpResponse {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw_request.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    let (head, body_part) = text.split_once("\r\n\r\n").unwrap();
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut resp_headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    RawHttpResponse {
+        status,
+        headers: resp_headers,
+        body: body_part.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn exec_and_batch_do_not_self_deadlock_with_single_crawl_slot() {
+    let dir = unique_temp_dir("single-crawl-slot");
+    let mut hosts = HashMap::new();
+    let hcfg = HostConfig {
+        transport: HostTransport::Local,
+        enforce_two_phase: true,
+        max_concurrent_sims: 1,
+        lock_timeout_secs: Some(2),
+        ..Default::default()
+    };
+    hosts.insert("mac-one".to_string(), hcfg);
+
+    let dev_a = Arc::new(MockDevice::new("dev-a", "Ready").with_host("mac-one"));
+    let srv = build_test_server(&dir, vec![Arc::clone(&dev_a)], hosts);
+
+    // Every delegated `iosmux_exec` action must acquire only ONE CrawlPermit (no self-deadlock on max_concurrent_sims=1).
+    let exec_cases = vec![
+        json!({ "device_id": "dev-a", "action": "tap", "text": "Ready" }),
+        json!({ "device_id": "dev-a", "action": "type", "text": "hello" }),
+        json!({ "device_id": "dev-a", "action": "key", "key": "home" }),
+        json!({ "device_id": "dev-a", "action": "scroll", "direction": "down" }),
+        json!({ "device_id": "dev-a", "action": "open_url", "url": "https://example.com" }),
+        json!({ "device_id": "dev-a", "action": "wait_still", "timeout_secs": 1 }),
+        json!({ "device_id": "dev-a", "action": "logs", "lines": 5 }),
+        json!({ "device_id": "dev-a", "action": "recover" }),
+        json!({ "device_id": "dev-a", "action": "ax" }),
+    ];
+    for (idx, args) in exec_cases.into_iter().enumerate() {
+        let resp = tokio::time::timeout(
+            Duration::from_secs(3),
+            srv.handle_jsonrpc_for_session(
+                "sess-one",
+                tool_call_msg(idx as i64 + 1, "iosmux_exec", args.clone()),
+            ),
+        )
+        .await
+        .expect("iosmux_exec must not self-deadlock on max_concurrent_sims=1")
+        .unwrap();
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "iosmux_exec failed for args={args}: {resp}"
+        );
+    }
+
+    // `iosmux_batch` with `wait_for` and `assert` steps must also hold a single CrawlPermit (no nested acquisition).
+    let batch_resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        srv.handle_jsonrpc_for_session(
+            "sess-one",
+            tool_call_msg(
+                50,
+                "iosmux_batch",
+                json!({
+                    "device_id": "dev-a",
+                    "steps": [
+                        { "op": "tap", "text": "Ready" },
+                        { "op": "wait_for", "text": "Ready", "timeout_secs": 2 },
+                        { "op": "assert", "contains": ["Ready"] }
+                    ]
+                }),
+            ),
+        ),
+    )
+    .await
+    .expect("iosmux_batch(wait_for, assert) must not self-deadlock on max_concurrent_sims=1")
+    .unwrap();
+    assert_eq!(
+        batch_resp["result"]["isError"], false,
+        "iosmux_batch failed: {batch_resp}"
+    );
+    let batch_json = parse_tool_json(&batch_resp);
+    assert_eq!(batch_json["ok"], true);
+    assert_eq!(batch_json["steps"].as_array().unwrap().len(), 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn http_parser_blocks_smuggling_and_duplicate_security_headers() {
+    let dir = unique_temp_dir("http-smuggling");
+    let dev_a = Arc::new(MockDevice::new("dev-a", "SmuggleA"));
+    let srv = build_test_server(&dir, vec![Arc::clone(&dev_a)], HashMap::new());
+
+    let token = "example-test-placeholder-token";
+    let (addr, handle) = srv
+        .bind_http(HttpMcpOptions {
+            bind: "127.0.0.1:0".to_string(),
+            bearer_token: Some(token.to_string()),
+            allow_insecure_remote: false,
+            session_idle_timeout_secs: 60,
+        })
+        .await
+        .unwrap();
+
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let init_hex = format!("{:x}", init_body.len());
+
+    // 1. Both Content-Length and Transfer-Encoding -> 400
+    let cl_te = send_verbatim_http(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nTransfer-Encoding: chunked\r\n\r\n{init_hex}\r\n{init_body}\r\n0\r\n\r\n",
+            init_body.len()
+        ),
+    )
+    .await;
+    assert_eq!(cl_te.status, 400, "CL+TE smuggling must return 400");
+
+    // 2. Non-exact Transfer-Encoding (`gzip, chunked` and `xchunked`) -> 400
+    for te in ["gzip, chunked", "xchunked", "chunked, chunked"] {
+        let resp = send_verbatim_http(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: {te}\r\n\r\n{init_hex}\r\n{init_body}\r\n0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(resp.status, 400, "non-exact TE `{te}` must return 400");
+    }
+
+    // 3. Leading `+` in Content-Length -> 400
+    let plus_cl = send_verbatim_http(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: +{}\r\n\r\n{init_body}",
+            init_body.len()
+        ),
+    )
+    .await;
+    assert_eq!(
+        plus_cl.status, 400,
+        "leading + in Content-Length must return 400"
+    );
+
+    // 4. Leading `+` in chunk size -> 400
+    let plus_chunk = send_verbatim_http(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\n\r\n+{init_hex}\r\n{init_body}\r\n0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(
+        plus_chunk.status, 400,
+        "leading + in chunk size must return 400"
+    );
+
+    // 5. Valid exact `Transfer-Encoding: chunked` succeeds (200 OK)
+    let valid_chunk = send_verbatim_http(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\n\r\n{init_hex}\r\n{init_body}\r\n0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(
+        valid_chunk.status, 200,
+        "exact chunked body must succeed: {}",
+        valid_chunk.body
+    );
+    let sid = valid_chunk.headers.get("mcp-session-id").unwrap().clone();
+
+    // 6. Duplicate security-critical / framing headers MUST all return 400
+    let dup_cases = vec![
+        (
+            "duplicate Host",
+            format!("GET /health HTTP/1.1\r\nHost: evil.example\r\nHost: {addr}\r\n\r\n"),
+        ),
+        (
+            "duplicate Origin",
+            format!(
+                "GET /health HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nOrigin: http://127.0.0.1:3000\r\n\r\n"
+            ),
+        ),
+        (
+            "duplicate Authorization",
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer wrong\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        ),
+        (
+            "duplicate Transfer-Encoding",
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ),
+        ),
+        (
+            "duplicate Mcp-Session-Id",
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid}\r\nMcp-Session-Id: {sid}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        ),
+        (
+            "duplicate Content-Length",
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        ),
+    ];
+    for (label, raw) in dup_cases {
+        let resp = send_verbatim_http(addr, &raw).await;
+        assert_eq!(
+            resp.status, 400,
+            "{label} must return 400, got {}",
+            resp.status
+        );
+    }
+
+    // 7. Extra trailing tokens on request line -> 400
+    let extra_tok = send_verbatim_http(
+        addr,
+        &format!("GET /health HTTP/1.1 EXTRA\r\nHost: {addr}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(
+        extra_tok.status, 400,
+        "extra request-line token must return 400"
+    );
+
+    // 8. Missing Host header on HTTP/1.1 AND HTTP/1.0 loopback requests -> 400
+    let no_host_11 = send_verbatim_http(addr, "GET /health HTTP/1.1\r\n\r\n").await;
+    assert_eq!(
+        no_host_11.status, 400,
+        "HTTP/1.1 without Host must return 400"
+    );
+    let no_host_10 = send_verbatim_http(addr, "GET /health HTTP/1.0\r\n\r\n").await;
+    assert_eq!(
+        no_host_10.status, 400,
+        "HTTP/1.0 loopback without Host must return 400"
+    );
+
+    handle.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cross_session_lease_renew_and_release_blocked_without_force() {
+    let dir = unique_temp_dir("cross-sess-lease");
+    let dev_a = Arc::new(MockDevice::new("dev-a", "LeaseA"));
+    let srv = build_test_server(&dir, vec![Arc::clone(&dev_a)], HashMap::new());
+
+    // 1. Direct/stdio sessions: Session A acquires dev-a; Session B omits `owner` on renew/release/lease_release -> MUST fail!
+    let acq_a = srv
+        .handle_jsonrpc_for_session(
+            "sess-a",
+            tool_call_msg(
+                1,
+                "iosmux_lease",
+                json!({ "action": "acquire", "device_id": "dev-a", "ttl_secs": 300 }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(acq_a["result"]["isError"], false);
+
+    let renew_b = srv
+        .handle_jsonrpc_for_session(
+            "sess-b",
+            tool_call_msg(
+                2,
+                "iosmux_lease",
+                json!({ "action": "renew", "device_id": "dev-a", "ttl_secs": 600 }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(renew_b["result"]["isError"], true);
+    assert_eq!(parse_tool_json(&renew_b)["error"]["code"], "CONFLICT");
+
+    let rel_b = srv
+        .handle_jsonrpc_for_session(
+            "sess-b",
+            tool_call_msg(
+                3,
+                "iosmux_lease",
+                json!({ "action": "release", "device_id": "dev-a" }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rel_b["result"]["isError"], true);
+    assert_eq!(parse_tool_json(&rel_b)["error"]["code"], "CONFLICT");
+
+    let sess_rel_b = srv
+        .handle_jsonrpc_for_session(
+            "sess-b",
+            tool_call_msg(
+                4,
+                "iosmux_session",
+                json!({ "action": "lease_release", "device_id": "dev-a" }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess_rel_b["result"]["isError"], true);
+    assert_eq!(parse_tool_json(&sess_rel_b)["error"]["code"], "CONFLICT");
+
+    // Session A's lease is untouched and Session A can still renew & release its own lease with omitted `owner`!
+    let renew_a = srv
+        .handle_jsonrpc_for_session(
+            "sess-a",
+            tool_call_msg(
+                5,
+                "iosmux_lease",
+                json!({ "action": "renew", "device_id": "dev-a", "ttl_secs": 600 }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(renew_a["result"]["isError"], false);
+
+    let rel_a = srv
+        .handle_jsonrpc_for_session(
+            "sess-a",
+            tool_call_msg(
+                6,
+                "iosmux_lease",
+                json!({ "action": "release", "device_id": "dev-a" }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rel_a["result"]["isError"], false);
+
+    // 2. Strict Streamable HTTP sessions: Session 2 cannot impersonate Session 1's owner either unless force: true
+    let (addr, handle) = srv
+        .bind_http(HttpMcpOptions {
+            bind: "127.0.0.1:0".to_string(),
+            bearer_token: None,
+            allow_insecure_remote: false,
+            session_idle_timeout_secs: 60,
+        })
+        .await
+        .unwrap();
+
+    let init1 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[],
+        r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    let sid1 = init1.headers.get("mcp-session-id").unwrap().clone();
+    let owner1 = session_lease_owner(&sid1);
+
+    let init2 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[],
+        r#"{"jsonrpc":"2.0","id":11,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    let sid2 = init2.headers.get("mcp-session-id").unwrap().clone();
+
+    let http_acq1 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Mcp-Session-Id", &sid1)],
+        &serde_json::to_string(&tool_call_msg(
+            12,
+            "iosmux_lease",
+            json!({ "action": "acquire", "device_id": "dev-a", "ttl_secs": 300 }),
+        ))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&http_acq1.body).unwrap()["result"]["isError"],
+        false
+    );
+
+    // Session 2 impersonation attempts (omitted owner + explicit Session 1 owner) MUST all fail closed
+    for (idx, (tool, args)) in [
+        (
+            "iosmux_lease",
+            json!({ "action": "renew", "device_id": "dev-a", "owner": owner1 }),
+        ),
+        (
+            "iosmux_lease",
+            json!({ "action": "release", "device_id": "dev-a", "owner": owner1 }),
+        ),
+        (
+            "iosmux_lease",
+            json!({ "action": "acquire", "device_id": "dev-a", "owner": owner1 }),
+        ),
+        (
+            "iosmux_session",
+            json!({ "action": "lease_release", "device_id": "dev-a", "owner": owner1 }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resp = send_raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Mcp-Session-Id", &sid2)],
+            &serde_json::to_string(&tool_call_msg(20 + idx as i64, tool, args)).unwrap(),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&resp.body).unwrap();
+        assert_eq!(
+            v["result"]["isError"], true,
+            "HTTP impersonation `{tool}` must be blocked"
+        );
+        assert_eq!(parse_tool_json(&v)["error"]["code"], "CONFLICT");
+    }
+
+    // Explicit `force: true` still works as an administrative override
+    let force_rel = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Mcp-Session-Id", &sid2)],
+        &serde_json::to_string(&tool_call_msg(
+            30,
+            "iosmux_lease",
+            json!({ "action": "release", "device_id": "dev-a", "force": true }),
+        ))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&force_rel.body).unwrap()["result"]["isError"],
+        false
+    );
+
+    handle.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dev_auto_route_handles_concurrent_toctou_lease_race() {
+    let dir = unique_temp_dir("dev-toctou");
+    let dev_a = Arc::new(MockDevice::new("dev-a", "DevA"));
+    let dev_b = Arc::new(MockDevice::new("dev-b", "DevB"));
+    let srv = build_test_server(
+        &dir,
+        vec![Arc::clone(&dev_a), Arc::clone(&dev_b)],
+        HashMap::new(),
+    );
+
+    // Two concurrent `iosmux_dev` auto-routes with both devices initially unleased:
+    // even when both observe empty leases simultaneously (TOCTOU), the loser on candidate #0
+    // MUST fall through `dec.selected` and acquire candidate #1 instead of failing!
+    let (r1, r2) = tokio::join!(
+        srv.handle_jsonrpc_for_session(
+            "sess-r1",
+            tool_call_msg(
+                1,
+                "iosmux_dev",
+                json!({ "target": "com.apple.Preferences", "include_image": false }),
+            ),
+        ),
+        srv.handle_jsonrpc_for_session(
+            "sess-r2",
+            tool_call_msg(
+                2,
+                "iosmux_dev",
+                json!({ "target": "com.apple.Preferences", "include_image": false }),
+            ),
+        ),
+    );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    assert_eq!(r1["result"]["isError"], false, "r1 failed: {r1}");
+    assert_eq!(r2["result"]["isError"], false, "r2 failed: {r2}");
+    let d1 = parse_tool_json(&r1)["device_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let d2 = parse_tool_json(&r2)["device_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        d1, d2,
+        "concurrent auto-routed sessions must land on distinct devices"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn streamable_http_idle_reaper_evicts_expired_session_and_releases_leases() {
+    let dir = unique_temp_dir("http-reaper");
+    let dev_a = Arc::new(MockDevice::new("dev-a", "IdleA"));
+    let srv = build_test_server(&dir, vec![Arc::clone(&dev_a)], HashMap::new());
+
+    let (addr, handle) = srv
+        .bind_http(HttpMcpOptions {
+            bind: "127.0.0.1:0".to_string(),
+            bearer_token: None,
+            allow_insecure_remote: false,
+            session_idle_timeout_secs: 1,
+        })
+        .await
+        .unwrap();
+
+    let init = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[],
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(init.status, 200);
+    let sid = init.headers.get("mcp-session-id").unwrap().clone();
+
+    let tap = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Mcp-Session-Id", &sid)],
+        &serde_json::to_string(&tool_call_msg(
+            2,
+            "iosmux_tap",
+            json!({ "device_id": "dev-a", "text": "IdleA" }),
+        ))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(tap.status, 200);
+    assert_eq!(srv.lease_manager().list().unwrap().len(), 1);
+    assert_eq!(srv.active_session_count(), 1);
+
+    // Wait for background idle reaper to evict the 1s-idle session and release its lease
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if srv.active_session_count() == 0 && srv.lease_manager().list().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "idle HTTP session reaper failed to evict expired session and release lease"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    handle.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

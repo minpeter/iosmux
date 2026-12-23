@@ -21,7 +21,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-const DEFAULT_HOST_SHELL_TIMEOUT_SECS: u64 = 90;
+pub mod ephemeral;
+
+pub use ephemeral::{
+    EphemeralCheckoutSpec, EphemeralGcReport, EphemeralSimPool, EphemeralSimRecord,
+    EphemeralSimRegistry, HostSimctlRunner, SimctlRunner,
+};
+
+pub const DEFAULT_HOST_SHELL_TIMEOUT_SECS: u64 = 90;
+pub const DEFAULT_BUILD_SHELL_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_XCTEST_SHELL_TIMEOUT_SECS: u64 = 900;
 const MIN_CMD_TIMEOUT_SECS: u64 = 15;
 const WAIT_STILL_POLL_MS: u64 = 300;
 const WAIT_STILL_REQUIRED_STABLE_POLLS: usize = 2;
@@ -711,15 +720,23 @@ pub async fn shutdown_all_simulators(host: &HostConfig) -> Result<()> {
     Ok(())
 }
 
-/// Execute a shell command on a host via local `sh -lc` or multiplexed SSH.
+/// Execute a shell command on a host via local `sh -lc` or multiplexed SSH using the default quick-control timeout.
 pub async fn run_host_shell_with(host: &HostConfig, script: &str) -> Result<String> {
-    run_host_shell_with_timeout(
-        host,
-        script,
-        Duration::from_secs(DEFAULT_HOST_SHELL_TIMEOUT_SECS),
-        None,
-    )
-    .await
+    run_host_shell_with_timeout_secs(host, script, DEFAULT_HOST_SHELL_TIMEOUT_SECS).await
+}
+
+/// Execute a shell command on a host with an explicit timeout in seconds (clamped to `1..=7200`).
+pub async fn run_host_shell_with_timeout_secs(
+    host: &HostConfig,
+    script: &str,
+    timeout_secs: u64,
+) -> Result<String> {
+    let clamped = clamp_host_shell_timeout_secs(timeout_secs);
+    run_host_shell_with_timeout(host, script, Duration::from_secs(clamped), None).await
+}
+
+fn clamp_host_shell_timeout_secs(timeout_secs: u64) -> u64 {
+    timeout_secs.clamp(1, 7200)
 }
 
 async fn run_host_shell_with_timeout(
@@ -836,7 +853,7 @@ async fn run_command_with_stdin_timeout(
     Ok(stdout)
 }
 
-fn unique_nanos() -> u128 {
+pub(crate) fn unique_nanos() -> u128 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1404,7 +1421,7 @@ fn redact_secret_in_error(err: IosmuxError, secret: &str) -> IosmuxError {
     }
 }
 
-fn shell_escape(s: &str) -> String {
+pub(crate) fn shell_escape(s: &str) -> String {
     if !s.is_empty()
         && s.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '=' | ',')
@@ -2239,69 +2256,80 @@ impl IosDriver for SimDriver {
             .map(|out| out.contains("(Booted)"))
             .unwrap_or(false);
 
-        let _cold_boot_permit = if !already_booted && self.host.serialize_cold_boots {
-            Some(HostPhaseManager::acquire_cold_boot_lock(self.host_lock_key()).await)
+        let cold_boot_permit = if !already_booted && self.host.serialize_cold_boots {
+            Some(
+                HostPhaseManager::acquire_cold_boot_lock_for_host(self.host_lock_key(), &self.host)
+                    .await?,
+            )
         } else {
             None
         };
 
-        if !already_booted
-            && self.host.min_free_ram_pct > 0
-            && let Ok(mem_out) = self.run_host_shell(MACOS_MEMORY_PROBE_SHELL).await
-            && let Some(snap) = parse_macos_memory_probe(&mem_out)
-        {
-            let gate = evaluate_memory_gate(&snap, self.host.min_free_ram_pct);
-            if !gate.allowed {
-                return Err(IosmuxError::CommandFailed {
-                    cmd: format!("prepare({udid}): pre-boot RAM headroom gate"),
-                    stderr: gate.reason,
-                });
-            }
-        }
-
-        let simslim_cmd =
-            build_simslim_cmd(udid, self.host.simslim_mode, &self.host.simslim_except);
-        let boot_and_slim = match self.host.simslim_mode {
-            // In `auto` mode, invoke `simslim auto <udid>` before `simctl boot` so shutdown
-            // simulators get fast offline `disabled.plist` slimming without a double reboot.
-            // If `simslim` is absent or the runtime lacks persistent overrides, boot normally
-            // and fall back to in-place `--no-reboot` slimming.
-            SimslimMode::Auto => format!(
-                "(command -v simslim >/dev/null 2>&1 && simslim auto {u}{except_flag} 2>/dev/null) || {{ xcrun simctl boot {u} 2>/dev/null || true; xcrun simctl bootstatus {u} -b; {simslim_cmd}; }}; \
-                 xcrun simctl boot {u} 2>/dev/null || true; \
-                 xcrun simctl bootstatus {u} -b",
-                except_flag = {
-                    let csv = self
-                        .host
-                        .simslim_except
-                        .iter()
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    if csv.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" --except {}", shell_escape(&csv))
-                    }
+        let boot_result: Result<()> = async {
+            if !already_booted
+                && self.host.min_free_ram_pct > 0
+                && let Ok(mem_out) = self.run_host_shell(MACOS_MEMORY_PROBE_SHELL).await
+                && let Some(snap) = parse_macos_memory_probe(&mem_out)
+            {
+                let gate = evaluate_memory_gate(&snap, self.host.min_free_ram_pct);
+                if !gate.allowed {
+                    return Err(IosmuxError::CommandFailed {
+                        cmd: format!("prepare({udid}): pre-boot RAM headroom gate"),
+                        stderr: gate.reason,
+                    });
                 }
-            ),
-            SimslimMode::Manual | SimslimMode::Off => format!(
-                "xcrun simctl boot {u} 2>/dev/null || true; \
-                 xcrun simctl bootstatus {u} -b; \
-                 {simslim_cmd}"
-            ),
-        };
-        let script = format!(
-            "{boot_and_slim}; \
-             defaults write com.apple.iphonesimulator UIAnimationDragCoefficient -float {drag}; \
-             xcrun simctl status_bar {u} override --time 9:41 --dataNetwork 5g --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
-            drag = self.host.animation_drag_coefficient,
-        );
-        if let Err(err) = self.run_host_shell(&script).await {
-            return Err(self.enrich_simslim_error(err, 120).await);
+            }
+
+            let simslim_cmd =
+                build_simslim_cmd(udid, self.host.simslim_mode, &self.host.simslim_except);
+            let boot_and_slim = match self.host.simslim_mode {
+                // In `auto` mode, invoke `simslim auto <udid>` before `simctl boot` so shutdown
+                // simulators get fast offline `disabled.plist` slimming without a double reboot.
+                // If `simslim` is absent or the runtime lacks persistent overrides, boot normally
+                // and fall back to in-place `--no-reboot` slimming.
+                SimslimMode::Auto => format!(
+                    "(command -v simslim >/dev/null 2>&1 && simslim auto {u}{except_flag} 2>/dev/null) || {{ xcrun simctl boot {u} 2>/dev/null || true; xcrun simctl bootstatus {u} -b; {simslim_cmd}; }}; \
+                     xcrun simctl boot {u} 2>/dev/null || true; \
+                     xcrun simctl bootstatus {u} -b",
+                    except_flag = {
+                        let csv = self
+                            .host
+                            .simslim_except
+                            .iter()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        if csv.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" --except {}", shell_escape(&csv))
+                        }
+                    }
+                ),
+                SimslimMode::Manual | SimslimMode::Off => format!(
+                    "xcrun simctl boot {u} 2>/dev/null || true; \
+                     xcrun simctl bootstatus {u} -b; \
+                     {simslim_cmd}"
+                ),
+            };
+            let script = format!(
+                "{boot_and_slim}; \
+                 defaults write com.apple.iphonesimulator UIAnimationDragCoefficient -float {drag}; \
+                 xcrun simctl status_bar {u} override --time 9:41 --dataNetwork 5g --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+                drag = self.host.animation_drag_coefficient,
+            );
+            if let Err(err) = self.run_host_shell(&script).await {
+                return Err(self.enrich_simslim_error(err, 120).await);
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+
+        if let Some(permit) = cold_boot_permit {
+            let _ = permit.release().await;
+        }
+        boot_result
     }
 
     async fn install(&self, artifact: &AppArtifact) -> Result<String> {

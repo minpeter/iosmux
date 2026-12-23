@@ -19,9 +19,9 @@ use anyhow::Result;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use iosmux_core::{
-    EcosystemReport, HealthReport, HostPhaseManager, HostTransport, IosDriver, IosmuxConfig,
-    LeaseManager, ServiceBackend, ServiceStartSpec, downscale_rgb, list_managed_services,
-    probe_ecosystem_multi_host, start_managed_service, stop_managed_service,
+    EcosystemReport, HealthReport, HostConfig, HostPhaseManager, HostTransport, IosDriver,
+    IosmuxConfig, LeaseManager, ServiceBackend, ServiceStartSpec, downscale_rgb,
+    list_managed_services, probe_ecosystem_multi_host, start_managed_service, stop_managed_service,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,8 +31,87 @@ use tokio::sync::Mutex;
 pub struct UiServerState {
     pub config: IosmuxConfig,
     pub drivers: Vec<Arc<dyn IosDriver>>,
+    pub phase_manager: HostPhaseManager,
     pub ecosystem_cache: Mutex<Option<(Instant, EcosystemReport)>>,
     pub health_cache: Mutex<Option<(Instant, Vec<HealthReport>)>>,
+}
+
+/// Build detailed JSON lock snapshots (Phase A, Phase B crawl slots, Upload, ColdBoot, holder info)
+/// for all configured hosts in deterministic host-name order.
+pub fn build_host_locks_json(
+    config: &IosmuxConfig,
+    phase_manager: &HostPhaseManager,
+) -> Vec<Value> {
+    let mut host_names: Vec<&String> = config.hosts.keys().collect();
+    host_names.sort();
+    host_names
+        .into_iter()
+        .filter_map(|name| config.hosts.get(name).map(|hc| (name, hc)))
+        .map(|(name, hc)| {
+            let inspection = phase_manager.inspect_host_locks(name).ok();
+            let phase_state = inspection
+                .as_ref()
+                .map(|i| i.phase_state.clone())
+                .unwrap_or_else(|| phase_manager.probe_host_lock_local(name).state.to_string());
+            let cold_boot_state = inspection
+                .as_ref()
+                .map(|i| i.cold_boot_state.clone())
+                .unwrap_or_else(|| {
+                    HostPhaseManager::probe_cold_boot_lock(name)
+                        .state
+                        .to_string()
+                });
+            let upload_state = inspection
+                .as_ref()
+                .map(|i| i.upload_state.clone())
+                .unwrap_or_else(|| {
+                    phase_manager
+                        .probe_upload_lock_local(name)
+                        .state
+                        .to_string()
+                });
+            let active_crawl_slots = inspection
+                .as_ref()
+                .map(|i| i.active_crawl_slots.clone())
+                .unwrap_or_default();
+            let locks = inspection.map(|i| i.locks).unwrap_or_default();
+            let holders: Vec<Value> = locks
+                .iter()
+                .filter_map(|lf| {
+                    lf.holder.as_ref().map(|h| {
+                        json!({
+                            "lock_name": lf.lock_name,
+                            "active_flock": lf.active_flock,
+                            "stale": lf.stale,
+                            "pid": h.pid,
+                            "host": h.host,
+                            "op": h.op,
+                            "phase": h.phase,
+                            "slot": h.slot,
+                            "acquired_at": h.acquired_at,
+                            "expires_at": h.expires_at,
+                        })
+                    })
+                })
+                .collect();
+            json!({
+                "host": name,
+                "transport": hc.transport,
+                "ssh_target": hc.ssh_target,
+                "memory_budget_gb": hc.memory_budget_gb,
+                "enforce_two_phase": hc.enforce_two_phase,
+                "max_concurrent_sims": hc.max_concurrent_sims,
+                "remote_lock": HostConfig::uses_remote_lock(hc),
+                "lock_state": phase_state,
+                "phase_state": phase_state,
+                "cold_boot_state": cold_boot_state,
+                "upload_state": upload_state,
+                "active_crawl_slots": active_crawl_slots,
+                "locks": locks,
+                "holders": holders,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,22 +282,7 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                 })
                 .collect();
 
-            let host_locks: Vec<Value> = state
-                .config
-                .hosts
-                .iter()
-                .map(|(name, hc)| {
-                    let probe = HostPhaseManager::probe_host_lock(name);
-                    json!({
-                        "host": name,
-                        "transport": hc.transport,
-                        "ssh_target": hc.ssh_target,
-                        "memory_budget_gb": hc.memory_budget_gb,
-                        "enforce_two_phase": hc.enforce_two_phase,
-                        "lock_state": probe.state,
-                    })
-                })
-                .collect();
+            let host_locks = build_host_locks_json(&state.config, &state.phase_manager);
 
             let leases = LeaseManager::default_store().list().unwrap_or_default();
             let services = list_managed_services(None, true).unwrap_or_default();
@@ -441,9 +505,11 @@ pub async fn serve_mission_control_ui(
 ) -> Result<()> {
     let addr = format!("{bind}:{port}");
     let listener = TcpListener::bind(&addr).await?;
+    let phase_manager = HostPhaseManager::from_config(&config);
     let state = Arc::new(UiServerState {
         config,
         drivers,
+        phase_manager,
         ecosystem_cache: Mutex::new(None),
         health_cache: Mutex::new(None),
     });
@@ -1123,11 +1189,27 @@ const INDEX_HTML: &str = r##"<!doctype html>
       </button></li>`).join('') : '<li><p class="t-spec" style="padding:16px 18px;margin:0">No targets discovered yet.</p></li>';
   }
 
+  function formatLockDetail(h) {
+    const slots = Array.isArray(h.active_crawl_slots) ? h.active_crawl_slots.length : 0;
+    const maxSims = h.max_concurrent_sims || 2;
+    const parts = [`slots ${slots}/${maxSims}`];
+    if (h.upload_state && h.upload_state !== 'idle') parts.push(`upload:${h.upload_state}`);
+    if (h.cold_boot_state && h.cold_boot_state !== 'idle') parts.push(`boot:${h.cold_boot_state}`);
+    if (h.remote_lock) parts.push('remote-ssh');
+    const activeHolders = (h.holders || []).filter((x) => x.active_flock || x.stale);
+    if (activeHolders.length) {
+      const h0 = activeHolders[0];
+      parts.push(`${h0.op} pid ${h0.pid}${h0.slot != null ? ` #${h0.slot}` : ''}${h0.stale ? ' [stale]' : ''}`);
+    }
+    return parts.join(' · ');
+  }
+
   function renderLedger(d) {
     const locks = d.host_locks || [], leases = d.leases || [], svcs = (d.services || []).filter((s) => s.alive);
     const lk = locks[0], ls = leases[0];
-    const lockTxt = lk ? `${esc(lk.host)} · ${esc(lk.memory_budget_gb)} GB · ${esc(lk.lock_state)}${locks.length > 1 ? ` · +${locks.length - 1}` : ''}` : 'no remote hosts';
-    const leaseSub = ls ? formatOwner(ls.owner) : '';
+    const lockSub = lk ? formatLockDetail(lk) : '';
+    const lockTxt = lk ? `${esc(lk.host)} · ${esc(lk.memory_budget_gb)} GB · ${esc(lk.phase_state || lk.lock_state)}${locks.length > 1 ? ` · +${locks.length - 1}` : ''}${lockSub ? `<span class="sub">${esc(lockSub)}</span>` : ''}` : 'no remote hosts';
+    const leaseSub = ls ? `${formatOwner(ls.owner)}${ls.pid ? ` · pid ${ls.pid}` : ''}${ls.fencing_token ? ` · #${ls.fencing_token}` : ''}` : '';
     const leaseTxt = ls ? `${esc(ls.device_id)}${leases.length > 1 ? ` · +${leases.length - 1}` : ''}${leaseSub ? `<span class="sub">${esc(leaseSub)}</span>` : ''}` : 'none held';
     const svcSub = svcs.map((s) => `${esc(s.backend)} :${esc(port(s.url))}`).join(' · ');
     $('ledger').innerHTML = `
@@ -1155,8 +1237,13 @@ const INDEX_HTML: &str = r##"<!doctype html>
       const link = href !== '#' ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(s.url)}</a>` : esc(s.url || '—');
       return `<li><span class="k">${esc(s.id)}</span><span class="m">${esc(s.backend)} · <b class="tag ${s.alive ? 'ok' : 'warn'}">${s.alive ? 'ALIVE' : 'STOPPED'}</b> · ${link} · ${esc(s.ssh_host || 'local')}</span><button type="button" class="btn" data-act="stop" data-id="${esc(s.id)}">Stop</button></li>`;
     }).join('') : '<li><span class="empty">No managed services running.</span></li>';
-    $('lock-list').innerHTML = locks.length ? locks.map((h) => `<li><span class="k">${esc(h.host)}</span><span class="m">${esc(h.ssh_target || h.transport)} · ${esc(h.memory_budget_gb)} GB budget</span><b class="tag ${h.lock_state === 'idle' ? 'ok' : 'warn'}">${esc(String(h.lock_state).toUpperCase())}</b></li>`).join('') : '<li><span class="empty">No remote hosts configured.</span></li>';
-    $('lease-list').innerHTML = leases.length ? leases.map((l) => `<li><span class="k">${esc(l.device_id)}</span><span class="m">${esc(formatOwner(l.owner))}${l.purpose ? ` · ${esc(l.purpose)}` : ''}</span><button type="button" class="btn" data-act="release" data-id="${esc(l.device_id)}">Release</button></li>`).join('') : '<li><span class="empty">No active device leases.</span></li>';
+    $('lock-list').innerHTML = locks.length ? locks.map((h) => {
+      const state = h.phase_state || h.lock_state || 'idle';
+      const busy = state !== 'idle' || (h.upload_state && h.upload_state !== 'idle') || (h.cold_boot_state && h.cold_boot_state !== 'idle');
+      const badge = state !== 'idle' ? state : (h.upload_state && h.upload_state !== 'idle' ? h.upload_state : (h.cold_boot_state && h.cold_boot_state !== 'idle' ? h.cold_boot_state : 'idle'));
+      return `<li><span class="k">${esc(h.host)}</span><span class="m">${esc(h.ssh_target || h.transport)} · ${esc(h.memory_budget_gb)} GB · ${esc(formatLockDetail(h))}</span><b class="tag ${busy ? 'warn' : 'ok'}">${esc(String(badge).toUpperCase())}</b></li>`;
+    }).join('') : '<li><span class="empty">No remote hosts configured.</span></li>';
+    $('lease-list').innerHTML = leases.length ? leases.map((l) => `<li><span class="k">${esc(l.device_id)}</span><span class="m">${esc(formatOwner(l.owner))}${l.pid ? ` · pid ${esc(l.pid)}` : ''}${l.fencing_token ? ` · token #${esc(l.fencing_token)}` : ''}${(l.note || l.purpose) ? ` · ${esc(l.note || l.purpose)}` : ''}</span><button type="button" class="btn" data-act="release" data-id="${esc(l.device_id)}">Release</button></li>`).join('') : '<li><span class="empty">No active device leases.</span></li>';
     const eco = d.ecosystem || { tools: [], probed_hosts: [] };
     const tools = eco.tools || [];
     const hasRemote = (t) => Object.keys(t.remote_paths || {}).length > 0;
@@ -1389,5 +1476,60 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(text.contains("Content-Length: 5\r\n"));
         assert!(text.ends_with("\r\n\r\nhello"));
+    }
+
+    #[tokio::test]
+    async fn host_locks_json_surfaces_phase_slots_upload_coldboot_and_holders() {
+        let dir = std::env::temp_dir().join(format!("iosmux-ui-locks-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut cfg = IosmuxConfig::default();
+        let host_cfg = HostConfig {
+            transport: HostTransport::Local,
+            max_concurrent_sims: 3,
+            enforce_two_phase: true,
+            ..Default::default()
+        };
+        cfg.hosts.insert("macbox".into(), host_cfg.clone());
+
+        let mgr = HostPhaseManager::with_lock_dir(&dir);
+        mgr.configure_host("macbox", &host_cfg);
+
+        let crawl = mgr
+            .guard_for("macbox")
+            .acquire_crawl_for_op("xctest", Duration::from_secs(5))
+            .await
+            .unwrap();
+        let upload = mgr
+            .guard_for("macbox")
+            .acquire_upload_for_op("altool-upload", Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let rows = build_host_locks_json(&cfg, &mgr);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["host"], "macbox");
+        assert_eq!(row["phase_state"], "phase_b_crawl");
+        assert_eq!(row["lock_state"], "phase_b_crawl");
+        assert_eq!(row["upload_state"], "uploading");
+        assert_eq!(row["cold_boot_state"], "idle");
+        assert_eq!(row["max_concurrent_sims"], 3);
+        assert_eq!(row["active_crawl_slots"], json!([0]));
+        let holders = row["holders"].as_array().unwrap();
+        assert!(
+            holders
+                .iter()
+                .any(|h| h["op"] == "xctest" && h["slot"] == 0)
+        );
+        assert!(
+            holders
+                .iter()
+                .any(|h| h["op"] == "altool-upload" && h["phase"] == "upload")
+        );
+
+        let _ = upload.release().await;
+        let _ = crawl.release().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

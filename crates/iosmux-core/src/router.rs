@@ -1,12 +1,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::Utc;
+
 use crate::driver::IosDriver;
 use crate::error::{IosmuxError, Result};
+use crate::lease::DeviceLease;
 use crate::types::{
     AppArtifact, DeviceKind, HealthReport, HealthStatus, RouteCandidate, RouteDecision,
     RouteRequest,
 };
+
+/// Small affinity bonus so an agent sticks to a simulator/device it already leases.
+const SAME_OWNER_LEASE_AFFINITY_BONUS: i32 = 15;
 
 pub struct TaskRouter {
     drivers: Vec<Arc<dyn IosDriver>>,
@@ -36,6 +42,32 @@ impl TaskRouter {
         req: &RouteRequest,
         health: &HashMap<String, HealthReport>,
     ) -> Result<RouteDecision> {
+        self.route_with_health_and_leases(req, health, &[], None)
+    }
+
+    /// Route a target while respecting active device leases.
+    ///
+    /// Devices actively leased by another owner are excluded from selection (and recorded in
+    /// `RouteDecision::rejected`), while devices already leased by `caller_owner` receive a small
+    /// affinity bonus. If all eligible devices are leased by other owners, returns
+    /// `IosmuxError::PhaseViolation` detailing the current lease holders.
+    pub fn route_with_leases(
+        &self,
+        req: &RouteRequest,
+        active_leases: &[DeviceLease],
+        caller_owner: Option<&str>,
+    ) -> Result<RouteDecision> {
+        self.route_with_health_and_leases(req, &HashMap::new(), active_leases, caller_owner)
+    }
+
+    /// Route a target while factoring in both live device health reports and active device leases.
+    pub fn route_with_health_and_leases(
+        &self,
+        req: &RouteRequest,
+        health: &HashMap<String, HealthReport>,
+        active_leases: &[DeviceLease],
+        caller_owner: Option<&str>,
+    ) -> Result<RouteDecision> {
         let artifact = req.artifact.clone().unwrap_or(AppArtifact::BundleId {
             id: "com.apple.Preferences".into(),
         });
@@ -48,8 +80,17 @@ impl TaskRouter {
         }
         .to_string();
 
+        let now = Utc::now();
+        let caller = caller_owner.map(str::trim).filter(|s| !s.is_empty());
+        let active_lease_map: HashMap<&str, &DeviceLease> = active_leases
+            .iter()
+            .filter(|lease| !lease.is_stale(now))
+            .map(|lease| (lease.device_id.as_str(), lease))
+            .collect();
+
         let mut candidates = Vec::new();
         let mut rejected = Vec::new();
+        let mut leased_out: Vec<(String, String, i64)> = Vec::new();
 
         for drv in &self.drivers {
             let id = drv.id().to_string();
@@ -107,9 +148,37 @@ impl TaskRouter {
                 _ => {}
             }
 
+            // Lease isolation check: exclude devices actively leased by another owner,
+            // while recording affinity for devices already leased by `caller_owner`.
+            let mut same_owner_lease: Option<&DeviceLease> = None;
+            if let Some(lease) = active_lease_map.get(id.as_str()).copied() {
+                if caller.is_some_and(|c| c == lease.owner) {
+                    same_owner_lease = Some(lease);
+                } else {
+                    let rem = lease.remaining_secs(now);
+                    rejected.push((
+                        id.clone(),
+                        format!(
+                            "skipped: leased by `{}` ({rem}s remaining, lease_id={})",
+                            lease.owner, lease.lease_id
+                        ),
+                    ));
+                    leased_out.push((id, lease.owner.clone(), rem));
+                    continue;
+                }
+            }
+
             // Score eligible driver by quality & speed signals
             let mut score = 0;
             let mut reasons = Vec::new();
+
+            if let Some(lease) = same_owner_lease {
+                score += SAME_OWNER_LEASE_AFFINITY_BONUS;
+                reasons.push(format!(
+                    "lease affinity: already leased by `{}`",
+                    lease.owner
+                ));
+            }
 
             match &artifact {
                 AppArtifact::IpaFile { .. } => match kind {
@@ -224,6 +293,23 @@ impl TaskRouter {
         candidates.sort_by(|a, b| b.score.cmp(&a.score).then(a.device_id.cmp(&b.device_id)));
 
         if candidates.is_empty() {
+            if !leased_out.is_empty() {
+                let holders = leased_out
+                    .iter()
+                    .map(|(dev, owner, rem)| {
+                        format!("{dev} (leased by `{owner}`, {rem}s remaining)")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(IosmuxError::PhaseViolation {
+                    host: "router".to_string(),
+                    detail: format!(
+                        "all {} eligible device(s) for `{}` are currently leased by other owners: {holders}; wait for release or use the lease wait queue",
+                        leased_out.len(),
+                        artifact.describe()
+                    ),
+                });
+            }
             return Err(IosmuxError::NoEligibleDriver {
                 target: artifact.describe(),
                 reason: rejected
@@ -406,5 +492,150 @@ mod tests {
         assert_eq!(dec.lane, "fast_sim_lane");
         assert_eq!(dec.selected[0].device_id, "sim-iphone");
         assert!(dec.rejected.iter().any(|(id, _)| id == "vphone-local"));
+    }
+
+    fn two_sim_router() -> TaskRouter {
+        let caps = DriverCapabilities {
+            supports_source_build: true,
+            supports_simulator_app: true,
+            native_ax_tree: true,
+            instant_appearance: true,
+            deterministic_status_bar: true,
+            ..Default::default()
+        };
+        let sim_a = Arc::new(DummyDriver {
+            id: "sim-a".into(),
+            kind: DeviceKind::IphoneSim,
+            caps: caps.clone(),
+        });
+        let sim_b = Arc::new(DummyDriver {
+            id: "sim-b".into(),
+            kind: DeviceKind::IphoneSim,
+            caps,
+        });
+        TaskRouter::new(vec![sim_a, sim_b])
+    }
+
+    fn make_lease(device_id: &str, owner: &str, ttl_secs: i64) -> DeviceLease {
+        let now = Utc::now();
+        DeviceLease {
+            lease_id: format!("lease-{device_id}-{owner}"),
+            device_id: device_id.into(),
+            owner: owner.into(),
+            acquired_at: now.to_rfc3339(),
+            expires_at: (now + chrono::Duration::seconds(ttl_secs)).to_rfc3339(),
+            note: None,
+            pid: Some(std::process::id()),
+            host: Some(crate::sessions::local_hostname()),
+            proc_start_ticks: crate::sessions::read_local_process_start_ticks(std::process::id()),
+            fencing_token: 1,
+            last_heartbeat_at: Some(now),
+        }
+    }
+
+    #[test]
+    fn route_with_leases_skips_other_owner_and_prefers_caller_affinity() {
+        let router = two_sim_router();
+        let req = RouteRequest {
+            artifact: Some(AppArtifact::parse("https://github.com/user/SwiftUIApp")),
+            ..Default::default()
+        };
+
+        // 1. sim-a leased by agent-other -> router skips sim-a with clear note and selects sim-b.
+        let leases = vec![make_lease("sim-a", "agent-other", 300)];
+        let dec = router
+            .route_with_leases(&req, &leases, Some("agent-me"))
+            .unwrap();
+        assert_eq!(dec.selected.len(), 1);
+        assert_eq!(dec.selected[0].device_id, "sim-b");
+        let skipped = dec
+            .rejected
+            .iter()
+            .find(|(id, _)| id == "sim-a")
+            .expect("sim-a should be recorded in rejected");
+        assert!(skipped.1.contains("agent-other"), "note={}", skipped.1);
+
+        // 2. sim-b already leased by agent-me (even though sim-a sorts alphabetically first):
+        //    affinity bonus makes sim-b win over unleased sim-a!
+        let own_leases = vec![make_lease("sim-b", "agent-me", 300)];
+        let dec2 = router
+            .route_with_leases(&req, &own_leases, Some("agent-me"))
+            .unwrap();
+        assert_eq!(dec2.selected.len(), 2);
+        assert_eq!(dec2.selected[0].device_id, "sim-b");
+        assert!(dec2.selected[0].score > dec2.selected[1].score);
+        assert!(
+            dec2.selected[0]
+                .reasons
+                .iter()
+                .any(|r| r.contains("lease affinity") && r.contains("agent-me"))
+        );
+
+        // 3. Expired lease does NOT exclude sim-a.
+        let expired = vec![make_lease("sim-a", "agent-other", -10)];
+        let dec3 = router
+            .route_with_leases(&req, &expired, Some("agent-me"))
+            .unwrap();
+        assert_eq!(dec3.selected.len(), 2);
+        assert_eq!(dec3.selected[0].device_id, "sim-a");
+    }
+
+    #[test]
+    fn route_with_leases_returns_phase_violation_when_all_eligible_are_leased() {
+        let router = two_sim_router();
+        let req = RouteRequest {
+            artifact: Some(AppArtifact::parse("https://github.com/user/SwiftUIApp")),
+            ..Default::default()
+        };
+        let leases = vec![
+            make_lease("sim-a", "agent-1", 300),
+            make_lease("sim-b", "agent-2", 300),
+        ];
+
+        let err = router
+            .route_with_leases(&req, &leases, Some("agent-3"))
+            .unwrap_err();
+        match err {
+            IosmuxError::PhaseViolation { host, detail } => {
+                assert_eq!(host, "router");
+                assert!(detail.contains("sim-a"), "detail={detail}");
+                assert!(detail.contains("agent-1"), "detail={detail}");
+                assert!(detail.contains("sim-b"), "detail={detail}");
+                assert!(detail.contains("agent-2"), "detail={detail}");
+            }
+            other => panic!(
+                "expected PhaseViolation when all eligible devices are leased, got {other:?}"
+            ),
+        }
+
+        // Health + leases combined: small affinity bonus must not override an Unavailable device.
+        let own_lease = vec![make_lease("sim-a", "agent-me", 300)];
+        let mut health = HashMap::new();
+        health.insert(
+            "sim-a".into(),
+            HealthReport {
+                device_id: "sim-a".into(),
+                kind: DeviceKind::IphoneSim,
+                status: HealthStatus::Unavailable,
+                summary: "boot failed".into(),
+                details: vec![],
+                checked_at: Utc::now(),
+            },
+        );
+        health.insert(
+            "sim-b".into(),
+            HealthReport {
+                device_id: "sim-b".into(),
+                kind: DeviceKind::IphoneSim,
+                status: HealthStatus::Ready,
+                summary: "booted".into(),
+                details: vec![],
+                checked_at: Utc::now(),
+            },
+        );
+        let dec = router
+            .route_with_health_and_leases(&req, &health, &own_lease, Some("agent-me"))
+            .unwrap();
+        assert_eq!(dec.selected[0].device_id, "sim-b");
     }
 }

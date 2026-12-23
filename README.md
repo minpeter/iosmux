@@ -33,9 +33,9 @@ Developing and testing Apple apps with AI coding agents on Linux usually means j
 | Capability | What It Does |
 | :--- | :--- |
 | **One-Shot Dev Loop (`iosmux dev`)** | Point at a `.xcodeproj`/`.xcworkspace`, SwiftPM/xtool project, `.app`, or `.ipa` from Linux → auto-builds (local `peek`/`xtool` or transparent incremental `rsync` + remote Mac `xcodebuild` with local-path error rewriting) → acquires TTL lease → deploys → returns live AX tree + screenshot. |
-| **15-Tool Organic MCP (`iosmux mcp`)** | Concurrent stdio JSON-RPC 2.0 server with `--profile agent` (default, 15 focused tools) and `--profile full` (all 49 tools), AX `rev` caching, inline Set-of-Mark JPEG screenshots, automatic TTL lease guards, and session recording (`--record` → `compile-flow`). |
-| **Embedded Web Mission Control (`iosmux ui`)** | Zero-dependency single-binary dark dashboard (`http://127.0.0.1:7777/`) with live device JPEG snapshots, AX inspection, click-to-tap, host 2-phase locks, active leases, managed services, and multi-host ecosystem status. |
-| **2-Phase Host Guard & TTL Leases** | Cross-process `flock` serialization prevents concurrent `xcodebuild` + `CoreSimulator` OOMs on memory-constrained Macs/VMs (`simctl shutdown all` + bounded `-jobs N`), while cross-driver TTL leases with dead-PID auto-reaping keep multi-agent runs collision-free. |
+| **15-Tool Organic MCP (`iosmux mcp`)** | Concurrent stdio **or Streamable HTTP (`--http 127.0.0.1:8931`)** JSON-RPC 2.0 server with per-session isolation (`Mcp-Session-Id`), optional Bearer auth (`--bearer-token-env`), `--profile agent` (default, 15 focused tools) and `--profile full` (all 49 tools), AX `rev` caching, inline Set-of-Mark JPEG screenshots, centralized TTL lease guards, and session recording (`--record` → `compile-flow`). |
+| **Embedded Web Mission Control (`iosmux ui`)** | Zero-dependency single-binary dark dashboard (`http://127.0.0.1:7777/`) with live device JPEG snapshots, AX inspection, click-to-tap, detailed host lock slots/holders (Phase A / Phase B / Upload / ColdBoot), active leases, managed services, and multi-host ecosystem status. |
+| **2-Phase Host Guard, Remote Lock & TTL Leases** | Fail-closed cross-process `flock` + per-slot `max_concurrent_sims` caps and authoritative remote SSH macOS locks (`iosmux lock status|break`) prevent concurrent `xcodebuild`/`archive` + `CoreSimulator` OOMs across machines, while FIFO wait-queued TTL leases (`--wait-secs`, fencing tokens, heartbeats, dead-PID/reuse reaping) and APFS CoW ephemeral clones (`iosmux ephemeral`) keep multi-agent runs collision-free. |
 | **Automated Flow Minimizer (`iosmux shrink`)** | Zeller `ddmin` delta-debugging shrinks failing multi-step declarative TOML/JSON UI flows into a 1-minimal reproducer automatically. |
 | **Parallel Visual & HIG QA (`iosmux-qa`)** | `rayon`-parallel OS popup detection, blank-frame rejection, Light/Dark cross-mode dedup, Apple HIG + WCAG contrast audit, Figma visual regression `diff`, and zero-SDK cold-launch TTID/TTFD profiling. |
 | **Managed Services + Auto SSH Tunnels** | Unified `iosmux service start/list/stop/probe` for `serve-sim`, `tapflow`, `peek`, `webkit`, and `x86sim-hub` — automatically opening `ssh -L` loopback tunnels when running on a remote Mac. |
@@ -108,11 +108,17 @@ Add `iosmux` to Claude Desktop, Claude Code, Cursor, Codex, or any stdio MCP cli
 ### 3. One-Shot Dev Loop & Web Mission Control
 
 ```bash
-# Build a SwiftUI/Xcode project from Linux (remote Mac rsync + 2-phase lock) and launch on a simulator
-iosmux dev ./MyApp --target iphone
+# Build a SwiftUI/Xcode project from Linux (remote Mac rsync + 2-phase lock) and launch on a free simulator
+iosmux dev ./MyApp --wait-secs 60
+
+# Or spin up an isolated APFS CoW ephemeral clone simulator for the run
+iosmux dev ./MyApp --ephemeral-host macbox
 
 # Fast Linux SwiftUI #Preview build via peek
 iosmux dev ./MySwiftUIApp --mode preview
+
+# Serve Streamable HTTP MCP for concurrent multi-agent clients (loopback by default; --bearer-token-env for remote)
+iosmux mcp --http 127.0.0.1:8931 --bearer-token-env IOSMUX_MCP_TOKEN
 
 # Launch the embedded single-binary Mission Control UI
 iosmux ui --port 7777
@@ -216,15 +222,31 @@ iosmux service list
 iosmux service probe webkit-9221
 iosmux service stop all
 
-# Exclusive Phase A build on a constrained remote Mac (cross-process flock + simctl shutdown + -jobs N)
-iosmux build --host macbox \
+# Exclusive Phase A build & first-class archive on a constrained remote Mac (cross-process + remote SSH lock)
+iosmux build --host macbox --timeout-secs 600 --lock-timeout-secs 300 \
   --cmd "xcodebuild -project App.xcodeproj -scheme App -sdk iphonesimulator -jobs 2 build"
+iosmux archive ./MyApp --host macbox --out ./build/MyApp.xcarchive --execute
+
+# Inspect or clear stale local + remote SSH host locks (Phase A, Phase B slots, Upload, ColdBoot)
+iosmux lock status --host macbox
+iosmux lock break --host macbox --stale-only
+
+# Ephemeral APFS CoW cloned simulator pool (`xcrun simctl clone`) & FIFO device lease queue
+iosmux ephemeral checkout --host macbox --boot --json
+iosmux ephemeral list --host macbox
+iosmux ephemeral gc --host macbox --reconcile-orphans
+iosmux lease acquire --driver sim --owner agent-1 --wait-secs 60
+iosmux lease list
+
+# Sharded XCTest with auto-lease, Phase B slot locks, and configurable per-shard timeout (default 900s)
+iosmux xctest --host macbox --xctestrun ./Build/App.xctestrun --devices sim-iphone,sim-ipad --timeout-secs 900 --wait-secs 60
 
 # Static .app/.ipa inspector (pure-Rust bplist00 + Fat Mach-O platform/FairPlay check)
 iosmux inspect-app ./Build/MyApp.app --json
 
 # Linux signing & distribution pipeline (dry-run by default; pass --execute to run)
-iosmux ship ./Build/MyApp.app --cert ./dev.p12 --p12-password-env P12_PASS --profile ./dev.mobileprovision --usb
+iosmux ship ./Build/MyApp.app --p12 ./dev.p12 --p12-password-env P12_PASS --profile ./dev.mobileprovision --usb --device usb-iphone
+iosmux ship ./Build/MyApp.ipa --testflight --host macbox --lock-phase upload --execute
 
 # x86sim warm pools (cgroup v2 freeze + KSM) & persistent NDJSON daemon
 iosmux pool up 4 --preset lean --freeze on

@@ -3680,3 +3680,95 @@ async fn replaced_same_id_session_isolates_leases_snapshots_recordings_and_traje
     let _ = srv.release_session(sid).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn conflicting_stdio_session_ids_and_stale_bound_release_fail_closed() {
+    let dir = unique_temp_dir("stdio-conflict-and-stale-release");
+    let dev_a = Arc::new(MockDevice::new("dev-a", "ScreenA"));
+    let srv = build_test_server(&dir, vec![dev_a], HashMap::new());
+    let lease_mgr = srv.lease_manager().clone();
+
+    // 1. Conflicting `_session_id` vs `arguments.session_id` on stdio `iosmux_session` MUST be
+    //    rejected rather than admitting against A while mutating/acquiring leases for B.
+    let conflict_resp = srv
+        .handle_message(tool_call_msg(
+            1,
+            "iosmux_session",
+            json!({
+                "_session_id": "sess-a",
+                "session_id": "sess-b",
+                "action": "lease_acquire",
+                "device_id": "dev-a",
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp["result"]["isError"], true);
+    let conflict_txt = conflict_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        conflict_txt.contains("conflicting session IDs"),
+        "expected conflicting session IDs error, got: {conflict_txt}"
+    );
+    assert!(lease_mgr.list().unwrap().is_empty());
+
+    // 2. A delayed release request bound to replaced generation S1 MUST NOT tear down S2 or
+    //    release S2's live leases.
+    let reg = iosmux_mcp::SessionRegistry::new(lease_mgr.clone());
+    let sid = "reuse-release-sid";
+    let s1_arc = reg.get_or_create_session(sid);
+    let rel1 = reg.release_session(sid).await;
+    assert!(rel1.existed);
+    assert!(
+        s1_arc.lock().await.finalized,
+        "completed teardown must mark S1 finalized"
+    );
+
+    let s2_arc = reg.get_or_create_session(sid);
+    assert!(!Arc::ptr_eq(&s1_arc, &s2_arc));
+    let s2_owner = s2_arc.lock().await.lease_owner.clone();
+    let s2_lease = lease_mgr.acquire("dev-a", &s2_owner, 60, None).unwrap();
+    reg.record_lease_if_active(
+        sid,
+        Some(&s2_arc),
+        "dev-a",
+        &s2_owner,
+        s2_lease.fencing_token,
+    )
+    .await
+    .unwrap();
+
+    // Simulate S1's delayed self-release resuming after S1 was replaced by S2.
+    let stale_rep = iosmux_mcp::session::scope_request_session(
+        sid.to_string(),
+        Arc::clone(&s1_arc),
+        reg.release_session(sid),
+    )
+    .await;
+    assert!(
+        !stale_rep.existed,
+        "stale bound S1 release must fail closed without touching S2: {stale_rep:?}"
+    );
+    assert!(stale_rep.released_devices.is_empty());
+    assert!(
+        reg.get_existing_session(sid)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &s2_arc)),
+        "S2 must remain registered and active"
+    );
+    assert!(
+        !s2_arc.lock().await.closing,
+        "S2 must not be marked closing by stale S1 release"
+    );
+    assert!(
+        lease_mgr
+            .list()
+            .unwrap()
+            .iter()
+            .any(|l| l.device_id == "dev-a" && l.owner == s2_owner),
+        "S2 live lease must survive stale S1 release"
+    );
+
+    let _ = reg.release_session(sid).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

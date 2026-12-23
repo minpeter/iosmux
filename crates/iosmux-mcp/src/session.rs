@@ -160,6 +160,10 @@ pub struct SessionState {
     pub in_flight_requests: usize,
     /// Monotonic flag set when `release_session` / eviction begins closing this session.
     pub closing: bool,
+    /// Monotonic flag set once drain finishes (or times out) and teardown finalizes heartbeats,
+    /// trajectory, and leases — rejecting any late recording from orphaned requests during
+    /// asynchronous cleanup before the session entry is removed from the registry.
+    pub finalized: bool,
     /// Signaled whenever `in_flight_requests` drops so `release_session` drains cleanly.
     pub drain_notify: Arc<Notify>,
 }
@@ -197,6 +201,7 @@ impl SessionState {
             idle_evictable,
             in_flight_requests: 0,
             closing: false,
+            finalized: false,
             drain_notify: Arc::new(Notify::new()),
         }
     }
@@ -895,7 +900,23 @@ impl SessionRegistry {
         Fut: std::future::Future<Output = Vec<String>>,
     {
         let sid = sanitize_session_id(session_id).unwrap_or_else(|| DEFAULT_SESSION_ID.to_string());
+        let bound_opt = current_bound_session_for(&sid);
         let state_arc_opt = self.get_existing_session(&sid);
+        if let Some(ref bound) = bound_opt {
+            let matches_bound = state_arc_opt
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, bound));
+            if !matches_bound {
+                let owner = bound.lock().await.lease_owner.clone();
+                return SessionReleaseReport {
+                    session_id: sid,
+                    owner,
+                    existed: false,
+                    released_devices: Vec::new(),
+                    checked_in_ephemeral_clones: Vec::new(),
+                };
+            }
+        }
         let owner = if let Some(ref state_arc) = state_arc_opt {
             state_arc.lock().await.lease_owner.clone()
         } else {
@@ -942,6 +963,7 @@ impl SessionRegistry {
 
             let mut state = state_arc.lock().await;
             forced_with_orphans = state.in_flight_requests > expected_residual_in_flight;
+            state.finalized = true;
             state.stop_all_heartbeats();
             if state.trajectory.is_enabled() {
                 state.trajectory.finish("session_released");

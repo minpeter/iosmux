@@ -7709,6 +7709,7 @@ async fn main() -> Result<()> {
                 lock_timeout_secs,
                 device_id: device,
                 lease_owner,
+                ..ShipOptions::default()
             };
             let rep = run_ship_pipeline(&opts).await?;
             if cli.json {

@@ -1029,7 +1029,7 @@ impl McpServer {
         };
         let (traj, session_device_id) = {
             let guard = session_arc.lock().await;
-            if !guard.trajectory.is_enabled() {
+            if guard.finalized || !guard.trajectory.is_enabled() {
                 return;
             }
             (guard.trajectory.clone(), guard.device_id.clone())
@@ -1219,6 +1219,9 @@ impl McpServer {
         };
         let (path_opt, lock_arc, session_device_id) = {
             let guard = session_arc.lock().await;
+            if guard.finalized {
+                return;
+            }
             let p = guard.record_path.clone().or_else(|| {
                 if session_id == DEFAULT_SESSION_ID {
                     self.default_record_path.clone()
@@ -2310,6 +2313,139 @@ impl McpServer {
                         let host_config = host_name
                             .as_deref()
                             .and_then(|h| self.config.hosts.get(h).cloned());
+                        let execute = args
+                            .get("execute")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let ship_device_id = args
+                            .get("device_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+
+                        struct ShipHeartbeatGuard {
+                            hb: Arc<LeaseHeartbeatGuard>,
+                            session: Arc<Mutex<session::SessionState>>,
+                            device_id: String,
+                        }
+                        impl Drop for ShipHeartbeatGuard {
+                            fn drop(&mut self) {
+                                self.hb.stop();
+                                if let Ok(mut st) = self.session.try_lock() {
+                                    st.clear_heartbeat(&self.device_id, Some(&self.hb));
+                                } else {
+                                    let hb = Arc::clone(&self.hb);
+                                    let sess = Arc::clone(&self.session);
+                                    let dev = self.device_id.clone();
+                                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                                        rt.spawn(async move {
+                                            let mut st = sess.lock().await;
+                                            st.clear_heartbeat(&dev, Some(&hb));
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut _ship_hb_guard: Option<ShipHeartbeatGuard> = None;
+                        let (ship_owner, enforce_device_lease, lease_fencing_token) = if execute
+                            && matches!(destination, iosmux_core::ShipDestination::Usb { .. })
+                            && let Some(ref dev_id) = ship_device_id
+                        {
+                            let expected_session =
+                                self.sessions.require_active_session(session_id).await?;
+                            let owner = expected_session.lock().await.lease_owner.clone();
+                            if self.auto_lease && LeaseManager::auto_lease_enabled() {
+                                let existing_token =
+                                    expected_session.lock().await.fencing_token(dev_id);
+                                if let Some(tok) = existing_token {
+                                    (owner, true, Some(tok))
+                                } else {
+                                    // Unconfigured ad-hoc USB device_id: acquire + record fenced
+                                    // lease upfront and register heartbeat so forced teardown
+                                    // releases it and Stage 4 verify_fencing fails closed.
+                                    let mgr = self.lease_manager().clone();
+                                    let dev = dev_id.clone();
+                                    let own = owner.clone();
+                                    let acquired = tokio::task::spawn_blocking(move || {
+                                        mgr.ensure_auto_lease_fenced(
+                                            &dev,
+                                            &own,
+                                            None,
+                                            300,
+                                            Some("ship:usb".into()),
+                                        )
+                                    })
+                                    .await
+                                    .map_err(|e| format!("ship lease task error: {e}"))?
+                                    .map_err(|e| e.to_string())?;
+                                    if let Some(lease) = acquired {
+                                        self.sessions
+                                            .record_lease_if_active(
+                                                session_id,
+                                                Some(&expected_session),
+                                                dev_id,
+                                                &owner,
+                                                lease.fencing_token,
+                                            )
+                                            .await?;
+                                        let current_matches = self
+                                            .sessions
+                                            .get_existing_session(session_id)
+                                            .is_some_and(|cur| {
+                                                Arc::ptr_eq(&cur, &expected_session)
+                                            });
+                                        let mut st = expected_session.lock().await;
+                                        if !current_matches || st.closing {
+                                            let already_tracked = current_matches
+                                                && st.leased_devices.contains(dev_id);
+                                            drop(st);
+                                            if !already_tracked {
+                                                let _ = self
+                                                    .lease_manager()
+                                                    .release_if_fencing_matches(
+                                                        dev_id,
+                                                        &owner,
+                                                        lease.fencing_token,
+                                                    );
+                                            }
+                                            return Err(format!(
+                                                "session `{session_id}` is closed or expired"
+                                            ));
+                                        }
+                                        let hb = Arc::new(LeaseHeartbeatGuard::start(
+                                            self.lease_manager().clone(),
+                                            dev_id.clone(),
+                                            owner.clone(),
+                                            lease.fencing_token,
+                                            300,
+                                            self.device_heartbeat_max_idle_secs(dev_id),
+                                        ));
+                                        hb.pulse();
+                                        st.register_heartbeat(dev_id, Arc::clone(&hb));
+                                        drop(st);
+                                        _ship_hb_guard = Some(ShipHeartbeatGuard {
+                                            hb,
+                                            session: Arc::clone(&expected_session),
+                                            device_id: dev_id.clone(),
+                                        });
+                                        (owner, true, Some(lease.fencing_token))
+                                    } else {
+                                        (owner, false, None)
+                                    }
+                                }
+                            } else {
+                                (owner, false, None)
+                            }
+                        } else {
+                            (
+                                self.sessions.lease_owner_for(session_id).await,
+                                self.auto_lease,
+                                None,
+                            )
+                        };
+
                         let opts = iosmux_core::ShipOptions {
                             input: PathBuf::from(path),
                             output_ipa: args
@@ -2337,10 +2473,7 @@ impl McpServer {
                                 .and_then(Value::as_str)
                                 .map(ToOwned::to_owned),
                             destination,
-                            execute: args
-                                .get("execute")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
+                            execute,
                             lock_phase,
                             host_name,
                             host_config,
@@ -2348,11 +2481,10 @@ impl McpServer {
                             lock_timeout_secs: args
                                 .get("lock_timeout_secs")
                                 .and_then(Value::as_u64),
-                            device_id: args
-                                .get("device_id")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned),
-                            lease_owner: Some(self.sessions.lease_owner_for(session_id).await),
+                            device_id: ship_device_id,
+                            lease_owner: Some(ship_owner),
+                            enforce_device_lease,
+                            lease_fencing_token,
                         };
                         let rep = iosmux_core::run_ship_pipeline_with_lease_manager(
                             &opts,
@@ -3176,9 +3308,14 @@ impl McpServer {
         let effective_sid = if let Some(raw_sid) = args.get("session_id").and_then(Value::as_str) {
             let parsed = sanitize_session_id(raw_sid)
                 .ok_or_else(|| format!("invalid session_id `{raw_sid}`"))?;
-            if strict_http_session && parsed != session_id {
+            if parsed != session_id {
+                if strict_http_session {
+                    return Err(format!(
+                        "cannot override HTTP Mcp-Session-Id `{session_id}` with `{parsed}`"
+                    ));
+                }
                 return Err(format!(
-                    "cannot override HTTP Mcp-Session-Id `{session_id}` with `{parsed}`"
+                    "conflicting session IDs: request is bound to `{session_id}`, cannot target `{parsed}`"
                 ));
             }
             parsed

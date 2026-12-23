@@ -121,6 +121,13 @@ pub struct ShipOptions {
     pub device_id: Option<String>,
     /// Optional explicit lease owner for USB destination auto-lease enforcement.
     pub lease_owner: Option<String>,
+    /// Whether to enforce device auto-lease before USB installation (defaults to `true`).
+    pub enforce_device_lease: bool,
+    /// Optional fencing token for a device lease already held by the caller (e.g. MCP session).
+    /// When set, USB distribution verifies fencing only via [`LeaseManager::verify_fencing`]
+    /// instead of calling `ensure_auto_lease`, so a torn-down session can never reacquire an
+    /// orphan lease or proceed with USB installation.
+    pub lease_fencing_token: Option<u64>,
 }
 
 impl Default for ShipOptions {
@@ -142,6 +149,8 @@ impl Default for ShipOptions {
             lock_timeout_secs: None,
             device_id: None,
             lease_owner: None,
+            enforce_device_lease: true,
+            lease_fencing_token: None,
         }
     }
 }
@@ -964,13 +973,19 @@ pub async fn run_ship_pipeline_with_lease_manager(
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| LeaseManager::default_owner("iosmux-ship"));
                     if opts.execute {
-                        let acquired = lease_mgr.ensure_auto_lease(
-                            dev_id,
-                            &owner,
-                            300,
-                            Some("ship:usb".into()),
-                        )?;
-                        device_lease = acquired;
+                        if opts.enforce_device_lease {
+                            let acquired = if let Some(expected_token) = opts.lease_fencing_token {
+                                Some(lease_mgr.verify_fencing(dev_id, &owner, expected_token)?)
+                            } else {
+                                lease_mgr.ensure_auto_lease(
+                                    dev_id,
+                                    &owner,
+                                    300,
+                                    Some("ship:usb".into()),
+                                )?
+                            };
+                            device_lease = acquired;
+                        }
                     } else {
                         next_steps.push(format!(
                             "USB install will acquire/verify device auto-lease for `{dev_id}` (owner `{owner}`) on `--execute`."
@@ -1836,6 +1851,38 @@ mod tests {
             }
             other => panic!("expected PhaseViolation on leased USB device, got {other:?}"),
         }
+
+        // When a caller provides `lease_fencing_token` (MCP session path) and that lease was
+        // released by forced teardown before Stage 4, USB distribution MUST fail closed with
+        // PhaseViolation and MUST NOT reacquire an orphan 300s lease.
+        lease_mgr
+            .release("usb-iphone-1", Some("other-agent"), false)
+            .unwrap();
+        let stale = lease_mgr
+            .acquire("usb-iphone-1", "ship-agent", 60, None)
+            .unwrap();
+        lease_mgr
+            .release("usb-iphone-1", Some("ship-agent"), false)
+            .unwrap();
+        let fenced_opts = ShipOptions {
+            input: app_dir.clone(),
+            output_ipa: Some(app_dir.with_extension("ipa")),
+            destination: ShipDestination::Usb { udid: None },
+            execute: true,
+            device_id: Some("usb-iphone-1".into()),
+            lease_owner: Some("ship-agent".into()),
+            enforce_device_lease: true,
+            lease_fencing_token: Some(stale.fencing_token),
+            ..Default::default()
+        };
+        assert!(matches!(
+            run_ship_pipeline_with_lease_manager(&fenced_opts, &lease_mgr).await,
+            Err(IosmuxError::PhaseViolation { .. })
+        ));
+        assert!(
+            lease_mgr.list().unwrap().is_empty(),
+            "fenced USB ship after teardown must not reacquire an orphan lease"
+        );
 
         let _ = std::fs::remove_dir_all(&app_dir);
         let _ = std::fs::remove_dir_all(&lease_dir);

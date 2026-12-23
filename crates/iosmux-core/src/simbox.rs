@@ -13,6 +13,9 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::error::{IosmuxError, Result};
+use crate::x86sim_version::{
+    X86SimVersion, detect_default_x86sim_version, should_disable_shared_jitcache_autosave,
+};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
@@ -41,14 +44,20 @@ pub fn resolve_simbox_bin(explicit: Option<&str>) -> String {
     "simbox".to_string()
 }
 
-/// Build environment overrides for `simbox` invocations.
-pub fn build_simbox_env(ignore_load_limit: bool) -> Vec<(String, String)> {
-    let mut env = vec![
-        // Pre-merge guard for unpatched `x86sim` hosts (x86sim/x86sim#843): prevent concurrent
-        // PID-namespace `.tmp.<getpid()>` cache corruption while keeping `.aot`/`.bin` reads fast.
-        ("X86SIM_A64_JITCACHE_AUTOSAVE".to_string(), "0".to_string()),
-        ("X86SIM_A64_AOT_LIVE".to_string(), "0".to_string()),
-    ];
+/// Build environment overrides for `simbox` invocations for a known (or unknown) `x86sim` version.
+///
+/// Enforces `X86SIM_A64_JITCACHE_AUTOSAVE=0` + `X86SIM_A64_AOT_LIVE=0` on `x86sim < 0.19.1`
+/// (or when the version cannot be parsed) to guard against `#843`, and allows live JIT/AOT
+/// autosave on `x86sim >= 0.19.1` (fixed upstream in `#844` + `dynarmic#19` / `#851`).
+pub fn build_simbox_env_for_version(
+    ignore_load_limit: bool,
+    x86sim_version: Option<&X86SimVersion>,
+) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if should_disable_shared_jitcache_autosave(None, x86sim_version) {
+        env.push(("X86SIM_A64_JITCACHE_AUTOSAVE".to_string(), "0".to_string()));
+        env.push(("X86SIM_A64_AOT_LIVE".to_string(), "0".to_string()));
+    }
     if ignore_load_limit {
         env.push(("X86SIM_MAX_LOAD".to_string(), "0".to_string()));
     }
@@ -60,6 +69,11 @@ pub fn build_simbox_env(ignore_load_limit: bool) -> Vec<(String, String)> {
         ));
     }
     env
+}
+
+/// Build environment overrides for `simbox` invocations, auto-detecting the installed `x86sim` version.
+pub fn build_simbox_env(ignore_load_limit: bool) -> Vec<(String, String)> {
+    build_simbox_env_for_version(ignore_load_limit, detect_default_x86sim_version())
 }
 
 /// Execute an out-of-process `simbox` command with timeout and tolerant JSON extraction.
@@ -281,24 +295,49 @@ mod tests {
     }
 
     #[test]
-    fn env_injects_load_override_when_requested() {
-        let env = build_simbox_env(true);
-        assert!(env.iter().any(|(k, v)| k == "X86SIM_MAX_LOAD" && v == "0"));
-        assert!(
-            env.iter()
-                .any(|(k, v)| k == "X86SIM_A64_JITCACHE_AUTOSAVE" && v == "0")
-        );
-        assert!(
-            env.iter()
-                .any(|(k, v)| k == "X86SIM_A64_AOT_LIVE" && v == "0")
-        );
+    fn env_injects_load_override_and_version_aware_jitcache_guard() {
+        use crate::x86sim_version::parse_x86sim_version;
 
+        let v18 = parse_x86sim_version("0.18.0").unwrap();
+        let v19_0 = parse_x86sim_version("0.19.0").unwrap();
+        let v19_1_rc = parse_x86sim_version("0.19.1-rc1").unwrap();
+        let v19_1 = parse_x86sim_version("0.19.1").unwrap();
+        let v20 = parse_x86sim_version("0.20.0").unwrap();
+
+        for ver in [None, Some(&v18), Some(&v19_0), Some(&v19_1_rc)] {
+            let env = build_simbox_env_for_version(true, ver);
+            assert!(env.iter().any(|(k, v)| k == "X86SIM_MAX_LOAD" && v == "0"));
+            assert!(
+                env.iter()
+                    .any(|(k, v)| k == "X86SIM_A64_JITCACHE_AUTOSAVE" && v == "0"),
+                "expected guard ON for version {ver:?}"
+            );
+            assert!(
+                env.iter()
+                    .any(|(k, v)| k == "X86SIM_A64_AOT_LIVE" && v == "0"),
+                "expected AOT_LIVE guard ON for version {ver:?}"
+            );
+        }
+
+        for ver in [Some(&v19_1), Some(&v20)] {
+            let env = build_simbox_env_for_version(false, ver);
+            assert!(!env.iter().any(|(k, _)| k == "X86SIM_MAX_LOAD"));
+            assert!(
+                !env.iter()
+                    .any(|(k, _)| k == "X86SIM_A64_JITCACHE_AUTOSAVE" || k == "X86SIM_A64_AOT_LIVE"),
+                "expected live autosave allowed for version {ver:?}"
+            );
+        }
+
+        // Wrapper `build_simbox_env` matches the host's detected version policy.
+        let expect_guard =
+            should_disable_shared_jitcache_autosave(None, detect_default_x86sim_version());
         let env_default = build_simbox_env(false);
-        assert!(!env_default.iter().any(|(k, _)| k == "X86SIM_MAX_LOAD"));
-        assert!(
+        assert_eq!(
             env_default
                 .iter()
-                .any(|(k, v)| k == "X86SIM_A64_JITCACHE_AUTOSAVE" && v == "0")
+                .any(|(k, v)| k == "X86SIM_A64_JITCACHE_AUTOSAVE" && v == "0"),
+            expect_guard
         );
     }
 

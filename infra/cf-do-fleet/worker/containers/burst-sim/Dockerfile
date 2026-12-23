@@ -9,9 +9,13 @@
 # private R2 internal outbound intercept (`http://runtime.r2`, `enableInternet: false`),
 # restored from a Cloudflare Container Snapshot (`X86SIM_SNAPSHOT_ID`), or mounted locally.
 #
-# NOTE on `x86sim` binary compatibility:
-#   Ubuntu 24.04 ships glibc 2.39. Any staged `x86sim` launcher binary (via an operator
-#   overlay Dockerfile or `x86sim_app_tar_zst` manifest section) MUST target glibc <= 2.39.
+# NOTE on `x86sim` binary compatibility & v0.19.1 defaults:
+#   - Recommended/default staged runtime version: `v0.19.1` (includes `#775` bundled lavapipe
+#     auto-fallback on GPU-less microVMs, `#825` 400M/40000 IOPS default disk cap, `#844` +
+#     `dynarmic#19`/`#851` cross-PID-namespace O_EXCL JIT/AOT temp files closing `#843`, and
+#     `#850` fuller first AOT image covering ~1,718 libs instead of 115).
+#   - Ubuntu 24.04 ships glibc 2.39. Any staged `x86sim` launcher binary (via an operator
+#     overlay Dockerfile or `x86sim_app_tar_zst` manifest section) MUST target glibc <= 2.39.
 #
 # Build context: `infra/cf-do-fleet/` (matches `build_context: ".."` in `worker/wrangler.jsonc`)
 #   docker build -f worker/containers/burst-sim/Dockerfile -t iosmux-burst-sim:local .
@@ -19,11 +23,21 @@
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 
 ARG TARGETARCH
+ARG X86SIM_DEFAULT_VERSION=v0.19.1
 ARG NODE_VERSION=22.18.0
 ARG NODE_SHA256_X64=c1bfeecf1d7404fa74728f9db72e697decbd8119ccc6f5a294d795756dfcfca7
 ARG NODE_SHA256_ARM64=04fca1b9afecf375f26b41d65d52aa1703a621abea5a8948c7d1e351e85edade
 
+LABEL org.iosmux.x86sim.default-version="${X86SIM_DEFAULT_VERSION}"
+
+# Notes on runtime env defaults:
+# - `X86SIM_IO_BOOT_MAX=400M` / `X86SIM_IO_TEST_MAX=400M`: matches upstream v0.19.0+ default (#825),
+#   retained here for < v0.19.0 compatibility.
+# - `X86SIM_A64_JITCACHE_AUTOSAVE` / `X86SIM_A64_AOT_LIVE`: intentionally unset here; single-slot
+#   burst containers train natively, and multi-slot hosts auto-guard `< 0.19.1` while allowing
+#   live autosave on `>= 0.19.1` (#844 + dynarmic#19 / #851).
 ENV DEBIAN_FRONTEND=noninteractive \
+    X86SIM_RECOMMENDED_VERSION=${X86SIM_DEFAULT_VERSION} \
     FLEET_AGENT_HOST=0.0.0.0 \
     FLEET_AGENT_PORT=8788 \
     FLEET_MAX_ACTIVE_SLOTS=1 \
@@ -40,7 +54,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     X86SIM_IO_BOOT_MAX=400M \
     X86SIM_IO_TEST_MAX=400M
 
-# Empirically verified Ubuntu 24.04 runtime packages for x86sim + Darling + SquashFS/OverlayFS + Vulkan llvmpipe.
+# Empirically verified Ubuntu 24.04 runtime packages for x86sim + Darling + SquashFS/OverlayFS + Vulkan.
+# Note: x86sim >= v0.19.0 (#775) auto-selects bundled lavapipe in `mtlvk` when no hardware GPU is
+# present; `libvulkan1` + `mesa-vulkan-drivers` remain installed for the Vulkan loader and `< v0.19.0`
+# system `llvmpipe` ICD fallback.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \

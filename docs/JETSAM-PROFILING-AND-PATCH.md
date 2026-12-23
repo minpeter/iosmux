@@ -1,8 +1,10 @@
 # `x86sim ctl jetsam` Profiling, Root-Cause Analysis, Upstream Patch, and Operator Workarounds
 
-**Target:** `x86sim v0.18.0` (`tools/launcher/core/src/services/jetsam.rs`, commit `629d26c87fa2`, binary BuildID `9747ceaae68e65721cfc00888a28f4dc8552495c`)
+**Target:** `x86sim v0.18.0`–`v0.19.1` (`tools/launcher/core/src/services/jetsam.rs`; originally profiled on `v0.18.0` commit `629d26c87fa2`, binary BuildID `9747ceaae68e65721cfc00888a28f4dc8552495c`)
 **Host Profiled:** Linux `7.0.0-48-generic` x86_64 · 24 logical CPUs (AMD Ryzen Threadripper PRO 3945WX) · unified cgroup v2 (`nsdelegate,memory_recursiveprot`) · ~1,301 host PIDs
-**Deliverable Patch:** [x86sim-jetsam-cgroupv2.patch](./patches/x86sim-jetsam-cgroupv2.patch)
+**Deliverable Patch:** [x86sim-jetsam-cgroupv2.patch](./patches/x86sim-jetsam-cgroupv2.patch) (see also [patches/README.md](./patches/README.md))
+
+> **Status on `x86sim v0.19.1`:** Upstream `v0.19.0` (`#771`, `darling-xnu#21` / `darling#27`) fixed Darling's 64-event `wl_post_event` workloop cap that left zombie daemons behind after jetsam bursts, **but `tools/launcher/core/src/services/jetsam.rs` in `v0.19.1` still retains `POLL = 2.0`, `FULL_EVERY = 30.0`, and unpruned `read_marks()` directory scans**. This patch and `iosmux`'s zero-modification stale mark GC (`prune_stale_jetsam_marks_for_state` / `pruneStaleJetsamMarks`) therefore remain relevant on `v0.19.1`.
 
 ---
 

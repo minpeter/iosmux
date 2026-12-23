@@ -342,12 +342,20 @@ pub struct DeviceConfig {
     /// Bypass `x86sim` host load-average guard (`X86SIM_MAX_LOAD=0`) on busy multi-agent workstations.
     #[serde(default)]
     pub ignore_load_limit: bool,
-    /// Disable shared JIT cache background autosave (`X86SIM_A64_JITCACHE_AUTOSAVE=0`,
-    /// `X86SIM_A64_AOT_LIVE=0`) unless explicitly overridden in the environment.
-    /// Guards unpatched `x86sim` hosts against cross-PID-namespace `.tmp.<getpid()>`
-    /// cache corruption (`x86sim/x86sim#843`) while keeping read-only `.aot`/`.bin` loads fast.
-    #[serde(default = "default_true")]
-    pub disable_shared_jitcache_autosave: bool,
+    /// Override shared JIT cache background autosave protection
+    /// (`X86SIM_A64_JITCACHE_AUTOSAVE=0`, `X86SIM_A64_AOT_LIVE=0`).
+    ///
+    /// - `None` (default / auto): probes installed `x86sim --version`; enforces the guard on
+    ///   `< 0.19.1` (or unparseable versions) to prevent cross-PID-namespace `.tmp.<getpid()>`
+    ///   cache corruption (`x86sim/x86sim#843`), and allows live JIT/AOT autosave on `>= 0.19.1`
+    ///   (fixed upstream in `x86sim/x86sim#844` + `x86sim/dynarmic#19` / `#851`).
+    /// - `Some(true)`: always enforce the guard regardless of `x86sim` version.
+    /// - `Some(false)`: always disable the guard regardless of `x86sim` version.
+    ///
+    /// Explicit `X86SIM_A64_JITCACHE_AUTOSAVE` / `X86SIM_A64_AOT_LIVE` environment variables
+    /// always take precedence over this setting.
+    #[serde(default)]
+    pub disable_shared_jitcache_autosave: Option<bool>,
     // vphone fields
     #[serde(default)]
     pub qmp_socket: Option<String>,
@@ -988,7 +996,25 @@ udid = "bench"
 "#;
         let default_cfg: IosmuxConfig = toml::from_str(default_raw).unwrap();
         default_cfg.validate().unwrap();
-        assert!(default_cfg.devices[0].disable_shared_jitcache_autosave);
+        assert_eq!(
+            default_cfg.devices[0].disable_shared_jitcache_autosave,
+            None
+        );
+
+        let explicit_true_raw = r#"
+[[devices]]
+id = "x86-force-on"
+driver = "x86sim"
+kind = "x86sim"
+udid = "bench"
+disable_shared_jitcache_autosave = true
+"#;
+        let explicit_true_cfg: IosmuxConfig = toml::from_str(explicit_true_raw).unwrap();
+        explicit_true_cfg.validate().unwrap();
+        assert_eq!(
+            explicit_true_cfg.devices[0].disable_shared_jitcache_autosave,
+            Some(true)
+        );
 
         let override_raw = r#"
 [[devices]]
@@ -1000,7 +1026,10 @@ disable_shared_jitcache_autosave = false
 "#;
         let override_cfg: IosmuxConfig = toml::from_str(override_raw).unwrap();
         override_cfg.validate().unwrap();
-        assert!(!override_cfg.devices[0].disable_shared_jitcache_autosave);
+        assert_eq!(
+            override_cfg.devices[0].disable_shared_jitcache_autosave,
+            Some(false)
+        );
     }
 
     #[test]

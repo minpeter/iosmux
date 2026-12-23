@@ -30,6 +30,7 @@ pub mod telemetry;
 pub mod trajectory;
 pub mod types;
 pub mod vision;
+pub mod x86sim_version;
 pub mod xctest;
 
 pub use artifact::{
@@ -124,9 +125,10 @@ pub use sim_guard::{
     evaluate_memory_gate, parse_linux_meminfo, parse_macos_memory_probe, read_local_linux_memory,
 };
 pub use simbox::{
-    SimboxCommandResult, build_setup_args, build_simbox_env, extract_json_tolerant,
-    resolve_simbox_bin, simbox_diff, simbox_doctor, simbox_exec, simbox_fork, simbox_setup,
-    simbox_snap, simbox_start, simbox_status, simbox_stop, simbox_verify,
+    SimboxCommandResult, build_setup_args, build_simbox_env, build_simbox_env_for_version,
+    extract_json_tolerant, resolve_simbox_bin, simbox_diff, simbox_doctor, simbox_exec,
+    simbox_fork, simbox_setup, simbox_snap, simbox_start, simbox_status, simbox_stop,
+    simbox_verify,
 };
 pub use som::{downscale_rgb, render_som_overlay};
 pub use telemetry::{TelemetrySnapshot, capture_telemetry_snapshot, extract_http_error_count};
@@ -150,6 +152,10 @@ pub use types::{
 pub use vision::{
     ContrastFinding, ScreenHealthHeuristic, analyze_screen_health, dhash64, estimate_ax_contrast,
     format_dhash, hamming_distance, srgb_relative_luminance,
+};
+pub use x86sim_version::{
+    PIDNS_JITCACHE_FIX_MIN_VERSION, X86SimVersion, detect_default_x86sim_version,
+    detect_x86sim_version_with_env, parse_x86sim_version, should_disable_shared_jitcache_autosave,
 };
 pub use xctest::{
     XctestShardReport, XctestShardSpec, build_xctest_command, parse_xctest_counts,

@@ -92,10 +92,10 @@ simfb_max_inflight = 1
 darling_rpc_spin = 256
 simfb_surface_lock = false
 simfb_copy_threads = 4
-io_boot_max = "400M"
+io_boot_max = "400M"     # matches x86sim v0.19.0+ default (#825); lifts <0.19.0's 40M cap
 max_uptime_secs = 82800  # 23h auto-rotation (< upstream 24h timeout #763)
 # darling_max_mem_mb = 256 # auto-rotate bloated darlingserver (PSS + SwapPss MiB; 0 disables)
-# disable_shared_jitcache_autosave = true # guard unpatched x86sim against #843 .tmp.<pid> corruption (opt out after #844 + dynarmic#19)
+# disable_shared_jitcache_autosave = true  # omitted = auto-detect x86sim --version: guarded <0.19.1 (#843), live autosave >=0.19.1 (#844 + dynarmic#19/#851); set true/false to force
 timeout_secs = 150
 stream_port = 7070
 # Optional dynamic pool lease checkout (`x86sim pool take`):

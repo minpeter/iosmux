@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -270,6 +271,7 @@ struct CollectorInner {
     total_artifact_bytes: u64,
     last_screenshot_sha256: Option<String>,
     initialized_on_disk: bool,
+    finished: bool,
 }
 
 /// Thread-safe, cheaply cloneable opt-in trajectory collector.
@@ -299,12 +301,14 @@ impl TrajectoryCollector {
         let now = Utc::now();
         let now_ms = now.timestamp_millis().max(0) as u64;
         let pid = std::process::id();
+        static NEXT_TRAJECTORY_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_TRAJECTORY_SEQ.fetch_add(1, Ordering::Relaxed);
         let owner_hash = sha256_hex(owner.as_bytes())[..16].to_string();
         let session_id = format!(
             "{}-{}-{:06x}",
             now.format("%Y%m%dT%H%M%SZ"),
             pid,
-            (now_ms ^ u64::from(pid)) & 0x00ff_ffff
+            (now_ms ^ u64::from(pid) ^ seq.wrapping_mul(0x9e37_79b9)) & 0x00ff_ffff
         );
         let session_dir = cfg.root_dir.join(&session_id);
 
@@ -355,12 +359,20 @@ impl TrajectoryCollector {
                 total_artifact_bytes: 0,
                 last_screenshot_sha256: None,
                 initialized_on_disk: false,
+                finished: false,
             }))),
         }
     }
 
     pub fn is_enabled(&self) -> bool {
         self.inner.is_some()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        let Some(ref inner) = self.inner else {
+            return false;
+        };
+        inner.lock().unwrap_or_else(|e| e.into_inner()).finished
     }
 
     pub fn status(&self) -> TrajectoryStatus {
@@ -396,6 +408,9 @@ impl TrajectoryCollector {
             return;
         };
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.finished {
+            return;
+        }
         if !guard.initialized_on_disk {
             if ensure_private_dir(&guard.config.root_dir).is_err()
                 || ensure_private_dir(&guard.session_dir).is_err()
@@ -506,6 +521,10 @@ impl TrajectoryCollector {
             return;
         };
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.finished {
+            return;
+        }
+        guard.finished = true;
         if !guard.initialized_on_disk {
             return;
         }
@@ -1184,10 +1203,54 @@ mod tests {
 
         collector.finish("shutdown");
 
+        // Cloned collector MUST ignore steps after `finish(...)`.
+        let cloned_after_finish = collector.clone();
+        cloned_after_finish.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_tap".into(),
+            device_id: Some("usb-iphone".into()),
+            driver: Some("usb".into()),
+            duration_ms: 5,
+            mcp_meta: None,
+            request: json!({ "label": "LateOrphanStep" }),
+            ok: true,
+            error_message: None,
+            response_bytes: Some(10),
+            short_circuited: false,
+            response: None,
+            inline_image: None,
+        });
+
         let st = collector.status();
         assert_eq!(st.step_count, 3);
         assert_eq!(st.error_count, 1);
         assert_eq!(st.artifact_count, 1);
+
+        // Even a collector finished before ever touching disk MUST stay sealed and never init disk.
+        let uninit_root = root.join("uninit-finished");
+        let uninit_cfg = TrajectoryConfig {
+            root_dir: uninit_root.clone(),
+            source: TrajectoryEnableSource::CliFlag,
+        };
+        let uninit_collector = TrajectoryCollector::new(Some(uninit_cfg), "mcp", "uninit-owner");
+        uninit_collector.finish("session_released");
+        uninit_collector.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_tap".into(),
+            device_id: None,
+            driver: None,
+            duration_ms: 1,
+            mcp_meta: None,
+            request: json!({}),
+            ok: true,
+            error_message: None,
+            response_bytes: None,
+            short_circuited: false,
+            response: None,
+            inline_image: None,
+        });
+        assert!(!uninit_root.exists());
+        assert_eq!(uninit_collector.status().step_count, 0);
 
         let sess_dir = PathBuf::from(st.session_dir.unwrap());
         let manifest_raw = fs::read_to_string(sess_dir.join("manifest.json")).unwrap();

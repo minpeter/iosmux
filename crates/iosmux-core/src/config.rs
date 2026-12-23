@@ -55,6 +55,10 @@ pub enum HostProviderKind {
     Custom,
 }
 
+pub const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_XCTEST_TIMEOUT_SECS: u64 = 900;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
     #[serde(default)]
@@ -138,6 +142,54 @@ pub struct HostConfig {
     /// Serialize cold simulator boots on this host via cross-process lock to prevent boot storms.
     #[serde(default = "default_true")]
     pub serialize_cold_boots: bool,
+    /// Deadline in seconds when waiting for host phase/slot/upload/cold-boot locks (default 300s).
+    #[serde(default)]
+    pub lock_timeout_secs: Option<u64>,
+    /// Enable authoritative remote Mac lock over SSH (default: `true` for SSH hosts with `enforce_two_phase = true`, `false` otherwise).
+    #[serde(default)]
+    pub remote_lock: Option<bool>,
+    /// Timeout in seconds for `xcodebuild` / archive shell commands on this host (default 600s).
+    #[serde(default)]
+    pub build_timeout_secs: Option<u64>,
+    /// Timeout in seconds for `xcodebuild test` / XCTest invocations on this host (default 900s).
+    #[serde(default)]
+    pub xctest_timeout_secs: Option<u64>,
+    /// Optional simulator template UDID used to clone ephemeral per-agent simulators (`xcrun simctl clone`).
+    #[serde(default)]
+    pub ephemeral_template_udid: Option<String>,
+    /// Optional cap on concurrently cloned ephemeral simulators on this host.
+    #[serde(default)]
+    pub max_ephemeral_clones: Option<usize>,
+}
+
+impl HostConfig {
+    /// Whether this host should engage the authoritative remote Mac lock over SSH.
+    /// Defaults to `true` for `HostTransport::Ssh` when `enforce_two_phase` is enabled, `false` otherwise.
+    pub fn uses_remote_lock(&self) -> bool {
+        self.remote_lock
+            .unwrap_or(self.transport == HostTransport::Ssh && self.enforce_two_phase)
+    }
+
+    /// Effective deadline in seconds when waiting for host locks (default 300s).
+    pub fn effective_lock_timeout_secs(&self) -> u64 {
+        self.lock_timeout_secs
+            .unwrap_or(DEFAULT_LOCK_TIMEOUT_SECS)
+            .max(1)
+    }
+
+    /// Effective timeout in seconds for `xcodebuild` builds/archives on this host (default 600s).
+    pub fn effective_build_timeout_secs(&self) -> u64 {
+        self.build_timeout_secs
+            .unwrap_or(DEFAULT_BUILD_TIMEOUT_SECS)
+            .max(1)
+    }
+
+    /// Effective timeout in seconds for XCTest runs on this host (default 900s).
+    pub fn effective_xctest_timeout_secs(&self) -> u64 {
+        self.xctest_timeout_secs
+            .unwrap_or(DEFAULT_XCTEST_TIMEOUT_SECS)
+            .max(1)
+    }
 }
 
 impl Default for HostConfig {
@@ -175,6 +227,12 @@ impl Default for HostConfig {
             animation_drag_coefficient: default_anim_drag(),
             min_free_ram_pct: default_min_free_ram_pct(),
             serialize_cold_boots: true,
+            lock_timeout_secs: None,
+            remote_lock: None,
+            build_timeout_secs: None,
+            xctest_timeout_secs: None,
+            ephemeral_template_udid: None,
+            max_ephemeral_clones: None,
         }
     }
 }
@@ -579,6 +637,31 @@ impl IosmuxConfig {
                 return Err(IosmuxError::Config(format!(
                     "host `{name}` has invalid `min_free_ram_pct = {}` (expected 0..=95)",
                     host.min_free_ram_pct
+                )));
+            }
+            if host.lock_timeout_secs == Some(0) {
+                return Err(IosmuxError::Config(format!(
+                    "host `{name}` has invalid `lock_timeout_secs = 0` (expected >= 1)"
+                )));
+            }
+            if host.build_timeout_secs == Some(0) {
+                return Err(IosmuxError::Config(format!(
+                    "host `{name}` has invalid `build_timeout_secs = 0` (expected >= 1)"
+                )));
+            }
+            if host.xctest_timeout_secs == Some(0) {
+                return Err(IosmuxError::Config(format!(
+                    "host `{name}` has invalid `xctest_timeout_secs = 0` (expected >= 1)"
+                )));
+            }
+            if host.remote_lock == Some(true)
+                && host
+                    .ssh_target
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(IosmuxError::Config(format!(
+                    "host `{name}` enables `remote_lock = true` without `ssh_target`"
                 )));
             }
             match host.provider {
@@ -1046,5 +1129,69 @@ fleet_token = "SUPER_SECRET_FLEET_TOKEN_42"
         assert!(dbg.contains("[REDACTED]"));
         let serialized = serde_json::to_string(&secret_cfg.devices[0]).unwrap();
         assert!(!serialized.contains("SUPER_SECRET_FLEET_TOKEN_42"));
+    }
+
+    #[test]
+    fn host_config_defaults_remote_lock_timeouts_and_ephemeral_fields() {
+        let ssh_default: IosmuxConfig = toml::from_str(
+            r#"
+[hosts.macbox]
+transport = "ssh"
+ssh_target = "macbox"
+
+[hosts.macbox_no_2p]
+transport = "ssh"
+ssh_target = "macbox"
+enforce_two_phase = false
+
+[hosts.macbox_opt_out]
+transport = "ssh"
+ssh_target = "macbox"
+remote_lock = false
+lock_timeout_secs = 120
+build_timeout_secs = 900
+xctest_timeout_secs = 1200
+ephemeral_template_udid = "11111111-2222-3333-4444-555555555555"
+max_ephemeral_clones = 4
+
+[hosts.local_mac]
+transport = "local"
+"#,
+        )
+        .unwrap();
+        ssh_default.validate().unwrap();
+
+        let macbox = &ssh_default.hosts["macbox"];
+        assert!(macbox.uses_remote_lock());
+        assert_eq!(macbox.effective_lock_timeout_secs(), 300);
+        assert_eq!(macbox.effective_build_timeout_secs(), 600);
+        assert_eq!(macbox.effective_xctest_timeout_secs(), 900);
+        assert_eq!(macbox.ephemeral_template_udid, None);
+        assert_eq!(macbox.max_ephemeral_clones, None);
+
+        assert!(!ssh_default.hosts["macbox_no_2p"].uses_remote_lock());
+        assert!(!ssh_default.hosts["local_mac"].uses_remote_lock());
+
+        let opt_out = &ssh_default.hosts["macbox_opt_out"];
+        assert!(!opt_out.uses_remote_lock());
+        assert_eq!(opt_out.effective_lock_timeout_secs(), 120);
+        assert_eq!(opt_out.effective_build_timeout_secs(), 900);
+        assert_eq!(opt_out.effective_xctest_timeout_secs(), 1200);
+        assert_eq!(
+            opt_out.ephemeral_template_udid.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(opt_out.max_ephemeral_clones, Some(4));
+
+        // Zero timeouts and remote_lock=true without ssh_target must fail closed.
+        for bad in [
+            "[hosts.bad]\nlock_timeout_secs = 0\n",
+            "[hosts.bad]\nbuild_timeout_secs = 0\n",
+            "[hosts.bad]\nxctest_timeout_secs = 0\n",
+            "[hosts.bad]\ntransport = \"local\"\nremote_lock = true\n",
+        ] {
+            let cfg: IosmuxConfig = toml::from_str(bad).unwrap();
+            assert!(cfg.validate().is_err(), "expected invalid config: {bad}");
+        }
     }
 }

@@ -7,26 +7,28 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
+use iosmux_core::lease::{DEFAULT_AUTO_LEASE_TTL_SECS, LeaseHeartbeatGuard};
 use iosmux_core::{
-    A11ySettings, AppArtifact, Appearance, BiometricAction, BiometricKind,
-    DEFAULT_MIN_FREE_RAM_PCT, DevLoopMode, DevLoopReport, DeviceConfig, DeviceOrientation,
-    DiffMask, DynamicTypeSize, HardwareAction, HealthReport, HealthStatus, HostConfig,
-    HostPhaseManager, HostTransport, IosDriver, IosmuxConfig, KeyAction, LeaseManager,
-    LocationSpec, PrivacyAction, ProxyMockRule, ProxyStartSpec, ResignOptions, RgbFrame,
-    RouteRequest, ScrollDir, ServiceBackend, ServiceStartSpec, ShipDestination, ShipOptions,
-    ShrinkOptions, StatusBarSpec, TapTarget, TaskRouter, VisualDiffOptions,
-    apply_ecosystem_installs, build_peek_command, build_prefire_command, build_serve_sim_command,
-    build_simless_command, build_tapflow_command, build_webkit_proxy_command,
-    build_xcode_mcp_preview_command, build_xctest_command, classify_dev_target, compare_rgb_frames,
-    downscale_rgb, evaluate_memory_gate, export_maestro_yaml, import_maestro_yaml,
-    inspect_artifact_for_lanes, list_managed_services, list_proxy_sidecars, load_flow_file,
-    load_mock_rules_file, pack_app_to_ipa, parse_xctest_counts, plan_ecosystem_installs,
-    plan_xctest_shards, preview_tier_info, probe_ecosystem_multi_host, probe_http_get_text,
-    probe_managed_service, read_local_linux_memory, read_managed_service_logs, render_flow_toml,
-    render_som_overlay, resign_artifact, resolve_config_path, resolve_remote_build_options,
+    A11ySettings, AppArtifact, Appearance, ArchiveOptions, BiometricAction, BiometricKind,
+    BuildPermit, CrawlPermit, DEFAULT_MIN_FREE_RAM_PCT, DevLoopMode, DevLoopReport, DeviceConfig,
+    DeviceKind, DeviceOrientation, DiffMask, DynamicTypeSize, HardwareAction, HealthReport,
+    HealthStatus, HostConfig, HostPhaseManager, HostTransport, IosDriver, IosmuxConfig,
+    IosmuxError, KeyAction, LeaseManager, LocationSpec, PrivacyAction, ProxyMockRule,
+    ProxyStartSpec, RemoteHostLock, ResignOptions, RgbFrame, RouteRequest, ScrollDir,
+    ServiceBackend, ServiceStartSpec, ShipDestination, ShipLockPhase, ShipOptions, ShrinkOptions,
+    StatusBarSpec, TapTarget, TaskRouter, VisualDiffOptions, apply_ecosystem_installs,
+    build_peek_command, build_prefire_command, build_serve_sim_command, build_simless_command,
+    build_tapflow_command, build_webkit_proxy_command, build_xcode_mcp_preview_command,
+    build_xctest_command, classify_dev_target, compare_rgb_frames, downscale_rgb,
+    evaluate_memory_gate, export_maestro_yaml, import_maestro_yaml, inspect_artifact_for_lanes,
+    list_managed_services, list_proxy_sidecars, load_flow_file, load_mock_rules_file,
+    pack_app_to_ipa, parse_xctest_counts, plan_ecosystem_installs, plan_xctest_shards,
+    preview_tier_info, probe_ecosystem_multi_host, probe_http_get_text, probe_managed_service,
+    read_local_linux_memory, read_managed_service_logs, render_flow_toml, render_som_overlay,
+    resign_artifact, resolve_config_path, resolve_remote_build_options, run_archive_pipeline,
     run_argent, run_command_vec, run_dev_build_stage_with_options, run_ship_pipeline, run_xtool,
     shrink_flow_on_driver, simbox_diff, simbox_doctor, simbox_exec, simbox_fork, simbox_setup,
     simbox_snap, simbox_start, simbox_status, simbox_stop, simbox_verify, spawn_background_command,
@@ -34,7 +36,10 @@ use iosmux_core::{
     unpack_ipa_to_app,
 };
 use iosmux_driver_fleet::FleetDriver;
-use iosmux_driver_sim::{SimDriver, run_host_shell_with, shutdown_all_simulators};
+use iosmux_driver_sim::{
+    EphemeralCheckoutSpec, EphemeralSimPool, SimDriver, run_host_shell_with_timeout_secs,
+    shutdown_all_simulators,
+};
 use iosmux_driver_usb::UsbDriver;
 use iosmux_driver_vphone::VphoneDriver;
 use iosmux_driver_x86sim::{X86SimDriver, classify_x86sim_device_kind};
@@ -46,7 +51,7 @@ use iosmux_farm::{
     usbip_attach, usbip_bind, usbip_detach, usbip_list_local, usbip_list_remote, usbip_ports,
 };
 use iosmux_host::{HostState, build_host_provider};
-use iosmux_mcp::{McpProfile, McpServer};
+use iosmux_mcp::{HttpMcpOptions, McpProfile, McpServer};
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::task::JoinSet;
@@ -91,27 +96,7 @@ enum Commands {
     },
 
     /// Run live concurrent health checks across configured drivers (plus optional `--fix` self-healing ecosystem planner/installer)
-    Doctor {
-        /// Include disabled devices
-        #[arg(long)]
-        all: bool,
-
-        /// Inspect missing ecosystem tools and generate an OS-aware install plan (dry-run by default)
-        #[arg(long)]
-        fix: bool,
-
-        /// Execute auto-installable remediation commands from `--fix` (without this flag, `--fix` only prints the plan)
-        #[arg(long)]
-        apply: bool,
-
-        /// Optional comma-separated tool IDs/binaries to restrict `--fix` to (e.g. `simbox,go-ios`)
-        #[arg(long, value_delimiter = ',')]
-        tools: Vec<String>,
-
-        /// Scan recent booted iOS Simulator error logs for disabled-daemon failures (`simslim_except` / `x86sim --needs` hints)
-        #[arg(long)]
-        diagnose_logs: bool,
-    },
+    Doctor(Box<DoctorArgs>),
 
     /// Route an app target (.ipa, .app, Git URL, or bundle ID) to the best driver(s)
     Route {
@@ -149,18 +134,21 @@ enum Commands {
     },
 
     /// Run a Phase A exclusive build on a host (cross-process flock + auto simctl shutdown + build_jobs injection)
-    Build {
-        /// Host name from `[hosts.<name>]`
-        #[arg(long)]
-        host: String,
+    Build(Box<BuildArgs>),
 
-        /// Shell command to execute inside the Phase A exclusive lock
-        #[arg(long)]
-        cmd: String,
+    /// First-class `xcodebuild archive` (and optional `-exportArchive`) serialized under Phase A build lock
+    Archive(Box<ArchiveArgs>),
 
-        /// Skip automatic `xcrun simctl shutdown all` before building
-        #[arg(long)]
-        skip_sim_shutdown: bool,
+    /// Inspect or clear host 2-phase, slot, upload, cold-boot, and remote SSH locks
+    Lock {
+        #[command(subcommand)]
+        action: LockAction,
+    },
+
+    /// Manage ephemeral APFS CoW cloned macOS simulators (`xcrun simctl clone`)
+    Ephemeral {
+        #[command(subcommand)]
+        action: EphemeralAction,
     },
 
     /// Manage host VM/runtime provisioning & lifecycle (Proxmox VE, macbox KVM/QMP, Tart, QEMU, Custom)
@@ -300,108 +288,13 @@ enum Commands {
     },
 
     /// One-shot organic dev loop: build/inspect (including transparent remote Mac incremental `xcodebuild` bridge) -> route -> auto-lease -> deploy/open -> settle -> AX (+ optional preview)
-    Dev {
-        /// SwiftPM/xtool directory, `.xcodeproj`/`.xcworkspace` dir, `.app`, `.ipa`, or bundle ID
-        target: String,
-        /// Optional explicit target device ID (omitting auto-routes via TaskRouter)
-        #[arg(long)]
-        device: Option<String>,
-        /// Optional comma-separated form factors for routing (e.g. `iphone`, `watch`, `vision`)
-        #[arg(long, value_delimiter = ',')]
-        form_factors: Vec<String>,
-        /// Execution mode (`run`, `preview`, `plan`)
-        #[arg(long, default_value = "run")]
-        mode: String,
-        /// Optional managed preview/stream backend to launch (`serve-sim`, `tapflow`, `peek`, `webkit`, `x86sim-hub`)
-        #[arg(long)]
-        preview: Option<String>,
-        /// Skip automatic TTL lease acquisition
-        #[arg(long)]
-        no_lease: bool,
-        /// Optional macOS build host from `[hosts.*]` for `.xcodeproj`/`.xcworkspace` (defaults to `macbox` or first SSH host)
-        #[arg(long)]
-        build_host: Option<String>,
-        /// Optional Xcode scheme name (auto-discovered via `xcodebuild -list -json` when omitted)
-        #[arg(long)]
-        scheme: Option<String>,
-        /// Xcode build configuration (`Debug` or `Release`, default `Debug`)
-        #[arg(long)]
-        configuration: Option<String>,
-        /// Apple SDK (`iphonesimulator`, `iphoneos`, `watchsimulator`, `xrsimulator`, `appletvsimulator`)
-        #[arg(long)]
-        sdk: Option<String>,
-        /// Optional explicit `xcodebuild -destination` string
-        #[arg(long)]
-        destination: Option<String>,
-    },
+    Dev(Box<DevArgs>),
 
     /// Automated delta-debugging (`ddmin`) minimal failing UI flow reproducer
-    Shrink {
-        /// Device ID from config (e.g. `x86sim-local` or `sim-iphone`)
-        device_id: String,
-        /// Path to failing declarative `.toml` or `.json` flow file
-        flow: PathBuf,
-        /// Optional output path to write the minimized `.toml` flow
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-        /// Number of leading setup steps (e.g. `open`) to always keep
-        #[arg(long, default_value_t = 1)]
-        keep_prefix: usize,
-        /// Maximum candidate replay attempts
-        #[arg(long, default_value_t = 40)]
-        max_attempts: usize,
-        /// Optional bundle ID to terminate before every candidate replay
-        #[arg(long)]
-        reset_bundle_id: Option<String>,
-        /// Variable override in KEY=VALUE form (repeatable)
-        #[arg(long = "var")]
-        vars: Vec<String>,
-    },
+    Shrink(Box<ShrinkArgs>),
 
     /// End-to-end Linux/macOS artifact signing & distribution pipeline (inspect -> pack .ipa -> zsign/codesign -> USB or TestFlight)
-    Ship {
-        /// Input `.app` bundle or `.ipa` archive
-        artifact: PathBuf,
-        /// Optional output `.ipa` path
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-        /// Optional PKCS#12 certificate `.p12` path for `zsign`
-        #[arg(long)]
-        p12: Option<PathBuf>,
-        /// Environment variable name holding `.p12` password (never written to logs/JSON)
-        #[arg(long)]
-        p12_password_env: Option<String>,
-        /// Optional `.mobileprovision` path for `zsign`
-        #[arg(long)]
-        profile: Option<PathBuf>,
-        /// Optional CFBundleIdentifier override during re-signing
-        #[arg(long)]
-        bundle_id: Option<String>,
-        /// Optional macOS `codesign` identity (uses Apple `codesign` instead of `zsign`)
-        #[arg(long)]
-        codesign_identity: Option<String>,
-        /// Install signed `.ipa` onto a physical USB iOS device (`xtool`/`go-ios`/`agent-iphone`)
-        #[arg(long)]
-        usb: bool,
-        /// Optional physical device UDID when `--usb` is set
-        #[arg(long)]
-        usb_udid: Option<String>,
-        /// Upload/validate signed `.ipa` for App Store Connect / TestFlight (`xcrun altool`)
-        #[arg(long)]
-        testflight: bool,
-        /// Optional SSH macOS host (e.g. `macbox`) for remote `xcrun altool` upload
-        #[arg(long)]
-        ssh: Option<String>,
-        /// App Store Connect API Key ID (`--apiKey`)
-        #[arg(long)]
-        api_key: Option<String>,
-        /// App Store Connect API Issuer UUID (`--apiIssuer`)
-        #[arg(long)]
-        api_issuer: Option<String>,
-        /// Execute mutations (pack/re-sign/install/upload). Without `--execute`, runs safe inspection + dry-run plan.
-        #[arg(long)]
-        execute: bool,
-    },
+    Ship(Box<ShipArgs>),
 
     /// Launch built-in zero-dependency single-binary local Web Mission Control UI
     Ui {
@@ -414,26 +307,7 @@ enum Commands {
     },
 
     /// Shard and run `xcodebuild test-without-building` across simulator destinations
-    Xctest {
-        /// Host name from `[hosts.*]` (e.g. `macbox`)
-        #[arg(long)]
-        host: String,
-        /// Path to `.xctestrun` file on the macOS host
-        #[arg(long)]
-        xctestrun: String,
-        /// Comma-separated simulator device IDs (e.g. `sim-iphone,sim-ipad`)
-        #[arg(long, value_delimiter = ',')]
-        devices: Vec<String>,
-        /// Optional `-only-testing` targets to shard round-robin across devices
-        #[arg(long = "only-testing", value_delimiter = ',')]
-        only_testing: Vec<String>,
-        /// Optional remote result bundle directory
-        #[arg(long)]
-        result_dir: Option<String>,
-        /// Print shard commands without executing
-        #[arg(long)]
-        dry_run: bool,
-    },
+    Xctest(Box<XctestArgs>),
 
     /// Manage x86sim warm simulator pools (status, up, take, release, down, ksm)
     Pool {
@@ -543,44 +417,10 @@ enum Commands {
     },
 
     /// Automated iOS QA Matrix Runner: sweeps Light/Dark x Dynamic Type x Orientation, captures PNG+SoM+AX, runs HIG accessibility audit & Dark Mode contrast check
-    Matrix {
-        /// Device ID from config (e.g. x86sim-local)
-        device_id: String,
-        /// App bundle ID to open and audit (e.g. com.apple.Preferences)
-        bundle_id: String,
-        /// Output directory for screenshots, SoM overlays, and matrix-report.json
-        #[arg(long, default_value = "./iosmux-matrix")]
-        out_dir: PathBuf,
-        /// Comma-separated appearances (`light,dark`)
-        #[arg(long, value_delimiter = ',', default_values_t = vec!["light".to_string(), "dark".to_string()])]
-        appearances: Vec<String>,
-        /// Comma-separated Dynamic Type sizes (`large,accessibility-extra-large`)
-        #[arg(long, value_delimiter = ',', default_values_t = vec!["large".to_string(), "accessibility-extra-large".to_string()])]
-        sizes: Vec<String>,
-        /// Comma-separated orientations (`portrait` or `portrait,landscape-left`)
-        #[arg(long, value_delimiter = ',', default_values_t = vec!["portrait".to_string()])]
-        orientations: Vec<String>,
-    },
+    Matrix(Box<MatrixArgs>),
 
     /// Autonomous exploratory iOS app crawler (AX + perceptual dHash state graph + HIG + WCAG contrast + Mermaid graph)
-    Crawl {
-        /// Device ID from config (e.g. x86sim-local)
-        device_id: String,
-        /// App bundle ID to explore (e.g. com.apple.Preferences)
-        bundle_id: String,
-        /// Output directory for screenshots, SoM overlays, crawl-report.json, and crawl-graph.mmd
-        #[arg(long, default_value = "./iosmux-crawl")]
-        out_dir: PathBuf,
-        /// Maximum exploration actions
-        #[arg(long, default_value_t = 12)]
-        max_steps: usize,
-        /// Maximum unique screens to capture
-        #[arg(long, default_value_t = 10)]
-        max_screens: usize,
-        /// Allow tapping potentially destructive controls (default: false)
-        #[arg(long)]
-        allow_destructive: bool,
-    },
+    Crawl(Box<CrawlArgs>),
 
     /// Manage x86sim reflink saved device snapshots (`list`, `save`, `restore`, `delete`)
     Saved {
@@ -649,21 +489,8 @@ enum Commands {
         junit: Option<PathBuf>,
     },
 
-    /// Start the stdio JSON-RPC 2.0 MCP server
-    Mcp {
-        /// Tool disclosure profile (`agent` = 15 core organic tools [default], `full` = all 49 tools)
-        #[arg(long, default_value = "agent")]
-        profile: String,
-        /// Optional JSONL file path to record successful action tool calls for `iosmux compile-flow`
-        #[arg(long)]
-        record: Option<PathBuf>,
-        /// Optional comma-separated tool groups to disclose (`core,qa,system,flow,session`, overrides `--profile`)
-        #[arg(long, value_delimiter = ',')]
-        tool_groups: Vec<String>,
-        /// Strictly opt-in `agent-trajectory/v1` session directory (or set both IOSMUX_TRAJECTORY_CAPTURE=1 and IOSMUX_TRAJECTORY_DIR)
-        #[arg(long)]
-        trajectory_dir: Option<PathBuf>,
-    },
+    /// Start the JSON-RPC 2.0 MCP server (stdio by default, or Streamable HTTP via `--http`)
+    Mcp(Box<McpArgs>),
 
     /// Aggregate opt-in `agent-trajectory/v1` session telemetry, latency, error rates, and token savings
     Usage {
@@ -680,6 +507,337 @@ enum Commands {
         /// Device ID from config (e.g. x86sim-local or macbox-slim)
         device_id: String,
     },
+}
+
+#[derive(Args, Debug)]
+struct DoctorArgs {
+    /// Include disabled devices
+    #[arg(long)]
+    all: bool,
+
+    /// Inspect missing ecosystem tools and generate an OS-aware install plan (dry-run by default)
+    #[arg(long)]
+    fix: bool,
+
+    /// Execute auto-installable remediation commands from `--fix` (without this flag, `--fix` only prints the plan)
+    #[arg(long)]
+    apply: bool,
+
+    /// Optional comma-separated tool IDs/binaries to restrict `--fix` to (e.g. `simbox,go-ios`)
+    #[arg(long, value_delimiter = ',')]
+    tools: Vec<String>,
+
+    /// Scan recent booted iOS Simulator error logs for disabled-daemon failures (`simslim_except` / `x86sim --needs` hints)
+    #[arg(long)]
+    diagnose_logs: bool,
+}
+
+#[derive(Args, Debug)]
+struct BuildArgs {
+    /// Host name from `[hosts.<name>]`
+    #[arg(long)]
+    host: String,
+
+    /// Shell command to execute inside the Phase A exclusive lock
+    #[arg(long)]
+    cmd: String,
+
+    /// Skip automatic `xcrun simctl shutdown all` before building
+    #[arg(long)]
+    skip_sim_shutdown: bool,
+
+    /// Build command timeout in seconds (defaults to host `build_timeout_secs` or 600s)
+    #[arg(long)]
+    timeout_secs: Option<u64>,
+
+    /// Phase A lock acquisition deadline in seconds (defaults to host `lock_timeout_secs` or 300s)
+    #[arg(long)]
+    lock_timeout_secs: Option<u64>,
+}
+
+#[derive(Args, Debug)]
+struct ShrinkArgs {
+    /// Device ID from config (e.g. `x86sim-local` or `sim-iphone`)
+    device_id: String,
+    /// Path to failing declarative `.toml` or `.json` flow file
+    flow: PathBuf,
+    /// Optional output path to write the minimized `.toml` flow
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    /// Number of leading setup steps (e.g. `open`) to always keep
+    #[arg(long, default_value_t = 1)]
+    keep_prefix: usize,
+    /// Maximum candidate replay attempts
+    #[arg(long, default_value_t = 40)]
+    max_attempts: usize,
+    /// Optional bundle ID to terminate before every candidate replay
+    #[arg(long)]
+    reset_bundle_id: Option<String>,
+    /// Variable override in KEY=VALUE form (repeatable)
+    #[arg(long = "var")]
+    vars: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct MatrixArgs {
+    /// Device ID from config (e.g. x86sim-local)
+    device_id: String,
+    /// App bundle ID to open and audit (e.g. com.apple.Preferences)
+    bundle_id: String,
+    /// Output directory for screenshots, SoM overlays, and matrix-report.json
+    #[arg(long, default_value = "./iosmux-matrix")]
+    out_dir: PathBuf,
+    /// Comma-separated appearances (`light,dark`)
+    #[arg(long, value_delimiter = ',', default_values_t = vec!["light".to_string(), "dark".to_string()])]
+    appearances: Vec<String>,
+    /// Comma-separated Dynamic Type sizes (`large,accessibility-extra-large`)
+    #[arg(long, value_delimiter = ',', default_values_t = vec!["large".to_string(), "accessibility-extra-large".to_string()])]
+    sizes: Vec<String>,
+    /// Comma-separated orientations (`portrait` or `portrait,landscape-left`)
+    #[arg(long, value_delimiter = ',', default_values_t = vec!["portrait".to_string()])]
+    orientations: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct CrawlArgs {
+    /// Device ID from config (e.g. x86sim-local)
+    device_id: String,
+    /// App bundle ID to explore (e.g. com.apple.Preferences)
+    bundle_id: String,
+    /// Output directory for screenshots, SoM overlays, crawl-report.json, and crawl-graph.mmd
+    #[arg(long, default_value = "./iosmux-crawl")]
+    out_dir: PathBuf,
+    /// Maximum exploration actions
+    #[arg(long, default_value_t = 12)]
+    max_steps: usize,
+    /// Maximum unique screens to capture
+    #[arg(long, default_value_t = 10)]
+    max_screens: usize,
+    /// Allow tapping potentially destructive controls (default: false)
+    #[arg(long)]
+    allow_destructive: bool,
+}
+
+#[derive(Args, Debug)]
+struct ArchiveArgs {
+    /// Path to `.xcodeproj`, `.xcworkspace`, or project directory
+    project: PathBuf,
+
+    /// Target macOS host from `[hosts.*]` (defaults to `macbox`, first SSH host, or `local`)
+    #[arg(long)]
+    host: Option<String>,
+
+    /// Output `.xcarchive` path
+    #[arg(short, long, default_value = "build/App.xcarchive")]
+    out: PathBuf,
+
+    /// Xcode scheme name (auto-discovered via `xcodebuild -list -json` when omitted)
+    #[arg(long)]
+    scheme: Option<String>,
+
+    /// Build configuration (`Release` by default for archives)
+    #[arg(long, default_value = "Release")]
+    configuration: String,
+
+    /// Apple SDK (`iphoneos` by default for archives)
+    #[arg(long, default_value = "iphoneos")]
+    sdk: String,
+
+    /// Optional `-destination` (defaults to `generic/platform=iOS`)
+    #[arg(long)]
+    destination: Option<String>,
+
+    /// Optional `ExportOptions.plist` path to also run `xcodebuild -exportArchive`
+    #[arg(long)]
+    export_options_plist: Option<PathBuf>,
+
+    /// Optional output directory for `-exportArchive` `.ipa` export
+    #[arg(long)]
+    export_path: Option<PathBuf>,
+
+    /// Override Phase A lock acquisition deadline in seconds
+    #[arg(long)]
+    lock_timeout_secs: Option<u64>,
+
+    /// Override `xcodebuild archive` timeout in seconds
+    #[arg(long)]
+    timeout_secs: Option<u64>,
+
+    /// Skip automatic `xcrun simctl shutdown all` before archiving
+    #[arg(long)]
+    skip_sim_shutdown: bool,
+
+    /// Extra raw `xcodebuild` arguments (repeatable)
+    #[arg(long = "extra-arg")]
+    extra_args: Vec<String>,
+
+    /// Execute archive (without `--execute`, runs safe dry-run plan)
+    #[arg(long)]
+    execute: bool,
+}
+
+#[derive(Args, Debug)]
+struct DevArgs {
+    /// SwiftPM/xtool directory, `.xcodeproj`/`.xcworkspace` dir, `.app`, `.ipa`, or bundle ID
+    target: String,
+    /// Optional explicit target device ID (omitting auto-routes via TaskRouter)
+    #[arg(long)]
+    device: Option<String>,
+    /// Optional comma-separated form factors for routing (e.g. `iphone`, `watch`, `vision`)
+    #[arg(long, value_delimiter = ',')]
+    form_factors: Vec<String>,
+    /// Execution mode (`run`, `preview`, `plan`)
+    #[arg(long, default_value = "run")]
+    mode: String,
+    /// Optional managed preview/stream backend to launch (`serve-sim`, `tapflow`, `peek`, `webkit`, `x86sim-hub`)
+    #[arg(long)]
+    preview: Option<String>,
+    /// Skip automatic TTL lease acquisition
+    #[arg(long)]
+    no_lease: bool,
+    /// Optional macOS build host from `[hosts.*]` for `.xcodeproj`/`.xcworkspace` (defaults to `macbox` or first SSH host)
+    #[arg(long)]
+    build_host: Option<String>,
+    /// Optional Xcode scheme name (auto-discovered via `xcodebuild -list -json` when omitted)
+    #[arg(long)]
+    scheme: Option<String>,
+    /// Xcode build configuration (`Debug` or `Release`, default `Debug`)
+    #[arg(long)]
+    configuration: Option<String>,
+    /// Apple SDK (`iphonesimulator`, `iphoneos`, `watchsimulator`, `xrsimulator`, `appletvsimulator`)
+    #[arg(long)]
+    sdk: Option<String>,
+    /// Optional explicit `xcodebuild -destination` string
+    #[arg(long)]
+    destination: Option<String>,
+    /// Wait up to N seconds in the fair FIFO lease queue when matching devices (or --device) are busy
+    #[arg(long)]
+    wait_secs: Option<u64>,
+    /// Provision a fresh ephemeral `xcrun simctl clone` simulator on this `[hosts.*]` host
+    #[arg(long)]
+    ephemeral_host: Option<String>,
+    /// Optional template simulator UDID for `--ephemeral-host` (defaults to host `ephemeral_template_udid`)
+    #[arg(long)]
+    ephemeral_template: Option<String>,
+    /// Keep the cloned ephemeral simulator alive after `iosmux dev` completes (default: auto-checkin)
+    #[arg(long)]
+    keep_ephemeral: bool,
+}
+
+#[derive(Args, Debug)]
+struct ShipArgs {
+    /// Input `.app` bundle or `.ipa` archive
+    artifact: PathBuf,
+    /// Optional output `.ipa` path
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    /// Optional PKCS#12 certificate `.p12` path for `zsign`
+    #[arg(long)]
+    p12: Option<PathBuf>,
+    /// Environment variable name holding `.p12` password (never written to logs/JSON)
+    #[arg(long)]
+    p12_password_env: Option<String>,
+    /// Optional `.mobileprovision` path for `zsign`
+    #[arg(long)]
+    profile: Option<PathBuf>,
+    /// Optional CFBundleIdentifier override during re-signing
+    #[arg(long)]
+    bundle_id: Option<String>,
+    /// Optional macOS `codesign` identity (uses Apple `codesign` instead of `zsign`)
+    #[arg(long)]
+    codesign_identity: Option<String>,
+    /// Install signed `.ipa` onto a physical USB iOS device (`xtool`/`go-ios`/`agent-iphone`)
+    #[arg(long)]
+    usb: bool,
+    /// Optional physical device UDID when `--usb` is set
+    #[arg(long)]
+    usb_udid: Option<String>,
+    /// Optional configured `iosmux` device ID for USB destination auto-lease enforcement
+    #[arg(long)]
+    device: Option<String>,
+    /// Upload/validate signed `.ipa` for App Store Connect / TestFlight (`xcrun altool`)
+    #[arg(long)]
+    testflight: bool,
+    /// Optional logical host name from `[hosts.*]` for phase/upload locking (and remote SSH TestFlight upload)
+    #[arg(long)]
+    host: Option<String>,
+    /// Optional SSH macOS host (e.g. `macbox`) for remote `xcrun altool` upload
+    #[arg(long)]
+    ssh: Option<String>,
+    /// Host phase lock strategy (`auto` | `build` | `upload` | `none`)
+    #[arg(long, default_value = "auto")]
+    lock_phase: String,
+    /// Optional host lock acquisition deadline in seconds
+    #[arg(long)]
+    lock_timeout_secs: Option<u64>,
+    /// App Store Connect API Key ID (`--apiKey`)
+    #[arg(long)]
+    api_key: Option<String>,
+    /// App Store Connect API Issuer UUID (`--apiIssuer`)
+    #[arg(long)]
+    api_issuer: Option<String>,
+    /// Execute mutations (pack/re-sign/install/upload). Without `--execute`, runs safe inspection + dry-run plan.
+    #[arg(long)]
+    execute: bool,
+}
+
+#[derive(Args, Debug)]
+struct XctestArgs {
+    /// Host name from `[hosts.*]` (e.g. `macbox`)
+    #[arg(long)]
+    host: String,
+    /// Path to `.xctestrun` file on the macOS host
+    #[arg(long)]
+    xctestrun: String,
+    /// Comma-separated simulator device IDs (e.g. `sim-iphone,sim-ipad`)
+    #[arg(long, value_delimiter = ',')]
+    devices: Vec<String>,
+    /// Optional `-only-testing` targets to shard round-robin across devices
+    #[arg(long = "only-testing", value_delimiter = ',')]
+    only_testing: Vec<String>,
+    /// Optional remote result bundle directory
+    #[arg(long)]
+    result_dir: Option<String>,
+    /// Print shard commands without executing
+    #[arg(long)]
+    dry_run: bool,
+    /// Per-shard `xcodebuild test-without-building` timeout in seconds (defaults to host `xctest_timeout_secs` or 900s)
+    #[arg(long)]
+    timeout_secs: Option<u64>,
+    /// Wait up to N seconds in the FIFO lease queue when a target device is busy
+    #[arg(long)]
+    wait_secs: Option<u64>,
+    /// Skip automatic TTL device lease acquisition on target devices
+    #[arg(long)]
+    no_auto_lease: bool,
+}
+
+#[derive(Args, Debug)]
+struct McpArgs {
+    /// Tool disclosure profile (`agent` = 15 core organic tools [default], `full` = all 49 tools)
+    #[arg(long, default_value = "agent")]
+    profile: String,
+    /// Optional JSONL file path to record successful action tool calls for `iosmux compile-flow`
+    #[arg(long)]
+    record: Option<PathBuf>,
+    /// Optional comma-separated tool groups to disclose (`core,qa,system,flow,session`, overrides `--profile`)
+    #[arg(long, value_delimiter = ',')]
+    tool_groups: Vec<String>,
+    /// Strictly opt-in `agent-trajectory/v1` session directory (or set both IOSMUX_TRAJECTORY_CAPTURE=1 and IOSMUX_TRAJECTORY_DIR)
+    #[arg(long)]
+    trajectory_dir: Option<PathBuf>,
+    /// Serve Streamable HTTP MCP on this bind address (e.g. `127.0.0.1:8931`); omit for stdio transport
+    #[arg(long)]
+    http: Option<String>,
+    /// Environment variable name holding the HTTP `Authorization: Bearer` token (never logged)
+    #[arg(long)]
+    bearer_token_env: Option<String>,
+    /// Explicitly allow binding `--http` on a non-loopback address without a bearer token
+    #[arg(long)]
+    allow_insecure_remote: bool,
+    /// Idle timeout in seconds before evicting inactive HTTP MCP sessions and releasing their leases
+    #[arg(long, default_value_t = 1800)]
+    session_idle_timeout_secs: u64,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -1071,6 +1229,12 @@ enum LeaseAction {
         /// Lease duration in seconds (10..=86400)
         #[arg(long, default_value_t = 900)]
         ttl: u64,
+        /// Wait up to N seconds in the fair FIFO lease queue if target device(s) are busy
+        #[arg(long)]
+        wait_secs: Option<u64>,
+        /// Optional owner PID for dead-PID reaping (default: none — detached TTL lease surviving CLI exit)
+        #[arg(long)]
+        pid: Option<u32>,
         /// Optional note explaining the reservation
         #[arg(long)]
         note: Option<String>,
@@ -1093,6 +1257,88 @@ enum LeaseAction {
     },
     /// Prune expired leases
     Prune,
+}
+
+#[derive(Subcommand, Debug)]
+enum LockAction {
+    /// Inspect active local and remote SSH host locks (Phase A, Phase B slots, Upload, ColdBoot, holders)
+    Status {
+        /// Optional host name from `[hosts.*]` (inspects all configured hosts if omitted)
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Clear stale local lock metadata (and stale or all remote SSH leases)
+    Break {
+        /// Optional host name from `[hosts.*]` (clears across all configured hosts if omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Only clear stale/expired locks (on remote SSH hosts, omitting `--stale-only` force-clears all remote leases)
+        #[arg(long)]
+        stale_only: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum EphemeralAction {
+    /// Clone and check out a fresh ephemeral simulator on a configured host
+    Checkout {
+        /// Host name from `[hosts.*]` (e.g. `macbox`)
+        #[arg(long)]
+        host: String,
+        /// Template simulator UDID (defaults to `[hosts.<host>].ephemeral_template_udid`)
+        #[arg(long)]
+        template_udid: Option<String>,
+        /// Owner tag (defaults to `IOSMUX_LEASE_OWNER` or `iosmux-cli:<pid>`)
+        #[arg(long)]
+        owner: Option<String>,
+        /// Lease TTL in seconds (default: 1800)
+        #[arg(long, default_value_t = iosmux_driver_sim::ephemeral::DEFAULT_EPHEMERAL_TTL_SECS)]
+        ttl_secs: u64,
+        /// Max concurrent ephemeral clones on this host (defaults to host `max_ephemeral_clones` or 4)
+        #[arg(long)]
+        max_clones: Option<usize>,
+        /// Boot the cloned simulator immediately after cloning
+        #[arg(long)]
+        boot: bool,
+        /// Simulator device kind (`iphone_sim`, `ipad_sim`, `watch_sim`, `vision_sim`, `tv_sim`, `duo_sim`)
+        #[arg(long, default_value = "iphone_sim")]
+        kind: String,
+        /// Optional owner PID for dead-PID reaping (default: none — TTL-governed so clone survives CLI exit)
+        #[arg(long)]
+        pid: Option<u32>,
+        /// Also reconcile untracked `iosmux-ephemeral-*` clones before checking capacity
+        #[arg(long)]
+        reconcile_orphans: bool,
+    },
+    /// Shut down and delete a checked-out ephemeral simulator clone
+    Checkin {
+        /// Host name from `[hosts.*]` (inferred from registry record if omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Cloned simulator UDID to shut down and delete
+        udid: String,
+        /// Expected owner (omit or pass `--force` to bypass owner check)
+        #[arg(long)]
+        owner: Option<String>,
+        /// Force check-in regardless of owner
+        #[arg(long)]
+        force: bool,
+    },
+    /// List tracked ephemeral simulator clones
+    List {
+        /// Optional host name filter
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Reap expired / dead-PID ephemeral clones (and optionally reconcile untracked orphans)
+    Gc {
+        /// Host name from `[hosts.*]` (reaps across all configured hosts if omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Also delete untracked `iosmux-ephemeral-*` simulators reported by `xcrun simctl list devices -j`
+        #[arg(long)]
+        reconcile_orphans: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1690,6 +1936,386 @@ async fn run_doctor_reports(drivers: &[Arc<dyn IosDriver>]) -> Result<Vec<Health
     Ok(reports.into_iter().map(|(_, r)| r).collect())
 }
 
+fn exec_action_is_read_only(action: &ExecAction) -> bool {
+    match action {
+        ExecAction::Ax { .. }
+        | ExecAction::WaitStill { .. }
+        | ExecAction::WaitFor { .. }
+        | ExecAction::Assert { .. }
+        | ExecAction::Logs { .. }
+        | ExecAction::Screenshot { .. }
+        | ExecAction::ClipboardGet
+        | ExecAction::ListApps
+        | ExecAction::AppState { .. }
+        | ExecAction::Crashes { .. }
+        | ExecAction::Audit { .. }
+        | ExecAction::Fps { .. }
+        | ExecAction::DefaultsRead { .. }
+        | ExecAction::ElementAt { .. } => true,
+        ExecAction::Alert { action, .. } => action.eq_ignore_ascii_case("status"),
+        ExecAction::Prepare
+        | ExecAction::Install { .. }
+        | ExecAction::Open { .. }
+        | ExecAction::Terminate { .. }
+        | ExecAction::Tap { .. }
+        | ExecAction::TapRef { .. }
+        | ExecAction::TapText { .. }
+        | ExecAction::Type { .. }
+        | ExecAction::Key { .. }
+        | ExecAction::Scroll { .. }
+        | ExecAction::OpenUrl { .. }
+        | ExecAction::Recover
+        | ExecAction::Appearance { .. }
+        | ExecAction::LongPress { .. }
+        | ExecAction::Rotate { .. }
+        | ExecAction::Hardware { .. }
+        | ExecAction::ContentSize { .. }
+        | ExecAction::A11y { .. }
+        | ExecAction::StatusBar { .. }
+        | ExecAction::Privacy { .. }
+        | ExecAction::Biometric { .. }
+        | ExecAction::Push { .. }
+        | ExecAction::Location { .. }
+        | ExecAction::ClipboardSet { .. }
+        | ExecAction::AxAction { .. }
+        | ExecAction::Uninstall { .. }
+        | ExecAction::Clone { .. }
+        | ExecAction::Erase
+        | ExecAction::Park
+        | ExecAction::DefaultsWrite { .. }
+        | ExecAction::DefaultsDelete { .. }
+        | ExecAction::TrustCert { .. }
+        | ExecAction::Condition { .. }
+        | ExecAction::EdgeSwipe { .. }
+        | ExecAction::KeyCombo { .. }
+        | ExecAction::Stop => false,
+    }
+}
+
+fn exec_action_label(action: &ExecAction) -> &'static str {
+    match action {
+        ExecAction::Prepare => "prepare",
+        ExecAction::Install { .. } => "install",
+        ExecAction::Open { .. } => "open",
+        ExecAction::Terminate { .. } => "terminate",
+        ExecAction::Ax { .. } => "ax",
+        ExecAction::Tap { .. } => "tap",
+        ExecAction::TapRef { .. } => "tap_ref",
+        ExecAction::TapText { .. } => "tap_text",
+        ExecAction::Type { .. } => "type",
+        ExecAction::Key { .. } => "key",
+        ExecAction::Scroll { .. } => "scroll",
+        ExecAction::OpenUrl { .. } => "open_url",
+        ExecAction::WaitStill { .. } => "wait_still",
+        ExecAction::WaitFor { .. } => "wait_for",
+        ExecAction::Assert { .. } => "assert",
+        ExecAction::Logs { .. } => "logs",
+        ExecAction::Recover => "recover",
+        ExecAction::Screenshot { .. } => "screenshot",
+        ExecAction::Appearance { .. } => "appearance",
+        ExecAction::LongPress { .. } => "long_press",
+        ExecAction::Rotate { .. } => "rotate",
+        ExecAction::Hardware { .. } => "hardware",
+        ExecAction::ContentSize { .. } => "content_size",
+        ExecAction::A11y { .. } => "a11y",
+        ExecAction::StatusBar { .. } => "status_bar",
+        ExecAction::Privacy { .. } => "privacy",
+        ExecAction::Biometric { .. } => "biometric",
+        ExecAction::Push { .. } => "push",
+        ExecAction::Location { .. } => "location",
+        ExecAction::ClipboardSet { .. } => "clipboard_set",
+        ExecAction::ClipboardGet => "clipboard_get",
+        ExecAction::Alert { .. } => "alert",
+        ExecAction::AxAction { .. } => "ax_action",
+        ExecAction::ListApps => "list_apps",
+        ExecAction::Uninstall { .. } => "uninstall",
+        ExecAction::AppState { .. } => "app_state",
+        ExecAction::Crashes { .. } => "crashes",
+        ExecAction::Audit { .. } => "audit",
+        ExecAction::Fps { .. } => "fps",
+        ExecAction::Clone { .. } => "clone",
+        ExecAction::Erase => "erase",
+        ExecAction::Park => "park",
+        ExecAction::DefaultsRead { .. } => "defaults_read",
+        ExecAction::DefaultsWrite { .. } => "defaults_write",
+        ExecAction::DefaultsDelete { .. } => "defaults_delete",
+        ExecAction::TrustCert { .. } => "trust_cert",
+        ExecAction::ElementAt { .. } => "element_at",
+        ExecAction::Condition { .. } => "condition",
+        ExecAction::EdgeSwipe { .. } => "edge_swipe",
+        ExecAction::KeyCombo { .. } => "key_combo",
+        ExecAction::Stop => "stop",
+    }
+}
+
+fn parse_ephemeral_device_kind(raw: &str) -> Result<DeviceKind> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "iphone" | "iphone_sim" => Ok(DeviceKind::IphoneSim),
+        "ipad" | "ipad_sim" => Ok(DeviceKind::IpadSim),
+        "watch" | "watch_sim" => Ok(DeviceKind::WatchSim),
+        "vision" | "vision_sim" | "xros" => Ok(DeviceKind::VisionSim),
+        "tv" | "tv_sim" => Ok(DeviceKind::TvSim),
+        "duo" | "duo_sim" => Ok(DeviceKind::DuoSim),
+        other => bail!(
+            "unsupported ephemeral simulator kind `{other}` (expected iphone_sim|ipad_sim|watch_sim|vision_sim|tv_sim|duo_sim)"
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_ephemeral_checkout_spec(
+    template_udid: String,
+    owner: String,
+    ttl_secs: u64,
+    max_clones: usize,
+    boot: bool,
+    kind: DeviceKind,
+    reconcile_orphans: bool,
+    pid: Option<u32>,
+) -> EphemeralCheckoutSpec {
+    let mut spec = EphemeralCheckoutSpec::new(template_udid, owner);
+    spec.ttl_secs = ttl_secs;
+    spec.max_clones = max_clones;
+    spec.boot = boot;
+    spec.kind = kind;
+    spec.reconcile_orphans = reconcile_orphans;
+    // Detached by default so manual `iosmux ephemeral checkout` survives short-lived CLI exit.
+    spec.pid = pid;
+    spec
+}
+
+fn build_dev_ephemeral_checkout_spec(
+    template_udid: String,
+    owner: String,
+    max_clones: usize,
+    keep_ephemeral: bool,
+    has_preview: bool,
+) -> EphemeralCheckoutSpec {
+    let mut spec = EphemeralCheckoutSpec::new(template_udid, owner);
+    spec.max_clones = max_clones;
+    spec.boot = false;
+    if keep_ephemeral || has_preview {
+        // Clone intentionally outlives `iosmux dev` exit; keep it TTL-governed instead of reaping on CLI exit.
+        spec.pid = None;
+    }
+    spec
+}
+
+fn resolve_bearer_token_from_env(env_name: &str) -> Result<String> {
+    let key = env_name.trim();
+    if key.is_empty() {
+        bail!("--bearer-token-env name must not be empty");
+    }
+    let val = std::env::var(key)
+        .with_context(|| format!("--bearer-token-env `{key}` is not set in environment"))?;
+    let trimmed = val.trim().to_string();
+    if trimmed.is_empty() {
+        bail!("--bearer-token-env `{key}` is empty");
+    }
+    Ok(trimmed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_archive_options(
+    cfg: &IosmuxConfig,
+    phase_mgr: &HostPhaseManager,
+    project: PathBuf,
+    host: Option<String>,
+    out: PathBuf,
+    scheme: Option<String>,
+    configuration: String,
+    sdk: String,
+    destination: Option<String>,
+    export_options_plist: Option<PathBuf>,
+    export_path: Option<PathBuf>,
+    lock_timeout_secs: Option<u64>,
+    timeout_secs: Option<u64>,
+    skip_sim_shutdown: bool,
+    extra_args: Vec<String>,
+    execute: bool,
+) -> Result<ArchiveOptions> {
+    let mut opts = if let Some(hname) = host {
+        if let Some(hcfg) = cfg.hosts.get(&hname) {
+            ArchiveOptions::from_host_config(project, out, hname, hcfg)
+        } else if hname == "local" {
+            ArchiveOptions {
+                project_path: project,
+                archive_path: out,
+                host_name: "local".into(),
+                ..Default::default()
+            }
+        } else {
+            bail!("archive host `{hname}` not found in [hosts.*]");
+        }
+    } else if let Some(hcfg) = cfg.hosts.get("macbox") {
+        ArchiveOptions::from_host_config(project, out, "macbox", hcfg)
+    } else {
+        let mut names: Vec<&String> = cfg.hosts.keys().collect();
+        names.sort();
+        if let Some((hname, hcfg)) = names.into_iter().find_map(|n| {
+            cfg.hosts
+                .get(n)
+                .filter(|h| h.transport == HostTransport::Ssh && h.ssh_target.is_some())
+                .map(|h| (n.clone(), h))
+        }) {
+            ArchiveOptions::from_host_config(project, out, hname, hcfg)
+        } else {
+            ArchiveOptions {
+                project_path: project,
+                archive_path: out,
+                host_name: "local".into(),
+                ..Default::default()
+            }
+        }
+    };
+
+    opts.scheme = scheme;
+    opts.configuration = configuration;
+    opts.sdk = sdk;
+    if destination.is_some() {
+        opts.destination = destination;
+    }
+    opts.export_options_plist = export_options_plist;
+    opts.export_path = export_path;
+    if lock_timeout_secs.is_some() {
+        opts.lock_timeout_secs = lock_timeout_secs;
+    }
+    if timeout_secs.is_some() {
+        opts.build_timeout_secs = timeout_secs;
+    }
+    if skip_sim_shutdown {
+        opts.enforce_two_phase = false;
+    }
+    opts.extra_args = extra_args;
+    opts.execute = execute;
+    opts.phase_manager = Some(phase_mgr.clone());
+    opts.session_id = std::env::var("IOSMUX_LEASE_OWNER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(opts)
+}
+
+fn canonical_xctest_lease_order(devices: &[String]) -> Vec<String> {
+    let mut unique_devs = devices.to_vec();
+    unique_devs.sort();
+    unique_devs.dedup();
+    unique_devs
+}
+
+fn dev_heartbeat_max_idle_secs(host_lock_timeout_secs: u64, dev_timeout_secs: u64) -> u64 {
+    host_lock_timeout_secs
+        .saturating_add(dev_timeout_secs)
+        .max(300)
+}
+
+fn xctest_heartbeat_max_idle_secs(
+    wait_secs: u64,
+    host_lock_timeout_secs: u64,
+    xctest_timeout_secs: u64,
+) -> u64 {
+    wait_secs
+        .saturating_add(host_lock_timeout_secs)
+        .saturating_add(xctest_timeout_secs)
+        .max(300)
+}
+
+trait RemoteLockPermit: Send {
+    fn host_name(&self) -> &str;
+    fn is_remote_lock_lost(&self) -> bool;
+    fn wait_remote_lock_lost(&self) -> impl std::future::Future<Output = ()> + Send;
+    fn release_permit(self) -> impl std::future::Future<Output = iosmux_core::Result<()>> + Send;
+}
+
+impl RemoteLockPermit for BuildPermit {
+    fn host_name(&self) -> &str {
+        &self.host
+    }
+
+    fn is_remote_lock_lost(&self) -> bool {
+        BuildPermit::is_remote_lock_lost(self)
+    }
+
+    fn wait_remote_lock_lost(&self) -> impl std::future::Future<Output = ()> + Send {
+        BuildPermit::wait_remote_lock_lost(self)
+    }
+
+    fn release_permit(self) -> impl std::future::Future<Output = iosmux_core::Result<()>> + Send {
+        BuildPermit::release(self)
+    }
+}
+
+impl RemoteLockPermit for CrawlPermit {
+    fn host_name(&self) -> &str {
+        &self.host
+    }
+
+    fn is_remote_lock_lost(&self) -> bool {
+        CrawlPermit::is_remote_lock_lost(self)
+    }
+
+    fn wait_remote_lock_lost(&self) -> impl std::future::Future<Output = ()> + Send {
+        CrawlPermit::wait_remote_lock_lost(self)
+    }
+
+    fn release_permit(self) -> impl std::future::Future<Output = iosmux_core::Result<()>> + Send {
+        CrawlPermit::release(self)
+    }
+}
+
+async fn run_with_permit<P, T, F>(permit: P, op: &str, fut: F) -> Result<T>
+where
+    P: RemoteLockPermit,
+    F: std::future::Future<Output = Result<T>>,
+{
+    let host = permit.host_name().to_string();
+    let res = if permit.is_remote_lock_lost() {
+        Err(IosmuxError::PhaseViolation {
+            host: host.clone(),
+            detail: format!("remote host lock lost on `{host}` before executing `{op}`"),
+        }
+        .into())
+    } else {
+        tokio::select! {
+            biased;
+            _ = permit.wait_remote_lock_lost() => {
+                Err(IosmuxError::PhaseViolation {
+                    host: host.clone(),
+                    detail: format!("remote host lock lost on `{host}` during `{op}`"),
+                }
+                .into())
+            }
+            out = fut => {
+                if permit.is_remote_lock_lost() {
+                    Err(IosmuxError::PhaseViolation {
+                        host: host.clone(),
+                        detail: format!("remote host lock lost on `{host}` during `{op}`"),
+                    }
+                    .into())
+                } else {
+                    out
+                }
+            }
+        }
+    };
+    let _ = permit.release_permit().await;
+    res
+}
+
+async fn run_with_optional_crawl_permit<T, F>(
+    permit: Option<CrawlPermit>,
+    op: &str,
+    fut: F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    match permit {
+        Some(p) => run_with_permit(p, op, fut).await,
+        None => fut.await,
+    }
+}
+
 async fn exec_single_device(
     dev: &DeviceConfig,
     cfg: &IosmuxConfig,
@@ -1698,18 +2324,103 @@ async fn exec_single_device(
     json_mode: bool,
 ) -> Result<Value> {
     let drv = build_driver(dev, cfg)?;
-    let _crawl_permit = if let Some(h) = drv.host_name()
-        && cfg
-            .hosts
+    let action_label = exec_action_label(action);
+    let crawl_host = drv.host_name().and_then(|h| {
+        cfg.hosts
             .get(h)
-            .map(|hc| hc.enforce_two_phase)
-            .unwrap_or(false)
-    {
-        Some(phase_mgr.guard_for(h).acquire_crawl().await)
+            .filter(|hc| hc.enforce_two_phase)
+            .map(|hc| (h.to_string(), hc.effective_lock_timeout_secs()))
+    });
+
+    let lease_mgr = LeaseManager::default_store();
+    let (transient_lease_owner, acquired_lease) = if !exec_action_is_read_only(action) {
+        let owner = LeaseManager::default_owner("iosmux-cli");
+        let already_held = lease_mgr.list().ok().is_some_and(|leases| {
+            leases
+                .iter()
+                .any(|l| l.device_id == dev.id && l.owner == owner)
+        });
+        let acquired = lease_mgr.ensure_auto_lease(
+            &dev.id,
+            &owner,
+            DEFAULT_AUTO_LEASE_TTL_SECS,
+            Some(format!("cli:exec:{action_label}")),
+        )?;
+        let to_release = if !already_held && acquired.is_some() {
+            Some(owner)
+        } else {
+            None
+        };
+        (to_release, acquired)
     } else {
-        None
+        (None, None)
     };
 
+    let heartbeat_max_idle_secs = crawl_host
+        .as_ref()
+        .map(|(_, secs)| *secs)
+        .unwrap_or(0)
+        .max(dev.timeout_secs)
+        .max(DEFAULT_AUTO_LEASE_TTL_SECS * 2);
+    let heartbeat = acquired_lease.as_ref().map(|lease| {
+        LeaseHeartbeatGuard::start(
+            lease_mgr.clone(),
+            lease.device_id.clone(),
+            lease.owner.clone(),
+            lease.fencing_token,
+            DEFAULT_AUTO_LEASE_TTL_SECS,
+            heartbeat_max_idle_secs,
+        )
+    });
+
+    let exec_res: Result<Value> = async {
+        if let Some(ref hb) = heartbeat {
+            hb.pulse();
+        }
+        let crawl_permit = if let Some((ref h, lock_timeout_secs)) = crawl_host {
+            Some(
+                phase_mgr
+                    .guard_for(h)
+                    .acquire_crawl_for_op(
+                        &format!("exec:{action_label}"),
+                        Duration::from_secs(lock_timeout_secs),
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
+        if let Some(ref hb) = heartbeat {
+            hb.pulse();
+        }
+
+        let op_ctx = format!("exec:{action_label} on `{}`", dev.id);
+        run_with_optional_crawl_permit(crawl_permit, &op_ctx, async {
+            if let Some(ref lease) = acquired_lease {
+                lease_mgr.verify_fencing(&dev.id, &lease.owner, lease.fencing_token)?;
+            }
+            exec_single_device_action(drv.as_ref(), dev, action, json_mode).await
+        })
+        .await
+    }
+    .await;
+
+    if let Some(hb) = heartbeat {
+        hb.stop();
+    }
+    if let Some(ref owner) = transient_lease_owner {
+        let _ = lease_mgr.release(&dev.id, Some(owner), false);
+    }
+
+    exec_res
+}
+
+async fn exec_single_device_action(
+    drv: &dyn IosDriver,
+    dev: &DeviceConfig,
+    action: &ExecAction,
+    json_mode: bool,
+) -> Result<Value> {
     let device_id = dev.id.as_str();
     match action {
         ExecAction::Prepare => {
@@ -3078,10 +3789,7 @@ async fn main() -> Result<()> {
     }
 
     let (cfg, cfg_path) = load_config(cli.config.as_deref())?;
-    let phase_mgr = HostPhaseManager::new();
-    for (name, h) in &cfg.hosts {
-        phase_mgr.register_host(name.clone(), h.max_concurrent_sims);
-    }
+    let phase_mgr = HostPhaseManager::from_config(&cfg);
 
     match cli.command {
         Commands::Init { .. }
@@ -3147,25 +3855,54 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Doctor {
-            all,
-            fix,
-            apply,
-            tools,
-            diagnose_logs,
-        } => {
+        Commands::Doctor(args) => {
+            let DoctorArgs {
+                all,
+                fix,
+                apply,
+                tools,
+                diagnose_logs,
+            } = *args;
             let drivers = build_drivers(&cfg, all)?;
             let reports = run_doctor_reports(&drivers).await?;
-            let host_locks: Vec<_> = cfg
-                .hosts
-                .keys()
+            let mut host_names: Vec<&String> = cfg.hosts.keys().collect();
+            host_names.sort();
+            let host_locks: Vec<_> = host_names
+                .into_iter()
                 .map(|h| {
-                    let probe = HostPhaseManager::probe_host_lock(h);
-                    let boot_probe = HostPhaseManager::probe_cold_boot_lock(h);
+                    let inspection = phase_mgr.inspect_host_locks(h).ok();
+                    let phase_state = inspection
+                        .as_ref()
+                        .map(|i| i.phase_state.clone())
+                        .unwrap_or_else(|| phase_mgr.probe_host_lock_local(h).state.to_string());
+                    let cold_boot_state = inspection
+                        .as_ref()
+                        .map(|i| i.cold_boot_state.clone())
+                        .unwrap_or_else(|| {
+                            HostPhaseManager::probe_cold_boot_lock(h).state.to_string()
+                        });
+                    let upload_state = inspection
+                        .as_ref()
+                        .map(|i| i.upload_state.clone())
+                        .unwrap_or_else(|| phase_mgr.probe_upload_lock_local(h).state.to_string());
+                    let active_crawl_slots = inspection
+                        .as_ref()
+                        .map(|i| i.active_crawl_slots.clone())
+                        .unwrap_or_default();
+                    let max_sims = cfg
+                        .hosts
+                        .get(h)
+                        .map(|hc| hc.max_concurrent_sims)
+                        .unwrap_or(2);
                     json!({
-                        "host": probe.host,
-                        "lock_state": probe.state,
-                        "cold_boot_lock": boot_probe.state,
+                        "host": h,
+                        "lock_state": phase_state,
+                        "upload_lock": upload_state,
+                        "cold_boot_lock": cold_boot_state,
+                        "active_crawl_slots": active_crawl_slots,
+                        "max_concurrent_sims": max_sims,
+                        "remote_lock": cfg.hosts.get(h).is_some_and(HostConfig::uses_remote_lock),
+                        "locks": inspection.map(|i| i.locks).unwrap_or_default(),
                     })
                 })
                 .collect();
@@ -3259,13 +3996,22 @@ async fn main() -> Result<()> {
                     }
                 }
                 if !host_locks.is_empty() {
-                    println!("\nHost 2-Phase & Cold-Boot Locks:");
+                    println!("\nHost 2-Phase, Slot, Upload & Cold-Boot Locks:");
                     for hl in &host_locks {
+                        let slots = hl["active_crawl_slots"]
+                            .as_array()
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        let max_sims = hl["max_concurrent_sims"].as_u64().unwrap_or(2);
                         println!(
-                            "  - {:<14} phase={:<14} cold_boot={}",
+                            "  - {:<14} phase={:<14} slots={}/{} upload={:<9} cold_boot={:<12} remote_lock={}",
                             hl["host"].as_str().unwrap_or("-"),
                             hl["lock_state"].as_str().unwrap_or("-"),
-                            hl["cold_boot_lock"].as_str().unwrap_or("-")
+                            slots,
+                            max_sims,
+                            hl["upload_lock"].as_str().unwrap_or("-"),
+                            hl["cold_boot_lock"].as_str().unwrap_or("-"),
+                            hl["remote_lock"].as_bool().unwrap_or(false),
                         );
                     }
                 }
@@ -3489,37 +4235,504 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Build {
-            host,
-            cmd,
-            skip_sim_shutdown,
-        } => {
+        Commands::Build(args) => {
+            let BuildArgs {
+                host,
+                cmd,
+                skip_sim_shutdown,
+                timeout_secs,
+                lock_timeout_secs,
+            } = *args;
             let host_cfg = cfg
                 .hosts
                 .get(&host)
                 .cloned()
                 .with_context(|| format!("host `{host}` not found in config"))?;
+            let effective_timeout = timeout_secs
+                .unwrap_or_else(|| host_cfg.effective_build_timeout_secs())
+                .max(1);
+            let effective_lock_timeout = lock_timeout_secs
+                .unwrap_or_else(|| host_cfg.effective_lock_timeout_secs())
+                .max(1);
             let guard = phase_mgr.guard_for(&host);
-            let _permit = guard.acquire_build().await;
-            if host_cfg.enforce_two_phase && !skip_sim_shutdown {
-                eprintln!("[iosmux phase-a] shutting down simulators on `{host}` before build...");
-                shutdown_all_simulators(&host_cfg).await?;
-            }
-            let jobs = host_cfg.build_jobs;
-            let wrapped = format!("export IOSMUX_BUILD_JOBS={jobs} XCODEBUILD_JOBS={jobs}; {cmd}");
-            let out = run_host_shell_with(&host_cfg, &wrapped).await?;
+            let permit = guard
+                .acquire_build_for_op("build", Duration::from_secs(effective_lock_timeout))
+                .await?;
+            let out = run_with_permit(permit, "build", async {
+                if host_cfg.enforce_two_phase && !skip_sim_shutdown {
+                    eprintln!(
+                        "[iosmux phase-a] shutting down simulators on `{host}` before build..."
+                    );
+                    shutdown_all_simulators(&host_cfg).await?;
+                }
+                let jobs = host_cfg.build_jobs;
+                let wrapped =
+                    format!("export IOSMUX_BUILD_JOBS={jobs} XCODEBUILD_JOBS={jobs}; {cmd}");
+                Ok(
+                    run_host_shell_with_timeout_secs(&host_cfg, &wrapped, effective_timeout)
+                        .await?,
+                )
+            })
+            .await?;
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "ok": true,
                         "host": host,
-                        "build_jobs": jobs,
+                        "build_jobs": host_cfg.build_jobs,
+                        "timeout_secs": effective_timeout,
+                        "lock_timeout_secs": effective_lock_timeout,
                         "output": out,
                     }))?
                 );
             } else {
                 print!("{out}");
+            }
+        }
+
+        Commands::Archive(args) => {
+            let ArchiveArgs {
+                project,
+                host,
+                out,
+                scheme,
+                configuration,
+                sdk,
+                destination,
+                export_options_plist,
+                export_path,
+                lock_timeout_secs,
+                timeout_secs,
+                skip_sim_shutdown,
+                extra_args,
+                execute,
+            } = *args;
+            let opts = resolve_archive_options(
+                &cfg,
+                &phase_mgr,
+                project,
+                host,
+                out,
+                scheme,
+                configuration,
+                sdk,
+                destination,
+                export_options_plist,
+                export_path,
+                lock_timeout_secs,
+                timeout_secs,
+                skip_sim_shutdown,
+                extra_args,
+                execute,
+            )?;
+            let rep = run_archive_pipeline(&opts).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "iosmux archive [{}] archive={} ok={} ({}ms)",
+                    if rep.dry_run { "DRY-RUN" } else { "EXECUTE" },
+                    rep.archive_path,
+                    rep.ok,
+                    rep.elapsed_ms
+                );
+                if let Some(ref s) = rep.scheme {
+                    println!("  scheme: {s}");
+                }
+                if let Some(ref exp) = rep.export_path {
+                    println!("  export: {exp}");
+                }
+                if let Some(ref lk) = rep.host_lock {
+                    println!(
+                        "  lock  : host={} phase={} acquired={}{}",
+                        lk.host,
+                        lk.phase,
+                        lk.acquired,
+                        lk.remote_lock_id
+                            .as_deref()
+                            .map(|id| format!(" remote_lock_id={id}"))
+                            .unwrap_or_default()
+                    );
+                }
+                for st in &rep.stages {
+                    println!(
+                        "  [{}] {:<16} {}",
+                        if st.ok {
+                            if st.executed { "DONE" } else { "PLAN" }
+                        } else {
+                            "FAIL"
+                        },
+                        st.stage,
+                        st.detail
+                    );
+                    if let Some(ref c) = st.command {
+                        println!("       cmd: {c}");
+                    }
+                }
+            }
+            if !rep.ok {
+                bail!("iosmux archive reported one or more failing stages");
+            }
+        }
+
+        Commands::Lock { action } => {
+            let resolve_hosts = |explicit: Option<String>| -> Vec<String> {
+                if let Some(h) = explicit {
+                    vec![h]
+                } else {
+                    let mut names: Vec<String> = cfg.hosts.keys().cloned().collect();
+                    names.sort();
+                    if names.is_empty() {
+                        names.push("local".into());
+                    }
+                    names
+                }
+            };
+            match action {
+                LockAction::Status { host } => {
+                    let host_list = resolve_hosts(host);
+                    let mut entries = Vec::with_capacity(host_list.len());
+                    for h in host_list {
+                        let local = phase_mgr.inspect_host_locks(&h)?;
+                        let hcfg = cfg.hosts.get(&h);
+                        let remote_enabled = hcfg.is_some_and(HostConfig::uses_remote_lock);
+                        let max_sims = hcfg.map(|c| c.max_concurrent_sims).unwrap_or(2);
+                        let (remote_leases, remote_error) = if remote_enabled
+                            && let Some(ssh) = hcfg.and_then(|c| c.ssh_target.as_deref())
+                        {
+                            match RemoteHostLock::for_ssh(&h, ssh).inspect().await {
+                                Ok(leases) => (Some(leases), None),
+                                Err(e) => (None, Some(e.to_string())),
+                            }
+                        } else {
+                            (None, None)
+                        };
+                        entries.push(json!({
+                            "host": h,
+                            "max_concurrent_sims": max_sims,
+                            "remote_lock_enabled": remote_enabled,
+                            "local": local,
+                            "remote_leases": remote_leases,
+                            "remote_error": remote_error,
+                        }));
+                    }
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&entries)?);
+                    } else {
+                        for e in &entries {
+                            let h = e["host"].as_str().unwrap_or("-");
+                            let local = &e["local"];
+                            let slots = local["active_crawl_slots"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(Value::as_u64)
+                                        .map(|n| n.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                })
+                                .unwrap_or_default();
+                            let max_sims = e["max_concurrent_sims"].as_u64().unwrap_or(2);
+                            println!(
+                                "Host `{h}`: phase={} slots=[{}]/{} upload={} cold_boot={} remote_lock={}",
+                                local["phase_state"].as_str().unwrap_or("-"),
+                                slots,
+                                max_sims,
+                                local["upload_state"].as_str().unwrap_or("-"),
+                                local["cold_boot_state"].as_str().unwrap_or("-"),
+                                e["remote_lock_enabled"].as_bool().unwrap_or(false),
+                            );
+                            if let Some(locks) = local["locks"].as_array() {
+                                for lf in locks {
+                                    let active = lf["active_flock"].as_bool().unwrap_or(false);
+                                    let stale = lf["stale"].as_bool().unwrap_or(false);
+                                    let holder_desc = if let Some(hd) = lf["holder"].as_object() {
+                                        format!(
+                                            "pid={} host={} op={} phase={}{}",
+                                            hd.get("pid").and_then(Value::as_u64).unwrap_or(0),
+                                            hd.get("host").and_then(Value::as_str).unwrap_or("-"),
+                                            hd.get("op").and_then(Value::as_str).unwrap_or("-"),
+                                            hd.get("phase").and_then(Value::as_str).unwrap_or("-"),
+                                            hd.get("slot")
+                                                .and_then(Value::as_u64)
+                                                .map(|s| format!(" slot={s}"))
+                                                .unwrap_or_default()
+                                        )
+                                    } else {
+                                        "no metadata".to_string()
+                                    };
+                                    println!(
+                                        "  local  {:<10} active={:<5} stale={:<5} ({holder_desc})",
+                                        lf["lock_name"].as_str().unwrap_or("-"),
+                                        active,
+                                        stale
+                                    );
+                                }
+                            }
+                            if let Some(rleases) = e["remote_leases"].as_array() {
+                                if rleases.is_empty() {
+                                    println!("  remote (idle)");
+                                } else {
+                                    for rl in rleases {
+                                        println!(
+                                            "  remote phase={:<9} op={:<12} client={} pid={} lock_id={} expires={}",
+                                            rl["phase"].as_str().unwrap_or("-"),
+                                            rl["op"].as_str().unwrap_or("-"),
+                                            rl["client_host"].as_str().unwrap_or("-"),
+                                            rl["pid"].as_u64().unwrap_or(0),
+                                            rl["lock_id"].as_str().unwrap_or("-"),
+                                            rl["expires_at"].as_str().unwrap_or("-"),
+                                        );
+                                    }
+                                }
+                            } else if let Some(err) = e["remote_error"].as_str() {
+                                println!("  remote ERROR: {err}");
+                            }
+                        }
+                    }
+                }
+                LockAction::Break { host, stale_only } => {
+                    let host_list = resolve_hosts(host);
+                    let mut reports = Vec::with_capacity(host_list.len());
+                    for h in host_list {
+                        let local = phase_mgr.break_stale_locks(&h)?;
+                        let hcfg = cfg.hosts.get(&h);
+                        let remote_enabled = hcfg.is_some_and(HostConfig::uses_remote_lock);
+                        let (remote_removed, remote_error) = if remote_enabled
+                            && let Some(ssh) = hcfg.and_then(|c| c.ssh_target.as_deref())
+                        {
+                            match RemoteHostLock::for_ssh(&h, ssh)
+                                .break_stale(!stale_only)
+                                .await
+                            {
+                                Ok(n) => (Some(n), None),
+                                Err(e) => (None, Some(e.to_string())),
+                            }
+                        } else {
+                            (None, None)
+                        };
+                        reports.push(json!({
+                            "host": h,
+                            "stale_only": stale_only,
+                            "local": local,
+                            "remote_removed": remote_removed,
+                            "remote_error": remote_error,
+                        }));
+                    }
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&reports)?);
+                    } else {
+                        for r in &reports {
+                            let h = r["host"].as_str().unwrap_or("-");
+                            let cleared = r["local"]["cleared_files"]
+                                .as_array()
+                                .map(Vec::len)
+                                .unwrap_or(0);
+                            let skipped = r["local"]["skipped_active_files"]
+                                .as_array()
+                                .map(Vec::len)
+                                .unwrap_or(0);
+                            let remote_str = if let Some(n) = r["remote_removed"].as_u64() {
+                                format!(
+                                    " remote_removed={n}{}",
+                                    if stale_only {
+                                        " (stale-only)"
+                                    } else {
+                                        " (force-all)"
+                                    }
+                                )
+                            } else if let Some(err) = r["remote_error"].as_str() {
+                                format!(" remote_error={err}")
+                            } else {
+                                String::new()
+                            };
+                            println!(
+                                "Host `{h}`: local_cleared={cleared} local_active_skipped={skipped}{remote_str}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        Commands::Ephemeral { action } => {
+            let pool = EphemeralSimPool::default_store();
+            match action {
+                EphemeralAction::Checkout {
+                    host,
+                    template_udid,
+                    owner,
+                    ttl_secs,
+                    max_clones,
+                    boot,
+                    kind,
+                    pid,
+                    reconcile_orphans,
+                } => {
+                    let hcfg = cfg
+                        .hosts
+                        .get(&host)
+                        .with_context(|| format!("unknown host `{host}` in [hosts.*]"))?;
+                    let resolved_template = template_udid
+                        .or_else(|| hcfg.ephemeral_template_udid.clone())
+                        .with_context(|| {
+                            format!(
+                                "missing --template-udid and `[hosts.{host}].ephemeral_template_udid` is not set"
+                            )
+                        })?;
+                    let resolved_max = max_clones
+                        .or(hcfg.max_ephemeral_clones)
+                        .unwrap_or(iosmux_driver_sim::ephemeral::DEFAULT_MAX_CLONES);
+                    let resolved_owner =
+                        owner.unwrap_or_else(|| LeaseManager::default_owner("iosmux-cli"));
+                    let parsed_kind = parse_ephemeral_device_kind(&kind)?;
+                    let spec = build_cli_ephemeral_checkout_spec(
+                        resolved_template,
+                        resolved_owner,
+                        ttl_secs,
+                        resolved_max,
+                        boot,
+                        parsed_kind,
+                        reconcile_orphans,
+                        pid,
+                    );
+
+                    let (record, device_cfg) = pool.checkout(&host, hcfg, &spec).await?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "record": record,
+                                "device": device_cfg,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "[EPHEMERAL] udid={} name={} host={} owner={} expires={} device_id={}",
+                            record.clone_udid,
+                            record.name,
+                            record.host_name,
+                            record.owner,
+                            record.expires_at.to_rfc3339(),
+                            device_cfg.id
+                        );
+                    }
+                }
+                EphemeralAction::Checkin {
+                    host,
+                    udid,
+                    owner,
+                    force,
+                } => {
+                    let host_name = match host {
+                        Some(h) => h,
+                        None => pool
+                            .list(None)?
+                            .into_iter()
+                            .find(|r| r.clone_udid == udid)
+                            .map(|r| r.host_name)
+                            .with_context(|| {
+                                format!(
+                                    "ephemeral simulator `{udid}` not found in registry; pass `--host <name>`"
+                                )
+                            })?,
+                    };
+                    let hcfg = cfg
+                        .hosts
+                        .get(&host_name)
+                        .with_context(|| format!("unknown host `{host_name}` in [hosts.*]"))?;
+                    let expected_owner = if force { None } else { owner.as_deref() };
+                    let removed = pool.checkin(hcfg, &udid, expected_owner).await?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "removed": removed,
+                                "udid": udid,
+                                "host": host_name,
+                            }))?
+                        );
+                    } else if removed {
+                        println!("[CHECKED IN] {udid} (host={host_name})");
+                    } else {
+                        println!("No tracked ephemeral simulator `{udid}` found.");
+                    }
+                }
+                EphemeralAction::List { host } => {
+                    let records = pool.list(host.as_deref())?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&records)?);
+                    } else if records.is_empty() {
+                        println!("No active ephemeral simulators.");
+                    } else {
+                        let now_secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        println!(
+                            "{:<38} {:<24} {:<12} {:<18} {:<8} {:<10} TEMPLATE",
+                            "CLONE_UDID", "NAME", "HOST", "OWNER", "PID", "REMAINING"
+                        );
+                        for r in &records {
+                            let pid_s = r.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
+                            let remaining = (r.expires_at.timestamp() - now_secs).max(0);
+                            println!(
+                                "{:<38} {:<24} {:<12} {:<18} {:<8} {:<10} {}",
+                                r.clone_udid,
+                                r.name,
+                                r.host_name,
+                                r.owner,
+                                pid_s,
+                                format!("{remaining}s"),
+                                r.template_udid
+                            );
+                        }
+                    }
+                }
+                EphemeralAction::Gc {
+                    host,
+                    reconcile_orphans,
+                } => {
+                    let host_names: Vec<String> = if let Some(h) = host {
+                        if !cfg.hosts.contains_key(&h) {
+                            bail!("unknown host `{h}` in [hosts.*]");
+                        }
+                        vec![h]
+                    } else {
+                        let mut names: Vec<String> = cfg.hosts.keys().cloned().collect();
+                        names.sort();
+                        names
+                    };
+                    let mut reports = Vec::with_capacity(host_names.len());
+                    for h in host_names {
+                        if let Some(hcfg) = cfg.hosts.get(&h) {
+                            reports.push(
+                                pool.gc_stale_with_options(&h, hcfg, reconcile_orphans)
+                                    .await?,
+                            );
+                        }
+                    }
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&reports)?);
+                    } else if reports.is_empty() {
+                        println!("No configured hosts to GC.");
+                    } else {
+                        for r in &reports {
+                            println!(
+                                "Host `{}`: reaped={} (expired={}, dead_pid={}, orphans={}) remaining_active={} errors={}",
+                                r.host_name,
+                                r.total_reaped(),
+                                r.reaped_expired.len(),
+                                r.reaped_dead_pid.len(),
+                                r.reaped_orphans.len(),
+                                r.remaining_active,
+                                r.delete_errors.len()
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -3727,16 +4940,33 @@ async fn main() -> Result<()> {
                         println!("No active device leases.");
                     } else {
                         println!(
-                            "{:<18} {:<16} {:<18} {:<10} NOTE",
-                            "LEASE_ID", "DEVICE", "OWNER", "REMAINING"
+                            "{:<18} {:<14} {:<18} {:<8} {:<14} {:<6} {:<10} {:<20} NOTE",
+                            "LEASE_ID",
+                            "DEVICE",
+                            "OWNER",
+                            "PID",
+                            "HOST",
+                            "TOKEN",
+                            "REMAINING",
+                            "HEARTBEAT"
                         );
                         for l in &leases {
+                            let pid_s = l.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
+                            let host_s = l.host.as_deref().unwrap_or("-");
+                            let hb_s = l
+                                .last_heartbeat_at
+                                .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+                                .unwrap_or_else(|| "-".into());
                             println!(
-                                "{:<18} {:<16} {:<18} {:<10} {}",
+                                "{:<18} {:<14} {:<18} {:<8} {:<14} {:<6} {:<10} {:<20} {}",
                                 l.lease_id,
                                 l.device_id,
                                 l.owner,
+                                pid_s,
+                                host_s,
+                                l.fencing_token,
                                 format!("{}s", l.remaining_secs_now()),
+                                hb_s,
                                 l.note.as_deref().unwrap_or("-")
                             );
                         }
@@ -3748,29 +4978,73 @@ async fn main() -> Result<()> {
                     kind,
                     owner,
                     ttl,
+                    wait_secs,
+                    pid,
                     note,
                 } => {
                     let lease = if let Some(dev_id) = device {
                         if !cfg.devices.iter().any(|d| d.id == dev_id) {
                             bail!("unknown device `{dev_id}` in config");
                         }
-                        mgr.acquire(&dev_id, &owner, ttl, note)?
+                        if let Some(wait) = wait_secs {
+                            mgr.acquire_wait_with_pid(&dev_id, &owner, ttl, note, wait, pid)
+                                .await?
+                        } else {
+                            mgr.acquire_with_pid(&dev_id, &owner, ttl, note, pid)?
+                        }
+                    } else if let Some(wait) = wait_secs {
+                        let candidates: Vec<String> = cfg
+                            .devices
+                            .iter()
+                            .filter(|d| d.enabled)
+                            .filter(|d| {
+                                driver
+                                    .as_deref()
+                                    .is_none_or(|f| d.driver.eq_ignore_ascii_case(f))
+                            })
+                            .filter(|d| {
+                                kind.as_deref().is_none_or(|k| {
+                                    let ks = format!("{:?}", d.kind).to_ascii_lowercase();
+                                    ks.contains(&k.to_ascii_lowercase())
+                                })
+                            })
+                            .map(|d| d.id.clone())
+                            .collect();
+                        mgr.acquire_matching_wait_with_pid(
+                            &candidates,
+                            &owner,
+                            ttl,
+                            note,
+                            wait,
+                            pid,
+                        )
+                        .await?
                     } else {
-                        mgr.acquire_matching(
+                        mgr.acquire_matching_with_pid(
                             &cfg.devices,
                             driver.as_deref(),
                             kind.as_deref(),
                             &owner,
                             ttl,
                             note,
+                            pid,
                         )?
                     };
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&lease)?);
                     } else {
+                        let pid_s = lease
+                            .pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "-".into());
                         println!(
-                            "[LEASED] {} -> device={} owner={} expires={}",
-                            lease.lease_id, lease.device_id, lease.owner, lease.expires_at
+                            "[LEASED] {} -> device={} owner={} pid={} token={} expires={}",
+                            lease.lease_id,
+                            lease.device_id,
+                            lease.owner,
+                            pid_s,
+                            lease.fencing_token,
+                            lease.expires_at
                         );
                     }
                 }
@@ -4841,24 +6115,32 @@ async fn main() -> Result<()> {
             }
         },
 
-        Commands::Dev {
-            target,
-            device,
-            form_factors,
-            mode,
-            preview,
-            no_lease,
-            build_host,
-            scheme,
-            configuration,
-            sdk,
-            destination,
-        } => {
+        Commands::Dev(args) => {
+            let DevArgs {
+                target,
+                device,
+                form_factors,
+                mode,
+                preview,
+                no_lease,
+                build_host,
+                scheme,
+                configuration,
+                sdk,
+                destination,
+                wait_secs,
+                ephemeral_host,
+                ephemeral_template,
+                keep_ephemeral,
+            } = *args;
+            if device.is_some() && ephemeral_host.is_some() {
+                bail!("`--device` and `--ephemeral-host` cannot be combined");
+            }
             let started = Instant::now();
             let parsed_mode = DevLoopMode::parse_str(&mode)
                 .with_context(|| format!("unknown dev mode `{mode}` (use run|preview|plan)"))?;
             let kind = classify_dev_target(&target);
-            let remote_opts = resolve_remote_build_options(
+            let mut remote_opts = resolve_remote_build_options(
                 &cfg,
                 build_host.as_deref(),
                 scheme,
@@ -4866,6 +6148,19 @@ async fn main() -> Result<()> {
                 sdk,
                 destination,
             )?;
+            if let Some(ref mut ro) = remote_opts {
+                if ro.host_config.is_none()
+                    && let Some(hc) = cfg.hosts.get(&ro.host_name)
+                {
+                    ro.host_config = Some(hc.clone());
+                }
+                if ro.session_id.is_none() {
+                    ro.session_id = std::env::var("IOSMUX_LEASE_OWNER")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+            }
             let (build_stage, artifact_report, built_artifact) = run_dev_build_stage_with_options(
                 &target,
                 &kind,
@@ -4918,73 +6213,320 @@ async fn main() -> Result<()> {
                     },
                 }
             } else if let Some(artifact) = built_artifact {
-                let drivers = build_drivers(&cfg, false)?;
-                let router = TaskRouter::new(drivers);
-                let (device_id, drv) = if let Some(explicit) = device.as_deref() {
-                    let d = router
-                        .find(explicit)
-                        .with_context(|| format!("device `{explicit}` not found"))?;
-                    (explicit.to_string(), d)
+                let lease_mgr = LeaseManager::default_store();
+                let owner = LeaseManager::default_owner("iosmux-cli");
+                let active_leases = lease_mgr.list().unwrap_or_default();
+                let already_held_set: std::collections::HashSet<String> = active_leases
+                    .iter()
+                    .filter(|l| l.owner == owner)
+                    .map(|l| l.device_id.clone())
+                    .collect();
+                let use_lease = !no_lease && LeaseManager::auto_lease_enabled();
+                let mut notes: Vec<String> = Vec::new();
+                let mut ephemeral_checkout: Option<(
+                    String,
+                    HostConfig,
+                    iosmux_driver_sim::EphemeralSimRecord,
+                    DeviceConfig,
+                )> = None;
+
+                let (device_id, drv, lease) = if let Some(ref eph_host) = ephemeral_host {
+                    let hcfg = cfg.hosts.get(eph_host).cloned().with_context(|| {
+                        format!("ephemeral host `{eph_host}` not found in [hosts.*]")
+                    })?;
+                    let template_udid = ephemeral_template
+                        .clone()
+                        .or_else(|| hcfg.ephemeral_template_udid.clone())
+                        .with_context(|| {
+                            format!(
+                                "missing --ephemeral-template and `[hosts.{eph_host}].ephemeral_template_udid` is not set"
+                            )
+                        })?;
+                    let spec = build_dev_ephemeral_checkout_spec(
+                        template_udid,
+                        owner.clone(),
+                        hcfg.max_ephemeral_clones
+                            .unwrap_or(iosmux_driver_sim::ephemeral::DEFAULT_MAX_CLONES),
+                        keep_ephemeral,
+                        preview.is_some(),
+                    );
+                    let (rec, dev_cfg) = EphemeralSimPool::default_store()
+                        .checkout(eph_host, &hcfg, &spec)
+                        .await?;
+                    let dev_id = dev_cfg.id.clone();
+                    let d = build_driver(&dev_cfg, &cfg)?;
+                    notes.push(format!(
+                        "provisioned ephemeral simulator `{}` on host `{eph_host}` (udid={})",
+                        rec.name, rec.clone_udid
+                    ));
+                    ephemeral_checkout = Some((eph_host.clone(), hcfg, rec, dev_cfg));
+                    (dev_id, d, None)
                 } else {
-                    let req = RouteRequest {
-                        artifact: Some(artifact.clone()),
-                        form_factors,
-                        driver_override: vec![],
-                        require_native_ax: false,
-                    };
-                    let dec = router.route(&req)?;
-                    let chosen = dec
-                        .selected
-                        .first()
-                        .context("TaskRouter selected no eligible device")?
-                        .device_id
-                        .clone();
-                    let d = router
-                        .find(&chosen)
-                        .with_context(|| format!("routed device `{chosen}` missing"))?;
-                    (chosen, d)
+                    let drivers = build_drivers(&cfg, false)?;
+                    let router = TaskRouter::new(drivers);
+                    if let Some(explicit) = device.as_deref() {
+                        let d = router
+                            .find(explicit)
+                            .with_context(|| format!("device `{explicit}` not found"))?;
+                        let acquired = if use_lease {
+                            if let Some(w) = wait_secs.filter(|&w| w > 0) {
+                                Some(
+                                    lease_mgr
+                                        .acquire_wait(
+                                            explicit,
+                                            &owner,
+                                            DEFAULT_AUTO_LEASE_TTL_SECS,
+                                            Some("cli:dev".into()),
+                                            w,
+                                        )
+                                        .await?,
+                                )
+                            } else {
+                                lease_mgr.ensure_auto_lease(
+                                    explicit,
+                                    &owner,
+                                    DEFAULT_AUTO_LEASE_TTL_SECS,
+                                    Some("cli:dev".into()),
+                                )?
+                            }
+                        } else {
+                            None
+                        };
+                        (explicit.to_string(), d, acquired)
+                    } else {
+                        let req = RouteRequest {
+                            artifact: Some(artifact.clone()),
+                            form_factors,
+                            driver_override: vec![],
+                            require_native_ax: false,
+                        };
+                        match router.route_with_leases(&req, &active_leases, Some(&owner)) {
+                            Ok(dec) => {
+                                if !use_lease {
+                                    let chosen = dec
+                                        .selected
+                                        .first()
+                                        .context("TaskRouter selected no eligible device")?
+                                        .device_id
+                                        .clone();
+                                    let d = router.find(&chosen).with_context(|| {
+                                        format!("routed device `{chosen}` missing")
+                                    })?;
+                                    (chosen, d, None)
+                                } else {
+                                    let mut picked: Option<(
+                                        String,
+                                        Arc<dyn IosDriver>,
+                                        Option<iosmux_core::DeviceLease>,
+                                    )> = None;
+                                    let mut last_err: Option<IosmuxError> = None;
+                                    for cand in &dec.selected {
+                                        match lease_mgr.ensure_auto_lease(
+                                            &cand.device_id,
+                                            &owner,
+                                            DEFAULT_AUTO_LEASE_TTL_SECS,
+                                            Some("cli:dev".into()),
+                                        ) {
+                                            Ok(l) => {
+                                                let d = router.find(&cand.device_id).with_context(
+                                                    || {
+                                                        format!(
+                                                            "routed device `{}` missing",
+                                                            cand.device_id
+                                                        )
+                                                    },
+                                                )?;
+                                                picked = Some((cand.device_id.clone(), d, l));
+                                                break;
+                                            }
+                                            Err(e @ IosmuxError::PhaseViolation { .. }) => {
+                                                last_err = Some(e);
+                                            }
+                                            Err(e) => return Err(e.into()),
+                                        }
+                                    }
+                                    if let Some(found) = picked {
+                                        found
+                                    } else if let Some(w) = wait_secs.filter(|&w| w > 0) {
+                                        let all_dec = router.route(&req)?;
+                                        let candidates: Vec<String> = all_dec
+                                            .selected
+                                            .into_iter()
+                                            .map(|c| c.device_id)
+                                            .collect();
+                                        let waited = lease_mgr
+                                            .acquire_matching_wait(
+                                                &candidates,
+                                                &owner,
+                                                DEFAULT_AUTO_LEASE_TTL_SECS,
+                                                Some("cli:dev".into()),
+                                                w,
+                                            )
+                                            .await?;
+                                        let chosen = waited.device_id.clone();
+                                        let d = router.find(&chosen).with_context(|| {
+                                            format!("routed device `{chosen}` missing")
+                                        })?;
+                                        (chosen, d, Some(waited))
+                                    } else {
+                                        return Err(last_err
+                                            .map(anyhow::Error::from)
+                                            .unwrap_or_else(|| {
+                                                anyhow::anyhow!(
+                                                    "TaskRouter selected no eligible device"
+                                                )
+                                            }));
+                                    }
+                                }
+                            }
+                            Err(IosmuxError::PhaseViolation { .. })
+                                if use_lease && wait_secs.unwrap_or(0) > 0 =>
+                            {
+                                let all_dec = router.route(&req)?;
+                                let candidates: Vec<String> =
+                                    all_dec.selected.into_iter().map(|c| c.device_id).collect();
+                                let waited = lease_mgr
+                                    .acquire_matching_wait(
+                                        &candidates,
+                                        &owner,
+                                        DEFAULT_AUTO_LEASE_TTL_SECS,
+                                        Some("cli:dev".into()),
+                                        wait_secs.unwrap_or(0),
+                                    )
+                                    .await?;
+                                let chosen = waited.device_id.clone();
+                                let d = router
+                                    .find(&chosen)
+                                    .with_context(|| format!("routed device `{chosen}` missing"))?;
+                                (chosen, d, Some(waited))
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
                 };
 
-                let lease = if no_lease {
-                    None
-                } else {
-                    let owner = LeaseManager::default_owner("iosmux-cli");
-                    LeaseManager::default_store().ensure_auto_lease(
-                        &device_id,
-                        &owner,
-                        300,
-                        Some("cli:dev".into()),
-                    )?
-                };
-                let lease_owner_for_release = lease.as_ref().map(|l| l.owner.clone());
+                let crawl_host = drv.host_name().and_then(|h| {
+                    cfg.hosts
+                        .get(h)
+                        .filter(|hc| hc.enforce_two_phase)
+                        .map(|hc| (h.to_string(), hc.effective_lock_timeout_secs()))
+                });
+                let host_lock_timeout_secs =
+                    crawl_host.as_ref().map(|(_, secs)| *secs).unwrap_or(0);
+                let dev_timeout_secs = cfg
+                    .devices
+                    .iter()
+                    .find(|d| d.id == device_id)
+                    .or_else(|| ephemeral_checkout.as_ref().map(|(_, _, _, d)| d))
+                    .map(|d| d.timeout_secs)
+                    .unwrap_or(0);
+                let heartbeat_max_idle_secs =
+                    dev_heartbeat_max_idle_secs(host_lock_timeout_secs, dev_timeout_secs);
+
+                let heartbeat = lease.as_ref().map(|l| {
+                    let hb = LeaseHeartbeatGuard::start(
+                        lease_mgr.clone(),
+                        l.device_id.clone(),
+                        l.owner.clone(),
+                        l.fencing_token,
+                        DEFAULT_AUTO_LEASE_TTL_SECS,
+                        heartbeat_max_idle_secs,
+                    );
+                    hb.pulse();
+                    hb
+                });
 
                 let dev_exec_res: Result<(String, Option<String>)> = async {
-                    drv.prepare().await?;
-                    let bundle_id = match &artifact {
-                        AppArtifact::BundleId { id } => id.clone(),
-                        _ => drv.install(&artifact).await?,
+                    let crawl_permit = if let Some((ref h, lock_timeout_secs)) = crawl_host {
+                        Some(
+                            phase_mgr
+                                .guard_for(h)
+                                .acquire_crawl_for_op("dev", Duration::from_secs(lock_timeout_secs))
+                                .await?,
+                        )
+                    } else {
+                        None
                     };
-                    drv.open(&bundle_id).await?;
-                    let _ = drv.wait_still(5).await;
-                    let ax_compact = drv
-                        .snapshot_ax()
-                        .await
-                        .ok()
-                        .map(|s| s.to_compact_text(false, Some(60)));
-                    Ok((bundle_id, ax_compact))
+                    if let Some(ref hb) = heartbeat {
+                        hb.pulse();
+                    }
+
+                    let op_ctx = format!("dev on `{device_id}`");
+                    run_with_optional_crawl_permit(crawl_permit, &op_ctx, async {
+                        if let Some(ref l) = lease {
+                            lease_mgr.verify_fencing(&device_id, &l.owner, l.fencing_token)?;
+                        }
+                        drv.prepare().await?;
+                        if let Some(ref hb) = heartbeat {
+                            hb.pulse();
+                        }
+                        let bundle_id = match &artifact {
+                            AppArtifact::BundleId { id } => id.clone(),
+                            _ => drv.install(&artifact).await?,
+                        };
+                        if let Some(ref hb) = heartbeat {
+                            hb.pulse();
+                        }
+                        drv.open(&bundle_id).await?;
+                        if let Some(ref hb) = heartbeat {
+                            hb.pulse();
+                        }
+                        let _ = drv.wait_still(5).await;
+                        if let Some(ref hb) = heartbeat {
+                            hb.pulse();
+                        }
+                        let ax_compact = drv
+                            .snapshot_ax()
+                            .await
+                            .ok()
+                            .map(|s| s.to_compact_text(false, Some(60)));
+                        Ok((bundle_id, ax_compact))
+                    })
+                    .await
                 }
                 .await;
 
-                // Release transient one-shot CLI lease immediately when `iosmux dev` completes
-                // so back-to-back CLI invocations never block each other.
-                if let Some(ref owner) = lease_owner_for_release {
-                    let _ = LeaseManager::default_store().release(&device_id, Some(owner), false);
+                if let Some(ref hb) = heartbeat {
+                    hb.stop();
                 }
+
+                // Release transient one-shot CLI lease immediately when `iosmux dev` completes
+                // (preserving any pre-existing explicit lease held by the same owner).
+                if let Some(ref l) = lease
+                    && !already_held_set.contains(&l.device_id)
+                {
+                    let _ = lease_mgr.release(&l.device_id, Some(&l.owner), false);
+                }
+
+                // Always clean up ephemeral clone on error; on success, clean up unless kept or streaming.
+                let mut ephemeral_dev_cfg_for_preview: Option<DeviceConfig> = None;
+                if let Some((eph_host, hcfg, rec, dev_cfg)) = ephemeral_checkout {
+                    if dev_exec_res.is_err() || (!keep_ephemeral && preview.is_none()) {
+                        let _ = EphemeralSimPool::default_store()
+                            .checkin(&hcfg, &rec.clone_udid, Some(&rec.owner))
+                            .await;
+                        notes.push(format!(
+                            "checked in ephemeral simulator `{}` on `{eph_host}`",
+                            rec.clone_udid
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "ephemeral simulator `{}` kept alive on `{eph_host}`; release with `iosmux ephemeral checkin --host {eph_host} {}`",
+                            rec.clone_udid, rec.clone_udid
+                        ));
+                        ephemeral_dev_cfg_for_preview = Some(dev_cfg);
+                    }
+                }
+
                 let (bundle_id, ax_compact) = dev_exec_res?;
 
                 let preview_service = if let Some(ref prev_name) = preview {
                     if let Some(backend) = ServiceBackend::parse_str(prev_name) {
-                        let dcfg = cfg.devices.iter().find(|d| d.id == device_id);
+                        let dcfg = cfg
+                            .devices
+                            .iter()
+                            .find(|d| d.id == device_id)
+                            .or(ephemeral_dev_cfg_for_preview.as_ref());
                         let ssh_host = dcfg
                             .and_then(|d| d.host.as_ref())
                             .and_then(|h| cfg.hosts.get(h))
@@ -5014,6 +6556,7 @@ async fn main() -> Result<()> {
                     .devices
                     .iter()
                     .find(|d| d.id == device_id)
+                    .or(ephemeral_dev_cfg_for_preview.as_ref())
                     .map(|d| d.driver.clone());
                 DevLoopReport {
                     ok: true,
@@ -5029,7 +6572,7 @@ async fn main() -> Result<()> {
                     ax_compact,
                     preview_service,
                     elapsed_ms: started.elapsed().as_millis() as u64,
-                    notes: vec![],
+                    notes,
                 }
             } else {
                 DevLoopReport {
@@ -5086,18 +6629,26 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Xctest {
-            host,
-            xctestrun,
-            devices,
-            only_testing,
-            result_dir,
-            dry_run,
-        } => {
+        Commands::Xctest(args) => {
+            let XctestArgs {
+                host,
+                xctestrun,
+                devices,
+                only_testing,
+                result_dir,
+                dry_run,
+                timeout_secs,
+                wait_secs,
+                no_auto_lease,
+            } = *args;
             let hcfg = cfg
                 .hosts
                 .get(&host)
                 .with_context(|| format!("unknown host `{host}` in [hosts.*]"))?;
+            let effective_timeout = timeout_secs
+                .unwrap_or_else(|| hcfg.effective_xctest_timeout_secs())
+                .max(1);
+            let effective_lock_timeout = hcfg.effective_lock_timeout_secs().max(1);
             let mut dests = Vec::new();
             for dev_id in &devices {
                 let dcfg = cfg
@@ -5121,6 +6672,7 @@ async fn main() -> Result<()> {
                             "device_id": s.device_id,
                             "udid": s.udid,
                             "only_testing": s.only_testing,
+                            "timeout_secs": effective_timeout,
                             "command": build_xctest_command(s),
                         })
                     })
@@ -5133,13 +6685,146 @@ async fn main() -> Result<()> {
                     }
                 }
             } else {
+                // Acquire auto-leases for every unique target device before spawning shards,
+                // starting progress-gated heartbeats immediately and releasing transient leases
+                // cleanly even if a later acquisition or shard fails.
+                let lease_mgr = LeaseManager::default_store();
+                let lease_owner = LeaseManager::default_owner("iosmux-cli-xctest");
+                let mut transient_leased_devices: Vec<String> = Vec::new();
+                let mut acquired_leases: HashMap<String, iosmux_core::DeviceLease> = HashMap::new();
+                let mut heartbeats: HashMap<String, Arc<LeaseHeartbeatGuard>> = HashMap::new();
+                if !no_auto_lease && LeaseManager::auto_lease_enabled() {
+                    let lease_ttl = DEFAULT_AUTO_LEASE_TTL_SECS;
+                    let max_idle_secs = xctest_heartbeat_max_idle_secs(
+                        wait_secs.unwrap_or(0),
+                        effective_lock_timeout,
+                        effective_timeout,
+                    );
+                    let already_held: std::collections::HashSet<String> = lease_mgr
+                        .list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|l| l.owner == lease_owner)
+                        .map(|l| l.device_id)
+                        .collect();
+                    let unique_devs = canonical_xctest_lease_order(&devices);
+                    for dev_id in unique_devs {
+                        let acq_res = if let Some(w) = wait_secs.filter(|&w| w > 0) {
+                            lease_mgr
+                                .acquire_wait(
+                                    &dev_id,
+                                    &lease_owner,
+                                    lease_ttl,
+                                    Some(format!("cli:xctest:{host}")),
+                                    w,
+                                )
+                                .await
+                                .map(Some)
+                        } else {
+                            lease_mgr.ensure_auto_lease(
+                                &dev_id,
+                                &lease_owner,
+                                lease_ttl,
+                                Some(format!("cli:xctest:{host}")),
+                            )
+                        };
+                        match acq_res {
+                            Ok(Some(acquired_lease)) => {
+                                let hb = Arc::new(LeaseHeartbeatGuard::start(
+                                    lease_mgr.clone(),
+                                    acquired_lease.device_id.clone(),
+                                    acquired_lease.owner.clone(),
+                                    acquired_lease.fencing_token,
+                                    lease_ttl,
+                                    max_idle_secs,
+                                ));
+                                hb.pulse();
+                                for prev_hb in heartbeats.values() {
+                                    prev_hb.pulse();
+                                }
+                                heartbeats.insert(dev_id.clone(), hb);
+                                acquired_leases.insert(dev_id.clone(), acquired_lease);
+                                if !already_held.contains(&dev_id) {
+                                    transient_leased_devices.push(dev_id);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                for hb in heartbeats.values() {
+                                    hb.stop();
+                                }
+                                heartbeats.clear();
+                                for prev in &transient_leased_devices {
+                                    let _ = lease_mgr.release(prev, Some(&lease_owner), false);
+                                }
+                                return Err(e.into());
+                            }
+                        }
+                    }
+                }
+
                 let mut set = JoinSet::new();
                 for shard in shards {
                     let hcfg_c = hcfg.clone();
+                    let pm = phase_mgr.clone();
+                    let host_c = host.clone();
+                    let lease_mgr_c = lease_mgr.clone();
+                    let shard_lease = acquired_leases.get(&shard.device_id).cloned();
+                    let shard_hb = heartbeats.get(&shard.device_id).cloned();
                     set.spawn(async move {
                         let started = Instant::now();
                         let cmd = build_xctest_command(&shard);
-                        let res = run_host_shell_with(&hcfg_c, &cmd).await;
+                        if let Some(ref hb) = shard_hb {
+                            hb.pulse();
+                        }
+                        let crawl_permit = if hcfg_c.enforce_two_phase {
+                            match pm
+                                .guard_for(&host_c)
+                                .acquire_crawl_for_op(
+                                    "xctest",
+                                    Duration::from_secs(effective_lock_timeout),
+                                )
+                                .await
+                            {
+                                Ok(p) => Some(p),
+                                Err(e) => {
+                                    return iosmux_core::XctestShardReport {
+                                        device_id: shard.device_id,
+                                        udid: shard.udid,
+                                        passed: false,
+                                        tests_run: 0,
+                                        failures: 1,
+                                        elapsed_ms: started.elapsed().as_millis() as u64,
+                                        command: cmd,
+                                        summary: e.to_string(),
+                                    };
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(ref hb) = shard_hb {
+                            hb.pulse();
+                        }
+
+                        let op_ctx = format!("xctest on `{}`", shard.device_id);
+                        let res: Result<String> =
+                            run_with_optional_crawl_permit(crawl_permit, &op_ctx, async {
+                                if let Some(ref lease) = shard_lease {
+                                    lease_mgr_c.verify_fencing(
+                                        &shard.device_id,
+                                        &lease.owner,
+                                        lease.fencing_token,
+                                    )?;
+                                }
+                                Ok(run_host_shell_with_timeout_secs(
+                                    &hcfg_c,
+                                    &cmd,
+                                    effective_timeout,
+                                )
+                                .await?)
+                            })
+                            .await;
                         let (passed, summary, tests_run, failures) = match res {
                             Ok(out) => {
                                 let (r, f) = parse_xctest_counts(&out);
@@ -5172,8 +6857,26 @@ async fn main() -> Result<()> {
                     });
                 }
                 let mut reports = Vec::new();
+                let mut join_err: Option<anyhow::Error> = None;
                 while let Some(r) = set.join_next().await {
-                    reports.push(r.context("xctest shard task panicked")?);
+                    match r {
+                        Ok(rep) => reports.push(rep),
+                        Err(e) => {
+                            if join_err.is_none() {
+                                join_err = Some(anyhow::anyhow!("xctest shard task panicked: {e}"));
+                            }
+                        }
+                    }
+                }
+                for hb in heartbeats.values() {
+                    hb.stop();
+                }
+                heartbeats.clear();
+                for dev_id in &transient_leased_devices {
+                    let _ = lease_mgr.release(dev_id, Some(&lease_owner), false);
+                }
+                if let Some(err) = join_err {
+                    return Err(err);
                 }
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&reports)?);
@@ -5221,10 +6924,6 @@ async fn main() -> Result<()> {
                     min_free_ram_pct,
                     no_boot_lock,
                 } => {
-                    if !no_boot_lock {
-                        _cold_boot_permit =
-                            Some(HostPhaseManager::acquire_cold_boot_lock("local").await);
-                    }
                     if min_free_ram_pct > 0
                         && let Some(mem) = read_local_linux_memory()
                     {
@@ -5232,6 +6931,10 @@ async fn main() -> Result<()> {
                         if !gate.allowed {
                             bail!("`iosmux pool up` blocked: {}", gate.reason);
                         }
+                    }
+                    if !no_boot_lock {
+                        _cold_boot_permit =
+                            Some(HostPhaseManager::acquire_cold_boot_lock("local").await?);
                     }
                     args.extend([
                         "up".into(),
@@ -5270,11 +6973,15 @@ async fn main() -> Result<()> {
                     args.extend(["ksm".into(), mode]);
                 }
             }
-            let out = Command::new(&bin)
+            let cmd_res = Command::new(&bin)
                 .args(&args)
                 .output()
                 .await
-                .with_context(|| format!("failed to run `{bin} {}`", args.join(" ")))?;
+                .with_context(|| format!("failed to run `{bin} {}`", args.join(" ")));
+            if let Some(permit) = _cold_boot_permit.take() {
+                let _ = permit.release().await;
+            }
+            let out = cmd_res?;
             if !out.status.success() {
                 bail!(
                     "`{bin} {}` failed: {}",
@@ -5335,23 +7042,57 @@ async fn main() -> Result<()> {
             loop {
                 tick += 1;
                 let reports = run_doctor_reports(&drivers).await?;
-                let locks: Vec<_> = cfg
-                    .hosts
-                    .keys()
-                    .map(|h| HostPhaseManager::probe_host_lock(h))
+                let mut host_names: Vec<&String> = cfg.hosts.keys().collect();
+                host_names.sort();
+                let locks: Vec<Value> = host_names
+                    .into_iter()
+                    .map(|h| {
+                        let inspection = phase_mgr.inspect_host_locks(h).ok();
+                        let state = inspection
+                            .as_ref()
+                            .map(|i| i.phase_state.clone())
+                            .unwrap_or_else(|| {
+                                phase_mgr.probe_host_lock_local(h).state.to_string()
+                            });
+                        let upload_state = inspection
+                            .as_ref()
+                            .map(|i| i.upload_state.clone())
+                            .unwrap_or_else(|| {
+                                phase_mgr.probe_upload_lock_local(h).state.to_string()
+                            });
+                        let cold_boot_state = inspection
+                            .as_ref()
+                            .map(|i| i.cold_boot_state.clone())
+                            .unwrap_or_else(|| {
+                                HostPhaseManager::probe_cold_boot_lock(h).state.to_string()
+                            });
+                        let active_crawl_slots = inspection
+                            .as_ref()
+                            .map(|i| i.active_crawl_slots.clone())
+                            .unwrap_or_default();
+                        let max_sims = cfg
+                            .hosts
+                            .get(h)
+                            .map(|hc| hc.max_concurrent_sims)
+                            .unwrap_or(2);
+                        json!({
+                            "host": h,
+                            "state": state,
+                            "upload_state": upload_state,
+                            "cold_boot_state": cold_boot_state,
+                            "active_crawl_slots": active_crawl_slots,
+                            "max_concurrent_sims": max_sims,
+                        })
+                    })
                     .collect();
 
                 if cli.json {
-                    let lock_json: Vec<_> = locks
-                        .iter()
-                        .map(|l| json!({ "host": l.host, "state": l.state }))
-                        .collect();
                     println!(
                         "{}",
                         serde_json::to_string(&json!({
                             "tick": tick,
                             "reports": reports,
-                            "host_locks": lock_json,
+                            "host_locks": locks,
                         }))?
                     );
                 } else {
@@ -5373,7 +7114,22 @@ async fn main() -> Result<()> {
                     if !locks.is_empty() {
                         let summary: Vec<String> = locks
                             .iter()
-                            .map(|l| format!("{}={}", l.host, l.state))
+                            .map(|l| {
+                                let slots = l["active_crawl_slots"]
+                                    .as_array()
+                                    .map(Vec::len)
+                                    .unwrap_or(0);
+                                let max_sims = l["max_concurrent_sims"].as_u64().unwrap_or(2);
+                                format!(
+                                    "{}={} (slots {}/{}, upload={}, boot={})",
+                                    l["host"].as_str().unwrap_or("-"),
+                                    l["state"].as_str().unwrap_or("-"),
+                                    slots,
+                                    max_sims,
+                                    l["upload_state"].as_str().unwrap_or("-"),
+                                    l["cold_boot_state"].as_str().unwrap_or("-"),
+                                )
+                            })
                             .collect();
                         println!("Host locks: {}", summary.join(" | "));
                     }
@@ -5618,14 +7374,15 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Matrix {
-            device_id,
-            bundle_id,
-            out_dir,
-            appearances,
-            sizes,
-            orientations,
-        } => {
+        Commands::Matrix(args) => {
+            let MatrixArgs {
+                device_id,
+                bundle_id,
+                out_dir,
+                appearances,
+                sizes,
+                orientations,
+            } = *args;
             let ids: Vec<String> = device_id
                 .split(',')
                 .map(str::trim)
@@ -5707,14 +7464,15 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Crawl {
-            device_id,
-            bundle_id,
-            out_dir,
-            max_steps,
-            max_screens,
-            allow_destructive,
-        } => {
+        Commands::Crawl(args) => {
+            let CrawlArgs {
+                device_id,
+                bundle_id,
+                out_dir,
+                max_steps,
+                max_screens,
+                allow_destructive,
+            } = *args;
             let dev = cfg
                 .devices
                 .iter()
@@ -5799,15 +7557,16 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Shrink {
-            device_id,
-            flow,
-            out,
-            keep_prefix,
-            max_attempts,
-            reset_bundle_id,
-            vars,
-        } => {
+        Commands::Shrink(args) => {
+            let ShrinkArgs {
+                device_id,
+                flow,
+                out,
+                keep_prefix,
+                max_attempts,
+                reset_bundle_id,
+                vars,
+            } = *args;
             let spec = load_flow_file(&flow)?;
             let mut overrides = std::collections::BTreeMap::new();
             for kv in &vars {
@@ -5856,26 +7615,65 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Ship {
-            artifact,
-            out,
-            p12,
-            p12_password_env,
-            profile,
-            bundle_id,
-            codesign_identity,
-            usb,
-            usb_udid,
-            testflight,
-            ssh,
-            api_key,
-            api_issuer,
-            execute,
-        } => {
+        Commands::Ship(args) => {
+            let ShipArgs {
+                artifact,
+                out,
+                p12,
+                p12_password_env,
+                profile,
+                bundle_id,
+                codesign_identity,
+                usb,
+                usb_udid,
+                device,
+                testflight,
+                host,
+                ssh,
+                lock_phase,
+                lock_timeout_secs,
+                api_key,
+                api_issuer,
+                execute,
+            } = *args;
+            let parsed_lock_phase = ShipLockPhase::parse_str(&lock_phase).with_context(|| {
+                format!("invalid --lock-phase `{lock_phase}` (expected auto|build|upload|none)")
+            })?;
+            let (resolved_host_name, resolved_host_config) = if let Some(ref hname) = host {
+                if let Some(hc) = cfg.hosts.get(hname) {
+                    (Some(hname.clone()), Some(hc.clone()))
+                } else if hname == "local" {
+                    (Some("local".to_string()), None)
+                } else {
+                    bail!("ship host `{hname}` not found in [hosts.*]");
+                }
+            } else if let Some(ref ssh_val) = ssh {
+                if let Some((name, hc)) = cfg.hosts.iter().find(|(k, h)| {
+                    k.as_str() == ssh_val || h.ssh_target.as_deref() == Some(ssh_val)
+                }) {
+                    (Some(name.clone()), Some(hc.clone()))
+                } else {
+                    (Some(ssh_val.clone()), None)
+                }
+            } else if testflight {
+                cfg.hosts
+                    .get("macbox")
+                    .map(|hc| (Some("macbox".to_string()), Some(hc.clone())))
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
+
+            let inferred_usb_udid = usb_udid.or_else(|| {
+                device
+                    .as_deref()
+                    .and_then(|id| cfg.devices.iter().find(|d| d.id == id))
+                    .and_then(|d| d.udid.clone())
+            });
             let destination = if testflight {
                 let inferred_ssh = ssh.or_else(|| {
-                    cfg.hosts
-                        .get("macbox")
+                    resolved_host_config
+                        .as_ref()
                         .filter(|h| h.transport == HostTransport::Ssh)
                         .and_then(|h| h.ssh_target.clone())
                 });
@@ -5884,11 +7682,16 @@ async fn main() -> Result<()> {
                     api_key_id: api_key,
                     api_issuer,
                 }
-            } else if usb || usb_udid.is_some() {
-                ShipDestination::Usb { udid: usb_udid }
+            } else if usb || inferred_usb_udid.is_some() || device.is_some() {
+                ShipDestination::Usb {
+                    udid: inferred_usb_udid,
+                }
             } else {
                 ShipDestination::LocalIpa
             };
+            let lease_owner = device
+                .as_ref()
+                .map(|_| LeaseManager::default_owner("iosmux-ship"));
             let opts = ShipOptions {
                 input: artifact,
                 output_ipa: out,
@@ -5899,6 +7702,14 @@ async fn main() -> Result<()> {
                 codesign_identity,
                 destination,
                 execute,
+                lock_phase: parsed_lock_phase,
+                host_name: resolved_host_name,
+                host_config: resolved_host_config,
+                phase_manager: Some(phase_mgr.clone()),
+                lock_timeout_secs,
+                device_id: device,
+                lease_owner,
+                ..ShipOptions::default()
             };
             let rep = run_ship_pipeline(&opts).await?;
             if cli.json {
@@ -5910,6 +7721,24 @@ async fn main() -> Result<()> {
                     rep.input,
                     rep.ok
                 );
+                if let Some(ref lk) = rep.host_lock {
+                    println!(
+                        "  lock  : host={} phase={} acquired={}{}",
+                        lk.host,
+                        lk.phase,
+                        lk.acquired,
+                        lk.remote_lock_id
+                            .as_deref()
+                            .map(|id| format!(" remote_lock_id={id}"))
+                            .unwrap_or_default()
+                    );
+                }
+                if let Some(ref dl) = rep.device_lease {
+                    println!(
+                        "  lease : {} device={} owner={} token={}",
+                        dl.lease_id, dl.device_id, dl.owner, dl.fencing_token
+                    );
+                }
                 for st in &rep.stages {
                     println!(
                         "  [{}] {:<20} {}",
@@ -6044,12 +7873,17 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Mcp {
-            profile,
-            record,
-            tool_groups,
-            trajectory_dir,
-        } => {
+        Commands::Mcp(args) => {
+            let McpArgs {
+                profile,
+                record,
+                tool_groups,
+                trajectory_dir,
+                http,
+                bearer_token_env,
+                allow_insecure_remote,
+                session_idle_timeout_secs,
+            } = *args;
             let parsed_profile = McpProfile::parse(&profile).map_err(anyhow::Error::msg)?;
             let drivers = build_drivers(&cfg, false)?;
             let router = Arc::new(TaskRouter::new(drivers));
@@ -6066,7 +7900,21 @@ async fn main() -> Result<()> {
                 let collector = iosmux_core::TrajectoryCollector::new(traj_cfg, "mcp", &owner);
                 srv = srv.with_trajectory(collector);
             }
-            srv.run_stdio().await?;
+            if let Some(bind) = http {
+                let bearer_token = match bearer_token_env.as_deref() {
+                    Some(env_name) => Some(resolve_bearer_token_from_env(env_name)?),
+                    None => None,
+                };
+                let opts = HttpMcpOptions {
+                    bind,
+                    bearer_token,
+                    allow_insecure_remote,
+                    session_idle_timeout_secs: session_idle_timeout_secs.max(1),
+                };
+                srv.run_http(opts).await?;
+            } else {
+                srv.run_stdio().await?;
+            }
         }
 
         Commands::Serve { device_id } => {
@@ -6656,5 +8504,379 @@ async fn dispatch_serve_op(drv: &dyn IosDriver, op: &str, req: &Value) -> Result
             Ok(json!({ "parked": true }))
         }
         other => bail!("unknown serve op `{other}`"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lease_acquire_defaults_to_detached_pid_and_honors_explicit_pid() {
+        let detached = Cli::try_parse_from([
+            "iosmux", "lease", "acquire", "--driver", "sim", "--owner", "agent-1",
+        ])
+        .unwrap();
+        match detached.command {
+            Commands::Lease {
+                action: LeaseAction::Acquire { pid, .. },
+            } => assert!(pid.is_none()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let pinned = Cli::try_parse_from([
+            "iosmux",
+            "lease",
+            "acquire",
+            "--device",
+            "sim-iphone",
+            "--owner",
+            "agent-2",
+            "--pid",
+            "9876",
+        ])
+        .unwrap();
+        match pinned.command {
+            Commands::Lease {
+                action: LeaseAction::Acquire { pid, .. },
+            } => assert_eq!(pid, Some(9876)),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn canonicalizes_xctest_multi_device_lease_order() {
+        let a = canonical_xctest_lease_order(&[
+            "sim-2".into(),
+            "sim-1".into(),
+            "sim-2".into(),
+            "sim-0".into(),
+        ]);
+        let b = canonical_xctest_lease_order(&["sim-0".into(), "sim-1".into(), "sim-2".into()]);
+        assert_eq!(a, vec!["sim-0", "sim-1", "sim-2"]);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn heartbeat_max_idle_covers_crawl_wait_and_action_budgets() {
+        assert_eq!(dev_heartbeat_max_idle_secs(0, 90), 300);
+        assert_eq!(dev_heartbeat_max_idle_secs(300, 90), 390);
+        assert_eq!(dev_heartbeat_max_idle_secs(600, 120), 720);
+        assert_eq!(xctest_heartbeat_max_idle_secs(0, 300, 900), 1200);
+        assert_eq!(xctest_heartbeat_max_idle_secs(120, 300, 900), 1320);
+        assert_eq!(xctest_heartbeat_max_idle_secs(0, 10, 60), 300);
+    }
+
+    #[tokio::test]
+    async fn run_with_permit_races_remote_lock_loss_and_always_releases() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakeRemotePermit {
+            host: String,
+            lost: Arc<AtomicBool>,
+            rx: tokio::sync::watch::Receiver<bool>,
+            released: Arc<AtomicBool>,
+        }
+
+        impl RemoteLockPermit for FakeRemotePermit {
+            fn host_name(&self) -> &str {
+                &self.host
+            }
+
+            fn is_remote_lock_lost(&self) -> bool {
+                self.lost.load(Ordering::Acquire)
+            }
+
+            fn wait_remote_lock_lost(&self) -> impl std::future::Future<Output = ()> + Send {
+                let lost = Arc::clone(&self.lost);
+                let mut rx = self.rx.clone();
+                async move {
+                    loop {
+                        if *rx.borrow_and_update() || lost.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if rx.changed().await.is_err() {
+                            if lost.load(Ordering::Acquire) {
+                                return;
+                            }
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                }
+            }
+
+            fn release_permit(
+                self,
+            ) -> impl std::future::Future<Output = iosmux_core::Result<()>> + Send {
+                let released = Arc::clone(&self.released);
+                async move {
+                    released.store(true, Ordering::Release);
+                    Ok(())
+                }
+            }
+        }
+
+        // 1. Pre-lost lock fails closed before polling body and still releases permit.
+        let (tx1, rx1) = tokio::sync::watch::channel(true);
+        let _keep_tx1 = tx1;
+        let released1 = Arc::new(AtomicBool::new(false));
+        let body_polled = Arc::new(AtomicBool::new(false));
+        let p1 = FakeRemotePermit {
+            host: "macbox".into(),
+            lost: Arc::new(AtomicBool::new(true)),
+            rx: rx1,
+            released: Arc::clone(&released1),
+        };
+        let polled_c = Arc::clone(&body_polled);
+        let err1 = run_with_permit(p1, "build", async move {
+            polled_c.store(true, Ordering::Release);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap_err();
+        assert!(!body_polled.load(Ordering::Acquire));
+        assert!(released1.load(Ordering::Acquire));
+        assert!(
+            err1.downcast_ref::<IosmuxError>()
+                .is_some_and(|e| matches!(e, IosmuxError::PhaseViolation { .. }))
+        );
+        assert!(
+            err1.to_string()
+                .contains("remote host lock lost on `macbox`")
+        );
+
+        // 2. Mid-flight lock loss cancels and drops the running future immediately and releases.
+        let (tx2, rx2) = tokio::sync::watch::channel(false);
+        let lost2 = Arc::new(AtomicBool::new(false));
+        let released2 = Arc::new(AtomicBool::new(false));
+        let dropped2 = Arc::new(AtomicBool::new(false));
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let p2 = FakeRemotePermit {
+            host: "macbox".into(),
+            lost: Arc::clone(&lost2),
+            rx: rx2,
+            released: Arc::clone(&released2),
+        };
+        let lost2_bg = Arc::clone(&lost2);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            lost2_bg.store(true, Ordering::Release);
+            let _ = tx2.send(true);
+        });
+        let dropped2_c = Arc::clone(&dropped2);
+        let err2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_with_permit(p2, "xctest on `sim-1`", async move {
+                let _guard = DropFlag(dropped2_c);
+                std::future::pending::<Result<()>>().await
+            }),
+        )
+        .await
+        .expect("mid-flight remote lock loss must cancel promptly")
+        .unwrap_err();
+        assert!(dropped2.load(Ordering::Acquire));
+        assert!(released2.load(Ordering::Acquire));
+        assert!(
+            err2.downcast_ref::<IosmuxError>()
+                .is_some_and(|e| matches!(e, IosmuxError::PhaseViolation { .. }))
+        );
+        assert!(
+            err2.to_string()
+                .contains("remote host lock lost on `macbox`")
+        );
+
+        // 3. Normal success and body errors both unconditionally release the permit.
+        let (_tx3, rx3) = tokio::sync::watch::channel(false);
+        let released3 = Arc::new(AtomicBool::new(false));
+        let p3 = FakeRemotePermit {
+            host: "macbox".into(),
+            lost: Arc::new(AtomicBool::new(false)),
+            rx: rx3,
+            released: Arc::clone(&released3),
+        };
+        let val = run_with_permit(p3, "dev on `sim-1`", async { Ok::<_, anyhow::Error>(42) })
+            .await
+            .unwrap();
+        assert_eq!(val, 42);
+        assert!(released3.load(Ordering::Acquire));
+
+        let (_tx4, rx4) = tokio::sync::watch::channel(false);
+        let released4 = Arc::new(AtomicBool::new(false));
+        let p4 = FakeRemotePermit {
+            host: "macbox".into(),
+            lost: Arc::new(AtomicBool::new(false)),
+            rx: rx4,
+            released: Arc::clone(&released4),
+        };
+        let err4 = run_with_permit(p4, "exec:tap on `sim-1`", async {
+            Err::<(), _>(anyhow::anyhow!("boom"))
+        })
+        .await
+        .unwrap_err();
+        assert!(err4.to_string().contains("boom"));
+        assert!(released4.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn classifies_exec_actions_read_only_vs_mutating() {
+        assert!(exec_action_is_read_only(&ExecAction::Ax {
+            all: false,
+            limit: 60,
+            interactive: false,
+            split_detail: false,
+        }));
+        assert!(exec_action_is_read_only(&ExecAction::Screenshot {
+            out: PathBuf::from("out.png"),
+            annotate: false,
+        }));
+        assert!(exec_action_is_read_only(&ExecAction::Logs {
+            bundle_id: None,
+            lines: 50,
+        }));
+        assert!(exec_action_is_read_only(&ExecAction::ListApps));
+        assert!(exec_action_is_read_only(&ExecAction::Alert {
+            action: "status".into(),
+            label: None,
+            confirm_risky: false,
+        }));
+        assert!(!exec_action_is_read_only(&ExecAction::Alert {
+            action: "dismiss".into(),
+            label: None,
+            confirm_risky: false,
+        }));
+        assert!(!exec_action_is_read_only(&ExecAction::Tap {
+            x: 10.0,
+            y: 20.0
+        }));
+        assert!(!exec_action_is_read_only(&ExecAction::Open {
+            bundle_id: "com.apple.Preferences".into()
+        }));
+        assert!(!exec_action_is_read_only(&ExecAction::DefaultsWrite {
+            bundle_id: "com.example.app".into(),
+            key: "k".into(),
+            value: "v".into(),
+            value_type: None,
+        }));
+    }
+
+    #[test]
+    fn resolves_ephemeral_kind_archive_options_and_example_toml() {
+        assert_eq!(
+            parse_ephemeral_device_kind("iphone_sim").unwrap(),
+            DeviceKind::IphoneSim
+        );
+        assert_eq!(
+            parse_ephemeral_device_kind("ipad-sim").unwrap(),
+            DeviceKind::IpadSim
+        );
+        assert_eq!(
+            parse_ephemeral_device_kind("vision").unwrap(),
+            DeviceKind::VisionSim
+        );
+        assert!(parse_ephemeral_device_kind("usb").is_err());
+
+        let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("iosmux.example.toml");
+        let cfg = IosmuxConfig::from_file(&example_path).unwrap();
+        let macbox = cfg
+            .hosts
+            .get("macbox")
+            .expect("macbox host in example toml");
+        assert!(macbox.uses_remote_lock());
+        assert_eq!(macbox.effective_lock_timeout_secs(), 300);
+        assert_eq!(macbox.effective_build_timeout_secs(), 600);
+        assert_eq!(macbox.effective_xctest_timeout_secs(), 900);
+
+        let mgr = HostPhaseManager::from_config(&cfg);
+        let opts = resolve_archive_options(
+            &cfg,
+            &mgr,
+            PathBuf::from("./App.xcodeproj"),
+            Some("macbox".into()),
+            PathBuf::from("./build/App.xcarchive"),
+            Some("App".into()),
+            "Release".into(),
+            "iphoneos".into(),
+            None,
+            None,
+            None,
+            Some(180),
+            Some(900),
+            false,
+            vec![],
+            false,
+        )
+        .unwrap();
+        assert_eq!(opts.host_name, "macbox");
+        assert_eq!(opts.ssh_target.as_deref(), Some("macbox"));
+        assert_eq!(opts.lock_timeout_secs, Some(180));
+        assert_eq!(opts.build_timeout_secs, Some(900));
+        assert!(opts.host_config.is_some());
+        assert!(opts.phase_manager.is_some());
+
+        let missing_err = resolve_bearer_token_from_env("IOSMUX_TEST_MISSING_ENV_VAR_999")
+            .unwrap_err()
+            .to_string();
+        assert!(missing_err.contains("IOSMUX_TEST_MISSING_ENV_VAR_999"));
+
+        // Ephemeral checkout spec PID lifecycle semantics (detached by default for manual CLI
+        // and for kept/streaming `iosmux dev` clones; PID-bound for ephemeral auto-checkin runs).
+        let cli_detached = build_cli_ephemeral_checkout_spec(
+            "11111111-2222-3333-4444-555555555555".into(),
+            "agent-1".into(),
+            1800,
+            4,
+            false,
+            DeviceKind::IphoneSim,
+            false,
+            None,
+        );
+        assert_eq!(cli_detached.pid, None);
+
+        let cli_pinned = build_cli_ephemeral_checkout_spec(
+            "11111111-2222-3333-4444-555555555555".into(),
+            "agent-1".into(),
+            1800,
+            4,
+            true,
+            DeviceKind::IpadSim,
+            true,
+            Some(4242),
+        );
+        assert_eq!(cli_pinned.pid, Some(4242));
+
+        let dev_keep = build_dev_ephemeral_checkout_spec(
+            "11111111-2222-3333-4444-555555555555".into(),
+            "agent-1".into(),
+            4,
+            true,
+            false,
+        );
+        assert_eq!(dev_keep.pid, None);
+
+        let dev_preview = build_dev_ephemeral_checkout_spec(
+            "11111111-2222-3333-4444-555555555555".into(),
+            "agent-1".into(),
+            4,
+            false,
+            true,
+        );
+        assert_eq!(dev_preview.pid, None);
+
+        let dev_auto_checkin = build_dev_ephemeral_checkout_spec(
+            "11111111-2222-3333-4444-555555555555".into(),
+            "agent-1".into(),
+            4,
+            false,
+            false,
+        );
+        assert_eq!(dev_auto_checkin.pid, Some(std::process::id()));
     }
 }

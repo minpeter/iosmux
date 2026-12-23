@@ -675,8 +675,15 @@ pub fn classify_runtime_error(tool_name: &str, raw: &str) -> ToolError {
         };
     }
 
-    if lower.contains("lease")
-        && (lower.contains("held by") || lower.contains("busy") || lower.contains("conflict"))
+    if lower.contains("fencing")
+        || (lower.contains("lease")
+            && (lower.contains("held by")
+                || lower.contains("leased by")
+                || lower.contains("currently leased")
+                || lower.contains("already leased")
+                || lower.contains("owned by")
+                || lower.contains("busy")
+                || lower.contains("conflict")))
     {
         return ToolError {
             code: ErrorCode::Conflict,

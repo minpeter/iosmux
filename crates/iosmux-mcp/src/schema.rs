@@ -418,6 +418,12 @@ pub fn tool_schemas() -> Value {
                         "minimum": 5,
                         "maximum": 3600,
                         "default": 300
+                    },
+                    "wait_secs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0
                     }
                 },
                 "required": ["target"],
@@ -484,7 +490,7 @@ pub fn tool_schemas() -> Value {
                     },
                     "action": {
                         "type": "string",
-                        "enum": ["up", "park", "stop", "snapshot", "rollback", "clone"]
+                        "enum": ["up", "park", "stop", "snapshot", "rollback", "clone", "lock_status", "lock_break"]
                     },
                     "name": {
                         "type": "string",
@@ -550,6 +556,12 @@ pub fn tool_schemas() -> Value {
                     "force": {
                         "type": "boolean",
                         "default": false
+                    },
+                    "wait_secs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3600,
+                        "default": 0
                     }
                 },
                 "additionalProperties": false
@@ -563,7 +575,7 @@ pub fn tool_schemas() -> Value {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["inspect", "pack", "unpack", "ship"],
+                        "enum": ["inspect", "pack", "unpack", "ship", "archive"],
                         "default": "inspect"
                     },
                     "path": {
@@ -586,9 +598,20 @@ pub fn tool_schemas() -> Value {
                     "codesign_identity": { "type": "string", "minLength": 1 },
                     "udid": { "type": "string", "minLength": 1 },
                     "ssh_host": { "type": "string", "minLength": 1 },
+                    "host": { "type": "string", "minLength": 1 },
+                    "device_id": { "type": "string", "minLength": 1 },
+                    "lock_phase": { "type": "string", "enum": ["auto", "build", "upload", "none"], "default": "auto" },
+                    "lock_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600 },
+                    "build_timeout_secs": { "type": "integer", "minimum": 10, "maximum": 7200 },
+                    "scheme": { "type": "string", "minLength": 1 },
+                    "configuration": { "type": "string", "minLength": 1 },
+                    "sdk": { "type": "string", "minLength": 1 },
+                    "archive_destination": { "type": "string", "minLength": 1 },
+                    "export_options_plist": { "type": "string", "minLength": 1 },
+                    "export_path": { "type": "string", "minLength": 1 },
                     "api_key": { "type": "string", "minLength": 1 },
                     "api_issuer": { "type": "string", "minLength": 1 },
-                    "execute": { "type": "boolean", "default": false, "description": "Execute ship pipeline instead of dry-run planning." }
+                    "execute": { "type": "boolean", "default": false, "description": "Execute ship or archive pipeline instead of dry-run planning." }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -965,7 +988,7 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "up", "take", "release", "down", "ksm"], "description": "Pool management action." },
+                    "action": { "type": "string", "enum": ["status", "up", "take", "release", "down", "ksm", "ephemeral_checkout", "ephemeral_checkin", "ephemeral_list", "ephemeral_gc"], "description": "Pool management action." },
                     "pool": { "type": "string", "minLength": 1, "default": "default" },
                     "count": { "type": "integer", "minimum": 1, "maximum": 64, "default": 2 },
                     "preset": { "type": "string", "minLength": 1, "default": "fast" },
@@ -976,7 +999,15 @@ pub fn tool_schemas() -> Value {
                     "phone": { "type": "string", "minLength": 1 },
                     "delete": { "type": "boolean", "default": false },
                     "mode": { "type": "string", "minLength": 1, "default": "status" },
-                    "min_free_ram_pct": { "type": "integer", "minimum": 0, "maximum": 95, "default": 15 }
+                    "min_free_ram_pct": { "type": "integer", "minimum": 0, "maximum": 95, "default": 15 },
+                    "host": { "type": "string", "minLength": 1 },
+                    "template_udid": { "type": "string", "minLength": 1 },
+                    "clone_udid": { "type": "string", "minLength": 1 },
+                    "owner": { "type": "string", "minLength": 1 },
+                    "max_clones": { "type": "integer", "minimum": 1, "maximum": 64, "default": 4 },
+                    "boot": { "type": "boolean", "default": false },
+                    "force": { "type": "boolean", "default": false },
+                    "reconcile_orphans": { "type": "boolean", "default": false }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -990,7 +1021,9 @@ pub fn tool_schemas() -> Value {
                 "properties": {
                     "host": { "type": "string", "minLength": 1 },
                     "cmd": { "type": "string", "minLength": 1 },
-                    "skip_sim_shutdown": { "type": "boolean", "default": false }
+                    "skip_sim_shutdown": { "type": "boolean", "default": false },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 7200 },
+                    "lock_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600 }
                 },
                 "required": ["host", "cmd"],
                 "additionalProperties": false
@@ -1457,9 +1490,11 @@ pub fn tool_schemas() -> Value {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["get", "set", "clear", "lease_list", "lease_acquire", "lease_release"],
+                        "enum": ["get", "set", "clear", "release", "lease_list", "lease_acquire", "lease_release"],
                         "default": "get"
                     },
+                    "session_id": { "type": "string", "minLength": 1 },
+                    "record_path": { "type": "string", "minLength": 1 },
                     "device_id": { "type": "string", "minLength": 1 },
                     "bundle_id": { "type": "string", "minLength": 1 },
                     "target": { "type": "string", "minLength": 1, "description": "Device ID or lease ID for lease_release." },
@@ -1467,6 +1502,7 @@ pub fn tool_schemas() -> Value {
                     "kind": { "type": "string", "minLength": 1 },
                     "owner": { "type": "string", "minLength": 1 },
                     "ttl_secs": { "type": "integer", "minimum": 10, "maximum": 86400, "default": 600 },
+                    "wait_secs": { "type": "integer", "minimum": 0, "maximum": 3600, "default": 0 },
                     "note": { "type": "string" },
                     "force": { "type": "boolean", "default": false }
                 },

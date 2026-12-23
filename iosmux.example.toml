@@ -9,6 +9,16 @@ container_name = "macbox"
 memory_budget_gb = 16
 enforce_two_phase = true
 build_jobs = 2
+max_concurrent_sims = 2
+# Authoritative remote Mac lock over SSH (defaults to true for SSH hosts with enforce_two_phase = true):
+remote_lock = true
+# Lock acquisition deadline and per-phase command timeouts (seconds):
+lock_timeout_secs = 300
+build_timeout_secs = 600
+xctest_timeout_secs = 900
+# Optional APFS CoW ephemeral simulator clone pool (`iosmux ephemeral checkout` / `iosmux dev --ephemeral-host`):
+# ephemeral_template_udid = "11111111-2222-3333-4444-555555555555"
+# max_ephemeral_clones = 4
 # Prefer `simslim auto` (v0.18.0+); fallback manual list NEVER includes "photos"!
 simslim_mode = "auto"
 simslim_except = ["pim", "apps", "search"]

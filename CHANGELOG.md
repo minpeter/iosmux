@@ -2,6 +2,21 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.11.0] — 2026-12-23
+
+### Highlights — Pre-Merge `x86sim#843` JIT Cache Safety Guard, CF Containers Burst Runtime & 200× Fleet Performance
+
+- **Pre-Merge Shared JIT Cache Corruption Guard (`x86sim/x86sim#843`) & Host Capacity Diagnostics**:
+  - Added `DeviceConfig::disable_shared_jitcache_autosave` (default `true`, opt-out via `iosmux.toml` or explicit `X86SIM_A64_JITCACHE_AUTOSAVE` / `X86SIM_A64_AOT_LIVE` env overrides) in `iosmux-core`, `iosmux-driver-x86sim`, `simbox_exec`, and `infra/cf-do-fleet` bare-metal `node-agent` (multi-slot default). Prevents cross-PID-namespace `.tmp.<getpid()>` shared cache corruption (`launchd_sim killed by signal 5`) on unpatched `x86sim` hosts while keeping read-only `.aot`/`.bin` cache loads at full speed.
+  - Added a non-blocking Linux `fs.inotify.max_user_instances` (`< 4096`) advisory warning to `X86SimDriver::health()` surfacing the ~17–20 device host kernel cap (`sysctl -w fs.inotify.max_user_instances=8192`).
+  - Archived verified upstream root-cause patches (`docs/patches/x86sim-pidns-tmp-fix.patch`, `docs/patches/dynarmic-pidns-tmp-fix.patch`; filed upstream as `x86sim/x86sim#844` + `x86sim/dynarmic#19`).
+- **Cloudflare Containers `x86sim` SquashFS + R2 + Incremental Snapshot Burst Runtime (`infra/cf-do-fleet/`)**:
+  - Integrated read-only R2 runtime streaming (`R2Gateway`), SHA-256-verified HTTP/1.1 keep-alive + `posix_fallocate` hydration (`hydrate-r2.py`, 5.76× faster loopback throughput), SquashFS `-b 128K` zstd-15 (7.2× lower single-block fault cost, optional `lz4-hc -b 64K` at 30.7×), `threads=multi-percpu` mount + loop readahead, incremental container snapshots, and optional EPYC native AOT pre-warming (`--aot-budget-mb`).
+- **O(1) Fleet Scheduler, 65×–747× Faster `/proc` Scan & Zero-Copy SIMFB SHM Capture (`infra/cf-do-fleet/`)**:
+  - Upgraded `FleetScheduler` with symmetric `NodeSlotIndex`, indexed binary min-heap, and O(nodes) incremental `getStatus()` (at 3,000-slot scale: `reapExpired` 1,576.7×, `acquire` 768.9×, `renew` 430.5×, full lifecycle 443.9× faster).
+  - Replaced O(all-PIDs) `smaps_rollup` scanning in `node-agent` with cgroup v2 `x86sim.slice` discovery + `VmRSS`/`VmSwap` upper-bound short-circuit + 30s rollup cache (65×–747× faster live `/proc` scan).
+  - Added zero-dependency SIMFB SHM zero-copy PNG screenshot & `wait-still` capture in `node-agent` (`X-Iosmux-Capture-Source: simfb-shm`, ~27.9 ms idle with 0 CLI spawns and seamless CLI fallback).
+
 ## [0.10.0] — 2026-12-23
 
 ### Highlights — Remote Hybrid Fleet Driver, `x86sim` Scale Hardening & MCP Catalog Slimming

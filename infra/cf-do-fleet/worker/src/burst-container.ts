@@ -1,38 +1,85 @@
 // MIT License — Copyright (c) 2026 minpeter
 //
 // First-class Cloudflare Containers Durable Object (`BurstSimulatorContainer`)
-// for Priority-2 overflow slots (`standard-3`, $0.220/sim-hr active, $0.00/hr sleeping).
+// for Priority-2 overflow slots (`standard-3`: 2 vCPU / 8 GiB / 16 GB, ~$0.15/sim-hr active,
+// $0.00/hr sleeping; `standard-4`: 4 vCPU / 12 GiB / 20 GB for EPYC snapshot/AOT builds).
 //
 // Production-hardened features:
 // - Fail-closed bearer auth (`FLEET_AGENT_TOKEN`, unless `ALLOW_INSECURE_NO_AUTH="true"`)
-// - Durable SQLite state persistence across DO eviction/hibernation (slot, lease, fenceToken, leaseExpiresAtMs)
+// - Durable SQLite state persistence across DO eviction/hibernation (slot, lease, fenceToken,
+//   leaseExpiresAtMs, lastSnapshot)
+// - Durable Object scheduling policy (`container.images.base` OR `containerSnapshot: { id }`,
+//   `instance`, post-`start()` `interceptOutboundHttp("runtime.r2", ctx.exports.R2Gateway)` with
+//   `enableInternet: false`, and `setInactivityTimeout` synced with lease renewals)
+// - Snapshot lifecycle endpoints (`POST /_container/bootstrap`, `POST /_container/snapshot`)
+//   for Base + incremental EPYC 9684X Warm Snapshot v2 builds
 // - Monotonic per-slot fenceToken + leaseId validation rejecting stale out-of-order sleep/keepalive/wake
 // - Lease-aware idle alarm (`POST /slots/:id/keepalive` + `leaseExpiresAtMs + 30s`) preventing premature mid-lease kills
-// - Async lifecycle mutex serializing `wake`, `keepalive`, `sleep`, and `alarm`
-// - Bounded `/health` TCP readiness backoff polling after `ctx.container.start()` (auto-scales for R2 hydration)
+// - Async lifecycle mutex serializing `wake`, `keepalive`, `sleep`, `bootstrap`, `snapshot`, and `alarm`
+// - Bounded `/health` TCP readiness backoff polling after `ctx.container.start()` (auto-scales for R2 / snapshot)
 // - Ephemeral containers dispatch `/slots/:id/boot` (cold boot) rather than `/thaw`
 // - Fail-closed proxy (`503 CONTAINER_NOT_RUNNING`), streaming request bodies, and strict header sanitization
 
 import type { DurableObjectState } from "./index.ts";
+import type { R2BucketLike } from "./r2-gateway.ts";
 import { isSafeIdentifier } from "./scheduler.ts";
 
 export interface CloudflareContainerPort {
   fetch(request: Request): Promise<Response>;
 }
 
+export type ContainerInstanceSpec =
+  | string
+  | { vcpu: number; memoryMib: number; diskMb: number };
+
+export interface CloudflareContainerExecProcess {
+  output(): Promise<{
+    exitCode: number;
+    stdout: Uint8Array;
+    stderr: Uint8Array;
+  }>;
+}
+
+export interface CloudflareContainerSnapshotResult {
+  id: string;
+  size?: number;
+  name?: string;
+  parent_snapshot_id?: string;
+}
+
+export interface CloudflareContainerStartOptions {
+  /** Named image from `ctx.container.images` (mutually exclusive with `containerSnapshot`). */
+  image?: unknown;
+  /** Snapshot handle to restore from (mutually exclusive with `image`). */
+  containerSnapshot?: { id: string };
+  /** Instance preset (`"standard-3"`, `"standard-4"`) or custom `{ vcpu, memoryMib, diskMb }`. */
+  instance?: ContainerInstanceSpec;
+  env?: Record<string, string>;
+  entrypoint?: string[];
+  enableInternet?: boolean;
+}
+
 export interface CloudflareContainerHandle {
   readonly running: boolean;
-  start(options?: {
-    env?: Record<string, string>;
-    entrypoint?: string[];
-    enableInternet?: boolean;
-  }): void | Promise<void>;
+  readonly images?: Record<string, unknown>;
+  start(options?: CloudflareContainerStartOptions): void | Promise<void>;
   destroy(error?: unknown): Promise<void>;
   getTcpPort(port: number): CloudflareContainerPort;
+  interceptOutboundHttp?(host: string, handler: unknown): Promise<void>;
+  setInactivityTimeout?(ms: number): Promise<void>;
+  snapshotContainer?(options?: {
+    name?: string;
+  }): Promise<CloudflareContainerSnapshotResult>;
+  exec?(
+    cmd: string[],
+    options?: { user?: string; cwd?: string; env?: Record<string, string> },
+  ): Promise<CloudflareContainerExecProcess>;
+  inspect?(): Promise<unknown>;
 }
 
 export interface ContainerDurableObjectState extends DurableObjectState {
   container?: CloudflareContainerHandle;
+  exports?: Record<string, unknown>;
 }
 
 export interface BurstContainerEnv {
@@ -42,22 +89,51 @@ export interface BurstContainerEnv {
   BURST_CONTAINER_PORT?: string;
   BURST_SLEEP_AFTER_MS?: string;
   BURST_INSTANCE_TYPE?: string;
-  /** Max time to poll container `/health` after `container.start()` (default 15000 ms, or 120000 ms when R2 hydration is configured). */
+  /** Platform-level container inactivity timeout safety net in ms (default max(sleepAfterMs + 60s, 600s)). */
+  BURST_INACTIVITY_TIMEOUT_MS?: string;
+  /** Max time to poll container `/health` after `container.start()` (auto-scales: 15s local, 60s snapshot, 180s R2 hydration). */
   BURST_READY_TIMEOUT_MS?: string;
   /** Max time for the in-container `/slots/:id/boot` cold-boot dispatch (default 180000 ms). */
   BURST_BOOT_TIMEOUT_MS?: string;
   /** Initial readiness backoff delay in ms (default 100 ms; configurable in tests). */
   BURST_READY_INITIAL_DELAY_MS?: string;
-  /** Optional R2 / object storage base URL for runtime hydration inside the container. */
+  /** Optional Cloudflare Container Snapshot ID (Warm Snapshot v2 or Base Snapshot) for fast ~1-42s restores. */
+  X86SIM_SNAPSHOT_ID?: string;
+  /** Private R2 bucket binding served via internal `interceptOutboundHttp` (`R2Gateway`). */
+  X86SIM_RUNTIME_R2?: R2BucketLike;
+  /** Internal hostname intercepted by `R2Gateway` inside containers (default `"runtime.r2"`). */
+  X86SIM_RUNTIME_R2_HOST?: string;
+  /** Manifest key inside R2 (default `"manifest.json"`). */
+  X86SIM_RUNTIME_MANIFEST_PATH?: string;
+  /** Optional pinned SHA-256 hex digest of `manifest.json` for fail-closed R2 hydration. */
+  X86SIM_RUNTIME_MANIFEST_SHA256?: string;
+  /** Optional explicit runtime directory ID (e.g. `"ios-27.2-24B8117-arm64"`). */
+  X86SIM_RUNTIME_ID?: string;
+  /** Single-slot warm simulator device name inside Warm Snapshot v2 (default `"cf-warm"` when snapshot is active). */
+  X86SIM_BURST_DEVICE_NAME?: string;
+  /** Default iOS device model when auto-creating a simulator inside a fresh burst container (default `"iPhone 17 Pro"`). */
+  X86SIM_DEVICE_MODEL?: string;
+  /** Apply lean burst tuning (`preset lean`, `wallpaper off`, `widgets off`, `fidelity fast`; default `"1"`). */
+  X86SIM_BURST_TUNING?: string;
+  /** Optional legacy HTTPS R2 / object storage base URL for runtime tarball hydration. */
   X86SIM_RUNTIME_BUCKET_URL?: string;
-  /** Optional explicit archive URL for runtime hydration inside the container. */
+  /** Optional legacy explicit HTTPS archive URL for runtime tarball hydration. */
   X86SIM_RUNTIME_ARCHIVE_URL?: string;
   /** Required SHA-256 hex digest when hydrating an external runtime tarball. */
   X86SIM_RUNTIME_SHA256?: string;
+  /** Local-dev only opt-in forwarded to hydrator when testing unverified tarballs. */
+  ALLOW_UNVERIFIED_RUNTIME_TARBALL?: string;
   /** Optional dry-run toggle forwarded to the in-container node-agent (dev/test only). */
   FLEET_DRY_RUN?: string;
   nowMs?: () => number;
   sleepImpl?: (ms: number) => Promise<void>;
+}
+
+export interface PersistedSnapshotInfo {
+  id: string;
+  name: string | null;
+  size: number | null;
+  createdAtMs: number;
 }
 
 interface PersistedContainerRow {
@@ -68,10 +144,57 @@ interface PersistedContainerRow {
   started_at_ms: number | null;
   last_activity_at_ms: number | null;
   wake_count: number;
+  last_snapshot_id: string | null;
+  last_snapshot_name: string | null;
+  last_snapshot_size: number | null;
+  last_snapshot_at_ms: number | null;
 }
 
 const MAX_CONTROL_BODY_BYTES = 1024 * 1024; // 1 MiB
 const LEASE_ALARM_GRACE_MS = 30_000;
+const SAFE_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const SAFE_SNAPSHOT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const SAFE_INSTANCE_PRESET_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+function validateInstanceSpec(raw: unknown): ContainerInstanceSpec | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return SAFE_INSTANCE_PRESET_RE.test(trimmed) ? trimmed : null;
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const vcpu = obj.vcpu;
+    const memoryMib = obj.memoryMib;
+    const diskMb = obj.diskMb;
+    if (
+      typeof vcpu === "number" &&
+      Number.isFinite(vcpu) &&
+      vcpu > 0 &&
+      vcpu <= 64 &&
+      typeof memoryMib === "number" &&
+      Number.isFinite(memoryMib) &&
+      memoryMib >= 256 &&
+      memoryMib <= 131_072 &&
+      typeof diskMb === "number" &&
+      Number.isFinite(diskMb) &&
+      diskMb >= 1_000 &&
+      diskMb <= 200_000
+    ) {
+      return {
+        vcpu,
+        memoryMib: Math.floor(memoryMib),
+        diskMb: Math.floor(diskMb),
+      };
+    }
+  }
+  return null;
+}
+
+function validateSnapshotId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return SAFE_SNAPSHOT_ID_RE.test(trimmed) ? trimmed : null;
+}
 
 const STRIP_FORWARD_HEADERS = new Set([
   "authorization",
@@ -300,10 +423,13 @@ export class BurstSimulatorContainer {
   private readonly env: Partial<BurstContainerEnv>;
   private readonly defaultPort: number;
   private readonly sleepAfterMs: number;
+  private readonly baseInactivityTimeoutMs: number;
   private readonly readyTimeoutMs: number;
   private readonly bootTimeoutMs: number;
   private readonly readyInitialDelayMs: number;
   private readonly instanceType: string;
+  private readonly configuredSnapshotId: string | null;
+  private readonly r2InterceptHost: string;
 
   private hydrated = false;
   private activeSlotId: string | null = null;
@@ -313,6 +439,7 @@ export class BurstSimulatorContainer {
   private startedAtMs: number | null = null;
   private lastActivityAtMs: number | null = null;
   private wakeCount = 0;
+  private lastSnapshot: PersistedSnapshotInfo | null = null;
   private lifecycleLock: Promise<void> = Promise.resolve();
 
   constructor(
@@ -323,13 +450,30 @@ export class BurstSimulatorContainer {
     this.env = env;
     this.defaultPort = parsePositiveInt(env.BURST_CONTAINER_PORT, 8788);
     this.sleepAfterMs = parsePositiveInt(env.BURST_SLEEP_AFTER_MS, 120_000);
-    const hasRuntimeHydration = Boolean(
+    this.baseInactivityTimeoutMs = parsePositiveInt(
+      env.BURST_INACTIVITY_TIMEOUT_MS,
+      Math.max(this.sleepAfterMs + 60_000, 600_000),
+    );
+    this.configuredSnapshotId = validateSnapshotId(env.X86SIM_SNAPSHOT_ID);
+    const rawR2Host = env.X86SIM_RUNTIME_R2_HOST?.trim() || "runtime.r2";
+    this.r2InterceptHost = SAFE_HOSTNAME_RE.test(rawR2Host)
+      ? rawR2Host
+      : "runtime.r2";
+    const hasInternalR2 = Boolean(env.X86SIM_RUNTIME_R2);
+    const hasLegacyRuntimeHydration = Boolean(
       env.X86SIM_RUNTIME_BUCKET_URL?.trim() ||
         env.X86SIM_RUNTIME_ARCHIVE_URL?.trim(),
     );
+    const defaultReadyMs = this.configuredSnapshotId
+      ? 60_000
+      : hasInternalR2
+        ? 180_000
+        : hasLegacyRuntimeHydration
+          ? 120_000
+          : 15_000;
     this.readyTimeoutMs = parsePositiveInt(
       env.BURST_READY_TIMEOUT_MS,
-      hasRuntimeHydration ? 120_000 : 15_000,
+      defaultReadyMs,
     );
     this.bootTimeoutMs = parsePositiveInt(env.BURST_BOOT_TIMEOUT_MS, 180_000);
     this.readyInitialDelayMs = parsePositiveInt(
@@ -337,6 +481,17 @@ export class BurstSimulatorContainer {
       100,
     );
     this.instanceType = env.BURST_INSTANCE_TYPE?.trim() || "standard-3";
+  }
+
+  private computeInactivityTimeoutMs(
+    nowMs: number,
+    leaseExpiresAtMs: number | null,
+  ): number {
+    const remainingLeaseMs =
+      leaseExpiresAtMs !== null
+        ? Math.max(0, leaseExpiresAtMs - nowMs) + LEASE_ALARM_GRACE_MS + 60_000
+        : 0;
+    return Math.max(this.baseInactivityTimeoutMs, remainingLeaseMs);
   }
 
   private now(): number {
@@ -416,7 +571,11 @@ export class BurstSimulatorContainer {
           lease_expires_at_ms INTEGER,
           started_at_ms INTEGER,
           last_activity_at_ms INTEGER,
-          wake_count INTEGER NOT NULL DEFAULT 0
+          wake_count INTEGER NOT NULL DEFAULT 0,
+          last_snapshot_id TEXT,
+          last_snapshot_name TEXT,
+          last_snapshot_size INTEGER,
+          last_snapshot_at_ms INTEGER
         );
       `);
       const colRows = sql
@@ -440,11 +599,32 @@ export class BurstSimulatorContainer {
           "ALTER TABLE burst_container_state ADD COLUMN lease_expires_at_ms INTEGER",
         );
       }
+      if (!existingCols.has("last_snapshot_id")) {
+        sql.exec(
+          "ALTER TABLE burst_container_state ADD COLUMN last_snapshot_id TEXT",
+        );
+      }
+      if (!existingCols.has("last_snapshot_name")) {
+        sql.exec(
+          "ALTER TABLE burst_container_state ADD COLUMN last_snapshot_name TEXT",
+        );
+      }
+      if (!existingCols.has("last_snapshot_size")) {
+        sql.exec(
+          "ALTER TABLE burst_container_state ADD COLUMN last_snapshot_size INTEGER",
+        );
+      }
+      if (!existingCols.has("last_snapshot_at_ms")) {
+        sql.exec(
+          "ALTER TABLE burst_container_state ADD COLUMN last_snapshot_at_ms INTEGER",
+        );
+      }
 
       const rows = sql
         .exec<PersistedContainerRow>(
           `SELECT active_slot_id, active_lease_id, fence_token, lease_expires_at_ms,
-                  started_at_ms, last_activity_at_ms, wake_count
+                  started_at_ms, last_activity_at_ms, wake_count,
+                  last_snapshot_id, last_snapshot_name, last_snapshot_size, last_snapshot_at_ms
            FROM burst_container_state WHERE id = 1`,
         )
         .toArray();
@@ -468,6 +648,21 @@ export class BurstSimulatorContainer {
             : null;
         this.wakeCount =
           typeof row.wake_count === "number" ? row.wake_count : 0;
+        this.lastSnapshot =
+          typeof row.last_snapshot_id === "string" && row.last_snapshot_id
+            ? {
+                id: row.last_snapshot_id,
+                name: row.last_snapshot_name ?? null,
+                size:
+                  typeof row.last_snapshot_size === "number"
+                    ? row.last_snapshot_size
+                    : null,
+                createdAtMs:
+                  typeof row.last_snapshot_at_ms === "number"
+                    ? row.last_snapshot_at_ms
+                    : 0,
+              }
+            : null;
       }
     }
     this.hydrated = true;
@@ -478,8 +673,8 @@ export class BurstSimulatorContainer {
     if (!sql) return;
     sql.exec(
       `INSERT OR REPLACE INTO burst_container_state
-        (id, active_slot_id, active_lease_id, fence_token, lease_expires_at_ms, started_at_ms, last_activity_at_ms, wake_count)
-       VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, active_slot_id, active_lease_id, fence_token, lease_expires_at_ms, started_at_ms, last_activity_at_ms, wake_count, last_snapshot_id, last_snapshot_name, last_snapshot_size, last_snapshot_at_ms)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       this.activeSlotId,
       this.activeLeaseId,
       this.fenceToken,
@@ -487,14 +682,23 @@ export class BurstSimulatorContainer {
       this.startedAtMs,
       this.lastActivityAtMs,
       this.wakeCount,
+      this.lastSnapshot?.id ?? null,
+      this.lastSnapshot?.name ?? null,
+      this.lastSnapshot?.size ?? null,
+      this.lastSnapshot?.createdAtMs ?? null,
     );
   }
 
   private async waitForContainerReady(
     port: CloudflareContainerPort,
     overallDeadlineMs?: number | null,
+    overrideTimeoutMs?: number | null,
   ): Promise<{ ready: boolean; attempts: number; lastError?: string }> {
-    const localDeadlineMs = this.now() + this.readyTimeoutMs;
+    const baseReadyTimeoutMs =
+      overrideTimeoutMs !== undefined && overrideTimeoutMs !== null
+        ? Math.min(overrideTimeoutMs, 600_000)
+        : this.readyTimeoutMs;
+    const localDeadlineMs = this.now() + baseReadyTimeoutMs;
     const deadlineMs =
       overallDeadlineMs !== undefined && overallDeadlineMs !== null
         ? Math.min(localDeadlineMs, overallDeadlineMs)
@@ -553,10 +757,24 @@ export class BurstSimulatorContainer {
     leaseId: string | null;
     fenceToken: number | null;
     leaseExpiresAtMs: number | null;
-  }): Promise<{ freshStart: boolean }> {
+    snapshotId?: string | null;
+    instance?: ContainerInstanceSpec | null;
+  }): Promise<{
+    freshStart: boolean;
+    snapshotId: string | null;
+    instance: ContainerInstanceSpec;
+    r2Intercepted: boolean;
+  }> {
     const container = this.ctx.container;
     const nowMs = this.now();
     let freshStart = false;
+    const effectiveSnapshotId =
+      options.snapshotId !== undefined
+        ? options.snapshotId
+        : this.configuredSnapshotId;
+    const effectiveInstance: ContainerInstanceSpec =
+      options.instance ?? this.instanceType;
+    let r2Intercepted = false;
 
     // Never reuse a dirty running container unless BOTH slotId and non-null leaseId match
     // the exact currently-active lease. Otherwise destroy cleanly via `destroyToSleep()` so
@@ -575,14 +793,51 @@ export class BurstSimulatorContainer {
     }
 
     if (container && !container.running) {
+      const r2GatewayExport = this.ctx.exports?.R2Gateway;
+      const wantsInternalR2 = Boolean(this.env.X86SIM_RUNTIME_R2);
+      const useInternalR2Intercept = Boolean(
+        !effectiveSnapshotId &&
+          container.interceptOutboundHttp &&
+          r2GatewayExport &&
+          wantsInternalR2,
+      );
+
       const containerEnv: Record<string, string> = {
         FLEET_AGENT_HOST: "0.0.0.0",
         FLEET_AGENT_PORT: String(this.defaultPort),
         FLEET_NODE_ID: buildBurstNodeId(options.slotId),
+        FLEET_MAX_ACTIVE_SLOTS: "1",
+        FLEET_MAX_WARM_SLOTS: "1",
         X86SIM_JETSAM: "0",
+        X86SIM_AUTO_CREATE_DEVICE: "1",
+        X86SIM_BURST_TUNING: this.env.X86SIM_BURST_TUNING?.trim() || "1",
+        X86SIM_BOOT_RETRY_ONCE: "1",
       };
       if (this.env.FLEET_AGENT_TOKEN) {
         containerEnv.FLEET_AGENT_TOKEN = this.env.FLEET_AGENT_TOKEN;
+      }
+      const singleDeviceName =
+        this.env.X86SIM_BURST_DEVICE_NAME?.trim() ||
+        (effectiveSnapshotId ? "cf-warm" : "");
+      if (singleDeviceName && isSafeIdentifier(singleDeviceName)) {
+        containerEnv.X86SIM_SINGLE_DEVICE_NAME = singleDeviceName;
+      }
+      if (this.env.X86SIM_DEVICE_MODEL?.trim()) {
+        containerEnv.X86SIM_DEVICE_MODEL = this.env.X86SIM_DEVICE_MODEL.trim();
+      }
+      if (this.env.X86SIM_RUNTIME_ID?.trim()) {
+        containerEnv.X86SIM_RUNTIME_ID = this.env.X86SIM_RUNTIME_ID.trim();
+      }
+      if (useInternalR2Intercept && !effectiveSnapshotId) {
+        containerEnv.X86SIM_RUNTIME_R2_URL = `http://${this.r2InterceptHost}`;
+      }
+      if (this.env.X86SIM_RUNTIME_MANIFEST_PATH?.trim()) {
+        containerEnv.X86SIM_RUNTIME_MANIFEST_PATH =
+          this.env.X86SIM_RUNTIME_MANIFEST_PATH.trim();
+      }
+      if (this.env.X86SIM_RUNTIME_MANIFEST_SHA256?.trim()) {
+        containerEnv.X86SIM_RUNTIME_MANIFEST_SHA256 =
+          this.env.X86SIM_RUNTIME_MANIFEST_SHA256.trim();
       }
       if (this.env.X86SIM_RUNTIME_BUCKET_URL) {
         containerEnv.X86SIM_RUNTIME_BUCKET_URL =
@@ -595,22 +850,73 @@ export class BurstSimulatorContainer {
       if (this.env.X86SIM_RUNTIME_SHA256) {
         containerEnv.X86SIM_RUNTIME_SHA256 = this.env.X86SIM_RUNTIME_SHA256;
       }
+      if (this.env.ALLOW_UNVERIFIED_RUNTIME_TARBALL) {
+        containerEnv.ALLOW_UNVERIFIED_RUNTIME_TARBALL =
+          this.env.ALLOW_UNVERIFIED_RUNTIME_TARBALL;
+      }
       if (this.env.FLEET_DRY_RUN) {
         containerEnv.FLEET_DRY_RUN = this.env.FLEET_DRY_RUN;
       }
-      await container.start({
-        env: containerEnv,
-        enableInternet: Boolean(
+
+      // Keep `enableInternet: false` whenever restoring from snapshot or hydrating over
+      // Cloudflare's internal R2 outbound intercept; only enable egress for legacy external URLs.
+      const needsExternalInternet =
+        !effectiveSnapshotId &&
+        !useInternalR2Intercept &&
+        Boolean(
           this.env.X86SIM_RUNTIME_BUCKET_URL ||
             this.env.X86SIM_RUNTIME_ARCHIVE_URL,
-        ),
-      });
+        );
+
+      const startOpts: CloudflareContainerStartOptions = {
+        env: containerEnv,
+        enableInternet: needsExternalInternet,
+      };
+      // `containerSnapshot` and `image` are mutually exclusive in CF Containers DO scheduling.
+      if (effectiveSnapshotId) {
+        startOpts.containerSnapshot = { id: effectiveSnapshotId };
+      } else if (container.images?.base !== undefined) {
+        startOpts.image = container.images.base;
+      }
+      if (
+        container.images !== undefined ||
+        effectiveSnapshotId !== null ||
+        options.instance !== undefined
+      ) {
+        startOpts.instance = effectiveInstance;
+      }
+
+      // CRITICAL CF Containers ordering rule:
+      // `container.start(...)` MUST be called BEFORE `interceptOutboundHttp(...)` and
+      // `setInactivityTimeout(...)` — calling either before `start()` throws
+      // `"The container has not been started"`.
+      await container.start(startOpts);
+      try {
+        if (useInternalR2Intercept && container.interceptOutboundHttp) {
+          await container.interceptOutboundHttp(
+            this.r2InterceptHost,
+            r2GatewayExport,
+          );
+          r2Intercepted = true;
+        }
+        if (container.setInactivityTimeout) {
+          await container.setInactivityTimeout(
+            this.computeInactivityTimeoutMs(
+              this.now(),
+              options.leaseExpiresAtMs,
+            ),
+          );
+        }
+      } catch (postStartErr) {
+        await container.destroy(postStartErr).catch(() => {});
+        throw postStartErr;
+      }
       freshStart = true;
     } else if (!container && this.startedAtMs === null) {
       freshStart = true;
     }
 
-    // Mutate state only AFTER container.start() has succeeded.
+    // Mutate state only AFTER container.start() and post-start hooks have succeeded.
     const postStartNow = this.now();
     this.activeSlotId = options.slotId;
     if (options.leaseId !== null) {
@@ -632,7 +938,12 @@ export class BurstSimulatorContainer {
 
     this.persistState();
     await this.ctx.storage.setAlarm(this.effectiveIdleDeadlineMs(postStartNow));
-    return { freshStart };
+    return {
+      freshStart,
+      snapshotId: effectiveSnapshotId,
+      instance: effectiveInstance,
+      r2Intercepted,
+    };
   }
 
   private async destroyToSleep(
@@ -734,6 +1045,36 @@ export class BurstSimulatorContainer {
       const incomingLeaseExpiresAtMs = parseOptionalPositiveInt(
         payloadObj.leaseExpiresAtMs,
       );
+      let requestedSnapshotId: string | null | undefined;
+      if (payloadObj.snapshotId !== undefined && payloadObj.snapshotId !== null) {
+        const parsedSnap = validateSnapshotId(payloadObj.snapshotId);
+        if (!parsedSnap) {
+          return jsonResp(
+            {
+              ok: false,
+              code: "INVALID_REQUEST",
+              message: "Invalid snapshotId in wake request",
+            },
+            400,
+          );
+        }
+        requestedSnapshotId = parsedSnap;
+      }
+      let requestedInstance: ContainerInstanceSpec | undefined;
+      if (payloadObj.instance !== undefined && payloadObj.instance !== null) {
+        const parsedInst = validateInstanceSpec(payloadObj.instance);
+        if (!parsedInst) {
+          return jsonResp(
+            {
+              ok: false,
+              code: "INVALID_REQUEST",
+              message: "Invalid instance specification in wake request",
+            },
+            400,
+          );
+        }
+        requestedInstance = parsedInst;
+      }
 
       return this.withLifecycleLock(async () => {
         if (incomingFence !== null && incomingFence < this.fenceToken) {
@@ -754,12 +1095,15 @@ export class BurstSimulatorContainer {
         const wakeDeadlineMs =
           wakeTimeoutMs !== null ? wakeStartMs + wakeTimeoutMs : null;
 
-        const { freshStart } = await this.ensureContainerRunning({
-          slotId,
-          leaseId: incomingLeaseId,
-          fenceToken: incomingFence,
-          leaseExpiresAtMs: incomingLeaseExpiresAtMs,
-        });
+        const { freshStart, snapshotId, instance, r2Intercepted } =
+          await this.ensureContainerRunning({
+            slotId,
+            leaseId: incomingLeaseId,
+            fenceToken: incomingFence,
+            leaseExpiresAtMs: incomingLeaseExpiresAtMs,
+            snapshotId: requestedSnapshotId,
+            instance: requestedInstance,
+          });
         let readinessAttempts = 0;
         let dispatchedAction: "boot" | "thaw" | "none" = "none";
 
@@ -812,8 +1156,15 @@ export class BurstSimulatorContainer {
             ...(incomingFence !== null ? { fenceToken: incomingFence } : {}),
           });
 
+          const requestedBootTimeoutMs = parseOptionalPositiveInt(
+            payloadObj.bootTimeoutMs,
+          );
+          const effectiveBootTimeoutMs =
+            requestedBootTimeoutMs !== null
+              ? Math.min(requestedBootTimeoutMs, 600_000)
+              : this.bootTimeoutMs;
           const baseActionTimeoutMs =
-            dispatchedAction === "boot" ? this.bootTimeoutMs : 15_000;
+            dispatchedAction === "boot" ? effectiveBootTimeoutMs : 15_000;
           const remainingWakeMs =
             wakeDeadlineMs !== null ? wakeDeadlineMs - this.now() : null;
           if (remainingWakeMs !== null && remainingWakeMs <= 0) {
@@ -888,7 +1239,9 @@ export class BurstSimulatorContainer {
             dispatchedAction,
             readinessAttempts,
             tier: "cf-container",
-            instanceType: this.instanceType,
+            instanceType: instance,
+            snapshotId,
+            r2Intercepted,
             slotId,
             leaseId: this.activeLeaseId,
             fenceToken: this.fenceToken,
@@ -989,6 +1342,11 @@ export class BurstSimulatorContainer {
         const deadline = this.effectiveIdleDeadlineMs(nowMs);
         this.persistState();
         await this.ctx.storage.setAlarm(deadline);
+        if (this.ctx.container?.running && this.ctx.container.setInactivityTimeout) {
+          await this.ctx.container.setInactivityTimeout(
+            this.computeInactivityTimeoutMs(nowMs, this.leaseExpiresAtMs),
+          );
+        }
 
         return jsonResp(
           {
@@ -1108,6 +1466,8 @@ export class BurstSimulatorContainer {
         ok: true,
         tier: "cf-container",
         instanceType: this.instanceType,
+        configuredSnapshotId: this.configuredSnapshotId,
+        r2InterceptHost: this.r2InterceptHost,
         running,
         activeSlotId: this.activeSlotId,
         activeLeaseId: this.activeLeaseId,
@@ -1115,10 +1475,252 @@ export class BurstSimulatorContainer {
         leaseExpiresAtMs: this.leaseExpiresAtMs,
         wakeCount: this.wakeCount,
         lastActivityAtMs: this.lastActivityAtMs,
+        lastSnapshot: this.lastSnapshot,
         uptimeMs:
           running && this.startedAtMs !== null
             ? Math.max(0, this.now() - this.startedAtMs)
             : 0,
+      });
+    }
+
+    // 4b. Admin container bootstrap (hydrate R2 / restore snapshot + wait for /health, without booting iOS yet)
+    if (method === "POST" && pathname === "/_container/bootstrap") {
+      const parsedBody = await readJsonBodyLimited(request);
+      if (!parsedBody.ok) {
+        return jsonResp(
+          { ok: false, code: parsedBody.code, message: parsedBody.message },
+          parsedBody.status,
+        );
+      }
+      const payloadObj = parsedBody.data;
+      const slotId =
+        typeof payloadObj.slotId === "string" && payloadObj.slotId.trim()
+          ? payloadObj.slotId.trim()
+          : "snapshot-builder";
+      if (!isSafeIdentifier(slotId)) {
+        return jsonResp(
+          { ok: false, code: "INVALID_SLOT_ID", message: "Invalid slotId" },
+          400,
+        );
+      }
+      let snapshotId: string | null = null;
+      if (payloadObj.snapshotId !== undefined && payloadObj.snapshotId !== null) {
+        const parsedSnap = validateSnapshotId(payloadObj.snapshotId);
+        if (!parsedSnap) {
+          return jsonResp(
+            { ok: false, code: "INVALID_REQUEST", message: "Invalid snapshotId" },
+            400,
+          );
+        }
+        snapshotId = parsedSnap;
+      }
+      let instance: ContainerInstanceSpec | undefined;
+      if (payloadObj.instance !== undefined && payloadObj.instance !== null) {
+        const parsedInst = validateInstanceSpec(payloadObj.instance);
+        if (!parsedInst) {
+          return jsonResp(
+            { ok: false, code: "INVALID_REQUEST", message: "Invalid instance spec" },
+            400,
+          );
+        }
+        instance = parsedInst;
+      }
+      const readyTimeoutOverrideMs = parseOptionalPositiveInt(
+        payloadObj.readyTimeoutMs,
+      );
+
+      return this.withLifecycleLock(async () => {
+        if (!this.ctx.container) {
+          return jsonResp(
+            {
+              ok: false,
+              code: "CONTAINER_RUNTIME_UNBOUND",
+              message: "No bound ctx.container runtime in this environment",
+            },
+            503,
+          );
+        }
+        const t0 = this.now();
+        const started = await this.ensureContainerRunning({
+          slotId,
+          leaseId: `bootstrap-${t0}`,
+          fenceToken: this.fenceToken + 1,
+          leaseExpiresAtMs: t0 + Math.max(this.baseInactivityTimeoutMs, 600_000),
+          snapshotId,
+          instance: instance ?? "standard-4",
+        });
+        const port = this.ctx.container.getTcpPort(this.defaultPort);
+        const bootstrapReadyTimeoutMs =
+          readyTimeoutOverrideMs ??
+          (started.r2Intercepted
+            ? Math.max(this.readyTimeoutMs, 180_000)
+            : this.readyTimeoutMs);
+        const ready = await this.waitForContainerReady(
+          port,
+          null,
+          bootstrapReadyTimeoutMs,
+        );
+        if (!ready.ready) {
+          await this.destroyToSleep();
+          return jsonResp(
+            {
+              ok: false,
+              code: "BURST_CONTAINER_READY_TIMEOUT",
+              slotId,
+              readinessAttempts: ready.attempts,
+              detail: ready.lastError,
+            },
+            502,
+          );
+        }
+        return jsonResp(
+          {
+            ok: true,
+            action: "bootstrap",
+            slotId,
+            instance: started.instance,
+            snapshotId: started.snapshotId,
+            r2Intercepted: started.r2Intercepted,
+            readinessAttempts: ready.attempts,
+            durationMs: Math.max(0, this.now() - t0),
+          },
+          200,
+        );
+      });
+    }
+
+    // 4c. Admin container snapshot capture (clean stop + unmount + sync -> container.snapshotContainer())
+    if (method === "POST" && pathname === "/_container/snapshot") {
+      const parsedBody = await readJsonBodyLimited(request);
+      if (!parsedBody.ok) {
+        return jsonResp(
+          { ok: false, code: parsedBody.code, message: parsedBody.message },
+          parsedBody.status,
+        );
+      }
+      const payloadObj = parsedBody.data;
+      const snapName =
+        typeof payloadObj.name === "string" && payloadObj.name.trim()
+          ? payloadObj.name.trim()
+          : "x86sim-burst";
+      if (!SAFE_SNAPSHOT_ID_RE.test(snapName)) {
+        return jsonResp(
+          {
+            ok: false,
+            code: "INVALID_REQUEST",
+            message: "Invalid snapshot name (alphanumeric, '.', '_', '-' up to 128 chars)",
+          },
+          400,
+        );
+      }
+      const stopSimulators = payloadObj.stopSimulators !== false;
+      const unmountRuntime = payloadObj.unmountRuntime !== false;
+      const pruneForeignAot = payloadObj.pruneForeignAot === true;
+      const remountAfter = payloadObj.remountAfter === true;
+      const foreignAotHash =
+        typeof payloadObj.foreignAotHash === "string" &&
+        /^[0-9a-fA-F]{8,16}$/.test(payloadObj.foreignAotHash.trim())
+          ? payloadObj.foreignAotHash.trim()
+          : "";
+
+      return this.withLifecycleLock(async () => {
+        const container = this.ctx.container;
+        if (!container) {
+          return jsonResp(
+            {
+              ok: false,
+              code: "CONTAINER_RUNTIME_UNBOUND",
+              message: "No bound ctx.container runtime in this environment",
+            },
+            503,
+          );
+        }
+        if (!container.running) {
+          return jsonResp(
+            {
+              ok: false,
+              code: "CONTAINER_NOT_RUNNING",
+              message: "Container must be running before taking a snapshot",
+            },
+            409,
+          );
+        }
+        if (!container.snapshotContainer) {
+          return jsonResp(
+            {
+              ok: false,
+              code: "SNAPSHOT_UNSUPPORTED",
+              message:
+                "ctx.container.snapshotContainer() requires scheduling_policy='durable_object'",
+            },
+            501,
+          );
+        }
+
+        const t0 = this.now();
+        let prepOutput: { exitCode: number; stdout: string; stderr: string } | null =
+          null;
+        if (container.exec && (stopSimulators || unmountRuntime || pruneForeignAot)) {
+          const proc = await container.exec(
+            ["/opt/iosmux-fleet/prepare-snapshot.sh"],
+            {
+              env: {
+                STOP_SIMULATORS: stopSimulators ? "1" : "0",
+                UNMOUNT_RUNTIME: unmountRuntime ? "1" : "0",
+                PRUNE_FOREIGN_AOT: pruneForeignAot ? "1" : "0",
+                ...(foreignAotHash ? { FOREIGN_AOT_HASH: foreignAotHash } : {}),
+              },
+            },
+          );
+          const out = await proc.output();
+          const dec = new TextDecoder();
+          prepOutput = {
+            exitCode: out.exitCode,
+            stdout: dec.decode(out.stdout),
+            stderr: dec.decode(out.stderr),
+          };
+          if (out.exitCode !== 0) {
+            return jsonResp(
+              {
+                ok: false,
+                code: "SNAPSHOT_PREP_FAILED",
+                message: "Pre-snapshot cleanup/unmount script failed",
+                prepOutput,
+              },
+              502,
+            );
+          }
+        }
+
+        const snapshot = await container.snapshotContainer({ name: snapName });
+        const finishedAtMs = this.now();
+        this.lastSnapshot = {
+          id: snapshot.id,
+          name: snapshot.name ?? snapName,
+          size: typeof snapshot.size === "number" ? snapshot.size : null,
+          createdAtMs: finishedAtMs,
+        };
+        this.lastActivityAtMs = finishedAtMs;
+        this.persistState();
+
+        if (remountAfter && container.exec && unmountRuntime) {
+          const remountProc = await container.exec([
+            "/opt/iosmux-fleet/mount-runtime.sh",
+            "--mount",
+          ]);
+          await remountProc.output();
+        }
+
+        return jsonResp(
+          {
+            ok: true,
+            action: "snapshot",
+            durationMs: Math.max(0, finishedAtMs - t0),
+            snapshot,
+            ...(prepOutput ? { prepOutput } : {}),
+          },
+          200,
+        );
       });
     }
 

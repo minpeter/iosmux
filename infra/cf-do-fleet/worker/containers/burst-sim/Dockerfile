@@ -1,11 +1,19 @@
 # MIT License — Copyright (c) 2026 minpeter
 #
-# Cloudflare Containers Priority-2 Burst Worker Image (`standard-3`: 4 vCPU, 12 GiB RAM).
-# Keeps the image 100% MIT-clean and small: does NOT bake proprietary Apple IPSWs or
-# simulator runtimes into the OCI layers. Supply `X86SIM_RUNTIME_BUCKET_URL` (with required
-# `X86SIM_RUNTIME_SHA256`) or a mounted runtime volume at container start.
+# Cloudflare Containers Priority-2 Burst Worker Image:
+# - Runtime burst slots: `standard-3` (2 vCPU, 8 GiB RAM, 16 GB disk) with Warm Snapshot v2
+# - Snapshot / EPYC AOT builder slots: `standard-4` (4 vCPU, 12 GiB RAM, 20 GB disk)
 #
-# Build context: `infra/cf-do-fleet/` (matches `image_build_context: ".."` in `worker/wrangler.jsonc`)
+# Keeps the base image 100% MIT-clean and small: does NOT bake proprietary Apple IPSWs or
+# simulator runtimes into OCI layers. Runtime assets are hydrated at container start via
+# private R2 internal outbound intercept (`http://runtime.r2`, `enableInternet: false`),
+# restored from a Cloudflare Container Snapshot (`X86SIM_SNAPSHOT_ID`), or mounted locally.
+#
+# NOTE on `x86sim` binary compatibility:
+#   Ubuntu 24.04 ships glibc 2.39. Any staged `x86sim` launcher binary (via an operator
+#   overlay Dockerfile or `x86sim_app_tar_zst` manifest section) MUST target glibc <= 2.39.
+#
+# Build context: `infra/cf-do-fleet/` (matches `build_context: ".."` in `worker/wrangler.jsonc`)
 #   docker build -f worker/containers/burst-sim/Dockerfile -t iosmux-burst-sim:local .
 
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
@@ -22,6 +30,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     FLEET_MAX_WARM_SLOTS=1 \
     FLEET_MIN_FREE_RAM_PCT=0 \
     X86SIM_JETSAM=0 \
+    X86SIM_MIN_FREE_MEM=1G \
+    X86SIM_MAX_LOAD=24 \
+    A64_PREFIX_HEAL=0 \
     SIMFB_MAX_INFLIGHT=1 \
     DARLING_RPC_SPIN=256 \
     SIMFB_SURFACE_LOCK=0 \
@@ -29,13 +40,34 @@ ENV DEBIAN_FRONTEND=noninteractive \
     X86SIM_IO_BOOT_MAX=400M \
     X86SIM_IO_TEST_MAX=400M
 
+# Empirically verified Ubuntu 24.04 runtime packages for x86sim + Darling + SquashFS/OverlayFS + Vulkan llvmpipe.
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
     ca-certificates \
+    coreutils \
     curl \
-    xz-utils \
+    findutils \
+    fuse3 \
+    iproute2 \
+    libcrypto++8t64 \
+    libdrm2 \
     libfuse2t64 \
+    libgcc-s1 \
+    libssl3t64 \
+    libstdc++6 \
+    libudev1 \
     libvulkan1 \
+    libzstd1 \
     mesa-vulkan-drivers \
+    mount \
+    procps \
+    psmisc \
+    python3 \
+    squashfs-tools \
+    tar \
+    util-linux \
+    xz-utils \
+    zstd \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Node 22 LTS with pinned SHA-256 checksum verification (zero npm runtime deps).
@@ -52,23 +84,37 @@ RUN set -eux; \
     rm -f "/tmp/${TARBALL}"; \
     node -v
 
-# Run strictly as a non-root service account.
+# Create dedicated non-root runtime user `iosmux` (uid 10001).
+# Note: `entrypoint.sh` starts as root inside the CF Containers microVM ONLY to perform
+# kernel/mount/cgroup v2 delegation (`/dev/fuse`, `/dev/shm`, `vm.max_map_count`,
+# cgroup v2 subtree_control, SquashFS+OverlayFS mount), and then immediately drops privileges
+# to `iosmux` (10001:10001) via `setpriv` before `exec`ing `node-agent` and `x86sim`.
 RUN useradd --create-home --shell /bin/bash --uid 10001 iosmux \
-    && mkdir -p /opt/iosmux-fleet/node-agent/src /home/iosmux/.local/share/x86sim /home/iosmux/.cache/x86sim \
-    && chown -R iosmux:iosmux /opt/iosmux-fleet /home/iosmux/.local /home/iosmux/.cache
+    && mkdir -p \
+      /opt/iosmux-fleet/node-agent/src \
+      /opt/x86sim \
+      /var/lib/x86sim-assets \
+      /home/iosmux/.local/share/x86sim/app \
+      /home/iosmux/.local/share/x86sim/runtimes \
+      /home/iosmux/.local/share/x86sim/var \
+      /home/iosmux/.cache/x86sim \
+      /home/iosmux/.config/x86sim \
+    && chown -R iosmux:iosmux /opt/iosmux-fleet /home/iosmux/.local /home/iosmux/.cache /home/iosmux/.config
 
 WORKDIR /opt/iosmux-fleet
 COPY --chown=iosmux:iosmux node-agent/src/agent.ts ./node-agent/src/agent.ts
-COPY --chown=iosmux:iosmux worker/containers/burst-sim/entrypoint.sh ./entrypoint.sh
-RUN chmod 0755 ./entrypoint.sh
+COPY worker/containers/burst-sim/entrypoint.sh ./entrypoint.sh
+COPY worker/containers/burst-sim/mount-runtime.sh ./mount-runtime.sh
+COPY worker/containers/burst-sim/hydrate-r2.py ./hydrate-r2.py
+COPY worker/containers/burst-sim/prepare-snapshot.sh ./prepare-snapshot.sh
+RUN chmod 0755 ./entrypoint.sh ./mount-runtime.sh ./hydrate-r2.py ./prepare-snapshot.sh
 
 ENV HOME=/home/iosmux \
     XDG_DATA_HOME=/home/iosmux/.local/share \
     XDG_CACHE_HOME=/home/iosmux/.cache \
     X86SIM_ROOT=/home/iosmux/.local/share/x86sim \
-    X86SIM_SCRATCH=/home/iosmux/.cache/x86sim
-
-USER iosmux
+    X86SIM_SCRATCH=/home/iosmux/.cache/x86sim \
+    X86SIM_ASSETS_DIR=/var/lib/x86sim-assets
 
 EXPOSE 8788
 

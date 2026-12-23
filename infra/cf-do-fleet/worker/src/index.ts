@@ -17,6 +17,12 @@
 
 import { BurstSimulatorContainer } from "./burst-container.ts";
 import {
+  handleR2GatewayRequest,
+  R2Gateway,
+  sanitizeR2ObjectKey,
+  type R2BucketLike,
+} from "./r2-gateway.ts";
+import {
   FleetScheduler,
   isSafeIdentifier,
   MAX_IDEMPOTENCY_KEY_LEN,
@@ -32,7 +38,12 @@ import {
   type SchedulerConfig,
 } from "./scheduler.ts";
 
-export { BurstSimulatorContainer };
+export {
+  BurstSimulatorContainer,
+  handleR2GatewayRequest,
+  R2Gateway,
+  sanitizeR2ObjectKey,
+};
 
 // Minimal structural Cloudflare Workers / Durable Objects runtime interfaces
 // so this module runs cleanly in both Cloudflare `workerd` and Node 22+ tests
@@ -80,6 +91,24 @@ export interface FleetWorkerEnv {
   FLEET_COORDINATOR: DurableObjectNamespace;
   /** Optional Cloudflare Containers DO namespace binding for Priority-2 burst overflow. */
   BURST_CONTAINER?: DurableObjectNamespace;
+  /** Optional private R2 bucket serving SquashFS/AOT runtime assets over `R2Gateway` (`enableInternet: false`). */
+  X86SIM_RUNTIME_R2?: R2BucketLike;
+  /** Optional key prefix scoping R2 runtime reads/writes (e.g. `"ios-27.2"`). */
+  X86SIM_RUNTIME_R2_PREFIX?: string;
+  /** Internal outbound intercept hostname for `R2Gateway` (default `"runtime.r2"`). */
+  X86SIM_RUNTIME_R2_HOST?: string;
+  /** Optional Cloudflare Container Snapshot ID (Warm Snapshot v2 or Base Snapshot) for fast restores. */
+  X86SIM_SNAPSHOT_ID?: string;
+  /** Optional explicit iOS runtime directory ID (e.g. `"ios-27.2-24B8117-arm64"`). */
+  X86SIM_RUNTIME_ID?: string;
+  /** Optional R2 manifest path (default `"manifest.json"`). */
+  X86SIM_RUNTIME_MANIFEST_PATH?: string;
+  /** Optional pinned SHA-256 hex digest of `manifest.json`. */
+  X86SIM_RUNTIME_MANIFEST_SHA256?: string;
+  /** Optional single-slot warm device alias inside Warm Snapshot v2 (default `"cf-warm"`). */
+  X86SIM_BURST_DEVICE_NAME?: string;
+  /** Explicit opt-in (`"true"`) to enable `/admin/r2/*` and `/admin/burst/*` snapshot-build routes (agent-token protected). */
+  ALLOW_BURST_ADMIN?: string;
   /** Bearer token protecting control-plane API calls (`/leases/*`, `/fleet/status`, `/proxy/*`). */
   FLEET_API_TOKEN?: string;
   /** Bearer token authenticating node heartbeats, boot-complete, and outbound node-agent calls. */
@@ -228,6 +257,8 @@ function makeStreamingRequestInit(
 function isAgentAuthRoute(pathname: string): boolean {
   return (
     pathname === "/nodes/heartbeat" ||
+    pathname.startsWith("/admin/r2/") ||
+    pathname.startsWith("/admin/burst/") ||
     /^\/nodes\/[^/]+\/slots\/[^/]+\/boot-complete$/.test(pathname)
   );
 }
@@ -924,11 +955,19 @@ export class FleetCoordinatorDO {
     if (this.env.BURST_WAKE_DISPATCH_TIMEOUT_MS?.trim()) {
       return parseIntEnv(this.env.BURST_WAKE_DISPATCH_TIMEOUT_MS, 300_000);
     }
-    const hasRuntimeHydration = Boolean(
+    const hasSnapshot = Boolean(this.env.X86SIM_SNAPSHOT_ID?.trim());
+    const hasInternalR2 = Boolean(this.env.X86SIM_RUNTIME_R2);
+    const hasLegacyRuntimeHydration = Boolean(
       this.env.X86SIM_RUNTIME_BUCKET_URL?.trim() ||
         this.env.X86SIM_RUNTIME_ARCHIVE_URL?.trim(),
     );
-    const defaultReadyMs = hasRuntimeHydration ? 120_000 : 15_000;
+    const defaultReadyMs = hasSnapshot
+      ? 60_000
+      : hasInternalR2
+        ? 180_000
+        : hasLegacyRuntimeHydration
+          ? 120_000
+          : 15_000;
     const readyMs = parseIntEnv(
       this.env.BURST_READY_TIMEOUT_MS,
       defaultReadyMs,
@@ -3044,6 +3083,209 @@ export default {
     const authScope = isAgentAuthRoute(url.pathname) ? "agent" : "api";
     const authErr = authenticateRequest(request, env, authScope);
     if (authErr) return authErr;
+
+    // 1b. Opt-in operator snapshot & R2 runtime staging routes (strictly FLEET_AGENT_TOKEN + ALLOW_BURST_ADMIN="true").
+    if (
+      url.pathname.startsWith("/admin/r2/") ||
+      url.pathname.startsWith("/admin/burst/")
+    ) {
+      if (env.ALLOW_BURST_ADMIN !== "true") {
+        return jsonResponse(
+          {
+            ok: false,
+            code: "BURST_ADMIN_DISABLED",
+            message:
+              "Admin R2/snapshot routes are disabled (set ALLOW_BURST_ADMIN='true' temporarily during image/snapshot builds)",
+          },
+          404,
+        );
+      }
+
+      const method = request.method.toUpperCase();
+
+      if (url.pathname.startsWith("/admin/r2/")) {
+        const bucket = env.X86SIM_RUNTIME_R2;
+        if (!bucket) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: "R2_BUCKET_UNBOUND",
+              message: "X86SIM_RUNTIME_R2 binding is not configured",
+            },
+            503,
+          );
+        }
+        const rawKey = url.pathname.slice("/admin/r2/".length);
+        if (method === "GET" && rawKey === "__list__") {
+          if (!bucket.list) {
+            return jsonResponse(
+              { ok: false, code: "UNSUPPORTED", message: "R2 list() unavailable" },
+              501,
+            );
+          }
+          const prefixRaw = env.X86SIM_RUNTIME_R2_PREFIX?.trim().replace(
+            /^\/+|\/+$/g,
+            "",
+          );
+          const listPrefix = prefixRaw ? `${prefixRaw}/` : undefined;
+          const cursor = url.searchParams.get("cursor") || undefined;
+          const limitRaw = url.searchParams.get("limit");
+          const limit = limitRaw
+            ? Math.min(1000, Math.max(1, Number.parseInt(limitRaw, 10) || 1000))
+            : 1000;
+          const listed = await bucket.list({ prefix: listPrefix, cursor, limit });
+          return jsonResponse({
+            ok: true,
+            truncated: listed.truncated,
+            cursor: listed.cursor ?? null,
+            keys: listed.objects.map((o) => ({
+              key: o.key,
+              size: o.size,
+              etag: o.etag ?? o.httpEtag ?? null,
+            })),
+          });
+        }
+
+        const keyCheck = sanitizeR2ObjectKey(rawKey, env.X86SIM_RUNTIME_R2_PREFIX);
+        if (!keyCheck.ok) {
+          return jsonResponse(
+            { ok: false, code: keyCheck.code, message: keyCheck.message },
+            400,
+          );
+        }
+
+        if (method === "HEAD") {
+          const obj = await bucket.head(keyCheck.key);
+          if (!obj) {
+            return jsonResponse(
+              { ok: false, code: "NOT_FOUND", message: `Not found: ${keyCheck.key}` },
+              404,
+            );
+          }
+          const headers = new Headers({ "content-length": String(obj.size) });
+          if (obj.httpEtag ?? obj.etag) {
+            headers.set("etag", obj.httpEtag ?? obj.etag ?? "");
+          }
+          return new Response(null, { status: 200, headers });
+        }
+        if (method === "PUT") {
+          if (!bucket.put) {
+            return jsonResponse(
+              { ok: false, code: "UNSUPPORTED", message: "R2 put() unavailable" },
+              501,
+            );
+          }
+          if (!request.body) {
+            return jsonResponse(
+              { ok: false, code: "INVALID_REQUEST", message: "Missing PUT body" },
+              400,
+            );
+          }
+          const putObj = await bucket.put(keyCheck.key, request.body);
+          return jsonResponse({
+            ok: true,
+            key: keyCheck.key,
+            size: putObj?.size ?? 0,
+            etag: putObj?.etag ?? putObj?.httpEtag ?? null,
+          });
+        }
+        if (method === "DELETE") {
+          if (!bucket.delete) {
+            return jsonResponse(
+              { ok: false, code: "UNSUPPORTED", message: "R2 delete() unavailable" },
+              501,
+            );
+          }
+          await bucket.delete(keyCheck.key);
+          return jsonResponse({ ok: true, deleted: keyCheck.key });
+        }
+        return jsonResponse(
+          { ok: false, code: "METHOD_NOT_ALLOWED", message: `Unsupported method ${method}` },
+          405,
+        );
+      }
+
+      // /admin/burst/:slotId/(bootstrap|wake|snapshot|sleep|health)
+      const adminBurstMatch =
+        /^\/admin\/burst\/([^/]+)\/(bootstrap|wake|snapshot|sleep|health)$/.exec(
+          url.pathname,
+        );
+      if (!adminBurstMatch) {
+        return jsonResponse(
+          {
+            ok: false,
+            code: "NOT_FOUND",
+            message: `Unknown admin burst route ${method} ${url.pathname}`,
+          },
+          404,
+        );
+      }
+      const slotId = safeDecodeUriComponent(adminBurstMatch[1]);
+      const action = adminBurstMatch[2];
+      if (!slotId || !isSafeIdentifier(slotId)) {
+        return jsonResponse(
+          { ok: false, code: "INVALID_SLOT_ID", message: "Invalid admin burst slotId" },
+          400,
+        );
+      }
+      if (!env.BURST_CONTAINER) {
+        return jsonResponse(
+          {
+            ok: false,
+            code: "BURST_CONTAINER_UNBOUND",
+            message: "BURST_CONTAINER DO binding is not configured",
+          },
+          503,
+        );
+      }
+
+      let targetPath: string;
+      let expectedMethod: string;
+      if (action === "bootstrap") {
+        targetPath = "/_container/bootstrap";
+        expectedMethod = "POST";
+      } else if (action === "snapshot") {
+        targetPath = "/_container/snapshot";
+        expectedMethod = "POST";
+      } else if (action === "health") {
+        targetPath = "/_container/health";
+        expectedMethod = "GET";
+      } else if (action === "wake") {
+        targetPath = `/slots/${encodeURIComponent(slotId)}/wake`;
+        expectedMethod = "POST";
+      } else {
+        targetPath = `/slots/${encodeURIComponent(slotId)}/sleep`;
+        expectedMethod = "POST";
+      }
+
+      if (method !== expectedMethod) {
+        return jsonResponse(
+          {
+            ok: false,
+            code: "METHOD_NOT_ALLOWED",
+            message: `Expected ${expectedMethod} for ${url.pathname}`,
+          },
+          405,
+        );
+      }
+
+      const headers = new Headers();
+      const ct = request.headers.get("content-type");
+      if (ct) headers.set("content-type", ct);
+      if (env.FLEET_AGENT_TOKEN) {
+        headers.set("authorization", `Bearer ${env.FLEET_AGENT_TOKEN}`);
+      }
+      const hasBody = method !== "GET" && method !== "HEAD" && request.body !== null;
+      const stub = env.BURST_CONTAINER.get(
+        env.BURST_CONTAINER.idFromName(slotKey("cf-admin", slotId)),
+      );
+      return stub.fetch(
+        new Request(
+          `https://burst-container.internal${targetPath}`,
+          makeStreamingRequestInit(method, headers, hasBody ? request.body : undefined),
+        ),
+      );
+    }
 
     // 2. Enforce fleet ID allowlist (defaults to `["global-fleet"]`) to prevent unbounded DO creation.
     const allowedFleets = parseCsvList(env.ALLOWED_FLEET_IDS);

@@ -3,7 +3,7 @@
   // MIT License. Strictly local-only by default — do NOT commit account_id or secrets.
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "iosmux-cf-do-fleet",
-  "main": "src/index.ts",
+  "main": "src/worker-entry.ts",
   "compatibility_date": "2026-04-01",
   "observability": {
     "enabled": true
@@ -32,18 +32,37 @@
     }
   ],
 
+  // Optional private R2 bucket serving SquashFS + AOT chunks to containers over Cloudflare's
+  // internal outbound HTTP intercept (`http://runtime.r2` via `R2Gateway`, `enableInternet: false`).
+  // Uncomment and set your private bucket name when deploying live CF Containers burst:
+  //
+  // "r2_buckets": [
+  //   {
+  //     "binding": "X86SIM_RUNTIME_R2",
+  //     "bucket_name": "iosmux-x86sim-runtime"
+  //   }
+  // ],
+
   // Optional Cloudflare Containers overflow runtime binding (priority-2 burst pool, $0 when sleeping).
-  // `image_build_context: ".."` sets Docker build context to `infra/cf-do-fleet/` so
-  // `COPY node-agent/src/agent.ts` and `COPY worker/containers/burst-sim/entrypoint.sh` resolve cleanly.
+  // Uses `scheduling_policy: "durable_object"` so `BurstSimulatorContainer` can dynamically pick
+  // `standard-3` (2 vCPU / 8 GiB / 16 GB) for warm-snapshot burst slots and `standard-4`
+  // (4 vCPU / 12 GiB / 20 GB) for snapshot/EPYC AOT builds, call `interceptOutboundHttp`, and
+  // call `snapshotContainer()` / restore `containerSnapshot: { id }`.
+  // `build_context: ".."` sets Docker build context to `infra/cf-do-fleet/` so
+  // `COPY node-agent/src/agent.ts` and `COPY worker/containers/burst-sim/*` resolve cleanly.
   // Uncomment when enabling live container burst in an authorized Cloudflare account with Docker:
   //
   // "containers": [
   //   {
+  //     "name": "iosmux-burst-sim",
   //     "class_name": "BurstSimulatorContainer",
-  //     "image": "./containers/burst-sim/Dockerfile",
-  //     "image_build_context": "..",
-  //     "instance_type": "standard-3",
-  //     "max_instances": 100
+  //     "scheduling_policy": "durable_object",
+  //     "images": {
+  //       "base": {
+  //         "dockerfile": "./containers/burst-sim/Dockerfile",
+  //         "build_context": ".."
+  //       }
+  //     }
   //   }
   // ],
 
@@ -63,16 +82,23 @@
     "COLD_BOOT_DISPATCH_TIMEOUT_MS": "180000",
     "COLD_BOOT_TIMEOUT_MS": "180000",
     // Leave unset by default so burst wake budget auto-aligns with readiness + boot
-    // (195000 ms local/volume or 300000 ms when X86SIM_RUNTIME_BUCKET_URL / ARCHIVE_URL is set).
-    // "BURST_WAKE_DISPATCH_TIMEOUT_MS": "300000",
+    // (195s local/volume, 240s with X86SIM_SNAPSHOT_ID, or 360s with cold R2 hydration).
+    // "BURST_WAKE_DISPATCH_TIMEOUT_MS": "240000",
     "MAX_ACQUIRE_ATTEMPTS": "3",
     "DISPATCH_NODE_ACTIONS": "false",
     "REQUIRE_HTTPS_ENDPOINTS": "true",
     "BURST_CONTAINER_PORT": "8788",
     "BURST_SLEEP_AFTER_MS": "120000",
     // Leave unset by default so BurstSimulatorContainer auto-scales readiness timeout:
-    // 15000 ms for local/volume images, 120000 ms when X86SIM_RUNTIME_BUCKET_URL / ARCHIVE_URL is set.
-    // "BURST_READY_TIMEOUT_MS": "15000",
-    "BURST_INSTANCE_TYPE": "standard-3"
+    // 15s local/volume, 60s when X86SIM_SNAPSHOT_ID is set, 180s for cold R2 hydration.
+    // "BURST_READY_TIMEOUT_MS": "60000",
+    "BURST_INSTANCE_TYPE": "standard-3",
+    "X86SIM_RUNTIME_R2_HOST": "runtime.r2",
+    "X86SIM_BURST_DEVICE_NAME": "cf-warm",
+    "X86SIM_BURST_TUNING": "1",
+    // Set to your Warm Snapshot v2 ID (produced by `scripts/build-cf-snapshot.py`) for fast ~1-42s restores:
+    // "X86SIM_SNAPSHOT_ID": "",
+    // Keep `"false"` in steady-state production; enable temporarily only while staging R2 chunks / snapshots:
+    "ALLOW_BURST_ADMIN": "false"
   }
 }

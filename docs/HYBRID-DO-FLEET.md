@@ -75,7 +75,7 @@ sequenceDiagram
 | **O(1) SQLite Persistence & Failover** ([scheduler.ts](../infra/cf-do-fleet/worker/src/scheduler.ts), [index.ts](../infra/cf-do-fleet/worker/src/index.ts)) | Row-level dirty-set delta tracking (`peekMutations()` / `commitMutations()`) executes `<= 4` SQLite writes on acquire and `<= 2` on renew/release at 300 slots, and invalidates hydration if SQLite rolls back so memory never diverges. Failed dispatches (`401`/`403`/`408`/`429`/`5xx`/timeouts as node-level; only `404`/`409`/`410` as slot-level) roll back atomically (with fenced compensation `sleep` on ambiguous `cf-container` wake timeouts), open a circuit breaker (cleared ONLY on dispatch success), and fail over to bare-metal peers or `BURST_CONTAINER`. Cold boots wire `COLD_BOOT_TIMEOUT_MS` >= `COLD_BOOT_DISPATCH_TIMEOUT_MS` (`180s`). |
 | **Slot-Scoped Proxy Isolation & Streaming** ([index.ts](../infra/cf-do-fleet/worker/src/index.ts), [burst-container.ts](../infra/cf-do-fleet/worker/src/burst-container.ts)) | `canonicalizeAndAuthorizeProxyPath()` rejects traversal (`..`, `%2e`, `%2f`, `%5c`, double-encoded `%252e`, `\\`), restricts `/proxy/:leaseId/*` strictly to `/slot/<leasedSlotId>/*` and `/ws/slot/<leasedSlotId>`, blocks `/slots/*` & `/_container/*` control escalation (`403`), enforces `redirect: "manual"` on ALL outbound `fetch()` calls (preventing 3xx SSRF & same-origin redirect privilege escalation), binds upstream HTTP & WebSocket requests to active `x-fleet-lease-id` + `x-fleet-fence-token` (preventing delayed cross-tenant hijacks), restricts `Upgrade: websocket` strictly to `GET /ws/slot/*`, strips incoming `authorization`/`cookie`/`content-length`, and streams `request.body` without buffering into `ArrayBuffer`. |
 | **Hardened SSRF Guard** ([index.ts](../infra/cf-do-fleet/worker/src/index.ts)) | Parses IPv4 & IPv6 numerically (including `::ffff:0:0/96`, `::ffff:0:0:0/96`, `64:ff9b::/96` NAT64, `::/96` IPv4-compatible, `2002::/16` 6to4, `2001::/32` Teredo, `fec0::/10`, `64:ff9b:1::/48`, `198.18.0.0/15`, `192.0.0.0/24`), strips trailing FQDN dots (`metadata.google.internal.`), disables HTTP redirects (`redirect: "manual"`), blocks link-local/metadata/unspecified always, blocks loopback/RFC1918/ULA/CGNAT/`.internal` when `REQUIRE_HTTPS_ENDPOINTS=true`, and enforces optional `ALLOWED_ENDPOINT_HOST_SUFFIXES`. |
-| **SQLite-Persisted CF Containers Burst** ([burst-container.ts](../infra/cf-do-fleet/worker/src/burst-container.ts), [Dockerfile](../infra/cf-do-fleet/worker/containers/burst-sim/Dockerfile), [entrypoint.sh](../infra/cf-do-fleet/worker/containers/burst-sim/entrypoint.sh)) | Persists container slot, lease, `fenceToken` (permanently tombstoned to `fenceToken + 1` on `sleep`/`alarm` so delayed wakes never resurrect cancelled containers), and `leaseExpiresAtMs` in SQLite across DO evictions (`SELECT name FROM pragma_table_info(...)`), fail-closed destroys dirty running containers via `destroyToSleep()` unless exact non-null slot + lease match, gates proxy activity/alarm updates inside `withLifecycleLock` with `x-fleet-lease-id` + `x-fleet-fence-token` validation, aligns unified coordinator & container wake timeout budgets (`195s` local/volume or `300s` with R2 hydration via `BURST_WAKE_DISPATCH_TIMEOUT_MS` / `wakeTimeoutMs`), extends lease-aware idle alarms via `POST /slots/:id/keepalive` on renew (`leaseExpiresAtMs + 30s`, failing fast with `410 LEASE_BACKEND_LOST` or `502 BURST_KEEPALIVE_FAILED`), fails closed on unbooted proxy (`503 CONTAINER_NOT_RUNNING`), forwards `X86SIM_RUNTIME_SHA256`/`ARCHIVE_URL` with fail-closed HTTPS (`--proto '=https' --proto-redir '=https'`) + SHA-256 verification and `<=64`-char `FLEET_NODE_ID`, pins `ubuntu:24.04` digest + Node 22 SHA-256 + non-root `USER iosmux` + `image_build_context: ".."`. |
+| **SQLite-Persisted CF Containers Burst** ([burst-container.ts](../infra/cf-do-fleet/worker/src/burst-container.ts), [r2-gateway.ts](../infra/cf-do-fleet/worker/src/r2-gateway.ts), [worker-entry.ts](../infra/cf-do-fleet/worker/src/worker-entry.ts), [Dockerfile](../infra/cf-do-fleet/worker/containers/burst-sim/Dockerfile), [entrypoint.sh](../infra/cf-do-fleet/worker/containers/burst-sim/entrypoint.sh)) | Persists container slot, lease, `fenceToken` (permanently tombstoned to `fenceToken + 1` on `sleep`/`alarm`), `leaseExpiresAtMs`, and `lastSnapshot` in SQLite across DO evictions (`SELECT name FROM pragma_table_info(...)`). Supports `scheduling_policy: "durable_object"` with mutually exclusive `container.images.base` vs `containerSnapshot: { id }`, strict post-`start()` call ordering (`interceptOutboundHttp("runtime.r2", ctx.exports.R2Gateway)` + `setInactivityTimeout` synced on lease renewal), `enableInternet: false` zero-egress R2 SquashFS+OverlayFS hydration (`hydrate-r2.py`, 1.0x disk peak, SHA-256 fail-closed), root microVM bootstrap (`/dev/fuse`, `/dev/shm` 1 GiB, `vm.max_map_count`, cgroup v2 `+cpu +memory +pids` delegation) followed by `setpriv` privilege drop to `iosmux` (`10001`), `/_container/bootstrap` & `/_container/snapshot` incremental Warm Snapshot v2 orchestration, and unified wake timeout budgets (`195s` local/volume, `240s` warm snapshot, `360s` cold R2 hydration). |
 | **Hardened Bare-Metal `node-agent`** ([agent.ts](../infra/cf-do-fleet/node-agent/src/agent.ts), [setup-baremetal-node.sh](../infra/cf-do-fleet/node-agent/deploy/setup-baremetal-node.sh)) | Discovers existing `x86sim` slots on startup (`device list --json`), honors `X86SIM_ROOT` before `XDG_DATA_HOME`, rotates idle bloated/`>=20h` slots on a decoupled non-overlapping background timer (1 slot/sweep + immediate `"rotating"` heartbeat so heartbeats never stall), returns fast `409 SLOT_ROTATING` on `thaw`/`boot` during rotation and aborts wake-only actions if client disconnected while queued (never skipping queued parks), cleans up failed `boot`/`thaw`/`freeze`/`stop`/`rotate` (never leaves phantom slots or wedged `"rotating"` state), enforces monotonic `fenceToken`/`leaseId` tombstones (blocking delayed out-of-order wakes after cancellation) and binds proxied HTTP/WS requests to active `x-fleet-lease-id`/`x-fleet-fence-token`, uses `lstat` symlink-safe jetsam mark pruning under `withSlotLock`, and enforces strict RFC 6455 WS framing (`GET`-only, masked-only, 256 KiB cap, fragment reassembly, graceful close-frame flush with 250ms destroy fallback). |
 
 ---
@@ -146,4 +146,47 @@ bash infra/cf-do-fleet/node-agent/deploy/setup-baremetal-node.sh \
 
 # 3. Validate local wrangler bundle/dev without deploying ($0)
 wrangler deploy --dry-run --config infra/cf-do-fleet/worker/wrangler.jsonc
+```
+
+---
+
+## 5. Live-Verified Cloudflare Containers `x86sim` Architecture (SquashFS + R2 + Incremental Snapshots)
+
+Verified end-to-end on real Cloudflare Containers microVMs (`Cloud Hypervisor`, `Linux 6.18.66-cloudflare-microvm`, **AMD EPYC 9684X**, btrfs `compress=zstd:1`, `/dev/loop0..7`, `unshare -r -m -p -f --mount-proc`, `llvmpipe` Vulkan 1.4) booting **iOS 27.2 (`iPhone 17 Pro`)** to SpringBoard Home Screen + full Accessibility tree.
+
+### Key Architectural Discoveries Incorporated into `infra/cf-do-fleet/`
+
+1. **SquashFS + OverlayFS fits 18 GB iOS runtimes on 16 GB `standard-3` disks**:
+   - Unpacking an 18 GB iOS runtime directly overflows `standard-3` (`2 vCPU / 8 GiB RAM / 16 GB disk`).
+   - Compressing the runtime to zstd SquashFS (`7.86 GiB`) and mounting it read-only via loop + OverlayFS copy-up (`mount-runtime.sh`, with `chmod 0777` on `LaunchAngels`) uses **9.7 / 15 GB** disk and **3.47 / 8.48 GiB** RAM at Home Screen.
+2. **1.0× disk-peak streaming hydration over private R2 (`enableInternet: false`)**:
+   - `R2Gateway` (`worker/src/worker-entry.ts` -> `worker/src/r2-gateway.ts`) exposes a read-only `WorkerEntrypoint` bound to `container.interceptOutboundHttp("runtime.r2", this.ctx.exports.R2Gateway)`.
+   - `hydrate-r2.py` downloads 64 MiB chunks in parallel and writes directly to byte offsets via `os.pwrite` (no 2× temporary file peak), verifies per-chunk + full-file + manifest SHA-256 digests fail-closed, and streams `.tar.zst` chunks directly into `tar --zstd -xf -`.
+   - **Critical runtime ordering**: `container.start(...)` MUST be called *before* `interceptOutboundHttp(...)` and `setInactivityTimeout(...)`, and `containerSnapshot` vs `image` are mutually exclusive.
+3. **Root bootstrap -> non-root `iosmux` (`10001`) privilege drop**:
+   - Inside CF Containers microVMs, `/dev/fuse` defaults to `0600 root:root`, `/dev/shm` is `64 MiB`, `vm.max_map_count` is `65530`, and cgroup v2 root PID 1 blocks `+memory` subtree delegation.
+   - `entrypoint.sh` starts as root to apply those fixes, enable `+cpu +memory +pids` on both `/sys/fs/cgroup/cgroup.subtree_control` and `/sys/fs/cgroup/x86sim-fleet/cgroup.subtree_control`, mount SquashFS+OverlayFS, export full `x86sim` AppRun env vars, and then immediately drops privileges via `setpriv --reuid=10001 --regid=10001 --init-groups` before `exec`ing `node-agent`.
+   - Note: Ubuntu 24.04 ships `glibc 2.39`; any staged `x86sim` launcher binary must be built against `glibc <= 2.39`.
+4. **EPYC 9684X AVX-512 AOT & 2-Stage Incremental Snapshots (`parent_snapshot_id`)**:
+   - Cloudflare Containers run on AMD EPYC 9684X (AVX-512), producing a distinct JIT/AOT CPU feature hash (`708c4b840006004d`) that misses caches built on non-AVX-512 hosts.
+   - **Stage 1 (Base Snapshot)**: `standard-4` (`4 vCPU / 12 GiB / 20 GB`) hydrates R2 in **~86.7s** (`>100 MiB/s`), unmounts SquashFS+OverlayFS cleanly (`prepare-snapshot.sh`), and snapshots (`~8.96 GiB` in **53.3s**, restores in **1.0–1.6s**).
+   - **Stage 2 (Warm Snapshot v2)**: `standard-4` restores Base Snapshot, boots `cf-warm` (`preset lean`, `wallpaper off`, `widgets off`, `fidelity fast`) once to Home Screen (**~184–206s** cold live-JIT), prunes foreign AOT files, stops cleanly, and captures an incremental snapshot (**665 MB delta** in **12.2s**).
+   - **Production Burst Slots (`standard-3`)**: Restore Warm Snapshot v2 (`X86SIM_SNAPSHOT_ID`) + auto-mount SquashFS in `<0.2s` + boot `cf-warm` (`X86SIM_SINGLE_DEVICE_NAME=cf-warm`) to Home Screen in **~111–115s**, dropping to **$0.00/hr** immediately on `container.destroy()`.
+
+### Operator Snapshot Build Workflow
+
+```bash
+# 1. Stage zstd SquashFS + SHA-256 chunk manifest to your private R2 bucket
+#    (temporarily set ALLOW_BURST_ADMIN="true" in worker/wrangler.jsonc during build)
+FLEET_AGENT_TOKEN="$FLEET_AGENT_TOKEN" python3 infra/cf-do-fleet/scripts/prepare-r2-runtime.py \
+  --runtime-id ios-27.2-24B8117-arm64 \
+  --runtime-dir /path/to/extracted-simruntime \
+  --worker-url https://<your-worker>.workers.dev
+
+# 2. Build Stage 1 (Base Snapshot) + Stage 2 (EPYC 9684X Warm Snapshot v2) on standard-4
+#    Always destroys builder containers in finally: ($0 idle)
+FLEET_AGENT_TOKEN="$FLEET_AGENT_TOKEN" python3 infra/cf-do-fleet/scripts/build-cf-snapshot.py \
+  --worker-url https://<your-worker>.workers.dev
+
+# 3. Paste the emitted X86SIM_SNAPSHOT_ID into worker/wrangler.jsonc, reset ALLOW_BURST_ADMIN="false", and deploy.
 ```

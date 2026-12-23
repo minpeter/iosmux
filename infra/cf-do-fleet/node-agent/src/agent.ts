@@ -188,6 +188,20 @@ export interface NodeAgentConfig {
   envX86SimBin?: string;
   bootWaitSecs: number;
   homeWaitSecs: number;
+  /**
+   * Single-slot burst container override: map the container's single active slot to a
+   * pre-migrated Warm Snapshot v2 device name (e.g. `"cf-warm"`). Strictly rejected unless
+   * `maxActiveSlots === 1` to prevent multi-slot aliasing on bare-metal hosts.
+   */
+  singleDeviceName?: string;
+  /** Auto-create the target `x86sim` device before cold-boot if absent (burst containers). */
+  autoCreateDevice: boolean;
+  /** Device model used when `autoCreateDevice` creates a fresh phone (default `"iPhone 17 Pro"`). */
+  deviceModel: string;
+  /** Apply 2-vCPU lean burst tuning (`preset lean`, `wallpaper off`, `widgets off`, `fidelity fast`) on auto-created devices. */
+  burstTuning: boolean;
+  /** Retry `x86sim restart` + `wait home` once if pass-1 cold boot stalls on a fresh data dir. */
+  bootRetryOnce: boolean;
   initialSlots?: Array<{
     slotId: string;
     state?: ManagedSlot["state"];
@@ -723,6 +737,27 @@ export async function buildX86SimSpawnEnv(
   if (binary.context) {
     if (!baseEnv.X86SIM_ROOT) {
       injected.X86SIM_ROOT = binary.context.x86simRoot;
+    }
+    if (!baseEnv.X86SIM_APP) {
+      injected.X86SIM_APP = binary.context.appVersionDir;
+    }
+    if (!baseEnv.X86SIM_VERSION) {
+      injected.X86SIM_VERSION = binary.context.version;
+    }
+    if (!baseEnv.A64_PREFIX_HEAL) {
+      injected.A64_PREFIX_HEAL = "0";
+    }
+    if (!baseEnv.X86SIM_DARLING_ID) {
+      try {
+        const darlingId = (
+          await readFile(join(binary.context.appVersionDir, "DARLING_ID"), "utf8")
+        ).trim();
+        if (darlingId) {
+          injected.X86SIM_DARLING_ID = darlingId;
+        }
+      } catch {
+        // Optional file; ignore if absent.
+      }
     }
     if (options.x86simScratch?.trim()) {
       injected.X86SIM_SCRATCH = options.x86simScratch.trim();
@@ -1646,9 +1681,27 @@ export function createNodeAgentServer(
     envX86SimBin: partialConfig.envX86SimBin ?? process.env.X86SIM_BIN,
     bootWaitSecs: partialConfig.bootWaitSecs ?? 45,
     homeWaitSecs: partialConfig.homeWaitSecs ?? 120,
+    singleDeviceName: partialConfig.singleDeviceName?.trim() || undefined,
+    autoCreateDevice: partialConfig.autoCreateDevice ?? false,
+    deviceModel: partialConfig.deviceModel?.trim() || "iPhone 17 Pro",
+    burstTuning: partialConfig.burstTuning ?? false,
+    bootRetryOnce: partialConfig.bootRetryOnce ?? false,
     initialSlots: partialConfig.initialSlots,
     fetchImpl: partialConfig.fetchImpl,
   };
+
+  if (config.singleDeviceName) {
+    if (!SLOT_ID_RE.test(config.singleDeviceName)) {
+      throw new RangeError(
+        `Invalid singleDeviceName '${config.singleDeviceName}' (must match ${SLOT_ID_RE.source})`,
+      );
+    }
+    if (config.maxActiveSlots !== 1) {
+      throw new RangeError(
+        "singleDeviceName is only allowed on single-slot burst containers (maxActiveSlots === 1)",
+      );
+    }
+  }
 
   let activeCoordinatorUrl: string | null = config.coordinatorUrl ?? null;
   const slots = new Map<string, ManagedSlot>();
@@ -1860,6 +1913,76 @@ export function createNodeAgentServer(
     return slot;
   }
 
+  function resolvePhoneName(slotId: string): string {
+    if (config.singleDeviceName && config.maxActiveSlots === 1) {
+      return config.singleDeviceName;
+    }
+    return slotId;
+  }
+
+  function resolveX86SimRootDir(): string {
+    if (config.envX86SimRoot?.trim()) {
+      return config.envX86SimRoot.trim();
+    }
+    const dataHome =
+      config.xdgDataHome?.trim() || join(config.homeDir, ".local", "share");
+    return join(dataHome, "x86sim");
+  }
+
+  /**
+   * Ensure the underlying `x86sim` phone exists before cold-boot in ephemeral burst containers
+   * (`autoCreateDevice: true`), applying empirically proven 2-vCPU lean tuning when `burstTuning`
+   * is enabled (`preset lean`, `wallpaper off`, `widgets off`, `fidelity fast`).
+   */
+  async function ensureBurstDeviceProvisioned(
+    phoneName: string,
+  ): Promise<{ created: boolean; commands: string[][]; durationMs: number }> {
+    if (!config.autoCreateDevice) {
+      return { created: false, commands: [], durationMs: 0 };
+    }
+    const deviceDir = join(
+      resolveX86SimRootDir(),
+      "var",
+      `device-a64-${phoneName}`,
+    );
+    if (await isDirectory(deviceDir)) {
+      return { created: false, commands: [], durationMs: 0 };
+    }
+
+    const commands: string[][] = [];
+    let totalDurationMs = 0;
+    const createRes = await runX86SimCommand(
+      ["device", "create", "--model", config.deviceModel, phoneName],
+      30_000,
+    );
+    commands.push(createRes.command);
+    totalDurationMs += createRes.durationMs;
+
+    if (config.burstTuning) {
+      const tuningCalls: string[][] = [
+        ["aot", "--device", phoneName, "features", "preset", "lean"],
+        ["aot", "--device", phoneName, "features", "set", "wallpaper", "off"],
+        ["aot", "--device", phoneName, "features", "set", "widgets", "off"],
+        ["--phone", phoneName, "fidelity", "fast"],
+      ];
+      for (const args of tuningCalls) {
+        try {
+          const tuneRes = await runX86SimCommand(args, 15_000);
+          commands.push(tuneRes.command);
+          totalDurationMs += tuneRes.durationMs;
+        } catch {
+          // Best-effort tuning: older x86sim builds may omit individual feature flags.
+        }
+      }
+    }
+
+    return {
+      created: true,
+      commands,
+      durationMs: round2(totalDurationMs),
+    };
+  }
+
   function scratchDir(): string {
     if (config.x86simScratch?.trim()) {
       return config.x86simScratch.trim();
@@ -1958,9 +2081,10 @@ export function createNodeAgentServer(
       void sendHeartbeatOnce(activeCoordinatorUrl).catch(() => {});
     }
     try {
-      const stopRes = await runX86SimCommand(["stop", slot.slotId]);
+      const phone = resolvePhoneName(slot.slotId);
+      const stopRes = await runX86SimCommand(["stop", phone]);
       const prunedMarks = await pruneStaleJetsamMarks({
-        slotId: slot.slotId,
+        slotId: phone,
         scratchDir: scratchDir(),
         procDir: config.procDir,
         minAgeMs: 0,
@@ -1971,14 +2095,14 @@ export function createNodeAgentServer(
 
       if (parkState === "frozen") {
         const startRes = await runX86SimCommand(
-          ["start", slot.slotId, "--wait", String(config.bootWaitSecs)],
+          ["start", phone, "--wait", String(config.bootWaitSecs)],
           (config.bootWaitSecs + 45) * 1000,
         );
         const waitRes = await runX86SimCommand(
-          ["--phone", slot.slotId, "wait", "home", String(config.homeWaitSecs)],
+          ["--phone", phone, "wait", "home", String(config.homeWaitSecs)],
           (config.homeWaitSecs + 30) * 1000,
         );
-        const pauseRes = await runX86SimCommand(["pause", slot.slotId]);
+        const pauseRes = await runX86SimCommand(["pause", phone]);
         commands.push(startRes.command, waitRes.command, pauseRes.command);
         totalDurationMs = round2(
           totalDurationMs +
@@ -2005,7 +2129,7 @@ export function createNodeAgentServer(
       // Best-effort cleanup so a half-booted simulator is never left running unleased,
       // and slot state transitions cleanly to `"sleeping"` instead of wedging in `"rotating"`.
       try {
-        await runX86SimCommand(["stop", slot.slotId], 15_000);
+        await runX86SimCommand(["stop", resolvePhoneName(slot.slotId)], 15_000);
       } catch {
         // Ignore secondary cleanup error.
       }
@@ -2641,12 +2765,14 @@ export function createNodeAgentServer(
             return;
           }
 
+          const phone = resolvePhoneName(slotId);
+
           if (dataAction === "open") {
             const bundleId = (jsonBody.bundleId as string).trim();
             const terminateRunning = jsonBody.terminateRunning !== false;
             const args = terminateRunning
-              ? ["--phone", slotId, "launch", "--terminate-running-process", bundleId]
-              : ["--phone", slotId, "launch", bundleId];
+              ? ["--phone", phone, "launch", "--terminate-running-process", bundleId]
+              : ["--phone", phone, "launch", bundleId];
             let execRes: Awaited<ReturnType<typeof runX86SimCommand>>;
             try {
               execRes = await runX86SimCommand(args, 25_000);
@@ -2659,14 +2785,14 @@ export function createNodeAgentServer(
                   msg.includes("usage:"))
               ) {
                 execRes = await runX86SimCommand(
-                  ["--phone", slotId, "launch", bundleId],
+                  ["--phone", phone, "launch", bundleId],
                   25_000,
                 );
               } else {
                 throw err;
               }
             }
-            await runX86SimCommand(["--phone", slotId, "wait", "app", "4"], 6_000).catch(
+            await runX86SimCommand(["--phone", phone, "wait", "app", "4"], 6_000).catch(
               () => {},
             );
             sendJson(res, 200, {
@@ -2683,7 +2809,7 @@ export function createNodeAgentServer(
             const bundleId = (jsonBody.bundleId as string).trim();
             const t0 = performance.now();
             await runX86SimCommand(
-              ["--phone", slotId, "terminate", bundleId],
+              ["--phone", phone, "terminate", bundleId],
               15_000,
             ).catch(() => {});
             sendJson(res, 200, {
@@ -2698,7 +2824,7 @@ export function createNodeAgentServer(
 
           if (dataAction === "ax") {
             const execRes = await runX86SimCommand(
-              ["--phone", slotId, "snapshot", "--compact"],
+              ["--phone", phone, "snapshot", "--compact"],
               20_000,
             );
             const raw = config.dryRun
@@ -2723,7 +2849,7 @@ export function createNodeAgentServer(
             const pngPath = join(tmpDir, "frame.png");
             try {
               await runX86SimCommand(
-                ["--phone", slotId, "screenshot", pngPath],
+                ["--phone", phone, "screenshot", pngPath],
                 20_000,
               );
               const pngBytes = await readFile(pngPath);
@@ -2740,14 +2866,14 @@ export function createNodeAgentServer(
               const px = Math.round(jsonBody.x as number);
               const py = Math.round(jsonBody.y as number);
               execRes = await runX86SimCommand(
-                ["--phone", slotId, "tap", String(px), String(py)],
+                ["--phone", phone, "tap", String(px), String(py)],
                 15_000,
               );
             } else {
               const target = (jsonBody.target as string).trim();
               try {
                 execRes = await runX86SimCommand(
-                  ["--phone", slotId, "tap", target, "--after", "none"],
+                  ["--phone", phone, "tap", target, "--after", "none"],
                   15_000,
                 );
               } catch (err) {
@@ -2758,7 +2884,7 @@ export function createNodeAgentServer(
                   msg.includes("usage:")
                 ) {
                   execRes = await runX86SimCommand(
-                    ["--phone", slotId, "tap", target],
+                    ["--phone", phone, "tap", target],
                     15_000,
                   );
                 } else {
@@ -2779,7 +2905,7 @@ export function createNodeAgentServer(
             const text = jsonBody.text as string;
             const secret = Boolean(jsonBody.secret);
             const execRes = await runX86SimCommand(
-              ["--phone", slotId, "type", "--stdin"],
+              ["--phone", phone, "type", "--stdin"],
               15_000,
               { stdinText: text, redactSecret: secret },
             );
@@ -2797,8 +2923,8 @@ export function createNodeAgentServer(
             const key = (jsonBody.key as string).trim().toLowerCase();
             const args =
               key === "home"
-                ? ["--phone", slotId, "home"]
-                : ["--phone", slotId, "key", key === "enter" ? "return" : key];
+                ? ["--phone", phone, "home"]
+                : ["--phone", phone, "key", key === "enter" ? "return" : key];
             const execRes = await runX86SimCommand(args, 15_000);
             sendJson(res, 200, {
               ok: true,
@@ -2817,7 +2943,7 @@ export function createNodeAgentServer(
                 ? jsonBody.distanceRatio
                 : 0.7;
             const execRes = await runX86SimCommand(
-              ["--phone", slotId, "scroll", direction, ratio.toFixed(2)],
+              ["--phone", phone, "scroll", direction, ratio.toFixed(2)],
               15_000,
             );
             sendJson(res, 200, {
@@ -2833,7 +2959,7 @@ export function createNodeAgentServer(
           if (dataAction === "appearance") {
             const mode = jsonBody.mode as "light" | "dark";
             const execRes = await runX86SimCommand(
-              ["--phone", slotId, "ui", "appearance", mode],
+              ["--phone", phone, "ui", "appearance", mode],
               15_000,
             );
             sendJson(res, 200, {
@@ -2849,7 +2975,7 @@ export function createNodeAgentServer(
           if (dataAction === "open-url") {
             const url = (jsonBody.url as string).trim();
             const execRes = await runX86SimCommand(
-              ["--phone", slotId, "openurl", url],
+              ["--phone", phone, "openurl", url],
               15_000,
             );
             sendJson(res, 200, {
@@ -2867,7 +2993,7 @@ export function createNodeAgentServer(
                 ? jsonBody.timeoutSecs
                 : 5;
             const execRes = await runX86SimCommand(
-              ["--phone", slotId, "wait", "still", String(timeoutSecs)],
+              ["--phone", phone, "wait", "still", String(timeoutSecs)],
               (timeoutSecs + 15) * 1000,
             );
             sendJson(res, 200, {
@@ -2885,8 +3011,8 @@ export function createNodeAgentServer(
             const linesRaw = parsedUrl.searchParams.get("lines")?.trim();
             const lines = linesRaw ? Number.parseInt(linesRaw, 10) : 200;
             const args = bid
-              ? ["--phone", slotId, "logs", bid, "--lines", String(lines)]
-              : ["--phone", slotId, "logs"];
+              ? ["--phone", phone, "logs", bid, "--lines", String(lines)]
+              : ["--phone", phone, "logs"];
             const execRes = await runX86SimCommand(args, 20_000);
             sendJson(res, 200, {
               ok: true,
@@ -2901,8 +3027,8 @@ export function createNodeAgentServer(
           if (dataAction === "recover") {
             const args =
               jsonBody.service === "springboard"
-                ? ["recover", slotId, "--service", "springboard", "--wait", "30"]
-                : ["recover", slotId];
+                ? ["recover", phone, "--service", "springboard", "--wait", "30"]
+                : ["recover", phone];
             const execRes = await runX86SimCommand(args, 135_000);
             sendJson(res, 200, {
               ok: true,
@@ -2916,7 +3042,7 @@ export function createNodeAgentServer(
 
           if (dataAction === "install" && installStaged) {
             const execRes = await runX86SimCommand(
-              ["--phone", slotId, "install", installStaged.artifactPath],
+              ["--phone", phone, "install", installStaged.artifactPath],
               120_000,
             );
             const detectedBundle = extractBundleIdFromInstallOutput(
@@ -3127,18 +3253,45 @@ export function createNodeAgentServer(
 
             closeSlotWebSockets(slotId, 1008, "lease_superseded");
             transitioningSlots.add(slotId);
+            const phone = resolvePhoneName(slotId);
             try {
+              const provisionRes = await ensureBurstDeviceProvisioned(phone);
               const startRes = await runX86SimCommand(
-                ["start", slotId, "--wait", String(config.bootWaitSecs)],
+                ["start", phone, "--wait", String(config.bootWaitSecs)],
                 (config.bootWaitSecs + 45) * 1000,
               );
-              const waitRes = await runX86SimCommand(
-                ["--phone", slotId, "wait", "home", String(config.homeWaitSecs)],
-                (config.homeWaitSecs + 30) * 1000,
-              );
+              const executedCommands: string[][] = [
+                ...provisionRes.commands,
+                startRes.command,
+              ];
+              let extraWaitMs = 0;
+              try {
+                const waitRes = await runX86SimCommand(
+                  ["--phone", phone, "wait", "home", String(config.homeWaitSecs)],
+                  (config.homeWaitSecs + 30) * 1000,
+                );
+                executedCommands.push(waitRes.command);
+                extraWaitMs += waitRes.durationMs;
+              } catch (waitErr) {
+                if (!config.bootRetryOnce) {
+                  throw waitErr;
+                }
+                // First boot on a fresh data directory can stall once before Home Screen;
+                // restart cleanly once and wait again when `X86SIM_BOOT_RETRY_ONCE=1`.
+                const restartRes = await runX86SimCommand(
+                  ["restart", phone],
+                  45_000,
+                );
+                const retryWaitRes = await runX86SimCommand(
+                  ["--phone", phone, "wait", "home", String(config.homeWaitSecs)],
+                  (config.homeWaitSecs + 30) * 1000,
+                );
+                executedCommands.push(restartRes.command, retryWaitRes.command);
+                extraWaitMs += restartRes.durationMs + retryWaitRes.durationMs;
+              }
               const completedAtMs = Date.now();
               const totalDurationMs = round2(
-                startRes.durationMs + waitRes.durationMs,
+                provisionRes.durationMs + startRes.durationMs + extraWaitMs,
               );
               slot.state = "active";
               slot.activeLeaseId = incomingLeaseId;
@@ -3162,9 +3315,11 @@ export function createNodeAgentServer(
                     ? "container_wake"
                     : "cold_boot",
                 dryRun: config.dryRun,
+                phoneName: phone,
+                deviceAutoCreated: provisionRes.created,
                 slot: serializeSlot(slot, completedAtMs),
                 command: startRes.command,
-                commands: [startRes.command, waitRes.command],
+                commands: executedCommands,
                 env: startRes.env,
                 binary: startRes.binary,
                 durationMs: totalDurationMs,
@@ -3173,7 +3328,7 @@ export function createNodeAgentServer(
             } catch (err) {
               // Kill any half-booted simulator process and avoid leaving a phantom warm slot.
               try {
-                await runX86SimCommand(["stop", slotId], 15_000);
+                await runX86SimCommand(["stop", phone], 15_000);
               } catch {
                 // Best-effort stop cleanup.
               }
@@ -3208,7 +3363,7 @@ export function createNodeAgentServer(
             transitioningSlots.add(slotId);
             let execRes: Awaited<ReturnType<typeof runX86SimCommand>>;
             try {
-              execRes = await runX86SimCommand(["resume", slotId]);
+              execRes = await runX86SimCommand(["resume", resolvePhoneName(slotId)]);
             } catch (err) {
               if (!existedBefore) {
                 slots.delete(slotId);
@@ -3288,7 +3443,7 @@ export function createNodeAgentServer(
             transitioningSlots.add(slotId);
             let execRes: Awaited<ReturnType<typeof runX86SimCommand>>;
             try {
-              execRes = await runX86SimCommand(["pause", slotId]);
+              execRes = await runX86SimCommand(["pause", resolvePhoneName(slotId)]);
             } catch (err) {
               if (!existedBefore) {
                 slots.delete(slotId);
@@ -3369,7 +3524,7 @@ export function createNodeAgentServer(
             transitioningSlots.add(slotId);
             let execRes: Awaited<ReturnType<typeof runX86SimCommand>>;
             try {
-              execRes = await runX86SimCommand(["stop", slotId]);
+              execRes = await runX86SimCommand(["stop", resolvePhoneName(slotId)]);
             } catch (err) {
               if (!existedBefore) {
                 slots.delete(slotId);
@@ -4031,6 +4186,19 @@ async function main(): Promise<void> {
       10_000,
       1_000,
     ),
+    bootWaitSecs: parseEnvInt(process.env.X86SIM_BOOT_WAIT_SECS, 45, 5),
+    homeWaitSecs: parseEnvInt(process.env.X86SIM_HOME_WAIT_SECS, 180, 15),
+    singleDeviceName: process.env.X86SIM_SINGLE_DEVICE_NAME?.trim() || undefined,
+    autoCreateDevice:
+      process.env.X86SIM_AUTO_CREATE_DEVICE === "1" ||
+      process.env.X86SIM_AUTO_CREATE_DEVICE === "true",
+    deviceModel: process.env.X86SIM_DEVICE_MODEL?.trim() || "iPhone 17 Pro",
+    burstTuning:
+      process.env.X86SIM_BURST_TUNING === "1" ||
+      process.env.X86SIM_BURST_TUNING === "true",
+    bootRetryOnce:
+      process.env.X86SIM_BOOT_RETRY_ONCE === "1" ||
+      process.env.X86SIM_BOOT_RETRY_ONCE === "true",
     dryRun,
   });
 

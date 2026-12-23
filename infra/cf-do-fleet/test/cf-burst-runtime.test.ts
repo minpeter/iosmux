@@ -1,0 +1,1005 @@
+// MIT License — Copyright (c) 2026 minpeter
+//
+// Comprehensive tests for Cloudflare Containers x86sim burst runtime integration:
+// - R2Gateway read-only streaming, prefix scoping & traversal rejection
+// - BurstSimulatorContainer DO scheduling policy (`image` vs `containerSnapshot`),
+//   strict post-`start()` call ordering (`interceptOutboundHttp`, `setInactivityTimeout`),
+//   `enableInternet: false`, lease-renewal inactivity sync, and `/_container/bootstrap` + `/_container/snapshot`
+// - Worker edge `/admin/r2/*` and `/admin/burst/*` fail-closed auth & token separation
+// - `node-agent` burst device auto-provisioning, `singleDeviceName` single-slot guard & AppRun env
+// - End-to-end Python `prepare-r2-runtime.py` + `hydrate-r2.py` SHA-256 verified roundtrip
+
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  buildX86SimSpawnEnv,
+  createNodeAgentServer,
+  resolveRawX86SimBinary,
+} from "../node-agent/src/agent.ts";
+import {
+  BurstSimulatorContainer,
+  type CloudflareContainerHandle,
+  type CloudflareContainerStartOptions,
+  type ContainerDurableObjectState,
+} from "../worker/src/burst-container.ts";
+import workerEntry, {
+  type DurableObjectState,
+  type FleetWorkerEnv,
+  type SqlStorage,
+  type SqlStorageCursor,
+} from "../worker/src/index.ts";
+import {
+  handleR2GatewayRequest,
+  R2Gateway,
+  sanitizeR2ObjectKey,
+  type R2BucketLike,
+  type R2ObjectBodyLike,
+  type R2ObjectLike,
+} from "../worker/src/r2-gateway.ts";
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const FLEET_ROOT = resolve(TEST_DIR, "..");
+
+function execFilePromise(
+  cmd: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((res, rej) => {
+    execFile(cmd, args, { env: env ?? process.env, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        rej(new Error(`${cmd} failed: ${err.message}\nstdout: ${stdout}\nstderr: ${stderr}`));
+      } else {
+        res({ stdout, stderr });
+      }
+    });
+  });
+}
+
+function createMemoryR2Bucket(): {
+  bucket: R2BucketLike;
+  store: Map<string, Uint8Array>;
+} {
+  const store = new Map<string, Uint8Array>();
+
+  const toStream = (bytes: Uint8Array): ReadableStream<Uint8Array> =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    });
+
+  const makeMeta = (key: string, data: Uint8Array): R2ObjectLike => ({
+    key,
+    size: data.byteLength,
+    etag: createHash("sha256").update(data).digest("hex").slice(0, 16),
+    httpEtag: `"${createHash("sha256").update(data).digest("hex").slice(0, 16)}"`,
+    writeHttpMetadata(headers: Headers) {
+      if (key.endsWith(".json")) {
+        headers.set("content-type", "application/json");
+      }
+    },
+  });
+
+  const bucket: R2BucketLike = {
+    async head(key: string) {
+      const data = store.get(key);
+      return data ? makeMeta(key, data) : null;
+    },
+    async get(key: string): Promise<R2ObjectBodyLike | null> {
+      const data = store.get(key);
+      if (!data) return null;
+      return {
+        ...makeMeta(key, data),
+        body: toStream(data),
+      };
+    },
+    async put(key: string, value) {
+      let bytes: Uint8Array;
+      if (typeof value === "string") {
+        bytes = new TextEncoder().encode(value);
+      } else if (value instanceof ArrayBuffer) {
+        bytes = new Uint8Array(value);
+      } else if (ArrayBuffer.isView(value)) {
+        bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      } else if (value && typeof (value as ReadableStream<Uint8Array>).getReader === "function") {
+        const reader = (value as ReadableStream<Uint8Array>).getReader();
+        const chunks: Uint8Array[] = [];
+        while (true) {
+          const { done, value: chunk } = await reader.read();
+          if (done) break;
+          if (chunk) chunks.push(chunk);
+        }
+        bytes = Buffer.concat(chunks);
+      } else {
+        bytes = new Uint8Array(0);
+      }
+      store.set(key, bytes);
+      return makeMeta(key, bytes);
+    },
+    async delete(keys: string | string[]) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) {
+        store.delete(k);
+      }
+    },
+    async list(options) {
+      const prefix = options?.prefix ?? "";
+      const limit = options?.limit ?? 1000;
+      const objects: R2ObjectLike[] = [];
+      for (const [k, v] of Array.from(store.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+        if (!prefix || k.startsWith(prefix)) {
+          objects.push(makeMeta(k, v));
+          if (objects.length >= limit) break;
+        }
+      }
+      return { objects, truncated: false };
+    },
+  };
+
+  return { bucket, store };
+}
+
+function createSqliteState(): {
+  db: DatabaseSync;
+  state: DurableObjectState;
+  getAlarm: () => number | null;
+} {
+  const db = new DatabaseSync(":memory:");
+  let alarmMs: number | null = null;
+  const sql: SqlStorage = {
+    exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): SqlStorageCursor<T> {
+      const stmt = db.prepare(query);
+      const trimmed = query.trim().toUpperCase();
+      if (trimmed.startsWith("SELECT") || trimmed.startsWith("PRAGMA")) {
+        const rows = stmt.all(...bindings) as T[];
+        return { toArray: () => rows };
+      }
+      stmt.run(...bindings);
+      return { toArray: () => [] };
+    },
+  };
+
+  const state: DurableObjectState = {
+    storage: {
+      sql,
+      async getAlarm() {
+        return alarmMs;
+      },
+      async setAlarm(scheduledTime: number | Date) {
+        alarmMs = scheduledTime instanceof Date ? scheduledTime.getTime() : scheduledTime;
+      },
+      async deleteAlarm() {
+        alarmMs = null;
+      },
+    },
+  };
+  return { db, state, getAlarm: () => alarmMs };
+}
+
+describe("Cloudflare Containers x86sim Burst — R2Gateway, Snapshots, Admin & Hydrator", () => {
+  it("enforces read-only streaming, prefix scoping, and traversal rejection on R2Gateway", async () => {
+    const { bucket, store } = createMemoryR2Bucket();
+    const manifestJson = JSON.stringify({ version: 1, runtime_id: "ios-27.2-arm64" });
+    store.set("ios27/manifest.json", new TextEncoder().encode(manifestJson));
+    store.set("ios27/runtime/part-0000", new Uint8Array([1, 2, 3, 4]));
+    store.set("other-tenant/secret.bin", new Uint8Array([9, 9, 9]));
+
+    const gw = new R2Gateway({}, {
+      X86SIM_RUNTIME_R2: bucket,
+      X86SIM_RUNTIME_R2_PREFIX: "ios27",
+    });
+
+    // GET succeeds under prefix with metadata + no-store
+    const resGet = await gw.fetch(new Request("http://runtime.r2/manifest.json"));
+    assert.equal(resGet.status, 200);
+    assert.equal(resGet.headers.get("cache-control"), "private, no-store");
+    assert.equal(resGet.headers.get("content-length"), String(manifestJson.length));
+    assert.ok(resGet.headers.get("etag"));
+    assert.equal(await resGet.text(), manifestJson);
+
+    // HEAD returns content-length without body
+    const resHead = await gw.fetch(
+      new Request("http://runtime.r2/runtime/part-0000", { method: "HEAD" }),
+    );
+    assert.equal(resHead.status, 200);
+    assert.equal(resHead.headers.get("content-length"), "4");
+    assert.equal(await resHead.text(), "");
+
+    // Missing object returns 404
+    const resMissing = await gw.fetch(new Request("http://runtime.r2/runtime/part-9999"));
+    assert.equal(resMissing.status, 404);
+
+    // Mutations are strictly rejected (405)
+    for (const method of ["PUT", "POST", "DELETE", "PATCH"]) {
+      const resMut = await gw.fetch(
+        new Request("http://runtime.r2/manifest.json", { method }),
+      );
+      assert.equal(resMut.status, 405, `Expected 405 for ${method}`);
+    }
+
+    // Traversal and unsafe keys are strictly rejected (400)
+    const badKeys = [
+      "",
+      "/",
+      "/../other-tenant/secret.bin",
+      "/%2e%2e/other-tenant/secret.bin",
+      "/runtime/%2fsecret",
+      "/runtime\\secret",
+      "/runtime/bad%00key",
+      "/a//b",
+      "/" + "a".repeat(600),
+    ];
+    for (const bad of badKeys) {
+      const keyCheck = sanitizeR2ObjectKey(bad, "ios27");
+      assert.equal(keyCheck.ok, false, `Expected sanitizeR2ObjectKey to reject ${JSON.stringify(bad)}`);
+    }
+
+    // Unbound bucket fails closed (503)
+    const unbound = await handleR2GatewayRequest(
+      new Request("http://runtime.r2/manifest.json"),
+      {},
+    );
+    assert.equal(unbound.status, 503);
+  });
+
+  it("enforces post-start() ordering for interceptOutboundHttp & setInactivityTimeout, snapshot mutual exclusion, and /_container/bootstrap + /snapshot persistence", async () => {
+    const agentToken = "tok-burst-snap";
+    let nowMs = 1_760_000_000_000;
+    const { bucket } = createMemoryR2Bucket();
+    const sqlite = createSqliteState();
+
+    const callOrder: string[] = [];
+    const startCalls: CloudflareContainerStartOptions[] = [];
+    const inactivityCalls: number[] = [];
+    const execCalls: Array<{ cmd: string[]; env?: Record<string, string> }> = [];
+    let running = false;
+    let failInterceptOnce = false;
+    let failPrepScriptOnce = false;
+    const fakeR2Export = { kind: "R2GatewayWorkerEntrypoint" };
+
+    const container: CloudflareContainerHandle = {
+      get running() {
+        return running;
+      },
+      images: { base: { tag: "iosmux-burst-base" } },
+      async start(opts) {
+        callOrder.push("start");
+        startCalls.push(opts ?? {});
+        running = true;
+      },
+      async interceptOutboundHttp(host, handler) {
+        callOrder.push(`intercept:${host}`);
+        if (!running) {
+          throw new Error("The container has not been started");
+        }
+        assert.equal(handler, fakeR2Export);
+        if (failInterceptOnce) {
+          failInterceptOnce = false;
+          throw new Error("simulated intercept error");
+        }
+      },
+      async setInactivityTimeout(ms) {
+        callOrder.push(`inactivity:${ms}`);
+        if (!running) {
+          throw new Error("The container has not been started");
+        }
+        inactivityCalls.push(ms);
+      },
+      async exec(cmd, opts) {
+        callOrder.push(`exec:${cmd[0]}`);
+        execCalls.push({ cmd, env: opts?.env });
+        const exitCode = failPrepScriptOnce ? 1 : 0;
+        failPrepScriptOnce = false;
+        return {
+          async output() {
+            return {
+              exitCode,
+              stdout: new TextEncoder().encode("prepared"),
+              stderr: new TextEncoder().encode(exitCode ? "unmount busy" : ""),
+            };
+          },
+        };
+      },
+      async snapshotContainer(opts) {
+        callOrder.push(`snapshot:${opts?.name ?? ""}`);
+        return {
+          id: "snap-epyc-v2-001",
+          name: opts?.name ?? "x86sim-burst",
+          size: 665_831_942,
+        };
+      },
+      async destroy() {
+        callOrder.push("destroy");
+        running = false;
+      },
+      getTcpPort() {
+        return {
+          async fetch(req: Request) {
+            const u = new URL(req.url);
+            return new Response(JSON.stringify({ ok: true, path: u.pathname }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          },
+        };
+      },
+    };
+
+    const doState: ContainerDurableObjectState = {
+      ...sqlite.state,
+      container,
+      exports: { R2Gateway: fakeR2Export },
+    };
+
+    const makeDo = (extraEnv: Record<string, unknown> = {}) =>
+      new BurstSimulatorContainer(doState, {
+        FLEET_AGENT_TOKEN: agentToken,
+        X86SIM_RUNTIME_R2: bucket,
+        X86SIM_RUNTIME_R2_HOST: "runtime.r2",
+        X86SIM_RUNTIME_MANIFEST_SHA256: "b".repeat(64),
+        BURST_SLEEP_AFTER_MS: "120000",
+        BURST_READY_INITIAL_DELAY_MS: "1",
+        nowMs: () => nowMs,
+        sleepImpl: async () => {},
+        ...extraEnv,
+      });
+
+    try {
+      // 1. If interceptOutboundHttp fails post-start(), container MUST be destroyed cleanly without state leak!
+      failInterceptOnce = true;
+      const burstDo = makeDo();
+      await assert.rejects(() =>
+        burstDo.fetch(
+          new Request("https://burst.internal/_container/bootstrap", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${agentToken}`,
+            },
+            body: JSON.stringify({ slotId: "builder-1", instance: "standard-4" }),
+          }),
+        ),
+      );
+      assert.equal(running, false);
+      assert.deepEqual(callOrder.slice(0, 3), ["start", "intercept:runtime.r2", "destroy"]);
+
+      // 2. Successful Stage-1 bootstrap (base image + internal R2 intercept + enableInternet: false)
+      callOrder.length = 0;
+      const bootRes = await burstDo.fetch(
+        new Request("https://burst.internal/_container/bootstrap", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({
+            slotId: "builder-1",
+            instance: { vcpu: 4, memoryMib: 12288, diskMb: 28000 },
+          }),
+        }),
+      );
+      assert.equal(bootRes.status, 200);
+      const bootBody = (await bootRes.json()) as {
+        ok: boolean;
+        r2Intercepted: boolean;
+        snapshotId: string | null;
+      };
+      assert.equal(bootBody.ok, true);
+      assert.equal(bootBody.r2Intercepted, true);
+      assert.equal(bootBody.snapshotId, null);
+
+      // Verify exact post-start() ordering & options
+      assert.equal(callOrder[0], "start");
+      assert.equal(callOrder[1], "intercept:runtime.r2");
+      assert.ok(callOrder[2]?.startsWith("inactivity:"));
+      const lastStart = startCalls[startCalls.length - 1];
+      assert.equal(lastStart?.enableInternet, false);
+      assert.deepEqual(lastStart?.image, { tag: "iosmux-burst-base" });
+      assert.equal(lastStart?.containerSnapshot, undefined);
+      assert.deepEqual(lastStart?.instance, { vcpu: 4, memoryMib: 12288, diskMb: 28000 });
+      assert.equal(lastStart?.env?.X86SIM_RUNTIME_R2_URL, "http://runtime.r2");
+      assert.equal(lastStart?.env?.X86SIM_RUNTIME_MANIFEST_SHA256, "b".repeat(64));
+
+      // 3. Failed prepare-snapshot.sh returns 502 SNAPSHOT_PREP_FAILED without calling snapshotContainer()
+      failPrepScriptOnce = true;
+      const failedSnapRes = await burstDo.fetch(
+        new Request("https://burst.internal/_container/snapshot", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({ name: "ios27-warm-epyc", pruneForeignAot: true }),
+        }),
+      );
+      assert.equal(failedSnapRes.status, 502);
+
+      // 4. Successful POST /_container/snapshot persists lastSnapshot in SQLite across DO eviction!
+      const snapRes = await burstDo.fetch(
+        new Request("https://burst.internal/_container/snapshot", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({
+            name: "ios27-warm-epyc",
+            stopSimulators: true,
+            unmountRuntime: true,
+            pruneForeignAot: true,
+            remountAfter: true,
+          }),
+        }),
+      );
+      assert.equal(snapRes.status, 200);
+      const snapBody = (await snapRes.json()) as {
+        ok: boolean;
+        snapshot: { id: string; size: number };
+      };
+      assert.equal(snapBody.snapshot.id, "snap-epyc-v2-001");
+      assert.equal(execCalls[execCalls.length - 2]?.cmd[0], "/opt/iosmux-fleet/prepare-snapshot.sh");
+      assert.equal(execCalls[execCalls.length - 2]?.env?.PRUNE_FOREIGN_AOT, "1");
+      assert.deepEqual(execCalls[execCalls.length - 1]?.cmd, [
+        "/opt/iosmux-fleet/mount-runtime.sh",
+        "--mount",
+      ]);
+
+      // Sleep builder container & recreate DO with X86SIM_SNAPSHOT_ID configured
+      await burstDo.fetch(
+        new Request("https://burst.internal/slots/builder-1/sleep", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({ force: true }),
+        }),
+      );
+      assert.equal(running, false);
+
+      // 5. Rehydrated DO preserves lastSnapshot AND restores from containerSnapshot (NOT image!)
+      const warmDo = makeDo({ X86SIM_SNAPSHOT_ID: "snap-epyc-v2-001" });
+      const healthRes = await warmDo.fetch(
+        new Request("https://burst.internal/_container/health", {
+          headers: { authorization: `Bearer ${agentToken}` },
+        }),
+      );
+      const healthBody = (await healthRes.json()) as {
+        configuredSnapshotId: string;
+        r2InterceptHost: string;
+        lastSnapshot: { id: string; name: string; size: number } | null;
+      };
+      assert.equal(healthBody.configuredSnapshotId, "snap-epyc-v2-001");
+      assert.equal(healthBody.r2InterceptHost, "runtime.r2");
+      assert.equal(healthBody.lastSnapshot?.id, "snap-epyc-v2-001");
+      assert.equal(healthBody.lastSnapshot?.size, 665_831_942);
+
+      // Wake slot on standard-3 from Warm Snapshot v2
+      const wakeRes = await warmDo.fetch(
+        new Request("https://burst.internal/slots/burst-7/wake", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({
+            leaseId: "lease-warm-7",
+            fenceToken: 5,
+            leaseExpiresAtMs: nowMs + 300_000,
+          }),
+        }),
+      );
+      assert.equal(wakeRes.status, 200);
+      const warmStart = startCalls[startCalls.length - 1];
+      assert.deepEqual(warmStart?.containerSnapshot, { id: "snap-epyc-v2-001" });
+      assert.equal(warmStart?.image, undefined);
+      assert.equal(warmStart?.instance, "standard-3");
+      assert.equal(warmStart?.enableInternet, false);
+      assert.equal(warmStart?.env?.X86SIM_SINGLE_DEVICE_NAME, "cf-warm");
+      assert.equal(warmStart?.env?.X86SIM_RUNTIME_R2_URL, undefined);
+
+      // 5b. Default wrangler.jsonc sets X86SIM_RUNTIME_R2_HOST="runtime.r2" WITHOUT binding X86SIM_RUNTIME_R2:
+      //     must NOT trigger interceptOutboundHttp or inject X86SIM_RUNTIME_R2_URL!
+      await warmDo.fetch(
+        new Request("https://burst.internal/slots/burst-7/sleep", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({ force: true }),
+        }),
+      );
+      const noR2Do = makeDo({
+        X86SIM_RUNTIME_R2: undefined,
+        X86SIM_RUNTIME_R2_HOST: "runtime.r2",
+        X86SIM_SNAPSHOT_ID: undefined,
+      });
+      const noR2Wake = await noR2Do.fetch(
+        new Request("https://burst.internal/slots/burst-8/wake", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({
+            leaseId: "lease-local-8",
+            fenceToken: 10,
+            leaseExpiresAtMs: nowMs + 300_000,
+          }),
+        }),
+      );
+      assert.equal(noR2Wake.status, 200);
+      const noR2Body = (await noR2Wake.json()) as { r2Intercepted: boolean };
+      assert.equal(noR2Body.r2Intercepted, false);
+      assert.equal(
+        startCalls[startCalls.length - 1]?.env?.X86SIM_RUNTIME_R2_URL,
+        undefined,
+      );
+
+      // 6. Keepalive extending lease to 40 minutes updates setInactivityTimeout >= 40m + grace!
+      const prevInactivityCount = inactivityCalls.length;
+      const kaRes = await noR2Do.fetch(
+        new Request("https://burst.internal/slots/burst-8/keepalive", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({
+            leaseId: "lease-local-8",
+            fenceToken: 10,
+            leaseExpiresAtMs: nowMs + 2_400_000,
+          }),
+        }),
+      );
+      assert.equal(kaRes.status, 200);
+      assert.equal(inactivityCalls.length, prevInactivityCount + 1);
+      assert.ok(inactivityCalls[inactivityCalls.length - 1] >= 2_400_000 + 90_000);
+    } finally {
+      sqlite.db.close();
+    }
+  });
+
+  it("gates Worker /admin/r2/* and /admin/burst/* behind ALLOW_BURST_ADMIN and FLEET_AGENT_TOKEN", async () => {
+    const { bucket } = createMemoryR2Bucket();
+    const forwardedBurstCalls: Array<{ name: string; method: string; path: string }> = [];
+
+    const makeEnv = (allowAdmin: string): FleetWorkerEnv => ({
+      FLEET_COORDINATOR: {
+        idFromName: (n: string) => n,
+        get: () => ({
+          async fetch() {
+            return new Response("should not hit coordinator", { status: 500 });
+          },
+        }),
+      },
+      BURST_CONTAINER: {
+        idFromName: (n: string) => n,
+        get: (id: unknown) => ({
+          async fetch(input: RequestInfo | URL, init?: RequestInit) {
+            const req = input instanceof Request ? input : new Request(input, init);
+            const u = new URL(req.url);
+            forwardedBurstCalls.push({
+              name: String(id),
+              method: req.method,
+              path: u.pathname,
+            });
+            return new Response(JSON.stringify({ ok: true, forwardedPath: u.pathname }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          },
+        }),
+      },
+      X86SIM_RUNTIME_R2: bucket,
+      X86SIM_RUNTIME_R2_PREFIX: "stage-v1",
+      FLEET_API_TOKEN: "api-tok",
+      FLEET_AGENT_TOKEN: "agent-tok",
+      ALLOW_BURST_ADMIN: allowAdmin,
+    });
+
+    const ctx = { waitUntil() {} };
+
+    // 1. Disabled by default (404 even with valid FLEET_AGENT_TOKEN)
+    const disabledRes = await workerEntry.fetch(
+      new Request("https://fleet.local/admin/r2/__list__", {
+        headers: { authorization: "Bearer agent-tok" },
+      }),
+      makeEnv("false"),
+      ctx,
+    );
+    assert.equal(disabledRes.status, 404);
+
+    // 2. Rejects FLEET_API_TOKEN with 401 (strict agent-token scope)
+    const wrongTok = await workerEntry.fetch(
+      new Request("https://fleet.local/admin/r2/__list__", {
+        headers: { authorization: "Bearer api-tok" },
+      }),
+      makeEnv("true"),
+      ctx,
+    );
+    assert.equal(wrongTok.status, 401);
+
+    // 3. Rejects traversal / unsafe keys on PUT:
+    //    - WHATWG URL normalizes `/admin/r2/%2e%2e/escape` -> `/admin/escape` (never hits /admin/r2/, fails auth)
+    //    - URL-surviving encoded separators, double-encoded dotdot, and NUL bytes return 400 INVALID_R2_KEY
+    const normalizedEscape = await workerEntry.fetch(
+      new Request("https://fleet.local/admin/r2/%2e%2e/escape", {
+        method: "PUT",
+        headers: { authorization: "Bearer agent-tok" },
+        body: "nope",
+      }),
+      makeEnv("true"),
+      ctx,
+    );
+    assert.equal(normalizedEscape.status, 401);
+
+    for (const badPath of [
+      "/admin/r2/runtime/%2fescape",
+      "/admin/r2/runtime/%252e%252e/escape",
+      "/admin/r2/runtime/bad%00key",
+    ]) {
+      const badPut = await workerEntry.fetch(
+        new Request(`https://fleet.local${badPath}`, {
+          method: "PUT",
+          headers: { authorization: "Bearer agent-tok" },
+          body: "nope",
+        }),
+        makeEnv("true"),
+        ctx,
+      );
+      assert.equal(badPut.status, 400, `Expected 400 for ${badPath}`);
+      const badJson = (await badPut.json()) as { code: string };
+      assert.equal(badJson.code, "INVALID_R2_KEY");
+    }
+
+    // 4. PUT -> HEAD -> LIST -> DELETE roundtrip scoped under prefix
+    const env = makeEnv("true");
+    const putRes = await workerEntry.fetch(
+      new Request("https://fleet.local/admin/r2/runtime/part-0000", {
+        method: "PUT",
+        headers: { authorization: "Bearer agent-tok" },
+        body: "chunk-bytes",
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(putRes.status, 200);
+    const putJson = (await putRes.json()) as { key: string; size: number };
+    assert.equal(putJson.key, "stage-v1/runtime/part-0000");
+    assert.equal(putJson.size, 11);
+
+    const headRes = await workerEntry.fetch(
+      new Request("https://fleet.local/admin/r2/runtime/part-0000", {
+        method: "HEAD",
+        headers: { authorization: "Bearer agent-tok" },
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get("content-length"), "11");
+
+    const listRes = await workerEntry.fetch(
+      new Request("https://fleet.local/admin/r2/__list__", {
+        headers: { authorization: "Bearer agent-tok" },
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as { keys: Array<{ key: string }> };
+    assert.equal(listJson.keys.length, 1);
+    assert.equal(listJson.keys[0]?.key, "stage-v1/runtime/part-0000");
+
+    const delRes = await workerEntry.fetch(
+      new Request("https://fleet.local/admin/r2/runtime/part-0000", {
+        method: "DELETE",
+        headers: { authorization: "Bearer agent-tok" },
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(delRes.status, 200);
+
+    // 5. /admin/burst/:slot/* forwards cleanly to admin-scoped BURST_CONTAINER DO stub
+    const snapAdminRes = await workerEntry.fetch(
+      new Request("https://fleet.local/admin/burst/snap-builder-1/snapshot", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer agent-tok",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ name: "ios-warm" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(snapAdminRes.status, 200);
+    assert.deepEqual(forwardedBurstCalls[0], {
+      name: "cf-admin::snap-builder-1",
+      method: "POST",
+      path: "/_container/snapshot",
+    });
+
+    const badMethod = await workerEntry.fetch(
+      new Request("https://fleet.local/admin/burst/snap-builder-1/snapshot", {
+        method: "GET",
+        headers: { authorization: "Bearer agent-tok" },
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(badMethod.status, 405);
+  });
+
+  it("provisions single-slot burst devices cleanly in node-agent and enforces AppRun env & maxActiveSlots === 1 guard", async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), "iosmux-burst-agent-"));
+    try {
+      // Create fake extracted x86sim v0.18.0 layout with DARLING_ID + bin/
+      const x86Root = join(tmpRoot, "x86sim");
+      const appDir = join(x86Root, "app", "0.18.0");
+      const releaseDir = join(appDir, "tools", "launcher", "target", "release");
+      await mkdir(releaseDir, { recursive: true });
+      await mkdir(join(appDir, "bin"), { recursive: true });
+      await writeFile(join(appDir, "DARLING_ID"), "darling-abc123\n");
+      const fakeBin = join(releaseDir, "x86sim");
+      await writeFile(fakeBin, "#!/bin/sh\nexit 0\n");
+      await chmod(fakeBin, 0o755);
+
+      const resolved = await resolveRawX86SimBinary({ envX86SimRoot: x86Root });
+      const { injected } = await buildX86SimSpawnEnv(resolved, {
+        baseEnv: {},
+        homeDir: tmpRoot,
+      });
+      assert.equal(injected.X86SIM_APP, appDir);
+      assert.equal(injected.X86SIM_VERSION, "0.18.0");
+      assert.equal(injected.X86SIM_DARLING_ID, "darling-abc123");
+      assert.equal(injected.A64_PREFIX_HEAL, "0");
+
+      // Multi-slot host MUST reject singleDeviceName!
+      assert.throws(
+        () =>
+          createNodeAgentServer({
+            nodeId: "bm-multi",
+            authToken: "tok",
+            maxActiveSlots: 4,
+            singleDeviceName: "cf-warm",
+            dryRun: true,
+          }),
+        /singleDeviceName is only allowed on single-slot/,
+      );
+
+      // Single-slot burst container auto-creates `cf-warm` + lean tuning when device dir is missing
+      const emptyProc = join(tmpRoot, "empty-proc");
+      await mkdir(emptyProc, { recursive: true });
+      const agent = createNodeAgentServer({
+        nodeId: "cf-burst-test",
+        host: "127.0.0.1",
+        port: 0,
+        authToken: "tok-burst",
+        maxActiveSlots: 1,
+        maxWarmSlots: 1,
+        singleDeviceName: "cf-warm",
+        autoCreateDevice: true,
+        burstTuning: true,
+        deviceModel: "iPhone 17 Pro",
+        envX86SimRoot: x86Root,
+        procDir: emptyProc,
+        dryRun: true,
+      });
+      await new Promise<void>((res) => agent.server.listen(0, "127.0.0.1", res));
+
+      try {
+        const res1 = await fetch(`${agent.getAddressUrl()}/slots/burst-99/boot`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer tok-burst",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ leaseId: "lease-99", fenceToken: 1 }),
+        });
+        assert.equal(res1.status, 200);
+        const body1 = (await res1.json()) as {
+          ok: boolean;
+          phoneName: string;
+          deviceAutoCreated: boolean;
+          commands: string[][];
+          slot: { slotId: string; state: string };
+        };
+        assert.equal(body1.ok, true);
+        assert.equal(body1.phoneName, "cf-warm");
+        assert.equal(body1.deviceAutoCreated, true);
+        assert.equal(body1.slot.slotId, "burst-99");
+        assert.equal(body1.slot.state, "active");
+        // Verify device create + lean tuning + start + wait home all targeted `cf-warm`
+        const flatCmds = body1.commands.map((c) => c.slice(1).join(" "));
+        assert.ok(flatCmds.includes("device create --model iPhone 17 Pro cf-warm"));
+        assert.ok(flatCmds.includes("aot --device cf-warm features preset lean"));
+        assert.ok(flatCmds.includes("aot --device cf-warm features set wallpaper off"));
+        assert.ok(flatCmds.includes("aot --device cf-warm features set widgets off"));
+        assert.ok(flatCmds.includes("--phone cf-warm fidelity fast"));
+        assert.ok(flatCmds.includes("start cf-warm --wait 45"));
+        assert.ok(flatCmds.includes("--phone cf-warm wait home 120"));
+
+        // Now pre-create `var/device-a64-cf-warm` (simulating Warm Snapshot v2!) -> skips create!
+        await mkdir(join(x86Root, "var", "device-a64-cf-warm"), { recursive: true });
+        const res2 = await fetch(`${agent.getAddressUrl()}/slots/burst-100/boot`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer tok-burst",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ leaseId: "lease-100", fenceToken: 2 }),
+        });
+        assert.equal(res2.status, 200);
+        const body2 = (await res2.json()) as {
+          deviceAutoCreated: boolean;
+          commands: string[][];
+        };
+        assert.equal(body2.deviceAutoCreated, false);
+        assert.equal(body2.commands.length, 2);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("roundtrips prepare-r2-runtime.py -> HTTP -> hydrate-r2.py with SHA-256 verification and fail-closed tamper detection", async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), "iosmux-hydrate-e2e-"));
+    const stageDir = join(tmpRoot, "stage");
+    const srcSqfs = join(tmpRoot, "ios-27.2-test-extracted.sqfs");
+    const srcAotDir = join(tmpRoot, "src-aot");
+    const outAssets = join(tmpRoot, "out-assets");
+    const outRoot = join(tmpRoot, "out-root");
+    const outScratch = join(tmpRoot, "out-scratch");
+
+    // Create 2.5 MiB random payload (chunked at 1 MiB -> 3 chunks!) + sample AOT cache file
+    const sqfsPayload = randomBytes(2 * 1024 * 1024 + 512 * 1024);
+    await writeFile(srcSqfs, sqfsPayload);
+    await mkdir(srcAotDir, { recursive: true });
+    const aotBytes = Buffer.from("EPYC-9684X-JIT-CACHE-PAYLOAD");
+    await writeFile(join(srcAotDir, "dyld_708c4b840006004d.jc"), aotBytes);
+
+    const prepScript = join(FLEET_ROOT, "scripts", "prepare-r2-runtime.py");
+    const hydrateScript = join(
+      FLEET_ROOT,
+      "worker",
+      "containers",
+      "burst-sim",
+      "hydrate-r2.py",
+    );
+
+    const server = createServer(async (req, res) => {
+      const rel = (req.url ?? "/").replace(/^\/+/, "");
+      const filePath = resolve(stageDir, rel);
+      if (!filePath.startsWith(stageDir)) {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
+      try {
+        const data = await readFile(filePath);
+        res.writeHead(200, { "content-length": data.length });
+        res.end(data);
+      } catch {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    try {
+      const prepOut = await execFilePromise("python3", [
+        prepScript,
+        "--runtime-id",
+        "ios-27.2-test-arm64",
+        "--sqfs",
+        srcSqfs,
+        "--aot-dir",
+        srcAotDir,
+        "--aot-dir-name",
+        "jc-test",
+        "--chunk-mib",
+        "1",
+        "--output-dir",
+        stageDir,
+      ]);
+      const shaMatch = /X86SIM_RUNTIME_MANIFEST_SHA256=([0-9a-f]{64})/.exec(prepOut.stdout);
+      assert.ok(shaMatch, `Expected manifest SHA256 in output:\n${prepOut.stdout}`);
+      const manifestSha = shaMatch[1];
+
+      await new Promise<void>((res) => server.listen(0, "127.0.0.1", res));
+      const addr = server.address();
+      assert.ok(addr && typeof addr === "object");
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      // 1. Valid SHA-256 pinned hydration succeeds byte-for-byte!
+      await execFilePromise("python3", [hydrateScript], {
+        ...process.env,
+        X86SIM_RUNTIME_R2_URL: baseUrl,
+        X86SIM_RUNTIME_MANIFEST_SHA256: manifestSha,
+        X86SIM_ASSETS_DIR: outAssets,
+        X86SIM_ROOT: outRoot,
+        X86SIM_SCRATCH: outScratch,
+      });
+
+      const hydratedSqfs = await readFile(join(outAssets, "ios-27.2-test-extracted.sqfs"));
+      assert.deepEqual(new Uint8Array(hydratedSqfs), new Uint8Array(sqfsPayload));
+      const runtimeIdTxt = (await readFile(join(outAssets, "runtime-id.txt"), "utf8")).trim();
+      assert.equal(runtimeIdTxt, "ios-27.2-test-arm64");
+      const hydratedAot = await readFile(
+        join(outScratch, "jc-test", "dyld_708c4b840006004d.jc"),
+      );
+      assert.deepEqual(new Uint8Array(hydratedAot), new Uint8Array(aotBytes));
+
+      // 2. Wrong manifest SHA-256 fails closed!
+      await assert.rejects(() =>
+        execFilePromise("python3", [hydrateScript], {
+          ...process.env,
+          X86SIM_RUNTIME_R2_URL: baseUrl,
+          X86SIM_RUNTIME_MANIFEST_SHA256: "0".repeat(64),
+          X86SIM_ASSETS_DIR: join(tmpRoot, "bad-manifest-assets"),
+          X86SIM_ROOT: outRoot,
+          X86SIM_SCRATCH: outScratch,
+        }),
+      );
+
+      // 3. Tampered chunk fails closed (per-part SHA-256 mismatch) & leaves no partial file!
+      const part0Path = join(stageDir, "runtime", "part-0000");
+      const part0Orig = await readFile(part0Path);
+      const tampered = Buffer.from(part0Orig);
+      tampered[0] ^= 0xff;
+      await writeFile(part0Path, tampered);
+
+      const tamperAssets = join(tmpRoot, "tamper-assets");
+      await assert.rejects(() =>
+        execFilePromise("python3", [hydrateScript], {
+          ...process.env,
+          X86SIM_RUNTIME_R2_URL: baseUrl,
+          X86SIM_RUNTIME_MANIFEST_SHA256: manifestSha,
+          X86SIM_ASSETS_DIR: tamperAssets,
+          X86SIM_ROOT: outRoot,
+          X86SIM_SCRATCH: outScratch,
+        }),
+      );
+      await assert.rejects(() =>
+        readFile(join(tamperAssets, "ios-27.2-test-extracted.sqfs")),
+      );
+
+      // 4. External insecure HTTP URL is rejected fail-closed!
+      await assert.rejects(() =>
+        execFilePromise("python3", [hydrateScript], {
+          ...process.env,
+          X86SIM_RUNTIME_R2_URL: "http://evil.example.com",
+          X86SIM_ASSETS_DIR: tamperAssets,
+          X86SIM_ROOT: outRoot,
+          X86SIM_SCRATCH: outScratch,
+        }),
+      );
+    } finally {
+      await new Promise<void>((res) => server.close(() => res()));
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

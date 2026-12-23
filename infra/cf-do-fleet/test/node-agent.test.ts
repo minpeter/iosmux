@@ -857,6 +857,7 @@ exit 0
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     };
 
+    const emptyProcDir = await mkdtemp(join(tmpdir(), "iosmux-hb-proc-"));
     const agent = createNodeAgentServer({
       nodeId: "bm-hb-loop",
       host: "127.0.0.1",
@@ -864,6 +865,7 @@ exit 0
       authToken: "hb-tok",
       dryRun: true,
       autoRotateIdleSlots: false,
+      procDir: emptyProcDir,
       coordinatorUrl: "https://coord.local",
       heartbeatIntervalMs: 25,
       heartbeatTimeoutMs: 40,
@@ -883,6 +885,7 @@ exit 0
       );
     } finally {
       await agent.close();
+      await rm(emptyProcDir, { recursive: true, force: true });
     }
   });
 

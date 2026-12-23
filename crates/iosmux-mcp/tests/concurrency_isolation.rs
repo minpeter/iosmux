@@ -3427,3 +3427,202 @@ async fn concurrent_duplicate_http_session_release_returns_without_drain_deadloc
     handle.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn replaced_same_id_session_isolates_leases_snapshots_recordings_and_trajectory() {
+    let dir = unique_temp_dir("same-id-replacement");
+    let dev_a = Arc::new(MockDevice::new("dev-a", "ScreenA"));
+    let dev_b = Arc::new(MockDevice::new("dev-b", "ScreenB"));
+    let traj_root = dir.join("trajectories");
+    let traj_cfg = TrajectoryConfig::resolve(Some(&traj_root)).unwrap();
+    let traj = TrajectoryCollector::new(Some(traj_cfg), "mcp", "test-mcp");
+    let srv = build_test_server(
+        &dir,
+        vec![Arc::clone(&dev_a), Arc::clone(&dev_b)],
+        HashMap::new(),
+    )
+    .with_trajectory(traj)
+    .with_session_drain_timeout(Duration::from_millis(120));
+    let lease_mgr = srv.lease_manager().clone();
+
+    let sid = "reuse-agent";
+    let s1_record = dir.join("s1-record.jsonl");
+    let s2_record = dir.join("s2-record.jsonl");
+
+    // Create generation S1 with its own record_path.
+    let setup_s1 = srv
+        .handle_message(tool_call_msg(
+            1,
+            "iosmux_session",
+            json!({
+                "_session_id": sid,
+                "action": "set",
+                "record_path": s1_record.display().to_string(),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(setup_s1["result"]["isError"], false);
+
+    // Hold dev-b externally so S1's `iosmux_lease acquire(wait_secs=5)` blocks in the FIFO queue.
+    lease_mgr
+        .acquire("dev-b", "external-holder", 120, Some("busy".into()))
+        .unwrap();
+
+    // Launch two in-flight requests on S1:
+    // (1) `iosmux_tap(return_diff=true)` on dev-a paused behind `tap_barrier`.
+    // (2) `iosmux_lease(action=acquire, wait_secs=5)` waiting on dev-b.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    dev_a.set_tap_barrier(Some(Arc::clone(&barrier)));
+
+    let srv_tap = srv.clone();
+    let s1_tap_task = tokio::spawn(async move {
+        srv_tap
+            .handle_message(tool_call_msg(
+                2,
+                "iosmux_tap",
+                json!({
+                    "_session_id": sid,
+                    "device_id": "dev-a",
+                    "text": "StaleS1Tap",
+                    "return_diff": true,
+                }),
+            ))
+            .await
+            .unwrap()
+    });
+
+    let wait_enter = tokio::time::Instant::now() + Duration::from_secs(5);
+    while dev_a.inflight.load(Ordering::SeqCst) == 0 {
+        assert!(tokio::time::Instant::now() < wait_enter);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let srv_lease = srv.clone();
+    let s1_lease_task = tokio::spawn(async move {
+        srv_lease
+            .handle_message(tool_call_msg(
+                3,
+                "iosmux_lease",
+                json!({
+                    "_session_id": sid,
+                    "action": "acquire",
+                    "device_id": "dev-b",
+                    "wait_secs": 5,
+                }),
+            ))
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Force-teardown S1 after the 120ms drain timeout -> S1 is removed from the registry.
+    let rel_rep = srv.release_session(sid).await;
+    assert!(rel_rep.existed);
+    assert_eq!(srv.active_session_count(), 0);
+
+    // Recreate a brand-new generation S2 with the exact same ID `"reuse-agent"` and a fresh
+    // `record_path`, while S1's orphaned requests are still running.
+    let setup_s2 = srv
+        .handle_message(tool_call_msg(
+            4,
+            "iosmux_session",
+            json!({
+                "_session_id": sid,
+                "action": "set",
+                "record_path": s2_record.display().to_string(),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(setup_s2["result"]["isError"], false);
+
+    // Unblock both orphaned S1 requests.
+    lease_mgr
+        .release("dev-b", Some("external-holder"), false)
+        .unwrap();
+    barrier.wait().await;
+    dev_a.set_tap_barrier(None);
+
+    let s1_lease_resp = s1_lease_task.await.unwrap();
+    assert_eq!(
+        s1_lease_resp["result"]["isError"], true,
+        "S1 lease wait finishing after S2 replaced S1 must fail closed, got: {s1_lease_resp}"
+    );
+    assert!(
+        s1_lease_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("closed or expired"),
+        "expected closed/expired error, got: {s1_lease_resp}"
+    );
+    // Orphaned lease acquired by S1 must be released cleanly, never attached to S2.
+    assert!(
+        lease_mgr
+            .list()
+            .unwrap()
+            .into_iter()
+            .all(|l| l.device_id != "dev-b"),
+        "dev-b lease must not remain held after S1 was replaced by S2"
+    );
+
+    let _s1_tap_resp = s1_tap_task.await.unwrap();
+
+    // S2's recording file must contain zero entries from S1's finishing `iosmux_tap`.
+    if s2_record.exists() {
+        let s2_rec_txt = std::fs::read_to_string(&s2_record).unwrap();
+        assert!(
+            !s2_rec_txt.contains("StaleS1Tap"),
+            "S1 tool call must never append to S2 record_path: {s2_rec_txt}"
+        );
+    }
+
+    // S2 must NOT have inherited S1's snapshot baseline for `dev-a`: S2's first `iosmux_observe`
+    // must return the full AX tree rather than "The screen did not change."
+    let s2_obs = srv
+        .handle_message(tool_call_msg(
+            5,
+            "iosmux_observe",
+            json!({
+                "_session_id": sid,
+                "device_id": "dev-a",
+                "include_image": false,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(s2_obs["result"]["isError"], false);
+    let obs_text = s2_obs["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        !obs_text.starts_with("The screen did not change."),
+        "S1 must not seed S2's snapshot baseline; got: {obs_text}"
+    );
+
+    // S2's trajectory run (identified by containing `iosmux_observe`) must not contain `StaleS1Tap`.
+    let s2_traj_dir = traj_root.join(trajectory_dir_name_for_session(sid));
+    let mut found_s2_run = false;
+    if s2_traj_dir.exists() {
+        for entry in std::fs::read_dir(&s2_traj_dir).unwrap().flatten() {
+            let p = entry.path().join("events.jsonl");
+            if p.exists() {
+                let txt = std::fs::read_to_string(&p).unwrap_or_default();
+                if txt.contains("iosmux_observe") {
+                    found_s2_run = true;
+                    assert!(
+                        !txt.contains("StaleS1Tap"),
+                        "S1 step leaked into S2 trajectory run: {txt}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        found_s2_run,
+        "expected S2 trajectory run with iosmux_observe"
+    );
+
+    let _ = srv.release_session(sid).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

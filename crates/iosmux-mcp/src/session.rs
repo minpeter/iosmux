@@ -296,6 +296,13 @@ pub struct SessionRequestGuard {
 }
 
 impl SessionRequestGuard {
+    /// Clone the exact `SessionState` `Arc` entered by this request so downstream handlers
+    /// enforce session generation identity (`Arc::ptr_eq`) even if a named session is torn down
+    /// after a drain timeout and recreated with the same ID.
+    pub fn state_arc(&self) -> Arc<Mutex<SessionState>> {
+        Arc::clone(&self.state)
+    }
+
     /// Deterministically decrement `in_flight_requests`, refresh `last_active_at`, and notify
     /// any waiting `release_session` drainer before returning.
     pub async fn finish(mut self) {
@@ -351,6 +358,36 @@ pub struct SessionReleaseReport {
     pub released_devices: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checked_in_ephemeral_clones: Vec<String>,
+}
+
+tokio::task_local! {
+    static REQUEST_SESSION_BINDING: (String, Arc<Mutex<SessionState>>);
+}
+
+/// Bind an active request's `(session_id, state_arc)` for the lifetime of `fut` so every
+/// session lookup, lease recording, snapshot/defaults update, and post-call bookkeeping step
+/// validates exact session generation identity (`Arc::ptr_eq`) and never leaks state into a
+/// newly created replacement session sharing the same ID.
+pub async fn scope_request_session<F>(
+    session_id: String,
+    state: Arc<Mutex<SessionState>>,
+    fut: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    REQUEST_SESSION_BINDING
+        .scope((session_id, state), fut)
+        .await
+}
+
+/// Return the bound `SessionState` `Arc` for `session_id` when running inside
+/// [`scope_request_session`] for that same `session_id`.
+pub fn current_bound_session_for(session_id: &str) -> Option<Arc<Mutex<SessionState>>> {
+    REQUEST_SESSION_BINDING
+        .try_with(|(bound_id, bound_arc)| (bound_id == session_id).then(|| Arc::clone(bound_arc)))
+        .ok()
+        .flatten()
 }
 
 /// Registry holding isolated per-session `SessionState` instances and per-device mutation locks.
@@ -476,23 +513,41 @@ impl SessionRegistry {
         guard.contains_key(session_id)
     }
 
-    /// Returns `true` iff `session_id` exists and is not currently closing.
+    /// Look up `session_id` only if it still refers to the exact session generation (`Arc`) bound
+    /// to the current request (when running inside [`scope_request_session`]).
+    ///
+    /// Returns `None` if `session_id` is absent OR was torn down and replaced by a new session
+    /// instance sharing the same ID.
+    pub fn get_bound_session(&self, session_id: &str) -> Option<Arc<Mutex<SessionState>>> {
+        let cur = self.get_existing_session(session_id)?;
+        if let Some(bound) = current_bound_session_for(session_id)
+            && !Arc::ptr_eq(&cur, &bound)
+        {
+            return None;
+        }
+        Some(cur)
+    }
+
+    /// Returns `true` iff `session_id` exists, matches the current request's bound session
+    /// generation (when scoped), and is not currently closing.
     pub async fn has_active_session(&self, session_id: &str) -> bool {
-        let Some(state_arc) = self.get_existing_session(session_id) else {
+        let Some(state_arc) = self.get_bound_session(session_id) else {
             return false;
         };
         !state_arc.lock().await.closing
     }
 
-    /// Look up a pre-existing, non-closing session without ever creating or resurrecting one.
+    /// Look up a pre-existing, non-closing session matching the current request's bound session
+    /// generation without ever creating or resurrecting one.
     ///
     /// Returns `Err("session `<id>` is closed or expired")` if `session_id` is missing from the
-    /// registry or has already begun closing (`closing == true`).
+    /// registry, was replaced by a newer session instance, or has already begun closing
+    /// (`closing == true`).
     pub async fn require_active_session(
         &self,
         session_id: &str,
     ) -> Result<Arc<Mutex<SessionState>>, String> {
-        let Some(state_arc) = self.get_existing_session(session_id) else {
+        let Some(state_arc) = self.get_bound_session(session_id) else {
             return Err(format!("session `{session_id}` is closed or expired"));
         };
         if state_arc.lock().await.closing {
@@ -501,8 +556,63 @@ impl SessionRegistry {
         Ok(state_arc)
     }
 
-    /// Atomically verify `session_id` is still active (exists, matches `expected` when provided,
-    /// and has `closing == false`) and record `(device_id, fencing_token)`.
+    /// Record an accessibility snapshot baseline for `device_id` ONLY if `session_id` still
+    /// matches the current request's bound session generation and is not closing.
+    pub async fn record_snapshot_if_active(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        snap: &iosmux_core::AxSnapshot,
+    ) -> Option<iosmux_core::AxSnapshot> {
+        let sess_arc = self.get_bound_session(session_id)?;
+        let mut guard = sess_arc.lock().await;
+        if guard.closing {
+            return None;
+        }
+        guard
+            .last_snapshots
+            .insert(device_id.to_string(), snap.clone())
+    }
+
+    /// Release an orphaned/aborted lease on `device_id` owned by `owner` ONLY if no active or
+    /// draining session (same generation or replacement sharing `session_id`) currently tracks
+    /// `device_id`, and clear `device_id` from `session_id`'s tracked leases only when it still
+    /// refers to the current request's bound generation.
+    pub async fn release_orphan_lease_if_unheld(
+        &self,
+        session_id: &str,
+        expected: Option<&Arc<Mutex<SessionState>>>,
+        device_id: &str,
+        owner: &str,
+    ) {
+        let bound = current_bound_session_for(session_id);
+        let effective_expected = expected.or(bound.as_ref());
+        let current_opt = self.get_existing_session(session_id);
+        let (is_same_generation, held_by_current) = match (&current_opt, effective_expected) {
+            (Some(cur), Some(exp)) => {
+                let same = Arc::ptr_eq(cur, exp);
+                let held = cur.lock().await.leased_devices.contains(device_id);
+                (same, held)
+            }
+            (Some(cur), None) => {
+                let held = cur.lock().await.leased_devices.contains(device_id);
+                (true, held)
+            }
+            (None, _) => (false, false),
+        };
+        if is_same_generation {
+            let _ = self.lease_manager.release(device_id, Some(owner), false);
+            if let Some(cur) = current_opt {
+                cur.lock().await.clear_lease(device_id);
+            }
+        } else if !held_by_current {
+            let _ = self.lease_manager.release(device_id, Some(owner), false);
+        }
+    }
+
+    /// Atomically verify `session_id` is still active (exists, matches `expected` or the current
+    /// request's bound session generation, and has `closing == false`) and record
+    /// `(device_id, fencing_token)`.
     ///
     /// If the session was closed, expired, or replaced while a lease acquisition/wait was
     /// in-flight, immediately releases `device_id` owned by `owner` unless a live/draining
@@ -516,8 +626,10 @@ impl SessionRegistry {
         owner: &str,
         fencing_token: u64,
     ) -> Result<(), String> {
+        let bound = current_bound_session_for(session_id);
+        let effective_expected = expected.or(bound.as_ref());
         let active_opt = self.get_existing_session(session_id);
-        match (&active_opt, expected) {
+        match (&active_opt, effective_expected) {
             (Some(cur), Some(exp)) if !Arc::ptr_eq(cur, exp) => {
                 let held_by_replacement = cur.lock().await.leased_devices.contains(device_id);
                 if !held_by_replacement {

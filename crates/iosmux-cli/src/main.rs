@@ -6739,6 +6739,9 @@ async fn main() -> Result<()> {
                                     max_idle_secs,
                                 ));
                                 hb.pulse();
+                                for prev_hb in heartbeats.values() {
+                                    prev_hb.pulse();
+                                }
                                 heartbeats.insert(dev_id.clone(), hb);
                                 acquired_leases.insert(dev_id.clone(), acquired_lease);
                                 if !already_held.contains(&dev_id) {

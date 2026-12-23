@@ -1581,7 +1581,7 @@ mod tests {
         let script = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
         let args = vec!["-c".to_string(), script];
 
-        let err = run_external_with_timeout("/bin/sh", &args, None, Duration::from_millis(350), 1)
+        let err = run_external_with_timeout("/bin/sh", &args, None, Duration::from_millis(1000), 1)
             .await
             .unwrap_err();
         assert!(matches!(err, IosmuxError::Timeout { .. }));

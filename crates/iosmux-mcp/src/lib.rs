@@ -572,6 +572,7 @@ pub struct McpServer {
     default_record_path: Option<PathBuf>,
     default_record_lock: Arc<Mutex<()>>,
     ephemeral_pool: EphemeralSimPool,
+    session_drain_timeout: Duration,
 }
 
 impl McpServer {
@@ -589,6 +590,7 @@ impl McpServer {
             default_record_path: None,
             default_record_lock: Arc::new(Mutex::new(())),
             ephemeral_pool: EphemeralSimPool::default_store(),
+            session_drain_timeout: session::DEFAULT_SESSION_DRAIN_TIMEOUT,
         }
     }
 
@@ -609,6 +611,13 @@ impl McpServer {
     /// Override the `EphemeralSimPool` (useful for tests with mock `SimctlRunner`).
     pub fn with_ephemeral_pool(mut self, pool: EphemeralSimPool) -> Self {
         self.ephemeral_pool = pool;
+        self
+    }
+
+    /// Override the bounded drain timeout waited by `release_session` / `DELETE /mcp` before
+    /// forcing teardown of in-flight requests (default: 30s).
+    pub fn with_session_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.session_drain_timeout = timeout;
         self
     }
 
@@ -633,11 +642,22 @@ impl McpServer {
         session_id: &str,
         expected_residual_in_flight: usize,
     ) -> SessionReleaseReport {
+        self.release_session_internal(session_id, expected_residual_in_flight, false)
+            .await
+    }
+
+    async fn release_session_internal(
+        &self,
+        session_id: &str,
+        expected_residual_in_flight: usize,
+        already_claimed_closing: bool,
+    ) -> SessionReleaseReport {
         self.sessions
             .release_session_with_cleanup(
                 session_id,
                 expected_residual_in_flight,
-                session::DEFAULT_SESSION_DRAIN_TIMEOUT,
+                already_claimed_closing,
+                self.session_drain_timeout,
                 |owner, clones| async move {
                     self.cleanup_session_ephemeral_clones(owner, clones).await
                 },
@@ -672,7 +692,7 @@ impl McpServer {
         let expired_ids = self.sessions.collect_idle_evictable_sessions(idle_timeout);
         let mut reports = Vec::with_capacity(expired_ids.len());
         for id in expired_ids {
-            reports.push(self.release_session(&id).await);
+            reports.push(self.release_session_internal(&id, 0, true).await);
         }
         reports
     }
@@ -689,6 +709,25 @@ impl McpServer {
         self
     }
 
+    /// Compute the lease heartbeat `max_idle_secs` for `device_id`, scaled to cover the target
+    /// host's `effective_lock_timeout_secs()` (and device timeout) with a 300s minimum floor,
+    /// matching CLI `exec_single_device`.
+    fn device_heartbeat_max_idle_secs(&self, device_id: &str) -> u64 {
+        let dev_cfg = self.config.devices.iter().find(|d| d.id == device_id);
+        let host_lock_timeout = dev_cfg
+            .and_then(|d| d.host.as_deref())
+            .and_then(|h| self.config.hosts.get(h))
+            .or_else(|| {
+                let drv = self.router.find(device_id)?;
+                let h = drv.host_name()?;
+                self.config.hosts.get(h)
+            })
+            .map(|h| h.effective_lock_timeout_secs())
+            .unwrap_or(0);
+        let device_timeout = dev_cfg.map(|d| d.timeout_secs).unwrap_or(0);
+        host_lock_timeout.max(device_timeout).max(300)
+    }
+
     /// Acquire the centralized per-device serialization lock, enforce session-scoped auto-lease
     /// with atomic fencing verification / idle-expiry recovery, and attach a progress-gated
     /// `LeaseHeartbeatGuard` covering both crawl-permit waits and tool execution.
@@ -699,7 +738,7 @@ impl McpServer {
         op: &str,
         wait_secs: u64,
     ) -> Result<DeviceMutationGuard, String> {
-        let session_arc = self.sessions.get_or_create_session(session_id);
+        let session_arc = self.sessions.require_active_session(session_id).await?;
         let owner = session_lease_owner(session_id);
         let lease_managed = self.auto_lease
             && LeaseManager::auto_lease_enabled()
@@ -708,7 +747,13 @@ impl McpServer {
         let (device_lock, acquired_lease) = if lease_managed && wait_secs > 0 {
             // Wait path: acquire/wait on FIFO lease queue BEFORE locking the in-process device
             // mutex so the current lease owner can continue running and release cleanly.
-            let existing_token = { session_arc.lock().await.fencing_token(device_id) };
+            let existing_token = {
+                let st = session_arc.lock().await;
+                if st.closing {
+                    return Err(format!("session `{session_id}` is closed or expired"));
+                }
+                st.fencing_token(device_id)
+            };
             let maybe_lease = if let Some(token) = existing_token {
                 let mgr = self.lease_manager().clone();
                 let dev = device_id.to_string();
@@ -728,10 +773,21 @@ impl McpServer {
                 match res {
                     Ok(opt) => {
                         if let Some(ref l) = opt {
-                            session_arc
-                                .lock()
-                                .await
-                                .record_lease(device_id, l.fencing_token);
+                            self.sessions
+                                .record_lease_if_active(
+                                    session_id,
+                                    Some(&session_arc),
+                                    device_id,
+                                    &owner,
+                                    l.fencing_token,
+                                )
+                                .await?;
+                        } else {
+                            let active_arc =
+                                self.sessions.require_active_session(session_id).await?;
+                            if !Arc::ptr_eq(&active_arc, &session_arc) {
+                                return Err(format!("session `{session_id}` is closed or expired"));
+                            }
                         }
                         opt
                     }
@@ -754,10 +810,15 @@ impl McpServer {
                     )
                     .await
                     .map_err(|e| e.to_string())?;
-                session_arc
-                    .lock()
-                    .await
-                    .record_lease(device_id, acquired.fencing_token);
+                self.sessions
+                    .record_lease_if_active(
+                        session_id,
+                        Some(&session_arc),
+                        device_id,
+                        &owner,
+                        acquired.fencing_token,
+                    )
+                    .await?;
                 Some(acquired)
             };
 
@@ -766,6 +827,21 @@ impl McpServer {
                 .device_mutation_lock(device_id)
                 .lock_owned()
                 .await;
+
+            // Re-verify session liveness after waiting on device_lock.
+            let active_res = self.sessions.require_active_session(session_id).await;
+            if active_res.is_err()
+                || active_res
+                    .as_ref()
+                    .is_ok_and(|cur| !Arc::ptr_eq(cur, &session_arc))
+            {
+                if existing_token.is_none()
+                    || self.sessions.get_existing_session(session_id).is_none()
+                {
+                    let _ = self.lease_manager().release(device_id, Some(&owner), false);
+                }
+                return Err(format!("session `{session_id}` is closed or expired"));
+            }
 
             // Re-verify fencing under device_lock to close any TOCTOU window.
             let verified = if let Some(lease) = maybe_lease {
@@ -798,8 +874,18 @@ impl McpServer {
                 .device_mutation_lock(device_id)
                 .lock_owned()
                 .await;
+            let active_arc = self.sessions.require_active_session(session_id).await?;
+            if !Arc::ptr_eq(&active_arc, &session_arc) {
+                return Err(format!("session `{session_id}` is closed or expired"));
+            }
             let lease = if lease_managed {
-                let existing_token = { session_arc.lock().await.fencing_token(device_id) };
+                let existing_token = {
+                    let st = session_arc.lock().await;
+                    if st.closing {
+                        return Err(format!("session `{session_id}` is closed or expired"));
+                    }
+                    st.fencing_token(device_id)
+                };
                 let mgr = self.lease_manager().clone();
                 let dev = device_id.to_string();
                 let own = owner.clone();
@@ -818,10 +904,20 @@ impl McpServer {
                 match res {
                     Ok(opt) => {
                         if let Some(ref l) = opt {
-                            session_arc
-                                .lock()
-                                .await
-                                .record_lease(device_id, l.fencing_token);
+                            self.sessions
+                                .record_lease_if_active(
+                                    session_id,
+                                    Some(&session_arc),
+                                    device_id,
+                                    &owner,
+                                    l.fencing_token,
+                                )
+                                .await?;
+                        } else {
+                            let cur = self.sessions.require_active_session(session_id).await?;
+                            if !Arc::ptr_eq(&cur, &session_arc) {
+                                return Err(format!("session `{session_id}` is closed or expired"));
+                            }
                         }
                         opt
                     }
@@ -842,23 +938,38 @@ impl McpServer {
 
         // Always start a progress-gated heartbeat guard whenever a device lease is held so
         // waiting >60s behind a Phase A host build or executing multi-step tools never lets
-        // the lease expire mid-call.
+        // the lease expire mid-call. Scale max_idle_secs with the target host's lock timeout.
+        let heartbeat_max_idle_secs = self.device_heartbeat_max_idle_secs(device_id);
         let heartbeat = if let Some(ref lease) = acquired_lease {
+            let current_matches = self
+                .sessions
+                .get_existing_session(session_id)
+                .is_some_and(|cur| Arc::ptr_eq(&cur, &session_arc));
+            let mut st = session_arc.lock().await;
+            if !current_matches || st.closing {
+                let already_tracked = current_matches && st.leased_devices.contains(device_id);
+                drop(st);
+                if !already_tracked {
+                    let _ = self.lease_manager().release(device_id, Some(&owner), false);
+                }
+                return Err(format!("session `{session_id}` is closed or expired"));
+            }
             let hb = Arc::new(LeaseHeartbeatGuard::start(
                 self.lease_manager().clone(),
                 device_id.to_string(),
                 owner,
                 lease.fencing_token,
                 DEFAULT_AUTO_LEASE_TTL_SECS,
-                300,
+                heartbeat_max_idle_secs,
             ));
             hb.pulse();
-            session_arc
-                .lock()
-                .await
-                .register_heartbeat(device_id, Arc::clone(&hb));
+            st.register_heartbeat(device_id, Arc::clone(&hb));
             Some(hb)
         } else {
+            let active_arc = self.sessions.require_active_session(session_id).await?;
+            if !Arc::ptr_eq(&active_arc, &session_arc) {
+                return Err(format!("session `{session_id}` is closed or expired"));
+            }
             None
         };
 
@@ -1474,13 +1585,12 @@ impl McpServer {
         if !lease_managed {
             return Ok(());
         }
-        let Some(sess_arc) = self.sessions.get_existing_session(session_id) else {
-            return Err(format!(
-                "fencing check failed for `{device_id}`: session `{session_id}` was closed"
-            ));
-        };
+        let sess_arc = self.sessions.require_active_session(session_id).await?;
         let (token_opt, hb_stopped) = {
             let guard = sess_arc.lock().await;
+            if guard.closing {
+                return Err(format!("session `{session_id}` is closed or expired"));
+            }
             let stopped = guard.is_heartbeat_stopped(device_id);
             if !stopped {
                 guard.pulse_heartbeat(device_id);
@@ -1529,6 +1639,7 @@ impl McpServer {
         F: Future<Output = Result<T, String>>,
     {
         if verify_lease {
+            self.sessions.require_active_session(session_id).await?;
             self.sessions
                 .pulse_device_heartbeat(session_id, device_id)
                 .await?;
@@ -1543,9 +1654,12 @@ impl McpServer {
                     p.host
                 ));
             }
-            if verify_lease && permit.is_some() {
-                self.verify_active_device_lease(session_id, device_id)
-                    .await?;
+            if verify_lease {
+                self.sessions.require_active_session(session_id).await?;
+                if permit.is_some() {
+                    self.verify_active_device_lease(session_id, device_id)
+                        .await?;
+                }
             }
             if let Some(ref p) = permit {
                 tokio::select! {
@@ -1920,6 +2034,9 @@ impl McpServer {
                         let owner = explicit_owner
                             .map(ToOwned::to_owned)
                             .unwrap_or_else(|| default_owner.clone());
+                        if owner == default_owner {
+                            self.sessions.require_active_session(session_id).await?;
+                        }
                         let ttl = args.get("ttl_secs").and_then(Value::as_u64).unwrap_or(900);
                         let wait_secs = args
                             .get("wait_secs")
@@ -1958,12 +2075,16 @@ impl McpServer {
                             }
                         }
                         .map_err(|e| e.to_string())?;
-                        if lease.owner == default_owner
-                            && let Some(sess) = self.sessions.get_existing_session(session_id)
-                        {
-                            sess.lock()
-                                .await
-                                .record_lease(&lease.device_id, lease.fencing_token);
+                        if lease.owner == default_owner {
+                            self.sessions
+                                .record_lease_if_active(
+                                    session_id,
+                                    None,
+                                    &lease.device_id,
+                                    &lease.owner,
+                                    lease.fencing_token,
+                                )
+                                .await?;
                         }
                         Ok(ToolOutput::json_val(
                             &serde_json::to_value(lease).unwrap_or(Value::Null),
@@ -1989,16 +2110,23 @@ impl McpServer {
                             ));
                         }
                         let effective_owner = explicit_owner.unwrap_or(default_owner.as_str());
+                        if effective_owner == default_owner {
+                            self.sessions.require_active_session(session_id).await?;
+                        }
                         let ttl = args.get("ttl_secs").and_then(Value::as_u64).unwrap_or(900);
                         let lease = mgr
                             .renew(target, Some(effective_owner), ttl)
                             .map_err(|e| e.to_string())?;
-                        if lease.owner == default_owner
-                            && let Some(sess) = self.sessions.get_existing_session(session_id)
-                        {
-                            sess.lock()
-                                .await
-                                .record_lease(&lease.device_id, lease.fencing_token);
+                        if lease.owner == default_owner {
+                            self.sessions
+                                .record_lease_if_active(
+                                    session_id,
+                                    None,
+                                    &lease.device_id,
+                                    &lease.owner,
+                                    lease.fencing_token,
+                                )
+                                .await?;
                         }
                         Ok(ToolOutput::json_val(
                             &serde_json::to_value(lease).unwrap_or(Value::Null),
@@ -3068,6 +3196,9 @@ impl McpServer {
                 let owner = explicit_owner
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| default_owner.clone());
+                if owner == default_owner {
+                    self.sessions.require_active_session(&effective_sid).await?;
+                }
                 let ttl_secs = args.get("ttl_secs").and_then(Value::as_u64).unwrap_or(600);
                 let wait_secs = args
                     .get("wait_secs")
@@ -3105,10 +3236,15 @@ impl McpServer {
                 }
                 .map_err(|e| e.to_string())?;
                 if lease.owner == default_owner {
-                    let sess = self.sessions.get_or_create_session(&effective_sid);
-                    sess.lock()
-                        .await
-                        .record_lease(&lease.device_id, lease.fencing_token);
+                    self.sessions
+                        .record_lease_if_active(
+                            &effective_sid,
+                            None,
+                            &lease.device_id,
+                            &lease.owner,
+                            lease.fencing_token,
+                        )
+                        .await?;
                 }
                 return Ok(ToolOutput::json_val(&json!({ "ok": true, "lease": lease })));
             }
@@ -3156,8 +3292,11 @@ impl McpServer {
             _ => {}
         }
 
-        let session_arc = self.sessions.get_or_create_session(&effective_sid);
+        let session_arc = self.sessions.require_active_session(&effective_sid).await?;
         let mut guard = session_arc.lock().await;
+        if guard.closing {
+            return Err(format!("session `{effective_sid}` is closed or expired"));
+        }
         guard.touch();
         match action.as_str() {
             "get" => {}
@@ -3521,7 +3660,9 @@ impl McpServer {
 
         // Select device and acquire its `DeviceMutationGuard` ONLY AFTER the build stage has
         // succeeded, so a >300s `xcodebuild` never holds a device idle or expires its lease
-        // mid-build (even when `device_id` was explicitly supplied).
+        // mid-build (even when `device_id` was explicitly supplied). First verify the session
+        // was not closed or removed while the build was running.
+        self.sessions.require_active_session(session_id).await?;
         let owner = session_lease_owner(session_id);
         let (device_id, drv, device_guard, lease) = if let Some(explicit) = args
             .get("device_id")
@@ -3570,6 +3711,9 @@ impl McpServer {
                                 break;
                             }
                             Err(err) => {
+                                if !self.sessions.has_active_session(session_id).await {
+                                    return Err(err);
+                                }
                                 last_err = Some(err);
                             }
                         }
@@ -3586,6 +3730,7 @@ impl McpServer {
             if let Some(found) = picked {
                 found
             } else if wait_secs > 0 && self.auto_lease && LeaseManager::auto_lease_enabled() {
+                self.sessions.require_active_session(session_id).await?;
                 // All eligible devices are currently leased (either before routing or via TOCTOU):
                 // gather all artifact/form-factor eligible device IDs in priority order and wait
                 // in the FIFO lease queue.
@@ -3612,26 +3757,39 @@ impl McpServer {
                     )
                     .await
                     .map_err(|e| e.to_string())?;
-                if let Some(sess_arc) = self.sessions.get_existing_session(session_id) {
-                    sess_arc
-                        .lock()
-                        .await
-                        .record_lease(&waited_lease.device_id, waited_lease.fencing_token);
-                } else {
-                    let sess_arc = self.sessions.get_or_create_session(session_id);
-                    sess_arc
-                        .lock()
-                        .await
-                        .record_lease(&waited_lease.device_id, waited_lease.fencing_token);
-                }
                 let chosen = waited_lease.device_id;
-                let d = self
-                    .router
-                    .find(&chosen)
-                    .ok_or_else(|| format!("routed device `{chosen}` missing"))?;
-                let guard = self
-                    .acquire_device_mutation_guard(session_id, &chosen, "dev", 0)
+                self.sessions
+                    .record_lease_if_active(
+                        session_id,
+                        None,
+                        &chosen,
+                        &owner,
+                        waited_lease.fencing_token,
+                    )
                     .await?;
+                let d = match self.router.find(&chosen) {
+                    Some(d) => d,
+                    None => {
+                        let _ = self.lease_manager().release(&chosen, Some(&owner), false);
+                        if let Some(sess_arc) = self.sessions.get_existing_session(session_id) {
+                            sess_arc.lock().await.clear_lease(&chosen);
+                        }
+                        return Err(format!("routed device `{chosen}` missing"));
+                    }
+                };
+                let guard = match self
+                    .acquire_device_mutation_guard(session_id, &chosen, "dev", 0)
+                    .await
+                {
+                    Ok(g) => g,
+                    Err(err) => {
+                        let _ = self.lease_manager().release(&chosen, Some(&owner), false);
+                        if let Some(sess_arc) = self.sessions.get_existing_session(session_id) {
+                            sess_arc.lock().await.clear_lease(&chosen);
+                        }
+                        return Err(err);
+                    }
+                };
                 let l = guard.lease.clone();
                 (chosen, d, guard, l)
             } else {
@@ -3642,15 +3800,18 @@ impl McpServer {
 
         let (bundle_id, snap, inline_image) = self
             .with_crawl_permit(session_id, &device_id, &drv, true, async {
+                self.sessions.require_active_session(session_id).await?;
                 device_guard.pulse_or_clear().await?;
                 drv.prepare().await.map_err(|e| e.to_string())?;
 
+                self.sessions.require_active_session(session_id).await?;
                 device_guard.pulse_or_clear().await?;
                 let bundle_id = match &artifact {
                     AppArtifact::BundleId { id } => id.clone(),
                     _ => drv.install(&artifact).await.map_err(|e| e.to_string())?,
                 };
 
+                self.sessions.require_active_session(session_id).await?;
                 device_guard.pulse_or_clear().await?;
                 drv.open(&bundle_id).await.map_err(|e| e.to_string())?;
 
@@ -3677,11 +3838,13 @@ impl McpServer {
         // Update ONLY this session's isolated `last_snapshots`, `device_id`, and `bundle_id`.
         if let Some(sess_arc) = self.sessions.get_existing_session(session_id) {
             let mut sguard = sess_arc.lock().await;
-            if let Some(ref s) = snap {
-                sguard.last_snapshots.insert(device_id.clone(), s.clone());
+            if !sguard.closing {
+                if let Some(ref s) = snap {
+                    sguard.last_snapshots.insert(device_id.clone(), s.clone());
+                }
+                sguard.device_id = Some(device_id.clone());
+                sguard.bundle_id = Some(bundle_id.clone());
             }
-            sguard.device_id = Some(device_id.clone());
-            sguard.bundle_id = Some(bundle_id.clone());
         }
 
         // Optional managed preview/stream service
@@ -4830,6 +4993,9 @@ impl McpServer {
                 let owner = explicit_owner
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| default_owner.clone());
+                if owner == default_owner {
+                    self.sessions.require_active_session(session_id).await?;
+                }
                 let mut spec = EphemeralCheckoutSpec::new(template_udid, owner);
                 spec.ttl_secs = args
                     .get("ttl")
@@ -4856,13 +5022,26 @@ impl McpServer {
                     .checkout(host, hcfg, &spec)
                     .await
                     .map_err(|e| e.to_string())?;
-                if record.owner == default_owner
-                    && let Some(sess_arc) = self.sessions.get_existing_session(session_id)
-                {
-                    sess_arc
-                        .lock()
-                        .await
-                        .record_ephemeral_clone(host, &record.clone_udid);
+                if record.owner == default_owner {
+                    let keep_res = match self.sessions.get_existing_session(session_id) {
+                        Some(sess_arc) => {
+                            let mut st = sess_arc.lock().await;
+                            if st.closing {
+                                Err(format!("session `{session_id}` is closed or expired"))
+                            } else {
+                                st.record_ephemeral_clone(host, &record.clone_udid);
+                                Ok(())
+                            }
+                        }
+                        None => Err(format!("session `{session_id}` is closed or expired")),
+                    };
+                    if let Err(err) = keep_res {
+                        let _ = self
+                            .ephemeral_pool
+                            .checkin(hcfg, &record.clone_udid, Some(&record.owner))
+                            .await;
+                        return Err(err);
+                    }
                 }
                 return Ok(ToolOutput::json_val(&json!({
                     "ok": true,
@@ -7865,6 +8044,229 @@ mod tests {
             1,
             "step 2 of iosmux_flow must not run after heartbeat stops"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closed_or_missing_session_never_resurrects_in_dev_or_mutation_guard_and_heartbeat_scales()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct CountInstallOpenDriver {
+            id: String,
+            host: Option<String>,
+            install_calls: Arc<AtomicUsize>,
+            open_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl IosDriver for CountInstallOpenDriver {
+            fn id(&self) -> &str {
+                &self.id
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::IphoneSim
+            }
+            fn host_name(&self) -> Option<&str> {
+                self.host.as_deref()
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities {
+                    supports_simulator_app: true,
+                    native_ax_tree: true,
+                    ..Default::default()
+                }
+            }
+            async fn health_check(&self) -> CoreResult<HealthReport> {
+                Ok(HealthReport {
+                    device_id: self.id.clone(),
+                    kind: DeviceKind::IphoneSim,
+                    status: HealthStatus::Ready,
+                    summary: "ready".into(),
+                    details: vec![],
+                    checked_at: Utc::now(),
+                })
+            }
+            async fn prepare(&self) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn install(&self, _: &AppArtifact) -> CoreResult<String> {
+                self.install_calls.fetch_add(1, Ordering::SeqCst);
+                Ok("com.example.demo".into())
+            }
+            async fn open(&self, _: &str) -> CoreResult<()> {
+                self.open_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn terminate(&self, _: &str) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn snapshot_ax(&self) -> CoreResult<AxSnapshot> {
+                Ok(AxSnapshot {
+                    source: AxSource::X86Sim,
+                    point_width: 393.0,
+                    point_height: 852.0,
+                    front_bundle_id: Some("com.example.demo".into()),
+                    rev: String::new(),
+                    screen_identity: String::new(),
+                    nodes: vec![],
+                }
+                .finalize())
+            }
+            async fn screenshot(&self, out_path: &Path) -> CoreResult<FrameMeta> {
+                Ok(FrameMeta {
+                    path: out_path.to_path_buf(),
+                    width: 4,
+                    height: 4,
+                    bytes: 16,
+                    captured_at: Utc::now(),
+                })
+            }
+            async fn tap(&self, _: f32, _: f32) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn scroll(&self, _: ScrollDir, _: f32) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn set_appearance(&self, _: Appearance) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn park(&self) -> CoreResult<()> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-mcp-r2-unit-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let demo_app = dir.join("Demo.app");
+        std::fs::create_dir_all(&demo_app).unwrap();
+        std::fs::write(demo_app.join("Info.plist"), "<plist/>").unwrap();
+
+        let mut hosts = HashMap::new();
+        hosts.insert(
+            "mac-long".to_string(),
+            iosmux_core::HostConfig {
+                transport: iosmux_core::HostTransport::Local,
+                lock_timeout_secs: Some(600),
+                ..Default::default()
+            },
+        );
+        hosts.insert(
+            "mac-short".to_string(),
+            iosmux_core::HostConfig {
+                transport: iosmux_core::HostTransport::Local,
+                lock_timeout_secs: Some(120),
+                ..Default::default()
+            },
+        );
+
+        let dev_long: iosmux_core::DeviceConfig = serde_json::from_value(json!({
+            "id": "dev-long",
+            "driver": "sim",
+            "kind": "iphone_sim",
+            "host": "mac-long",
+            "enabled": true,
+        }))
+        .unwrap();
+        let dev_short: iosmux_core::DeviceConfig = serde_json::from_value(json!({
+            "id": "dev-short",
+            "driver": "sim",
+            "kind": "iphone_sim",
+            "host": "mac-short",
+            "enabled": true,
+        }))
+        .unwrap();
+        let cfg = IosmuxConfig {
+            hosts,
+            devices: vec![dev_long, dev_short],
+            ..Default::default()
+        };
+
+        let install_calls = Arc::new(AtomicUsize::new(0));
+        let open_calls = Arc::new(AtomicUsize::new(0));
+        let drv_long = Arc::new(CountInstallOpenDriver {
+            id: "dev-long".into(),
+            host: Some("mac-long".into()),
+            install_calls: Arc::clone(&install_calls),
+            open_calls: Arc::clone(&open_calls),
+        });
+        let drv_short = Arc::new(CountInstallOpenDriver {
+            id: "dev-short".into(),
+            host: Some("mac-short".into()),
+            install_calls: Arc::clone(&install_calls),
+            open_calls: Arc::clone(&open_calls),
+        });
+        let router = Arc::new(TaskRouter::new(vec![drv_long, drv_short]));
+        let lease_mgr = LeaseManager::at_dir(dir.join("leases"));
+        let srv = McpServer::new(cfg, router).with_lease_manager(lease_mgr);
+
+        // 1. Heartbeat max_idle_secs scales with host effective_lock_timeout_secs() (min 300s).
+        assert_eq!(srv.device_heartbeat_max_idle_secs("dev-long"), 600);
+        assert_eq!(srv.device_heartbeat_max_idle_secs("dev-short"), 300);
+        assert_eq!(srv.device_heartbeat_max_idle_secs("unknown-dev"), 300);
+
+        // 2. Removed session: neither `acquire_device_mutation_guard` nor `dev_tool_inner`
+        //    may recreate the session, acquire a lease, or call `install`/`open`.
+        let guard_err = srv
+            .acquire_device_mutation_guard("ghost-sid", "dev-long", "dev", 0)
+            .await
+            .err()
+            .expect("missing session must fail acquire_device_mutation_guard");
+        assert!(guard_err.contains("closed or expired"), "got: {guard_err}");
+        assert_eq!(srv.active_session_count(), 0);
+        assert!(srv.lease_manager().list().unwrap().is_empty());
+
+        let dev_err = srv
+            .dev_tool_inner(
+                "ghost-sid",
+                json!({
+                    "target": demo_app.display().to_string(),
+                    "device_id": "dev-long",
+                    "mode": "run",
+                    "include_image": false,
+                }),
+            )
+            .await
+            .err()
+            .expect("missing session must fail dev_tool_inner after build stage");
+        assert!(dev_err.contains("closed or expired"), "got: {dev_err}");
+        assert_eq!(srv.active_session_count(), 0);
+        assert!(srv.lease_manager().list().unwrap().is_empty());
+        assert_eq!(install_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(open_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Closing session (`closing == true`): `dev_tool_inner` also refuses to lease or mutate.
+        let (closing_sid, closing_arc) = srv.sessions.create_http_session();
+        closing_arc.lock().await.closing = true;
+        let closing_err = srv
+            .dev_tool_inner(
+                &closing_sid,
+                json!({
+                    "target": demo_app.display().to_string(),
+                    "device_id": "dev-long",
+                    "mode": "run",
+                    "include_image": false,
+                }),
+            )
+            .await
+            .err()
+            .expect("closing session must fail dev_tool_inner");
+        assert!(
+            closing_err.contains("closed or expired"),
+            "got: {closing_err}"
+        );
+        assert!(srv.lease_manager().list().unwrap().is_empty());
+        assert_eq!(install_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(open_calls.load(Ordering::SeqCst), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

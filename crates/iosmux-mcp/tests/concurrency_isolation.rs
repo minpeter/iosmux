@@ -2831,15 +2831,34 @@ async fn hashed_lease_owner_hides_raw_session_id_and_trajectory_dirs_are_collisi
         list2.body
     );
 
-    // 3. Distinct session IDs whose sanitized prefixes match (`a:b` vs `a?b`) get distinct trajectory dirs!
+    // 3. Trajectory subdirectory names are hash-only (`session-default` for default;
+    //    `session-s-<sha256_16>` for non-default sessions), never embedding raw bearer
+    //    `Mcp-Session-Id` values on disk and never colliding on distinct IDs like `a:b` vs `a?b`.
+    assert_eq!(
+        trajectory_dir_name_for_session("default"),
+        "session-default"
+    );
+    let raw_traj_dir = trajectory_dir_name_for_session(raw_sid);
+    assert!(
+        !raw_traj_dir.contains(raw_sid),
+        "trajectory dir must never embed raw Mcp-Session-Id: {raw_traj_dir}"
+    );
+    assert_eq!(
+        raw_traj_dir,
+        format!("session-s-{suffix}"),
+        "trajectory dir hash suffix must match session_lease_owner"
+    );
+
     let dir_colon = trajectory_dir_name_for_session("a:b");
     let dir_qmark = trajectory_dir_name_for_session("a?b");
     assert_ne!(
         dir_colon, dir_qmark,
         "distinct session IDs `a:b` and `a?b` must never collide in trajectory dir names"
     );
-    assert!(dir_colon.starts_with("session-a_b-"));
-    assert!(dir_qmark.starts_with("session-a_b-"));
+    assert!(dir_colon.starts_with("session-s-"));
+    assert!(dir_qmark.starts_with("session-s-"));
+    assert_eq!(dir_colon.len(), "session-s-".len() + 16);
+    assert_eq!(dir_qmark.len(), "session-s-".len() + 16);
 
     // Verify two sessions `a:b` and `a?b` actually write into two distinct directories on disk.
     let _ = srv
@@ -2935,5 +2954,476 @@ async fn iosmux_dev_defers_device_lease_until_after_build_stage() {
         );
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn closed_session_is_never_resurrected_by_inflight_dev_or_lease_wait() {
+    let dir = unique_temp_dir("no-resurrect-inflight");
+    let demo_app = dir.join("Demo.app");
+    std::fs::create_dir_all(&demo_app).unwrap();
+    std::fs::write(demo_app.join("Info.plist"), "<plist/>").unwrap();
+
+    let mut hosts = HashMap::new();
+    hosts.insert(
+        "mac-r2".to_string(),
+        HostConfig {
+            transport: HostTransport::Local,
+            enforce_two_phase: true,
+            ..Default::default()
+        },
+    );
+    let dev_a = Arc::new(MockDevice::new("dev-a", "R2NoResurrect").with_host("mac-r2"));
+    let srv = build_test_server(&dir, vec![Arc::clone(&dev_a)], hosts)
+        .with_session_drain_timeout(Duration::from_millis(80));
+
+    let (addr, handle) = srv
+        .bind_http(HttpMcpOptions {
+            bind: "127.0.0.1:0".to_string(),
+            bearer_token: None,
+            allow_insecure_remote: false,
+            session_idle_timeout_secs: 60,
+        })
+        .await
+        .unwrap();
+
+    let holder_owner = "external-holder-r2";
+
+    // Case 1: `iosmux_dev` (explicit `device_id` + `wait_secs`) blocked in `acquire_wait`
+    // while `DELETE /mcp` times out draining and removes the session.
+    srv.lease_manager()
+        .acquire("dev-a", holder_owner, 60, Some("hold".into()))
+        .unwrap();
+    let init1 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[],
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    let sid1 = init1.headers.get("mcp-session-id").unwrap().clone();
+
+    let sid1_req = sid1.clone();
+    let demo_str = demo_app.display().to_string();
+    let dev1_task = tokio::spawn(async move {
+        send_raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Mcp-Session-Id", &sid1_req)],
+            &serde_json::to_string(&tool_call_msg(
+                2,
+                "iosmux_dev",
+                json!({
+                    "target": demo_str,
+                    "device_id": "dev-a",
+                    "mode": "run",
+                    "wait_secs": 5,
+                    "include_image": false,
+                }),
+            ))
+            .unwrap(),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let del1 = send_raw_http(addr, "DELETE", "/mcp", &[("Mcp-Session-Id", &sid1)], "").await;
+    assert_eq!(del1.status, 204);
+    assert_eq!(
+        srv.active_session_count(),
+        0,
+        "DELETE /mcp must remove session after drain timeout"
+    );
+
+    // Release external holder so `acquire_wait` wakes up and hands the lease to the orphaned call.
+    srv.lease_manager()
+        .release("dev-a", Some(holder_owner), false)
+        .unwrap();
+
+    let dev1_resp = dev1_task.await.unwrap();
+    let dev1_v: Value = serde_json::from_str(&dev1_resp.body).unwrap();
+    assert_eq!(
+        dev1_v["result"]["isError"], true,
+        "in-flight iosmux_dev on removed session must fail, got: {dev1_v}"
+    );
+    let dev1_err = parse_tool_json(&dev1_v);
+    assert!(
+        dev1_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("closed or expired"),
+        "expected closed/expired error, got: {dev1_err}"
+    );
+    assert_eq!(
+        srv.active_session_count(),
+        0,
+        "completed in-flight iosmux_dev must NOT resurrect removed session"
+    );
+    assert!(
+        srv.lease_manager().list().unwrap().is_empty(),
+        "completed in-flight iosmux_dev must release any just-acquired lease"
+    );
+    assert_eq!(
+        dev_a.mutation_count(),
+        0,
+        "closed session must NEVER call install/open on device"
+    );
+
+    // Case 2: `iosmux_dev` (auto-route without `device_id`, `wait_secs`) blocked in
+    // `acquire_matching_wait` while `DELETE /mcp` removes the session.
+    srv.lease_manager()
+        .acquire("dev-a", holder_owner, 60, Some("hold".into()))
+        .unwrap();
+    let init2 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[],
+        r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    let sid2 = init2.headers.get("mcp-session-id").unwrap().clone();
+
+    let sid2_req = sid2.clone();
+    let demo_str2 = demo_app.display().to_string();
+    let dev2_task = tokio::spawn(async move {
+        send_raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Mcp-Session-Id", &sid2_req)],
+            &serde_json::to_string(&tool_call_msg(
+                4,
+                "iosmux_dev",
+                json!({
+                    "target": demo_str2,
+                    "mode": "run",
+                    "wait_secs": 5,
+                    "include_image": false,
+                }),
+            ))
+            .unwrap(),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let del2 = send_raw_http(addr, "DELETE", "/mcp", &[("Mcp-Session-Id", &sid2)], "").await;
+    assert_eq!(del2.status, 204);
+    assert_eq!(srv.active_session_count(), 0);
+
+    srv.lease_manager()
+        .release("dev-a", Some(holder_owner), false)
+        .unwrap();
+
+    let dev2_resp = dev2_task.await.unwrap();
+    let dev2_v: Value = serde_json::from_str(&dev2_resp.body).unwrap();
+    assert_eq!(dev2_v["result"]["isError"], true);
+    assert!(
+        parse_tool_json(&dev2_v)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("closed or expired")
+    );
+    assert_eq!(srv.active_session_count(), 0);
+    assert!(srv.lease_manager().list().unwrap().is_empty());
+    assert_eq!(dev_a.mutation_count(), 0);
+
+    // Case 3: `iosmux_dev` blocked waiting for Phase B crawl permit (`with_crawl_permit`)
+    // while `DELETE /mcp` removes the session and releases its lease.
+    let build_permit = srv
+        .phase_manager
+        .guard_for("mac-r2")
+        .acquire_build()
+        .await
+        .unwrap();
+    let init3 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[],
+        r#"{"jsonrpc":"2.0","id":5,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    let sid3 = init3.headers.get("mcp-session-id").unwrap().clone();
+
+    let sid3_req = sid3.clone();
+    let demo_str3 = demo_app.display().to_string();
+    let dev3_task = tokio::spawn(async move {
+        send_raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Mcp-Session-Id", &sid3_req)],
+            &serde_json::to_string(&tool_call_msg(
+                6,
+                "iosmux_dev",
+                json!({
+                    "target": demo_str3,
+                    "device_id": "dev-a",
+                    "mode": "run",
+                    "include_image": false,
+                }),
+            ))
+            .unwrap(),
+        )
+        .await
+    });
+
+    // Wait until Session 3 has acquired its device lease and is parked waiting for the crawl permit.
+    let lease_wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while srv.lease_manager().list().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < lease_wait_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let del3 = send_raw_http(addr, "DELETE", "/mcp", &[("Mcp-Session-Id", &sid3)], "").await;
+    assert_eq!(del3.status, 204);
+    assert_eq!(srv.active_session_count(), 0);
+    assert!(srv.lease_manager().list().unwrap().is_empty());
+
+    // Release Phase A build permit -> `with_crawl_permit` wakes up and must abort BEFORE touching driver.
+    let _ = build_permit.release().await;
+
+    let dev3_resp = dev3_task.await.unwrap();
+    let dev3_v: Value = serde_json::from_str(&dev3_resp.body).unwrap();
+    assert_eq!(dev3_v["result"]["isError"], true);
+    assert_eq!(srv.active_session_count(), 0);
+    assert!(srv.lease_manager().list().unwrap().is_empty());
+    assert_eq!(
+        dev_a.mutation_count(),
+        0,
+        "crawl-wait wakeup on removed session must never call install/open"
+    );
+
+    // Case 4: `iosmux_session(action="lease_acquire", wait_secs=5)` blocked in `acquire_wait`
+    // while `DELETE /mcp` removes the session -> returns error, does NOT recreate session, and
+    // releases the just-acquired lease immediately.
+    srv.lease_manager()
+        .acquire("dev-a", holder_owner, 60, Some("hold".into()))
+        .unwrap();
+    let init4 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[],
+        r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    let sid4 = init4.headers.get("mcp-session-id").unwrap().clone();
+
+    let sid4_req = sid4.clone();
+    let acq4_task = tokio::spawn(async move {
+        send_raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Mcp-Session-Id", &sid4_req)],
+            &serde_json::to_string(&tool_call_msg(
+                8,
+                "iosmux_session",
+                json!({
+                    "action": "lease_acquire",
+                    "device_id": "dev-a",
+                    "wait_secs": 5,
+                }),
+            ))
+            .unwrap(),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let del4 = send_raw_http(addr, "DELETE", "/mcp", &[("Mcp-Session-Id", &sid4)], "").await;
+    assert_eq!(del4.status, 204);
+    assert_eq!(srv.active_session_count(), 0);
+
+    srv.lease_manager()
+        .release("dev-a", Some(holder_owner), false)
+        .unwrap();
+
+    let acq4_resp = acq4_task.await.unwrap();
+    let acq4_v: Value = serde_json::from_str(&acq4_resp.body).unwrap();
+    assert_eq!(acq4_v["result"]["isError"], true);
+    assert!(
+        parse_tool_json(&acq4_v)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("closed or expired")
+    );
+    assert_eq!(srv.active_session_count(), 0);
+    assert!(
+        srv.lease_manager().list().unwrap().is_empty(),
+        "lease_acquire wakeup on removed session must immediately release acquired lease"
+    );
+
+    handle.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn concurrent_duplicate_http_session_release_returns_without_drain_deadlock() {
+    let dir = unique_temp_dir("dup-release-nodrainlock");
+    let dev_a = Arc::new(MockDevice::new("dev-a", "DupRelA"));
+    // Keep the default 30s drain timeout so any regression into mutual drain waiting
+    // immediately fails our 3s ceiling instead of passing accidentally.
+    let srv = build_test_server(&dir, vec![Arc::clone(&dev_a)], HashMap::new());
+
+    let (addr, handle) = srv
+        .bind_http(HttpMcpOptions {
+            bind: "127.0.0.1:0".to_string(),
+            bearer_token: None,
+            allow_insecure_remote: false,
+            session_idle_timeout_secs: 60,
+        })
+        .await
+        .unwrap();
+
+    // 1. Fire two concurrent HTTP `iosmux_session(action="release")` requests simultaneously.
+    for iter in 0..5 {
+        let init = send_raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[],
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        )
+        .await;
+        let sid = init.headers.get("mcp-session-id").unwrap().clone();
+
+        let tap = send_raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Mcp-Session-Id", &sid)],
+            &serde_json::to_string(&tool_call_msg(
+                2,
+                "iosmux_tap",
+                json!({ "device_id": "dev-a", "text": "DupRelA" }),
+            ))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(tap.status, 200);
+        assert_eq!(srv.lease_manager().list().unwrap().len(), 1);
+
+        let body1 = serde_json::to_string(&tool_call_msg(
+            3,
+            "iosmux_session",
+            json!({ "action": "release" }),
+        ))
+        .unwrap();
+        let body2 = serde_json::to_string(&tool_call_msg(
+            4,
+            "iosmux_session",
+            json!({ "action": "release" }),
+        ))
+        .unwrap();
+
+        let headers = [("Mcp-Session-Id", sid.as_str())];
+        let started = tokio::time::Instant::now();
+        let (r1, r2) = tokio::join!(
+            send_raw_http(addr, "POST", "/mcp", &headers, &body1),
+            send_raw_http(addr, "POST", "/mcp", &headers, &body2),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "iteration {iter}: concurrent duplicate HTTP session release stalled for {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(r1.status, 200 | 404) && matches!(r2.status, 200 | 404),
+            "unexpected statuses: {} and {}",
+            r1.status,
+            r2.status
+        );
+        assert!(
+            r1.status == 200 || r2.status == 200,
+            "at least one concurrent release must return 200"
+        );
+        assert_eq!(srv.active_session_count(), 0);
+        assert!(srv.lease_manager().list().unwrap().is_empty());
+    }
+
+    // 2. While `DELETE /mcp` is actively draining an in-flight `iosmux_tap`, a second concurrent
+    //    `release_session` MUST return immediately (not wait 30s) AND MUST NOT prematurely yank
+    //    the lease out from under the in-flight mutation!
+    let init_b = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[],
+        r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    let sid_b = init_b.headers.get("mcp-session-id").unwrap().clone();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    dev_a.set_tap_barrier(Some(Arc::clone(&barrier)));
+    let sid_b_tap = sid_b.clone();
+    let tap_task = tokio::spawn(async move {
+        send_raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Mcp-Session-Id", &sid_b_tap)],
+            &serde_json::to_string(&tool_call_msg(
+                11,
+                "iosmux_tap",
+                json!({ "device_id": "dev-a", "text": "DupRelA" }),
+            ))
+            .unwrap(),
+        )
+        .await
+    });
+
+    let wait_enter = tokio::time::Instant::now() + Duration::from_secs(5);
+    while dev_a.inflight.load(Ordering::SeqCst) == 0 {
+        assert!(tokio::time::Instant::now() < wait_enter);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let sid_b_del = sid_b.clone();
+    let del_task = tokio::spawn(async move {
+        send_raw_http(
+            addr,
+            "DELETE",
+            "/mcp",
+            &[("Mcp-Session-Id", &sid_b_del)],
+            "",
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!del_task.is_finished());
+
+    let dup_started = tokio::time::Instant::now();
+    let dup_rep = srv.release_session(&sid_b).await;
+    assert!(
+        dup_started.elapsed() < Duration::from_secs(2),
+        "duplicate release_session on already-closing session stalled for {:?}",
+        dup_started.elapsed()
+    );
+    assert!(dup_rep.existed);
+    assert!(dup_rep.released_devices.is_empty());
+    assert_eq!(
+        srv.lease_manager().list().unwrap().len(),
+        1,
+        "duplicate release_session must not yank lease while primary DELETE is still draining"
+    );
+
+    // Unblock in-flight tap -> primary DELETE completes teardown cleanly.
+    barrier.wait().await;
+    dev_a.set_tap_barrier(None);
+    let tap_resp = tap_task.await.unwrap();
+    assert_eq!(tap_resp.status, 200);
+    let del_resp = del_task.await.unwrap();
+    assert_eq!(del_resp.status, 204);
+    assert_eq!(srv.active_session_count(), 0);
+    assert!(srv.lease_manager().list().unwrap().is_empty());
+
+    handle.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

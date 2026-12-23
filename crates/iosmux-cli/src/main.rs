@@ -13,20 +13,20 @@ use image::{ExtendedColorType, ImageEncoder};
 use iosmux_core::lease::{DEFAULT_AUTO_LEASE_TTL_SECS, LeaseHeartbeatGuard};
 use iosmux_core::{
     A11ySettings, AppArtifact, Appearance, ArchiveOptions, BiometricAction, BiometricKind,
-    DEFAULT_MIN_FREE_RAM_PCT, DevLoopMode, DevLoopReport, DeviceConfig, DeviceKind,
-    DeviceOrientation, DiffMask, DynamicTypeSize, HardwareAction, HealthReport, HealthStatus,
-    HostConfig, HostPhaseManager, HostTransport, IosDriver, IosmuxConfig, IosmuxError, KeyAction,
-    LeaseManager, LocationSpec, PrivacyAction, ProxyMockRule, ProxyStartSpec, RemoteHostLock,
-    ResignOptions, RgbFrame, RouteRequest, ScrollDir, ServiceBackend, ServiceStartSpec,
-    ShipDestination, ShipLockPhase, ShipOptions, ShrinkOptions, StatusBarSpec, TapTarget,
-    TaskRouter, VisualDiffOptions, apply_ecosystem_installs, build_peek_command,
-    build_prefire_command, build_serve_sim_command, build_simless_command, build_tapflow_command,
-    build_webkit_proxy_command, build_xcode_mcp_preview_command, build_xctest_command,
-    classify_dev_target, compare_rgb_frames, downscale_rgb, evaluate_memory_gate,
-    export_maestro_yaml, import_maestro_yaml, inspect_artifact_for_lanes, list_managed_services,
-    list_proxy_sidecars, load_flow_file, load_mock_rules_file, pack_app_to_ipa,
-    parse_xctest_counts, plan_ecosystem_installs, plan_xctest_shards, preview_tier_info,
-    probe_ecosystem_multi_host, probe_http_get_text, probe_managed_service,
+    BuildPermit, CrawlPermit, DEFAULT_MIN_FREE_RAM_PCT, DevLoopMode, DevLoopReport, DeviceConfig,
+    DeviceKind, DeviceOrientation, DiffMask, DynamicTypeSize, HardwareAction, HealthReport,
+    HealthStatus, HostConfig, HostPhaseManager, HostTransport, IosDriver, IosmuxConfig,
+    IosmuxError, KeyAction, LeaseManager, LocationSpec, PrivacyAction, ProxyMockRule,
+    ProxyStartSpec, RemoteHostLock, ResignOptions, RgbFrame, RouteRequest, ScrollDir,
+    ServiceBackend, ServiceStartSpec, ShipDestination, ShipLockPhase, ShipOptions, ShrinkOptions,
+    StatusBarSpec, TapTarget, TaskRouter, VisualDiffOptions, apply_ecosystem_installs,
+    build_peek_command, build_prefire_command, build_serve_sim_command, build_simless_command,
+    build_tapflow_command, build_webkit_proxy_command, build_xcode_mcp_preview_command,
+    build_xctest_command, classify_dev_target, compare_rgb_frames, downscale_rgb,
+    evaluate_memory_gate, export_maestro_yaml, import_maestro_yaml, inspect_artifact_for_lanes,
+    list_managed_services, list_proxy_sidecars, load_flow_file, load_mock_rules_file,
+    pack_app_to_ipa, parse_xctest_counts, plan_ecosystem_installs, plan_xctest_shards,
+    preview_tier_info, probe_ecosystem_multi_host, probe_http_get_text, probe_managed_service,
     read_local_linux_memory, read_managed_service_logs, render_flow_toml, render_som_overlay,
     resign_artifact, resolve_config_path, resolve_remote_build_options, run_archive_pipeline,
     run_argent, run_command_vec, run_dev_build_stage_with_options, run_ship_pipeline, run_xtool,
@@ -2203,6 +2203,119 @@ fn canonical_xctest_lease_order(devices: &[String]) -> Vec<String> {
     unique_devs
 }
 
+fn dev_heartbeat_max_idle_secs(host_lock_timeout_secs: u64, dev_timeout_secs: u64) -> u64 {
+    host_lock_timeout_secs
+        .saturating_add(dev_timeout_secs)
+        .max(300)
+}
+
+fn xctest_heartbeat_max_idle_secs(
+    wait_secs: u64,
+    host_lock_timeout_secs: u64,
+    xctest_timeout_secs: u64,
+) -> u64 {
+    wait_secs
+        .saturating_add(host_lock_timeout_secs)
+        .saturating_add(xctest_timeout_secs)
+        .max(300)
+}
+
+trait RemoteLockPermit: Send {
+    fn host_name(&self) -> &str;
+    fn is_remote_lock_lost(&self) -> bool;
+    fn wait_remote_lock_lost(&self) -> impl std::future::Future<Output = ()> + Send;
+    fn release_permit(self) -> impl std::future::Future<Output = iosmux_core::Result<()>> + Send;
+}
+
+impl RemoteLockPermit for BuildPermit {
+    fn host_name(&self) -> &str {
+        &self.host
+    }
+
+    fn is_remote_lock_lost(&self) -> bool {
+        BuildPermit::is_remote_lock_lost(self)
+    }
+
+    fn wait_remote_lock_lost(&self) -> impl std::future::Future<Output = ()> + Send {
+        BuildPermit::wait_remote_lock_lost(self)
+    }
+
+    fn release_permit(self) -> impl std::future::Future<Output = iosmux_core::Result<()>> + Send {
+        BuildPermit::release(self)
+    }
+}
+
+impl RemoteLockPermit for CrawlPermit {
+    fn host_name(&self) -> &str {
+        &self.host
+    }
+
+    fn is_remote_lock_lost(&self) -> bool {
+        CrawlPermit::is_remote_lock_lost(self)
+    }
+
+    fn wait_remote_lock_lost(&self) -> impl std::future::Future<Output = ()> + Send {
+        CrawlPermit::wait_remote_lock_lost(self)
+    }
+
+    fn release_permit(self) -> impl std::future::Future<Output = iosmux_core::Result<()>> + Send {
+        CrawlPermit::release(self)
+    }
+}
+
+async fn run_with_permit<P, T, F>(permit: P, op: &str, fut: F) -> Result<T>
+where
+    P: RemoteLockPermit,
+    F: std::future::Future<Output = Result<T>>,
+{
+    let host = permit.host_name().to_string();
+    let res = if permit.is_remote_lock_lost() {
+        Err(IosmuxError::PhaseViolation {
+            host: host.clone(),
+            detail: format!("remote host lock lost on `{host}` before executing `{op}`"),
+        }
+        .into())
+    } else {
+        tokio::select! {
+            biased;
+            _ = permit.wait_remote_lock_lost() => {
+                Err(IosmuxError::PhaseViolation {
+                    host: host.clone(),
+                    detail: format!("remote host lock lost on `{host}` during `{op}`"),
+                }
+                .into())
+            }
+            out = fut => {
+                if permit.is_remote_lock_lost() {
+                    Err(IosmuxError::PhaseViolation {
+                        host: host.clone(),
+                        detail: format!("remote host lock lost on `{host}` during `{op}`"),
+                    }
+                    .into())
+                } else {
+                    out
+                }
+            }
+        }
+    };
+    let _ = permit.release_permit().await;
+    res
+}
+
+async fn run_with_optional_crawl_permit<T, F>(
+    permit: Option<CrawlPermit>,
+    op: &str,
+    fut: F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    match permit {
+        Some(p) => run_with_permit(p, op, fut).await,
+        None => fut.await,
+    }
+}
+
 async fn exec_single_device(
     dev: &DeviceConfig,
     cfg: &IosmuxConfig,
@@ -2277,34 +2390,18 @@ async fn exec_single_device(
         } else {
             None
         };
+        if let Some(ref hb) = heartbeat {
+            hb.pulse();
+        }
 
-        let action_res: Result<Value> = async {
-            if let Some(ref hb) = heartbeat {
-                hb.pulse();
-            }
-            if let Some(ref permit) = crawl_permit
-                && permit.is_remote_lock_lost()
-            {
-                return Err(IosmuxError::PhaseViolation {
-                    host: permit.host.clone(),
-                    detail: format!(
-                        "remote Phase B crawl lock lost for host `{}` before executing `{action_label}` on `{}`",
-                        permit.host, dev.id
-                    ),
-                }
-                .into());
-            }
+        let op_ctx = format!("exec:{action_label} on `{}`", dev.id);
+        run_with_optional_crawl_permit(crawl_permit, &op_ctx, async {
             if let Some(ref lease) = acquired_lease {
                 lease_mgr.verify_fencing(&dev.id, &lease.owner, lease.fencing_token)?;
             }
             exec_single_device_action(drv.as_ref(), dev, action, json_mode).await
-        }
-        .await;
-
-        if let Some(permit) = crawl_permit {
-            let _ = permit.release().await;
-        }
-        action_res
+        })
+        .await
     }
     .await;
 
@@ -4161,7 +4258,7 @@ async fn main() -> Result<()> {
             let permit = guard
                 .acquire_build_for_op("build", Duration::from_secs(effective_lock_timeout))
                 .await?;
-            let build_res: Result<String> = async {
+            let out = run_with_permit(permit, "build", async {
                 if host_cfg.enforce_two_phase && !skip_sim_shutdown {
                     eprintln!(
                         "[iosmux phase-a] shutting down simulators on `{host}` before build..."
@@ -4175,10 +4272,8 @@ async fn main() -> Result<()> {
                     run_host_shell_with_timeout_secs(&host_cfg, &wrapped, effective_timeout)
                         .await?,
                 )
-            }
-            .await;
-            let _ = permit.release().await;
-            let out = build_res?;
+            })
+            .await?;
             if cli.json {
                 println!(
                     "{}",
@@ -6180,7 +6275,7 @@ async fn main() -> Result<()> {
                                         .acquire_wait(
                                             explicit,
                                             &owner,
-                                            300,
+                                            DEFAULT_AUTO_LEASE_TTL_SECS,
                                             Some("cli:dev".into()),
                                             w,
                                         )
@@ -6190,7 +6285,7 @@ async fn main() -> Result<()> {
                                 lease_mgr.ensure_auto_lease(
                                     explicit,
                                     &owner,
-                                    300,
+                                    DEFAULT_AUTO_LEASE_TTL_SECS,
                                     Some("cli:dev".into()),
                                 )?
                             }
@@ -6229,7 +6324,7 @@ async fn main() -> Result<()> {
                                         match lease_mgr.ensure_auto_lease(
                                             &cand.device_id,
                                             &owner,
-                                            300,
+                                            DEFAULT_AUTO_LEASE_TTL_SECS,
                                             Some("cli:dev".into()),
                                         ) {
                                             Ok(l) => {
@@ -6263,7 +6358,7 @@ async fn main() -> Result<()> {
                                             .acquire_matching_wait(
                                                 &candidates,
                                                 &owner,
-                                                300,
+                                                DEFAULT_AUTO_LEASE_TTL_SECS,
                                                 Some("cli:dev".into()),
                                                 w,
                                             )
@@ -6294,7 +6389,7 @@ async fn main() -> Result<()> {
                                     .acquire_matching_wait(
                                         &candidates,
                                         &owner,
-                                        300,
+                                        DEFAULT_AUTO_LEASE_TTL_SECS,
                                         Some("cli:dev".into()),
                                         wait_secs.unwrap_or(0),
                                     )
@@ -6310,38 +6405,56 @@ async fn main() -> Result<()> {
                     }
                 };
 
+                let crawl_host = drv.host_name().and_then(|h| {
+                    cfg.hosts
+                        .get(h)
+                        .filter(|hc| hc.enforce_two_phase)
+                        .map(|hc| (h.to_string(), hc.effective_lock_timeout_secs()))
+                });
+                let host_lock_timeout_secs =
+                    crawl_host.as_ref().map(|(_, secs)| *secs).unwrap_or(0);
+                let dev_timeout_secs = cfg
+                    .devices
+                    .iter()
+                    .find(|d| d.id == device_id)
+                    .or_else(|| ephemeral_checkout.as_ref().map(|(_, _, _, d)| d))
+                    .map(|d| d.timeout_secs)
+                    .unwrap_or(0);
+                let heartbeat_max_idle_secs =
+                    dev_heartbeat_max_idle_secs(host_lock_timeout_secs, dev_timeout_secs);
+
                 let heartbeat = lease.as_ref().map(|l| {
-                    LeaseHeartbeatGuard::start(
+                    let hb = LeaseHeartbeatGuard::start(
                         lease_mgr.clone(),
                         l.device_id.clone(),
                         l.owner.clone(),
                         l.fencing_token,
-                        300,
-                        120,
-                    )
+                        DEFAULT_AUTO_LEASE_TTL_SECS,
+                        heartbeat_max_idle_secs,
+                    );
+                    hb.pulse();
+                    hb
                 });
 
                 let dev_exec_res: Result<(String, Option<String>)> = async {
-                    let crawl_permit = if let Some(h) = drv.host_name()
-                        && let Some(hcfg) = cfg.hosts.get(h)
-                        && hcfg.enforce_two_phase
-                    {
+                    let crawl_permit = if let Some((ref h, lock_timeout_secs)) = crawl_host {
                         Some(
                             phase_mgr
                                 .guard_for(h)
-                                .acquire_crawl_for_op(
-                                    "dev",
-                                    Duration::from_secs(hcfg.effective_lock_timeout_secs()),
-                                )
+                                .acquire_crawl_for_op("dev", Duration::from_secs(lock_timeout_secs))
                                 .await?,
                         )
                     } else {
                         None
                     };
+                    if let Some(ref hb) = heartbeat {
+                        hb.pulse();
+                    }
 
-                    let run_res: Result<(String, Option<String>)> = async {
-                        if let Some(ref hb) = heartbeat {
-                            hb.pulse();
+                    let op_ctx = format!("dev on `{device_id}`");
+                    run_with_optional_crawl_permit(crawl_permit, &op_ctx, async {
+                        if let Some(ref l) = lease {
+                            lease_mgr.verify_fencing(&device_id, &l.owner, l.fencing_token)?;
                         }
                         drv.prepare().await?;
                         if let Some(ref hb) = heartbeat {
@@ -6368,13 +6481,8 @@ async fn main() -> Result<()> {
                             .ok()
                             .map(|s| s.to_compact_text(false, Some(60)));
                         Ok((bundle_id, ax_compact))
-                    }
-                    .await;
-
-                    if let Some(permit) = crawl_permit {
-                        let _ = permit.release().await;
-                    }
-                    run_res
+                    })
+                    .await
                 }
                 .await;
 
@@ -6578,12 +6686,20 @@ async fn main() -> Result<()> {
                 }
             } else {
                 // Acquire auto-leases for every unique target device before spawning shards,
-                // releasing transient leases cleanly even if a later acquisition or shard fails.
+                // starting progress-gated heartbeats immediately and releasing transient leases
+                // cleanly even if a later acquisition or shard fails.
                 let lease_mgr = LeaseManager::default_store();
                 let lease_owner = LeaseManager::default_owner("iosmux-cli-xctest");
                 let mut transient_leased_devices: Vec<String> = Vec::new();
+                let mut acquired_leases: HashMap<String, iosmux_core::DeviceLease> = HashMap::new();
+                let mut heartbeats: HashMap<String, Arc<LeaseHeartbeatGuard>> = HashMap::new();
                 if !no_auto_lease && LeaseManager::auto_lease_enabled() {
-                    let lease_ttl = effective_timeout.clamp(300, 86_400);
+                    let lease_ttl = DEFAULT_AUTO_LEASE_TTL_SECS;
+                    let max_idle_secs = xctest_heartbeat_max_idle_secs(
+                        wait_secs.unwrap_or(0),
+                        effective_lock_timeout,
+                        effective_timeout,
+                    );
                     let already_held: std::collections::HashSet<String> = lease_mgr
                         .list()
                         .unwrap_or_default()
@@ -6613,13 +6729,28 @@ async fn main() -> Result<()> {
                             )
                         };
                         match acq_res {
-                            Ok(Some(_)) => {
+                            Ok(Some(acquired_lease)) => {
+                                let hb = Arc::new(LeaseHeartbeatGuard::start(
+                                    lease_mgr.clone(),
+                                    acquired_lease.device_id.clone(),
+                                    acquired_lease.owner.clone(),
+                                    acquired_lease.fencing_token,
+                                    lease_ttl,
+                                    max_idle_secs,
+                                ));
+                                hb.pulse();
+                                heartbeats.insert(dev_id.clone(), hb);
+                                acquired_leases.insert(dev_id.clone(), acquired_lease);
                                 if !already_held.contains(&dev_id) {
                                     transient_leased_devices.push(dev_id);
                                 }
                             }
                             Ok(None) => {}
                             Err(e) => {
+                                for hb in heartbeats.values() {
+                                    hb.stop();
+                                }
+                                heartbeats.clear();
                                 for prev in &transient_leased_devices {
                                     let _ = lease_mgr.release(prev, Some(&lease_owner), false);
                                 }
@@ -6634,9 +6765,15 @@ async fn main() -> Result<()> {
                     let hcfg_c = hcfg.clone();
                     let pm = phase_mgr.clone();
                     let host_c = host.clone();
+                    let lease_mgr_c = lease_mgr.clone();
+                    let shard_lease = acquired_leases.get(&shard.device_id).cloned();
+                    let shard_hb = heartbeats.get(&shard.device_id).cloned();
                     set.spawn(async move {
                         let started = Instant::now();
                         let cmd = build_xctest_command(&shard);
+                        if let Some(ref hb) = shard_hb {
+                            hb.pulse();
+                        }
                         let crawl_permit = if hcfg_c.enforce_two_phase {
                             match pm
                                 .guard_for(&host_c)
@@ -6663,13 +6800,28 @@ async fn main() -> Result<()> {
                         } else {
                             None
                         };
-
-                        let res =
-                            run_host_shell_with_timeout_secs(&hcfg_c, &cmd, effective_timeout)
-                                .await;
-                        if let Some(permit) = crawl_permit {
-                            let _ = permit.release().await;
+                        if let Some(ref hb) = shard_hb {
+                            hb.pulse();
                         }
+
+                        let op_ctx = format!("xctest on `{}`", shard.device_id);
+                        let res: Result<String> =
+                            run_with_optional_crawl_permit(crawl_permit, &op_ctx, async {
+                                if let Some(ref lease) = shard_lease {
+                                    lease_mgr_c.verify_fencing(
+                                        &shard.device_id,
+                                        &lease.owner,
+                                        lease.fencing_token,
+                                    )?;
+                                }
+                                Ok(run_host_shell_with_timeout_secs(
+                                    &hcfg_c,
+                                    &cmd,
+                                    effective_timeout,
+                                )
+                                .await?)
+                            })
+                            .await;
                         let (passed, summary, tests_run, failures) = match res {
                             Ok(out) => {
                                 let (r, f) = parse_xctest_counts(&out);
@@ -6713,6 +6865,10 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                for hb in heartbeats.values() {
+                    hb.stop();
+                }
+                heartbeats.clear();
                 for dev_id in &transient_leased_devices {
                     let _ = lease_mgr.release(dev_id, Some(&lease_owner), false);
                 }
@@ -8395,6 +8551,171 @@ mod tests {
         let b = canonical_xctest_lease_order(&["sim-0".into(), "sim-1".into(), "sim-2".into()]);
         assert_eq!(a, vec!["sim-0", "sim-1", "sim-2"]);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn heartbeat_max_idle_covers_crawl_wait_and_action_budgets() {
+        assert_eq!(dev_heartbeat_max_idle_secs(0, 90), 300);
+        assert_eq!(dev_heartbeat_max_idle_secs(300, 90), 390);
+        assert_eq!(dev_heartbeat_max_idle_secs(600, 120), 720);
+        assert_eq!(xctest_heartbeat_max_idle_secs(0, 300, 900), 1200);
+        assert_eq!(xctest_heartbeat_max_idle_secs(120, 300, 900), 1320);
+        assert_eq!(xctest_heartbeat_max_idle_secs(0, 10, 60), 300);
+    }
+
+    #[tokio::test]
+    async fn run_with_permit_races_remote_lock_loss_and_always_releases() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakeRemotePermit {
+            host: String,
+            lost: Arc<AtomicBool>,
+            rx: tokio::sync::watch::Receiver<bool>,
+            released: Arc<AtomicBool>,
+        }
+
+        impl RemoteLockPermit for FakeRemotePermit {
+            fn host_name(&self) -> &str {
+                &self.host
+            }
+
+            fn is_remote_lock_lost(&self) -> bool {
+                self.lost.load(Ordering::Acquire)
+            }
+
+            fn wait_remote_lock_lost(&self) -> impl std::future::Future<Output = ()> + Send {
+                let lost = Arc::clone(&self.lost);
+                let mut rx = self.rx.clone();
+                async move {
+                    loop {
+                        if *rx.borrow_and_update() || lost.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if rx.changed().await.is_err() {
+                            if lost.load(Ordering::Acquire) {
+                                return;
+                            }
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                }
+            }
+
+            fn release_permit(
+                self,
+            ) -> impl std::future::Future<Output = iosmux_core::Result<()>> + Send {
+                let released = Arc::clone(&self.released);
+                async move {
+                    released.store(true, Ordering::Release);
+                    Ok(())
+                }
+            }
+        }
+
+        // 1. Pre-lost lock fails closed before polling body and still releases permit.
+        let (tx1, rx1) = tokio::sync::watch::channel(true);
+        let _keep_tx1 = tx1;
+        let released1 = Arc::new(AtomicBool::new(false));
+        let body_polled = Arc::new(AtomicBool::new(false));
+        let p1 = FakeRemotePermit {
+            host: "macbox".into(),
+            lost: Arc::new(AtomicBool::new(true)),
+            rx: rx1,
+            released: Arc::clone(&released1),
+        };
+        let polled_c = Arc::clone(&body_polled);
+        let err1 = run_with_permit(p1, "build", async move {
+            polled_c.store(true, Ordering::Release);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap_err();
+        assert!(!body_polled.load(Ordering::Acquire));
+        assert!(released1.load(Ordering::Acquire));
+        assert!(
+            err1.downcast_ref::<IosmuxError>()
+                .is_some_and(|e| matches!(e, IosmuxError::PhaseViolation { .. }))
+        );
+        assert!(
+            err1.to_string()
+                .contains("remote host lock lost on `macbox`")
+        );
+
+        // 2. Mid-flight lock loss cancels and drops the running future immediately and releases.
+        let (tx2, rx2) = tokio::sync::watch::channel(false);
+        let lost2 = Arc::new(AtomicBool::new(false));
+        let released2 = Arc::new(AtomicBool::new(false));
+        let dropped2 = Arc::new(AtomicBool::new(false));
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let p2 = FakeRemotePermit {
+            host: "macbox".into(),
+            lost: Arc::clone(&lost2),
+            rx: rx2,
+            released: Arc::clone(&released2),
+        };
+        let lost2_bg = Arc::clone(&lost2);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            lost2_bg.store(true, Ordering::Release);
+            let _ = tx2.send(true);
+        });
+        let dropped2_c = Arc::clone(&dropped2);
+        let err2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_with_permit(p2, "xctest on `sim-1`", async move {
+                let _guard = DropFlag(dropped2_c);
+                std::future::pending::<Result<()>>().await
+            }),
+        )
+        .await
+        .expect("mid-flight remote lock loss must cancel promptly")
+        .unwrap_err();
+        assert!(dropped2.load(Ordering::Acquire));
+        assert!(released2.load(Ordering::Acquire));
+        assert!(
+            err2.downcast_ref::<IosmuxError>()
+                .is_some_and(|e| matches!(e, IosmuxError::PhaseViolation { .. }))
+        );
+        assert!(
+            err2.to_string()
+                .contains("remote host lock lost on `macbox`")
+        );
+
+        // 3. Normal success and body errors both unconditionally release the permit.
+        let (_tx3, rx3) = tokio::sync::watch::channel(false);
+        let released3 = Arc::new(AtomicBool::new(false));
+        let p3 = FakeRemotePermit {
+            host: "macbox".into(),
+            lost: Arc::new(AtomicBool::new(false)),
+            rx: rx3,
+            released: Arc::clone(&released3),
+        };
+        let val = run_with_permit(p3, "dev on `sim-1`", async { Ok::<_, anyhow::Error>(42) })
+            .await
+            .unwrap();
+        assert_eq!(val, 42);
+        assert!(released3.load(Ordering::Acquire));
+
+        let (_tx4, rx4) = tokio::sync::watch::channel(false);
+        let released4 = Arc::new(AtomicBool::new(false));
+        let p4 = FakeRemotePermit {
+            host: "macbox".into(),
+            lost: Arc::new(AtomicBool::new(false)),
+            rx: rx4,
+            released: Arc::clone(&released4),
+        };
+        let err4 = run_with_permit(p4, "exec:tap on `sim-1`", async {
+            Err::<(), _>(anyhow::anyhow!("boom"))
+        })
+        .await
+        .unwrap_err();
+        assert!(err4.to_string().contains("boom"));
+        assert!(released4.load(Ordering::Acquire));
     }
 
     #[test]

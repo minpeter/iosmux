@@ -1039,7 +1039,6 @@ impl RemoteHostLock {
             let interval = self.heartbeat_interval;
             let released_bg = Arc::clone(&released);
             let lost_bg = Arc::clone(&lost);
-            let mut current_expires_at = metadata.expires_at;
             let initial_ttl = (metadata.expires_at - metadata.acquired_at)
                 .to_std()
                 .unwrap_or(Duration::from_secs(ttl_secs));
@@ -1061,8 +1060,7 @@ impl RemoteHostLock {
                         break;
                     }
                     match renew_outcome {
-                        Some(Ok(Some(meta))) => {
-                            current_expires_at = meta.expires_at;
+                        Some(Ok(Some(_))) => {
                             local_deadline = attempt_started + Duration::from_secs(ttl_secs);
                             next_sleep = interval;
                         }
@@ -1073,12 +1071,12 @@ impl RemoteHostLock {
                         }
                         Some(Err(_)) => {
                             let now_inst = tokio::time::Instant::now();
-                            if Utc::now() >= current_expires_at || now_inst >= local_deadline {
+                            if now_inst >= local_deadline {
                                 lost_bg.store(true, Ordering::Release);
                                 let _ = lost_tx.send(true);
                                 break;
                             }
-                            // Transient SSH/network hiccup: retry before the remote lease expires.
+                            // Transient SSH/network hiccup: retry before the monotonic local deadline expires.
                             let remaining = local_deadline.saturating_duration_since(now_inst);
                             next_sleep = interval.min(remaining);
                         }
@@ -1575,6 +1573,34 @@ mod tests {
             .expect("sustained renew failure past expires_at must trigger wait_lost()");
         assert!(lease2.is_lost());
         let _ = lease2.release().await;
+
+        // Case 3: Remote wall-clock behind local wall-clock (skew) must NOT cause false-positive
+        // lock loss on a single transient renew error while monotonic `local_deadline` has headroom.
+        let transport3 = Arc::new(InMemoryRemoteLockTransport::new());
+        transport3.state.lock().unwrap().clock_offset_ms = -300_000;
+        let client3 = RemoteHostLock::with_transport("macbox", transport3.clone())
+            .with_client_host("linux-skew")
+            .with_lease_ttl(Duration::from_secs(2))
+            .with_heartbeat_interval(Duration::from_millis(25));
+        let lease3 = client3
+            .acquire(
+                RemoteLockPhase::Build,
+                2,
+                "skew-build",
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert!(Utc::now() >= lease3.metadata().expires_at);
+        transport3.set_transport_error(Some("ssh: transient skew hiccup".into()));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        transport3.set_transport_error(None);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !lease3.is_lost(),
+            "wall-clock skew must not trigger false-positive lock loss on transient renew error"
+        );
+        let _ = lease3.release().await;
     }
 
     #[tokio::test]

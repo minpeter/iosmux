@@ -753,12 +753,57 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn default_local_build_cache_dir(slug: &str) -> PathBuf {
+/// Compute a deterministic, filesystem-safe local build cache key incorporating the project
+/// `base_slug`, build `configuration`, target `sdk`, and an optional hashed `session_id`.
+///
+/// Isolates locally pulled `.app` bundles so parallel sessions or distinct `(configuration, sdk)`
+/// builds never overwrite each other via `rsync --delete` while remote `DerivedData` stays shared.
+pub fn local_build_cache_slug(
+    base_slug: &str,
+    session_id: Option<&str>,
+    configuration: &str,
+    sdk: &str,
+) -> String {
+    let safe_base_owned: String = base_slug
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_base = safe_base_owned.trim_matches('_');
+    let safe_base = if safe_base.is_empty() {
+        "app"
+    } else {
+        safe_base
+    };
+    let safe_cfg = sanitize_lock_segment(configuration.trim());
+    let safe_sdk = sanitize_lock_segment(sdk.trim());
+    match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sid) => {
+            let digest = crate::trajectory::sha256_hex(sid.as_bytes());
+            format!("{safe_base}-{safe_cfg}-{safe_sdk}-s-{}", &digest[..12])
+        }
+        None => format!("{safe_base}-{safe_cfg}-{safe_sdk}"),
+    }
+}
+
+fn default_local_build_cache_dir(
+    base_slug: &str,
+    session_id: Option<&str>,
+    configuration: &str,
+    sdk: &str,
+) -> PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join("iosmux").join("builds").join(slug)
+    let cache_slug = local_build_cache_slug(base_slug, session_id, configuration, sdk);
+    base.join("iosmux").join("builds").join(cache_slug)
 }
 
 /// Run the full transparent incremental `xcodebuild` bridge:
@@ -767,7 +812,7 @@ fn default_local_build_cache_dir(slug: &str) -> PathBuf {
 /// 3. Enforce 2-Phase Isolation (`xcrun simctl shutdown all`) when configured
 /// 4. Auto-discover scheme via `xcodebuild -list -json` (if omitted)
 /// 5. Execute `xcodebuild -jobs N -sdk <sdk> -configuration <cfg> -derivedDataPath <dd> build`
-/// 6. Pull built `.app` back to Linux local cache `~/.cache/iosmux/builds/<slug>/<App>.app`
+/// 6. Pull built `.app` back to Linux local cache `~/.cache/iosmux/builds/<cache_slug>/<App>.app`
 /// 7. Release Phase A lock cleanly, inspect Mach-O slices, and return `AppArtifact::AppBundle`
 pub async fn run_remote_xcodebuild_bridge(
     target: &str,
@@ -1007,7 +1052,12 @@ pub async fn run_remote_xcodebuild_bridge(
                 .and_then(|s| s.to_str())
                 .unwrap_or("App.app");
             let app_name = crate::ship::sanitize_remote_filename(raw_app_name, "App.app");
-            let cache_dir = default_local_build_cache_dir(&slug);
+            let cache_dir = default_local_build_cache_dir(
+                &slug,
+                opts.session_id.as_deref(),
+                &opts.configuration,
+                &opts.sdk,
+            );
             std::fs::create_dir_all(&cache_dir)?;
             let dst_app = cache_dir.join(&app_name);
             // Stock macOS `/usr/bin/rsync` rejects `-s` (`--secluded-args`). If `remote_app`
@@ -1287,6 +1337,95 @@ CompileSwift normal x86_64 ContentView.swift
         opts_1.session_id = None;
         let (local_slug, _, _) = resolve_remote_staging_paths(root, &opts_1);
         assert_eq!(local_slug, base);
+    }
+
+    #[test]
+    fn local_build_cache_isolates_session_configuration_and_sdk_while_sharing_remote_dd() {
+        let root = Path::new("/home/dev/MyApp");
+        let base = project_build_slug(root);
+
+        let opts_a = RemoteBuildOptions {
+            host_name: "macbox".into(),
+            ssh_target: Some("macbox".into()),
+            session_id: Some("session/alpha".into()),
+            configuration: "Debug".into(),
+            sdk: "iphonesimulator".into(),
+            ..Default::default()
+        };
+        let opts_b = RemoteBuildOptions {
+            session_id: Some("session/beta".into()),
+            ..opts_a.clone()
+        };
+        let opts_release = RemoteBuildOptions {
+            configuration: "Release".into(),
+            ..opts_a.clone()
+        };
+        let opts_device = RemoteBuildOptions {
+            sdk: "iphoneos".into(),
+            ..opts_a.clone()
+        };
+        let opts_no_session = RemoteBuildOptions {
+            session_id: None,
+            ..opts_a.clone()
+        };
+
+        // Remote DerivedData remains shared by `base_slug` across all variants.
+        for opts in [
+            &opts_a,
+            &opts_b,
+            &opts_release,
+            &opts_device,
+            &opts_no_session,
+        ] {
+            let (slug, _, remote_dd) = resolve_remote_staging_paths(root, opts);
+            assert_eq!(slug, base);
+            assert_eq!(remote_dd, format!("/tmp/iosmux-dd/{base}"));
+        }
+
+        let dir_a = default_local_build_cache_dir(
+            &base,
+            opts_a.session_id.as_deref(),
+            &opts_a.configuration,
+            &opts_a.sdk,
+        );
+        let dir_b = default_local_build_cache_dir(
+            &base,
+            opts_b.session_id.as_deref(),
+            &opts_b.configuration,
+            &opts_b.sdk,
+        );
+        let dir_release = default_local_build_cache_dir(
+            &base,
+            opts_release.session_id.as_deref(),
+            &opts_release.configuration,
+            &opts_release.sdk,
+        );
+        let dir_device = default_local_build_cache_dir(
+            &base,
+            opts_device.session_id.as_deref(),
+            &opts_device.configuration,
+            &opts_device.sdk,
+        );
+        let dir_no_session = default_local_build_cache_dir(
+            &base,
+            opts_no_session.session_id.as_deref(),
+            &opts_no_session.configuration,
+            &opts_no_session.sdk,
+        );
+
+        let all = [&dir_a, &dir_b, &dir_release, &dir_device, &dir_no_session];
+        let unique: std::collections::HashSet<&PathBuf> = all.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            all.len(),
+            "expected distinct local cache dirs: {all:?}"
+        );
+
+        let name_a = dir_a.file_name().unwrap().to_str().unwrap();
+        assert!(name_a.starts_with(&format!("{base}-Debug-iphonesimulator-s-")));
+        assert!(!name_a.contains('/'));
+        let name_no_sess = dir_no_session.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name_no_sess, format!("{base}-Debug-iphonesimulator"));
     }
 
     #[tokio::test]

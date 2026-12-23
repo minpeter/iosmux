@@ -763,103 +763,28 @@ async fn run_host_shell_with_timeout(
     }
 }
 
-struct ProcessGroupGuard {
-    pid: Option<u32>,
-}
-
-impl ProcessGroupGuard {
-    fn new(pid: Option<u32>) -> Self {
-        Self { pid }
-    }
-
-    fn kill_now(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            iosmux_core::ecosystem::kill_process_group(pid);
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.pid = None;
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
 async fn run_command_with_timeout(
     bin: &str,
     args: &[String],
     display_cmd: &str,
     timeout: Duration,
 ) -> Result<String> {
-    use tokio::io::AsyncReadExt;
-
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = cmd.spawn().map_err(|e| IosmuxError::spawn_failed(bin, e))?;
-    // Declare `pg_guard` AFTER `child` so on cancellation it drops BEFORE `child` is reaped.
-    let mut pg_guard = ProcessGroupGuard::new(child.id());
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout_pipe {
-            let _ = s.read_to_end(&mut buf).await;
-        }
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr_pipe {
-            let _ = s.read_to_end(&mut buf).await;
-        }
-        buf
-    });
-
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => {
-            pg_guard.disarm();
-            status
-        }
-        Ok(Err(e)) => {
-            pg_guard.kill_now();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            stdout_task.abort();
-            stderr_task.abort();
-            return Err(IosmuxError::Io(e));
-        }
-        Err(_) => {
-            pg_guard.kill_now();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            stdout_task.abort();
-            stderr_task.abort();
-            return Err(IosmuxError::Timeout {
-                cmd: display_cmd.to_string(),
-                timeout_secs: timeout.as_secs(),
-            });
-        }
-    };
-
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
-    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
-    if !status.success() {
+    let out = iosmux_core::ecosystem::run_process_capture_with_timeout(
+        bin,
+        args,
+        None,
+        None,
+        display_cmd,
+        timeout,
+        timeout.as_secs(),
+    )
+    .await?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if !out.status.success() {
         return Err(IosmuxError::command_failed_with_output(
             display_cmd,
-            status,
+            out.status,
             &stdout,
             &stderr,
         ));
@@ -874,92 +799,29 @@ async fn run_command_with_stdin_timeout(
     display_cmd: &str,
     timeout: Duration,
 ) -> Result<String> {
-    use tokio::io::AsyncReadExt;
-
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = cmd.spawn().map_err(|e| IosmuxError::spawn_failed(bin, e))?;
-    let mut pg_guard = ProcessGroupGuard::new(child.id());
-    let mut child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| IosmuxError::CommandFailed {
-            cmd: display_cmd.to_string(),
-            stderr: format!("failed to capture {bin} stdin pipe"),
-        })?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout_pipe {
-            let _ = s.read_to_end(&mut buf).await;
-        }
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr_pipe {
-            let _ = s.read_to_end(&mut buf).await;
-        }
-        buf
-    });
-
-    let payload = stdin_bytes.to_vec();
-    let write_task = tokio::spawn(async move {
-        let res = child_stdin.write_all(&payload).await;
-        let _ = child_stdin.shutdown().await;
-        drop(child_stdin);
-        res
-    });
-
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => {
-            pg_guard.disarm();
-            status
-        }
-        Ok(Err(e)) => {
-            pg_guard.kill_now();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            write_task.abort();
-            stdout_task.abort();
-            stderr_task.abort();
-            return Err(IosmuxError::Io(e));
-        }
-        Err(_) => {
-            pg_guard.kill_now();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            write_task.abort();
-            stdout_task.abort();
-            stderr_task.abort();
-            return Err(IosmuxError::Timeout {
-                cmd: display_cmd.to_string(),
-                timeout_secs: timeout.as_secs(),
-            });
-        }
-    };
-
-    let write_res = write_task.await.unwrap_or(Ok(()));
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
-    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
-    if !status.success() {
+    let out = iosmux_core::ecosystem::run_process_capture_with_timeout(
+        bin,
+        args,
+        None,
+        Some(stdin_bytes),
+        display_cmd,
+        timeout,
+        timeout.as_secs(),
+    )
+    .await?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if !out.status.success() {
         return Err(IosmuxError::command_failed_with_output(
             display_cmd,
-            status,
+            out.status,
             &stdout,
             &stderr,
         ));
     }
-    write_res.map_err(IosmuxError::Io)?;
+    if let Some(write_res) = out.stdin_write_result {
+        write_res.map_err(IosmuxError::Io)?;
+    }
     Ok(stdout)
 }
 
@@ -4228,52 +4090,5 @@ DYLD_CACHE_FILES=missing
         let msg = enriched.to_string();
         assert!(msg.contains("[simslim-log-diagnosis]"));
         assert!(msg.contains("store"));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn host_command_timeout_kills_process_group() {
-        let pid_file = std::env::temp_dir().join(format!(
-            "iosmux-driver-sim-pgkill-{}.pid",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&pid_file);
-        let script = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
-        let args = vec!["-c".to_string(), script];
-
-        let err =
-            run_command_with_timeout("/bin/sh", &args, "pgkill-test", Duration::from_millis(350))
-                .await
-                .unwrap_err();
-        assert!(matches!(err, IosmuxError::Timeout { .. }));
-
-        let raw_pid = std::fs::read_to_string(&pid_file).expect("grandchild pid written");
-        let pid_str = raw_pid.trim().to_string();
-        let _ = std::fs::remove_file(&pid_file);
-
-        let deadline = std::time::Instant::now() + Duration::from_millis(500);
-        let mut dead = false;
-        while std::time::Instant::now() < deadline {
-            let alive = std::process::Command::new("kill")
-                .args(["-0", &pid_str])
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !alive {
-                dead = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        if !dead {
-            let _ = std::process::Command::new("kill")
-                .args(["-9", &pid_str])
-                .status();
-        }
-        assert!(
-            dead,
-            "grandchild process {pid_str} survived host command timeout"
-        );
     }
 }

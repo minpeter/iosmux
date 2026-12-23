@@ -109,24 +109,18 @@ pub fn session_lease_owner_with_env(session_id: &str, env_owner: Option<&str>) -
     format!("iosmux-mcp:{}:s-{short}", std::process::id())
 }
 
-/// Derive a filesystem-safe, collision-free trajectory subdirectory name for a non-default
-/// `session_id` (`session-<safe_prefix>-<hash12>`), ensuring distinct raw IDs such as `a:b`
-/// and `a?b` never collide after character sanitization.
+/// Derive a filesystem-safe, collision-free, hash-only trajectory subdirectory name for a
+/// `session_id` (`session-default` for `default`; `session-s-<sha256_16>` for non-default
+/// sessions), matching [`session_lease_owner`] so raw bearer `Mcp-Session-Id` values are never
+/// embedded in directory names on disk and distinct IDs such as `a:b` and `a?b` never collide.
 pub fn trajectory_dir_name_for_session(session_id: &str) -> String {
-    let safe_prefix: String = session_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(48)
-        .collect();
-    let digest = iosmux_core::sha256_hex(session_id.as_bytes());
-    let suffix = &digest[..12.min(digest.len())];
-    format!("session-{safe_prefix}-{suffix}")
+    let sid = sanitize_session_id(session_id).unwrap_or_else(|| DEFAULT_SESSION_ID.to_string());
+    if sid == DEFAULT_SESSION_ID {
+        return format!("session-{DEFAULT_SESSION_ID}");
+    }
+    let digest = iosmux_core::sha256_hex(sid.as_bytes());
+    let short = &digest[..16.min(digest.len())];
+    format!("session-s-{short}")
 }
 
 /// Fully isolated mutable state belonging to a single MCP session.
@@ -490,6 +484,67 @@ impl SessionRegistry {
         !state_arc.lock().await.closing
     }
 
+    /// Look up a pre-existing, non-closing session without ever creating or resurrecting one.
+    ///
+    /// Returns `Err("session `<id>` is closed or expired")` if `session_id` is missing from the
+    /// registry or has already begun closing (`closing == true`).
+    pub async fn require_active_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<Mutex<SessionState>>, String> {
+        let Some(state_arc) = self.get_existing_session(session_id) else {
+            return Err(format!("session `{session_id}` is closed or expired"));
+        };
+        if state_arc.lock().await.closing {
+            return Err(format!("session `{session_id}` is closed or expired"));
+        }
+        Ok(state_arc)
+    }
+
+    /// Atomically verify `session_id` is still active (exists, matches `expected` when provided,
+    /// and has `closing == false`) and record `(device_id, fencing_token)`.
+    ///
+    /// If the session was closed, expired, or replaced while a lease acquisition/wait was
+    /// in-flight, immediately releases `device_id` owned by `owner` unless a live/draining
+    /// session already tracks that device lease, and returns
+    /// `Err("session `<id>` is closed or expired")`.
+    pub async fn record_lease_if_active(
+        &self,
+        session_id: &str,
+        expected: Option<&Arc<Mutex<SessionState>>>,
+        device_id: &str,
+        owner: &str,
+        fencing_token: u64,
+    ) -> Result<(), String> {
+        let active_opt = self.get_existing_session(session_id);
+        match (&active_opt, expected) {
+            (Some(cur), Some(exp)) if !Arc::ptr_eq(cur, exp) => {
+                let held_by_replacement = cur.lock().await.leased_devices.contains(device_id);
+                if !held_by_replacement {
+                    let _ = self.lease_manager.release(device_id, Some(owner), false);
+                }
+                return Err(format!("session `{session_id}` is closed or expired"));
+            }
+            (None, _) => {
+                let _ = self.lease_manager.release(device_id, Some(owner), false);
+                return Err(format!("session `{session_id}` is closed or expired"));
+            }
+            _ => {}
+        }
+        let state_arc = active_opt.expect("active session verified above");
+        let mut st = state_arc.lock().await;
+        if st.closing {
+            let already_tracked = st.leased_devices.contains(device_id);
+            drop(st);
+            if !already_tracked {
+                let _ = self.lease_manager.release(device_id, Some(owner), false);
+            }
+            return Err(format!("session `{session_id}` is closed or expired"));
+        }
+        st.record_lease(device_id, fencing_token);
+        Ok(())
+    }
+
     /// Atomically enter a pre-existing, non-closing session (used by HTTP `POST /mcp`),
     /// incrementing `in_flight_requests` and refreshing `last_active_at`.
     pub async fn try_enter_existing_session(
@@ -545,16 +600,18 @@ impl SessionRegistry {
     /// Pulse the active lease heartbeat guard for `(session_id, device_id)`.
     ///
     /// Returns `Ok(true)` if pulsed, `Ok(false)` if no heartbeat guard is active (e.g., an
-    /// unmanaged device), or `Err(...)` if the heartbeat guard stopped (fencing/lease lost).
+    /// unmanaged device), or `Err(...)` if the session is closed/expired or the heartbeat guard
+    /// stopped (fencing/lease lost).
     pub async fn pulse_device_heartbeat(
         &self,
         session_id: &str,
         device_id: &str,
     ) -> Result<bool, String> {
-        let Some(sess_arc) = self.get_existing_session(session_id) else {
-            return Ok(false);
-        };
+        let sess_arc = self.require_active_session(session_id).await?;
         let mut guard = sess_arc.lock().await;
+        if guard.closing {
+            return Err(format!("session `{session_id}` is closed or expired"));
+        }
         if guard.is_heartbeat_stopped(device_id) {
             guard.clear_fencing_token(device_id);
             return Err(format!(
@@ -615,6 +672,7 @@ impl SessionRegistry {
         &self,
         session_id: &str,
         expected_residual_in_flight: usize,
+        already_claimed_closing: bool,
         drain_timeout: Duration,
         cleanup_ephemerals: F,
     ) -> SessionReleaseReport
@@ -631,6 +689,18 @@ impl SessionRegistry {
         let existed = if let Some(ref state_arc) = state_arc_opt {
             let drain_notify = {
                 let mut state = state_arc.lock().await;
+                if state.closing && !already_claimed_closing {
+                    // Another concurrent release or idle-eviction pass already owns teardown for
+                    // this session; return immediately so duplicate `release` calls never deadlock
+                    // on each other's in-flight request guards for the full 30s drain timeout.
+                    return SessionReleaseReport {
+                        session_id: sid,
+                        owner,
+                        existed: true,
+                        released_devices: Vec::new(),
+                        checked_in_ephemeral_clones: Vec::new(),
+                    };
+                }
                 state.closing = true;
                 Arc::clone(&state.drain_notify)
             };
@@ -720,6 +790,7 @@ impl SessionRegistry {
         self.release_session_with_cleanup(
             session_id,
             0,
+            false,
             DEFAULT_SESSION_DRAIN_TIMEOUT,
             |_, _| async { Vec::new() },
         )
@@ -758,7 +829,16 @@ impl SessionRegistry {
         let expired_ids = self.collect_idle_evictable_sessions(idle_timeout);
         let mut reports = Vec::with_capacity(expired_ids.len());
         for id in expired_ids {
-            reports.push(self.release_session(&id).await);
+            reports.push(
+                self.release_session_with_cleanup(
+                    &id,
+                    0,
+                    true,
+                    DEFAULT_SESSION_DRAIN_TIMEOUT,
+                    |_, _| async { Vec::new() },
+                )
+                .await,
+            );
         }
         reports
     }

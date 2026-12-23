@@ -1555,6 +1555,7 @@ impl McpServer {
                     x86sim_pool_needs: Vec::new(),
                     x86sim_features_preset: None,
                     ignore_load_limit: true,
+                    disable_shared_jitcache_autosave: true,
                     qmp_socket: None,
                     vphone_cli: None,
                     pregrant_tcc: true,

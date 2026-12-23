@@ -284,6 +284,12 @@ pub struct DeviceConfig {
     /// Bypass `x86sim` host load-average guard (`X86SIM_MAX_LOAD=0`) on busy multi-agent workstations.
     #[serde(default)]
     pub ignore_load_limit: bool,
+    /// Disable shared JIT cache background autosave (`X86SIM_A64_JITCACHE_AUTOSAVE=0`,
+    /// `X86SIM_A64_AOT_LIVE=0`) unless explicitly overridden in the environment.
+    /// Guards unpatched `x86sim` hosts against cross-PID-namespace `.tmp.<getpid()>`
+    /// cache corruption (`x86sim/x86sim#843`) while keeping read-only `.aot`/`.bin` loads fast.
+    #[serde(default = "default_true")]
+    pub disable_shared_jitcache_autosave: bool,
     // vphone fields
     #[serde(default)]
     pub qmp_socket: Option<String>,
@@ -373,6 +379,10 @@ impl std::fmt::Debug for DeviceConfig {
             .field("x86sim_pool_needs", &self.x86sim_pool_needs)
             .field("x86sim_features_preset", &self.x86sim_features_preset)
             .field("ignore_load_limit", &self.ignore_load_limit)
+            .field(
+                "disable_shared_jitcache_autosave",
+                &self.disable_shared_jitcache_autosave,
+            )
             .field("qmp_socket", &self.qmp_socket)
             .field("vphone_cli", &self.vphone_cli)
             .field("pregrant_tcc", &self.pregrant_tcc)
@@ -882,6 +892,32 @@ darling_max_mem_mb = 0
         override_cfg.validate().unwrap();
         assert_eq!(override_cfg.devices[0].darling_max_mem_mb, 512);
         assert_eq!(override_cfg.devices[1].darling_max_mem_mb, 0);
+    }
+
+    #[test]
+    fn validates_disable_shared_jitcache_autosave_default_and_override() {
+        let default_raw = r#"
+[[devices]]
+id = "x86-default"
+driver = "x86sim"
+kind = "x86sim"
+udid = "bench"
+"#;
+        let default_cfg: IosmuxConfig = toml::from_str(default_raw).unwrap();
+        default_cfg.validate().unwrap();
+        assert!(default_cfg.devices[0].disable_shared_jitcache_autosave);
+
+        let override_raw = r#"
+[[devices]]
+id = "x86-opt-out"
+driver = "x86sim"
+kind = "x86sim"
+udid = "bench"
+disable_shared_jitcache_autosave = false
+"#;
+        let override_cfg: IosmuxConfig = toml::from_str(override_raw).unwrap();
+        override_cfg.validate().unwrap();
+        assert!(!override_cfg.devices[0].disable_shared_jitcache_autosave);
     }
 
     #[test]

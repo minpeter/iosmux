@@ -101,6 +101,13 @@ impl X86SimDriver {
         if self.cfg.ignore_load_limit {
             pairs.push(("X86SIM_MAX_LOAD", "0".to_string()));
         }
+        if self.cfg.disable_shared_jitcache_autosave {
+            // Pre-merge guard for unpatched `x86sim` hosts (x86sim/x86sim#843, fixed upstream in
+            // x86sim/x86sim#844 + x86sim/dynarmic#19): prevents concurrent PID-namespace
+            // `.tmp.<getpid()>` cache corruption while keeping `.aot`/`.bin` cache loads fast.
+            pairs.push(("X86SIM_A64_JITCACHE_AUTOSAVE", "0".to_string()));
+            pairs.push(("X86SIM_A64_AOT_LIVE", "0".to_string()));
+        }
         pairs
     }
 
@@ -138,6 +145,11 @@ impl X86SimDriver {
             }
         }
         for (k, v) in self.tuned_env_pairs() {
+            if matches!(k, "X86SIM_A64_JITCACHE_AUTOSAVE" | "X86SIM_A64_AOT_LIVE")
+                && std::env::var_os(k).is_some()
+            {
+                continue;
+            }
             cmd.env(k, v);
         }
 
@@ -773,6 +785,14 @@ impl IosDriver for X86SimDriver {
                     ));
                 }
             }
+        }
+
+        // Advisory Linux kernel inotify limit check (each x86sim device consumes ~52-70 instances).
+        #[cfg(target_os = "linux")]
+        if let Some(max_inst) = read_linux_inotify_max_user_instances()
+            && let Some(warn) = format_inotify_instance_warning(max_inst)
+        {
+            details.push(warn);
         }
 
         Ok(HealthReport {
@@ -2924,6 +2944,27 @@ fn resolve_x86sim_scratch_dir() -> Option<PathBuf> {
     default_x86sim_scratch_dir()
 }
 
+/// Format an advisory warning when Linux `fs.inotify.max_user_instances` is too low for
+/// high-density multi-device `x86sim` pools (~52-70 instances per device).
+pub fn format_inotify_instance_warning(max_instances: u64) -> Option<String> {
+    if max_instances < 4096 {
+        Some(format!(
+            "WARN: fs.inotify.max_user_instances={max_instances} (< 4096; multi-sim waves hit EMFILE around ~17-20 devices; raise via `sudo sysctl -w fs.inotify.max_user_instances=8192`)"
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_inotify_max_user_instances() -> Option<u64> {
+    std::fs::read_to_string("/proc/sys/fs/inotify/max_user_instances")
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
 /// Read-only count of numeric mark files under `<scratch>/a64prefix-<phone>/private/var/run/x86sim-{jetsam,suspended}`.
 pub fn count_jetsam_mark_files(phone: &str, scratch_dir: &Path) -> usize {
     if !is_safe_phone_segment(phone) {
@@ -4651,13 +4692,39 @@ device bench-ocr · 402x874 pt · front com.apple.Preferences
         );
 
         cfg.ignore_load_limit = true;
-        let drv_override = X86SimDriver::new(cfg);
+        let drv_override = X86SimDriver::new(cfg.clone());
         assert!(
             drv_override
                 .tuned_env_pairs()
                 .iter()
                 .any(|(k, v)| *k == "X86SIM_MAX_LOAD" && v == "0")
         );
+        // Shared JIT cache autosave guard is enabled by default for unpatched x86sim hosts (#843).
+        assert!(
+            drv_override
+                .tuned_env_pairs()
+                .iter()
+                .any(|(k, v)| *k == "X86SIM_A64_JITCACHE_AUTOSAVE" && v == "0")
+        );
+        assert!(
+            drv_override
+                .tuned_env_pairs()
+                .iter()
+                .any(|(k, v)| *k == "X86SIM_A64_AOT_LIVE" && v == "0")
+        );
+
+        cfg.disable_shared_jitcache_autosave = false;
+        let drv_opt_out = X86SimDriver::new(cfg);
+        assert!(
+            !drv_opt_out
+                .tuned_env_pairs()
+                .iter()
+                .any(|(k, _)| *k == "X86SIM_A64_JITCACHE_AUTOSAVE" || *k == "X86SIM_A64_AOT_LIVE")
+        );
+
+        assert!(format_inotify_instance_warning(1024).is_some());
+        assert!(format_inotify_instance_warning(4096).is_none());
+        assert!(format_inotify_instance_warning(8192).is_none());
     }
 
     #[cfg(unix)]

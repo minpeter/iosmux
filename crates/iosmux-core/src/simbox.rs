@@ -43,7 +43,12 @@ pub fn resolve_simbox_bin(explicit: Option<&str>) -> String {
 
 /// Build environment overrides for `simbox` invocations.
 pub fn build_simbox_env(ignore_load_limit: bool) -> Vec<(String, String)> {
-    let mut env = Vec::new();
+    let mut env = vec![
+        // Pre-merge guard for unpatched `x86sim` hosts (x86sim/x86sim#843): prevent concurrent
+        // PID-namespace `.tmp.<getpid()>` cache corruption while keeping `.aot`/`.bin` reads fast.
+        ("X86SIM_A64_JITCACHE_AUTOSAVE".to_string(), "0".to_string()),
+        ("X86SIM_A64_AOT_LIVE".to_string(), "0".to_string()),
+    ];
     if ignore_load_limit {
         env.push(("X86SIM_MAX_LOAD".to_string(), "0".to_string()));
     }
@@ -76,6 +81,13 @@ pub async fn simbox_exec(
         .stdin(Stdio::null())
         .kill_on_drop(true);
     for (k, v) in build_simbox_env(ignore_load_limit) {
+        if matches!(
+            k.as_str(),
+            "X86SIM_A64_JITCACHE_AUTOSAVE" | "X86SIM_A64_AOT_LIVE"
+        ) && std::env::var_os(&k).is_some()
+        {
+            continue;
+        }
         cmd.env(k, v);
     }
 
@@ -272,9 +284,22 @@ mod tests {
     fn env_injects_load_override_when_requested() {
         let env = build_simbox_env(true);
         assert!(env.iter().any(|(k, v)| k == "X86SIM_MAX_LOAD" && v == "0"));
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "X86SIM_A64_JITCACHE_AUTOSAVE" && v == "0")
+        );
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "X86SIM_A64_AOT_LIVE" && v == "0")
+        );
 
         let env_default = build_simbox_env(false);
         assert!(!env_default.iter().any(|(k, _)| k == "X86SIM_MAX_LOAD"));
+        assert!(
+            env_default
+                .iter()
+                .any(|(k, v)| k == "X86SIM_A64_JITCACHE_AUTOSAVE" && v == "0")
+        );
     }
 
     #[test]

@@ -2522,6 +2522,67 @@ async fn released_session_is_not_resurrected_by_post_call_recording() {
         "released stdio session was resurrected by post-call recording"
     );
 
+    // 3. Default stdio session recreated after `iosmux_session release` MUST receive a fresh
+    //    live TrajectoryCollector (not the permanently finished one) and continue recording.
+    let def_tap1 = srv
+        .handle_message(tool_call_msg(
+            8,
+            "iosmux_tap",
+            json!({ "device_id": "dev-a", "text": "DefRun1" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(def_tap1["result"]["isError"], false);
+    let st1 = srv.trajectory_status();
+    assert!(st1.enabled);
+    assert_eq!(st1.step_count, 1);
+    let run1_dir = PathBuf::from(st1.session_dir.expect("run1 session_dir"));
+
+    let def_rel = srv
+        .handle_message(tool_call_msg(
+            9,
+            "iosmux_session",
+            json!({ "action": "release" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(def_rel["result"]["isError"], false);
+    assert_eq!(srv.active_session_count(), 0);
+    let run1_manifest = std::fs::read_to_string(run1_dir.join("manifest.json")).unwrap();
+    assert!(
+        run1_manifest.contains("\"status\": \"completed\""),
+        "run1 manifest must be completed after release: {run1_manifest}"
+    );
+
+    let def_tap2 = srv
+        .handle_message(tool_call_msg(
+            10,
+            "iosmux_tap",
+            json!({ "device_id": "dev-a", "text": "DefRun2" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(def_tap2["result"]["isError"], false);
+    let st2 = srv.trajectory_status();
+    assert!(st2.enabled);
+    assert_eq!(st2.step_count, 1);
+    let run2_dir = PathBuf::from(st2.session_dir.expect("run2 session_dir"));
+    assert_ne!(
+        run1_dir, run2_dir,
+        "recreated default session must start a distinct trajectory run directory"
+    );
+    let run1_events = std::fs::read_to_string(run1_dir.join("events.jsonl")).unwrap();
+    assert_eq!(
+        run1_events.lines().count(),
+        1,
+        "finished run1 must remain immutable: {run1_events}"
+    );
+    let run2_events = std::fs::read_to_string(run2_dir.join("events.jsonl")).unwrap();
+    assert!(
+        run2_events.contains("DefRun2"),
+        "recreated default session must continue recording into run2: {run2_events}"
+    );
+
     handle.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

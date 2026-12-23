@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -300,12 +301,14 @@ impl TrajectoryCollector {
         let now = Utc::now();
         let now_ms = now.timestamp_millis().max(0) as u64;
         let pid = std::process::id();
+        static NEXT_TRAJECTORY_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_TRAJECTORY_SEQ.fetch_add(1, Ordering::Relaxed);
         let owner_hash = sha256_hex(owner.as_bytes())[..16].to_string();
         let session_id = format!(
             "{}-{}-{:06x}",
             now.format("%Y%m%dT%H%M%SZ"),
             pid,
-            (now_ms ^ u64::from(pid)) & 0x00ff_ffff
+            (now_ms ^ u64::from(pid) ^ seq.wrapping_mul(0x9e37_79b9)) & 0x00ff_ffff
         );
         let session_dir = cfg.root_dir.join(&session_id);
 
@@ -363,6 +366,13 @@ impl TrajectoryCollector {
 
     pub fn is_enabled(&self) -> bool {
         self.inner.is_some()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        let Some(ref inner) = self.inner else {
+            return false;
+        };
+        inner.lock().unwrap_or_else(|e| e.into_inner()).finished
     }
 
     pub fn status(&self) -> TrajectoryStatus {

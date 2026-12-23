@@ -511,7 +511,21 @@ impl SessionRegistry {
 
     fn trajectory_for_new_session(&self, session_id: &str) -> TrajectoryCollector {
         if session_id == DEFAULT_SESSION_ID {
-            return self.default_trajectory();
+            let mut def = self
+                .default_trajectory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if def.is_finished()
+                && let Some(cfg) = self
+                    .trajectory_root
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            {
+                let owner = session_lease_owner(DEFAULT_SESSION_ID);
+                *def = TrajectoryCollector::new(Some(cfg), "mcp", &owner);
+            }
+            return def.clone();
         }
         let cfg_opt = self
             .trajectory_root

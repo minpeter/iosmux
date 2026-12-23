@@ -140,6 +140,12 @@ def main() -> int:
         help="Optional non-EPYC host AOT CPU hash to prune before Stage 2 snapshot",
     )
     parser.add_argument(
+        "--aot-budget-mb",
+        type=int,
+        default=0,
+        help="Optional native CPU AOT pre-translation disk budget in MiB during Stage 2 (e.g. 1800 for EPYC 9684X)",
+    )
+    parser.add_argument(
         "--ready-timeout-ms",
         type=int,
         default=300_000,
@@ -275,13 +281,15 @@ def main() -> int:
         }
         if args.foreign_aot_hash:
             snap_payload["foreignAotHash"] = args.foreign_aot_hash
+        if args.aot_budget_mb and args.aot_budget_mb > 0:
+            snap_payload["aotBudgetMb"] = min(4096, args.aot_budget_mb)
         code, warm_snap_res = api_json(
             args.worker_url,
             token,
             "POST",
             f"/admin/burst/{urllib.parse.quote(warm_slot, safe='')}/snapshot",
             snap_payload,
-            timeout_s=300,
+            timeout_s=600 if args.aot_budget_mb > 0 else 300,
         )
         if code != 200 or not warm_snap_res.get("ok"):
             raise RuntimeError(

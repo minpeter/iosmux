@@ -849,4 +849,151 @@ describe("FleetScheduler — 300-slot heterogeneous fleet", () => {
       "provisioning",
     );
   });
+
+  it("maintains exact O(1) index invariants across 500 mixed acquire/activate/renew/release/rollback/reap/heartbeat ops at 300-slot scale", () => {
+    const sched = new FleetScheduler({
+      defaultLeaseTtlMs: 30_000,
+      coldBootTimeoutMs: 60_000,
+      provisioningTimeoutMs: 15_000,
+    });
+    const t0 = 1_700_500_000_000;
+
+    for (let n = 0; n < 10; n += 1) {
+      sched.upsertNodeHeartbeat(
+        {
+          nodeId: `bm-${String(n + 1).padStart(2, "0")}`,
+          tier: "bare-metal",
+          endpointUrl: `https://bm-${n + 1}.example.invalid`,
+          maxActiveSlots: 25,
+          maxWarmSlots: 20,
+          freeRamPct: 45 + (n % 4) * 5,
+          slots: Array.from({ length: 20 }, (_, i) => ({
+            slotId: `slot-${String(i + 1).padStart(3, "0")}`,
+            state: "frozen" as const,
+            installedBundleIds: i % 4 === 0 ? ["com.app.alpha"] : [],
+            rotationRecommended: i % 9 === 0,
+          })),
+        },
+        t0,
+      );
+    }
+    sched.upsertNodeHeartbeat(
+      {
+        nodeId: "cf-burst-01",
+        tier: "cf-container",
+        endpointUrl: "https://cf-burst-01.example.invalid",
+        maxActiveSlots: 50,
+        freeRamPct: 100,
+      },
+      t0,
+    );
+    sched.drainMutations();
+
+    const activeIds: Array<{ id: string; expiresAtMs: number }> = [];
+    const pruneExpiredTracked = (ts: number) => {
+      for (let i = activeIds.length - 1; i >= 0; i -= 1) {
+        if (activeIds[i].expiresAtMs <= ts) activeIds.splice(i, 1);
+      }
+    };
+    const assertInvariants = (ts: number) => {
+      const snap = sched.exportState();
+      const status = sched.getStatus(ts);
+      const truthActive = snap.slots.filter((s) => s.state === "active").length;
+      const truthFrozen = snap.slots.filter((s) => s.state === "frozen").length;
+      let truthSleeping = 0;
+      for (const n of snap.nodes) {
+        const nSlots = snap.slots.filter((s) => s.nodeId === n.nodeId);
+        const nAct = nSlots.filter((s) => s.state === "active").length;
+        const nFrz = nSlots.filter((s) => s.state === "frozen").length;
+        const nRot = nSlots.filter((s) => s.state === "rotating").length;
+        const nSlp = nSlots.filter((s) => s.state === "sleeping").length;
+        truthSleeping += Math.max(nSlp, Math.max(0, n.maxActiveSlots - nAct - nFrz - nRot));
+      }
+      assert.equal(status.totals.activeSlots, truthActive);
+      assert.equal(status.totals.frozenSlots, truthFrozen);
+      assert.equal(status.totals.sleepingSlots, truthSleeping);
+      assert.equal(status.totals.activeLeases, snap.leases.length);
+
+      let truthMinAlarm: number | null = null;
+      for (const l of snap.leases) {
+        const eff =
+          l.status === "provisioning" && l.provisioningDeadlineMs !== null
+            ? Math.min(l.expiresAtMs, l.provisioningDeadlineMs)
+            : l.expiresAtMs;
+        if (truthMinAlarm === null || eff < truthMinAlarm) truthMinAlarm = eff;
+      }
+      for (const s of snap.slots) {
+        if (s.coldBootStartedAtMs !== null) {
+          const cbDeadline = s.coldBootStartedAtMs + 60_000;
+          if (truthMinAlarm === null || cbDeadline < truthMinAlarm) truthMinAlarm = cbDeadline;
+        }
+      }
+      assert.equal(sched.nextAlarmMs(), truthMinAlarm);
+      assert.equal(status.nextAlarmMs, truthMinAlarm);
+    };
+
+    let now = t0 + 100;
+    for (let step = 0; step < 500; step += 1) {
+      now += 100;
+      const op = step % 5;
+      if (op === 0 || op === 1 || activeIds.length < 40) {
+        const res = sched.acquire(
+          {
+            owner: `worker-${step}`,
+            bundleId: step % 3 === 0 ? "com.app.alpha" : undefined,
+            ttlMs: 10_000 + (step % 7) * 5_000,
+            provisioning: step % 2 === 0,
+          },
+          now,
+        );
+        pruneExpiredTracked(now);
+        assert.equal(res.ok, true);
+        if (res.ok) {
+          if (step % 11 === 0) {
+            const rb = sched.rollbackFailedAcquire(res.lease.leaseId, {
+              deleteCreatedSlot: res.createdSlot,
+              restoreSlotState: res.previousSlotState,
+              revertBundleId: res.addedBundleId,
+              recordNodeFailure: false,
+            }, now);
+            assert.equal(rb.ok, true);
+          } else {
+            if (res.lease.status === "provisioning") {
+              const act = sched.activateProvisionedLease(
+                res.lease.leaseId,
+                { completeColdBoot: true },
+                now,
+              );
+              assert.equal(act.ok, true);
+            }
+            activeIds.push({ id: res.lease.leaseId, expiresAtMs: res.lease.expiresAtMs });
+          }
+        }
+      } else if (op === 2 && activeIds.length > 0) {
+        pruneExpiredTracked(now);
+        if (activeIds.length > 0) {
+          const entry = activeIds[step % activeIds.length];
+          const ren = sched.renew(entry.id, 40_000, now);
+          assert.equal(ren.ok, true);
+          if (ren.ok) entry.expiresAtMs = ren.lease.expiresAtMs;
+        }
+      } else if (op === 3 && activeIds.length > 0) {
+        pruneExpiredTracked(now);
+        if (activeIds.length > 0) {
+          const entry = activeIds.shift()!;
+          const rel = sched.release(entry.id, now);
+          assert.equal(rel.ok, true);
+        }
+      } else {
+        sched.reapExpired(now);
+        pruneExpiredTracked(now);
+      }
+      if (step % 50 === 0) {
+        sched.drainMutations();
+        assertInvariants(now);
+      }
+    }
+
+    assertInvariants(now);
+  });
 });

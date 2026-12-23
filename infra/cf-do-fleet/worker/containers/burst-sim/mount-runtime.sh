@@ -116,7 +116,18 @@ MERGED="${RT_BASE}/extracted"
 mkdir -p "${LOWER}" "${UPPER}" "${WORK}" "${MERGED}"
 
 if ! mountpoint -q "${LOWER}" 2>/dev/null; then
-  mount -t squashfs -o loop,ro "${SQFS}" "${LOWER}"
+  # Enable per-CPU parallel SquashFS decompression threads on Linux 6.2+ (prevents
+  # multi-vCPU dyld_shared_cache page faults from serializing behind 1 decompressor lock).
+  if ! mount -t squashfs -o loop,ro,threads=multi-percpu "${SQFS}" "${LOWER}" 2>/dev/null; then
+    mount -t squashfs -o loop,ro "${SQFS}" "${LOWER}"
+  fi
+  # Align loop device readahead to 128 KiB (256 sectors) to avoid read-amplification on random page faults.
+  if command -v findmnt >/dev/null 2>&1 && command -v blockdev >/dev/null 2>&1; then
+    LOOP_DEV="$(findmnt -n -o SOURCE "${LOWER}" 2>/dev/null || true)"
+    if [[ "${LOOP_DEV}" == /dev/loop* ]]; then
+      blockdev --setra 256 "${LOOP_DEV}" 2>/dev/null || true
+    fi
+  fi
 fi
 
 if ! mountpoint -q "${MERGED}" 2>/dev/null; then

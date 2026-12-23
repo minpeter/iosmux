@@ -746,7 +746,7 @@ export class BurstSimulatorContainer {
       const remaining = deadlineMs - this.now();
       if (remaining <= 0) break;
       await this.sleep(Math.min(delayMs, remaining));
-      delayMs = Math.min(delayMs * 2, 1_000);
+      delayMs = Math.min(delayMs * 2, 500);
     }
 
     return { ready: false, attempts, lastError };
@@ -1622,6 +1622,13 @@ export class BurstSimulatorContainer {
         /^[0-9a-fA-F]{8,16}$/.test(payloadObj.foreignAotHash.trim())
           ? payloadObj.foreignAotHash.trim()
           : "";
+      const rawAotBudget = payloadObj.aotBudgetMb;
+      const aotBudgetMb =
+        typeof rawAotBudget === "number" &&
+        Number.isFinite(rawAotBudget) &&
+        rawAotBudget > 0
+          ? Math.min(4096, Math.floor(rawAotBudget))
+          : 0;
 
       return this.withLifecycleLock(async () => {
         const container = this.ctx.container;
@@ -1660,7 +1667,10 @@ export class BurstSimulatorContainer {
         const t0 = this.now();
         let prepOutput: { exitCode: number; stdout: string; stderr: string } | null =
           null;
-        if (container.exec && (stopSimulators || unmountRuntime || pruneForeignAot)) {
+        if (
+          container.exec &&
+          (stopSimulators || unmountRuntime || pruneForeignAot || aotBudgetMb > 0)
+        ) {
           const proc = await container.exec(
             ["/opt/iosmux-fleet/prepare-snapshot.sh"],
             {
@@ -1669,6 +1679,9 @@ export class BurstSimulatorContainer {
                 UNMOUNT_RUNTIME: unmountRuntime ? "1" : "0",
                 PRUNE_FOREIGN_AOT: pruneForeignAot ? "1" : "0",
                 ...(foreignAotHash ? { FOREIGN_AOT_HASH: foreignAotHash } : {}),
+                ...(aotBudgetMb > 0
+                  ? { AOT_UPDATE_BUDGET_MB: String(aotBudgetMb) }
+                  : {}),
               },
             },
           );

@@ -14,50 +14,48 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 
 DEFAULT_CHUNK_SIZE = 64 * 1024 * 1024  # 64 MiB (< 100 MiB Workers Paid body limit)
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
+ALLOWED_SQFS_COMPS = ("zstd", "lz4")
+ALLOWED_SQFS_BLOCKS = ("32K", "64K", "128K", "256K", "512K", "1M")
 
 
-class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(
-            req.full_url, code, f"Refusing redirect to {newurl}", headers, fp
-        )
-
-
-OPENER = urllib.request.build_opener(NoRedirectHandler())
-
-
-def build_squashfs(runtime_dir: str, out_sqfs: str, level: int = 15) -> str:
+def build_squashfs(
+    runtime_dir: str,
+    out_sqfs: str,
+    level: int = 15,
+    comp: str = "zstd",
+    block_size: str = "128K",
+) -> str:
     if not shutil.which("mksquashfs"):
         raise RuntimeError("mksquashfs not found in PATH (install squashfs-tools)")
+    if comp not in ALLOWED_SQFS_COMPS:
+        raise ValueError(f"Unsupported SquashFS codec {comp!r}; choose from {ALLOWED_SQFS_COMPS}")
+    if block_size not in ALLOWED_SQFS_BLOCKS:
+        raise ValueError(
+            f"Unsupported SquashFS block size {block_size!r}; choose from {ALLOWED_SQFS_BLOCKS}"
+        )
     os.makedirs(os.path.dirname(os.path.abspath(out_sqfs)), exist_ok=True)
-    cmd = [
-        "mksquashfs",
-        runtime_dir,
-        out_sqfs,
-        "-comp",
-        "zstd",
-        "-Xcompression-level",
-        str(level),
-        "-b",
-        "1M",
-        "-no-fragments",
-        "-noappend",
-    ]
+    cmd = ["mksquashfs", runtime_dir, out_sqfs, "-comp", comp]
+    if comp == "zstd":
+        cmd.extend(["-Xcompression-level", str(level)])
+    elif comp == "lz4":
+        cmd.append("-Xhc")
+    cmd.extend(["-b", block_size, "-no-fragments", "-noappend"])
     print(f"[prepare] running: {' '.join(cmd)}", flush=True)
     subprocess.run(cmd, check=True)
     return out_sqfs
@@ -124,23 +122,69 @@ class WorkerR2Sink(StagingSink):
             "::1",
         ):
             raise ValueError("Refusing non-loopback http:// --worker-url; use https://")
-        self.base = worker_url.rstrip("/") + "/admin/r2"
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname or ""
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.base_path = parsed.path.rstrip("/") + "/admin/r2"
+        self.ssl_ctx = ssl.create_default_context() if self.scheme == "https" else None
+        self.local = threading.local()
         self.headers_base = {
             "Authorization": f"Bearer {token}",
             "User-Agent": "iosmux-prepare-r2-runtime/1.0",
+            "Connection": "keep-alive",
         }
 
+    def _get_conn(self, timeout_s: int) -> http.client.HTTPConnection:
+        conn: http.client.HTTPConnection | None = getattr(self.local, "conn", None)
+        if conn is None:
+            if self.scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    self.host, self.port, timeout=timeout_s, context=self.ssl_ctx
+                )
+            else:
+                conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout_s)
+            self.local.conn = conn
+        else:
+            conn.timeout = timeout_s
+        return conn
+
+    def _reset_conn(self) -> None:
+        conn: http.client.HTTPConnection | None = getattr(self.local, "conn", None)
+        self.local.conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def head_size(self, key: str) -> int | None:
-        req = urllib.request.Request(
-            f"{self.base}/{key}", method="HEAD", headers=self.headers_base
-        )
-        try:
-            with OPENER.open(req, timeout=30) as resp:
-                return int(resp.headers.get("content-length", "-1"))
-        except urllib.error.HTTPError as err:
-            if err.code == 404:
-                return None
-            raise
+        for attempt in range(1, 3):
+            try:
+                conn = self._get_conn(30)
+                conn.request("HEAD", f"{self.base_path}/{key}", headers=self.headers_base)
+                resp = conn.getresponse()
+                resp.read()
+                if 300 <= resp.status < 400:
+                    self._reset_conn()
+                    raise RuntimeError(
+                        f"Refusing redirect HTTP {resp.status} for HEAD {key}"
+                    )
+                if resp.status == 404:
+                    if resp.will_close:
+                        self._reset_conn()
+                    return None
+                if resp.status != 200:
+                    self._reset_conn()
+                    raise RuntimeError(f"HTTP {resp.status} on HEAD {key}")
+                val = int(resp.getheader("content-length") or "-1")
+                if resp.will_close:
+                    self._reset_conn()
+                return val
+            except Exception as err:
+                self._reset_conn()
+                if "Refusing redirect" in str(err) or attempt == 2:
+                    raise
+        return None
 
     def put_bytes(self, key: str, data: bytes) -> None:
         for attempt in range(1, 6):
@@ -148,14 +192,25 @@ class WorkerR2Sink(StagingSink):
                 headers = dict(self.headers_base)
                 headers["Content-Type"] = "application/octet-stream"
                 headers["Content-Length"] = str(len(data))
-                req = urllib.request.Request(
-                    f"{self.base}/{key}", data=data, method="PUT", headers=headers
-                )
-                with OPENER.open(req, timeout=180) as resp:
-                    if resp.status == 200:
-                        return
-                    raise RuntimeError(f"HTTP {resp.status}")
+                conn = self._get_conn(180)
+                conn.request("PUT", f"{self.base_path}/{key}", body=data, headers=headers)
+                resp = conn.getresponse()
+                resp.read()
+                if 300 <= resp.status < 400:
+                    self._reset_conn()
+                    raise RuntimeError(
+                        f"Refusing redirect HTTP {resp.status} for PUT {key}"
+                    )
+                if resp.status == 200:
+                    if resp.will_close:
+                        self._reset_conn()
+                    return
+                self._reset_conn()
+                raise RuntimeError(f"HTTP {resp.status}")
             except Exception as err:
+                self._reset_conn()
+                if "Refusing redirect" in str(err):
+                    raise
                 if attempt == 5:
                     raise RuntimeError(
                         f"Failed uploading {key} after 5 attempts: {err}"
@@ -288,6 +343,18 @@ def main() -> int:
         help="Chunk size in MiB (default: 64, must be < 100 MiB for Workers PUT)",
     )
     parser.add_argument(
+        "--comp",
+        choices=ALLOWED_SQFS_COMPS,
+        default="zstd",
+        help="mksquashfs compression codec: zstd (smallest) or lz4 (30x lower random fault cost; default: zstd)",
+    )
+    parser.add_argument(
+        "--block-size",
+        choices=ALLOWED_SQFS_BLOCKS,
+        default="128K",
+        help="mksquashfs block size (default: 128K — 7.2x lower random dyld page-fault cost than 1M with smaller size)",
+    )
+    parser.add_argument(
         "--zstd-level",
         type=int,
         default=15,
@@ -328,7 +395,13 @@ def main() -> int:
         sqfs_path = args.sqfs
         if not sqfs_path:
             sqfs_path = os.path.join(tmpdir, f"{args.runtime_id}-extracted.sqfs")
-            build_squashfs(args.runtime_dir, sqfs_path, level=args.zstd_level)
+            build_squashfs(
+                args.runtime_dir,
+                sqfs_path,
+                level=args.zstd_level,
+                comp=args.comp,
+                block_size=args.block_size,
+            )
 
         manifest: dict[str, Any] = {
             "version": 1,

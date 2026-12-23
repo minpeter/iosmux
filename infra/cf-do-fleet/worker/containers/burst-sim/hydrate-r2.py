@@ -14,14 +14,16 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
-import urllib.request
 from typing import Any
 
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
@@ -95,34 +97,85 @@ def normalize_parts(raw_parts: Any) -> list[dict[str, Any]]:
     return normalized
 
 
-class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            f"Redirects disabled during hydration (redirected to {newurl})",
-            headers,
-            fp,
+_THREAD_LOCAL = threading.local()
+_SSL_CONTEXT = ssl.create_default_context()
+
+
+def _get_thread_conn(
+    scheme: str, host: str, port: int, timeout_s: int
+) -> http.client.HTTPConnection:
+    cache: dict[tuple[str, str, int], http.client.HTTPConnection] | None = getattr(
+        _THREAD_LOCAL, "conns", None
+    )
+    if cache is None:
+        cache = {}
+        _THREAD_LOCAL.conns = cache
+    key = (scheme, host, port)
+    conn = cache.get(key)
+    if conn is not None:
+        return conn
+    if scheme == "https":
+        conn = http.client.HTTPSConnection(
+            host, port, timeout=timeout_s, context=_SSL_CONTEXT
         )
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    cache[key] = conn
+    return conn
 
 
-OPENER = urllib.request.build_opener(NoRedirectHandler())
+def _reset_thread_conn(scheme: str, host: str, port: int) -> None:
+    cache: dict[tuple[str, str, int], http.client.HTTPConnection] | None = getattr(
+        _THREAD_LOCAL, "conns", None
+    )
+    if not cache:
+        return
+    conn = cache.pop((scheme, host, port), None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def fetch_bytes(base_url: str, key: str, auth_token: str | None = None, timeout_s: int = 120) -> bytes:
     safe_key = validate_object_key(key)
-    url = f"{base_url}/{safe_key}"
-    headers = {"User-Agent": "iosmux-burst-hydrator/1.0"}
+    parsed = urllib.parse.urlparse(base_url)
+    scheme = parsed.scheme
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if scheme == "https" else 80)
+    base_path = parsed.path.rstrip("/")
+    req_path = f"{base_path}/{safe_key}" if base_path else f"/{safe_key}"
+    headers = {
+        "User-Agent": "iosmux-burst-hydrator/1.0",
+        "Connection": "keep-alive",
+    }
     if auth_token:
         headers["Authorization"] = f"Bearer {auth_token}"
     for attempt in range(1, 5):
         try:
-            req = urllib.request.Request(url, method="GET", headers=headers)
-            with OPENER.open(req, timeout=timeout_s) as resp:
-                if resp.status != 200:
-                    raise RuntimeError(f"HTTP {resp.status} for {safe_key}")
-                return resp.read()
-        except Exception:
+            conn = _get_thread_conn(scheme, host, port, timeout_s)
+            conn.request("GET", req_path, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            if 300 <= resp.status < 400:
+                loc = resp.getheader("Location", "")
+                _reset_thread_conn(scheme, host, port)
+                raise RuntimeError(
+                    f"Redirects disabled during hydration (HTTP {resp.status} -> {loc})"
+                )
+            if resp.status != 200:
+                if resp.status >= 500 or resp.will_close:
+                    _reset_thread_conn(scheme, host, port)
+                raise RuntimeError(f"HTTP {resp.status} for {safe_key}")
+            if resp.will_close:
+                _reset_thread_conn(scheme, host, port)
+            return body
+        except Exception as err:
+            _reset_thread_conn(scheme, host, port)
+            # Fail fast on disallowed redirects (do not retry redirect loops)
+            if "Redirects disabled" in str(err):
+                raise
             if attempt == 4:
                 raise
             time.sleep(attempt)
@@ -179,6 +232,17 @@ def hydrate_pwrite_file(
     )
 
     fd = os.open(tmp_path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+    # Pre-allocate contiguous extents upfront so parallel out-of-order pwrite avoids fragmentation.
+    try:
+        if hasattr(os, "posix_fallocate"):
+            os.posix_fallocate(fd, 0, total_bytes)
+        else:
+            os.ftruncate(fd, total_bytes)
+    except OSError:
+        try:
+            os.ftruncate(fd, total_bytes)
+        except OSError:
+            pass
     done_bytes = 0
     done_count = 0
 

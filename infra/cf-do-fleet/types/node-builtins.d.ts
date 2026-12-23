@@ -14,6 +14,7 @@ declare namespace NodeJS {
   interface Process {
     readonly env: ProcessEnv;
     readonly argv: string[];
+    getuid?: () => number;
     exit(code?: number): never;
     on(event: string, listener: (...args: unknown[]) => void): this;
     off(event: string, listener: (...args: unknown[]) => void): this;
@@ -28,9 +29,14 @@ interface Buffer extends Uint8Array {
   subarray(start?: number, end?: number): Buffer;
   copy(target: Uint8Array, targetStart?: number, sourceStart?: number, sourceEnd?: number): number;
   readUInt16BE(offset?: number): number;
+  readUInt32LE(offset?: number): number;
   readBigUInt64BE(offset?: number): bigint;
+  readBigUInt64LE(offset?: number): bigint;
+  write(string: string, offset?: number, length?: number, encoding?: string): number;
   writeUInt16BE(value: number, offset?: number): number;
+  writeUInt32BE(value: number, offset?: number): number;
   writeBigUInt64BE(value: bigint, offset?: number): number;
+  writeBigUInt64LE(value: bigint, offset?: number): number;
   indexOf(value: string | Uint8Array | number, byteOffset?: number): number;
 }
 
@@ -106,12 +112,43 @@ declare module "node:fs" {
     isSymbolicLink(): boolean;
   }
   export interface Stats {
+    readonly dev: number;
+    readonly ino: number;
     readonly size: number;
     readonly mtimeMs: number;
     isDirectory(): boolean;
     isFile(): boolean;
     isSymbolicLink(): boolean;
   }
+  export function openSync(path: string, flags: string | number, mode?: number): number;
+  export function readSync(
+    fd: number,
+    buffer: Uint8Array,
+    offset: number,
+    length: number,
+    position: number | null,
+  ): number;
+  export function writeSync(
+    fd: number,
+    buffer: Uint8Array,
+    offset?: number,
+    length?: number,
+    position?: number | null,
+  ): number;
+  export function closeSync(fd: number): void;
+  export function statSync(path: string): Stats;
+  export function readdirSync(path: string): string[];
+  export function readFileSync(path: string, encoding: "utf8"): string;
+  export function readFileSync(path: string): Buffer;
+}
+
+declare module "node:zlib" {
+  export interface ZlibOptions {
+    level?: number;
+    memLevel?: number;
+    strategy?: number;
+  }
+  export function deflateSync(buf: Uint8Array | string, options?: ZlibOptions): Buffer;
 }
 
 declare module "node:fs/promises" {

@@ -445,6 +445,7 @@ describe("Cloudflare Containers x86sim Burst — R2Gateway, Snapshots, Admin & H
             stopSimulators: true,
             unmountRuntime: true,
             pruneForeignAot: true,
+            aotBudgetMb: 1800,
             remountAfter: true,
           }),
         }),
@@ -457,6 +458,7 @@ describe("Cloudflare Containers x86sim Burst — R2Gateway, Snapshots, Admin & H
       assert.equal(snapBody.snapshot.id, "snap-epyc-v2-001");
       assert.equal(execCalls[execCalls.length - 2]?.cmd[0], "/opt/iosmux-fleet/prepare-snapshot.sh");
       assert.equal(execCalls[execCalls.length - 2]?.env?.PRUNE_FOREIGN_AOT, "1");
+      assert.equal(execCalls[execCalls.length - 2]?.env?.AOT_UPDATE_BUDGET_MB, "1800");
       assert.deepEqual(execCalls[execCalls.length - 1]?.cmd, [
         "/opt/iosmux-fleet/mount-runtime.sh",
         "--mount",

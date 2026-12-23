@@ -13,6 +13,7 @@ X86SIM_ROOT_DIR="${X86SIM_ROOT:-/home/iosmux/.local/share/x86sim}"
 X86SIM_SCRATCH_DIR="${X86SIM_SCRATCH:-/home/iosmux/.cache/x86sim}"
 PRUNE_FOREIGN_AOT="${PRUNE_FOREIGN_AOT:-0}"
 FOREIGN_AOT_HASH="${FOREIGN_AOT_HASH:-}"
+AOT_UPDATE_BUDGET_MB="${AOT_UPDATE_BUDGET_MB:-0}"
 STOP_SIMULATORS="${STOP_SIMULATORS:-1}"
 UNMOUNT_RUNTIME="${UNMOUNT_RUNTIME:-1}"
 
@@ -70,7 +71,7 @@ if [[ "${STOP_SIMULATORS}" == "1" ]]; then
       fi
     }
 
-    # Stop every discovered device cleanly
+    # Stop every discovered device cleanly first so all RAM/vCPUs are free before optional AOT compilation.
     for dev_dir in "${X86SIM_ROOT_DIR}"/var/device-a64-*; do
       if [[ -d "${dev_dir}" ]]; then
         dev_name="$(basename "${dev_dir}")"
@@ -79,16 +80,32 @@ if [[ "${STOP_SIMULATORS}" == "1" ]]; then
       fi
     done
     sleep 1
-  fi
 
-  # Terminate lingering simulator helper daemons without touching node-agent (PID 1 / node).
-  for proc_name in darlingserver mtlvk simfb metalhostd; do
-    pkill -u 10001 -TERM -x "${proc_name}" 2>/dev/null || true
-  done
-  sleep 1
-  for proc_name in darlingserver mtlvk simfb metalhostd; do
-    pkill -u 10001 -KILL -x "${proc_name}" 2>/dev/null || true
-  done
+    # Terminate lingering simulator helper daemons without touching node-agent (PID 1 / node).
+    for proc_name in darlingserver mtlvk simfb metalhostd; do
+      pkill -u 10001 -TERM -x "${proc_name}" 2>/dev/null || true
+    done
+    sleep 1
+    for proc_name in darlingserver mtlvk simfb metalhostd; do
+      pkill -u 10001 -KILL -x "${proc_name}" 2>/dev/null || true
+    done
+
+    # Optional Stage-2 native CPU AOT pre-translation (e.g. AMD EPYC 9684X AVX-512)
+    # bounded by `--budget <MB>` while SquashFS runtime is still mounted.
+    if [[ "${AOT_UPDATE_BUDGET_MB}" =~ ^[1-9][0-9]*$ ]]; then
+      AOT_WORKERS="$(nproc 2>/dev/null || echo 4)"
+      echo "[prepare-snapshot] running native x86sim aot update --budget ${AOT_UPDATE_BUDGET_MB} --workers ${AOT_WORKERS}..." >&2
+      run_as_iosmux "${X86SIM_EXE}" aot update --budget "${AOT_UPDATE_BUDGET_MB}" --workers "${AOT_WORKERS}" 2>&1 || true
+    fi
+  else
+    for proc_name in darlingserver mtlvk simfb metalhostd; do
+      pkill -u 10001 -TERM -x "${proc_name}" 2>/dev/null || true
+    done
+    sleep 1
+    for proc_name in darlingserver mtlvk simfb metalhostd; do
+      pkill -u 10001 -KILL -x "${proc_name}" 2>/dev/null || true
+    done
+  fi
 fi
 
 if [[ "${PRUNE_FOREIGN_AOT}" == "1" ]]; then

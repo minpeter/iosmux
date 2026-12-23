@@ -1887,4 +1887,162 @@ exit 0
       await rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("serves zero-copy SIMFB SHM PNG screenshots and wait-still without spawning x86sim CLI", async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), "iosmux-simfb-shm-"));
+    try {
+      const simfbDir = join(tmpRoot, "shm");
+      const emptyProcDir = join(tmpRoot, "proc");
+      await mkdir(simfbDir, { recursive: true });
+      await mkdir(emptyProcDir, { recursive: true });
+
+      // Synthesize a valid SIMFB v3 ring file for phone `shm-slot-1` (64x64 BGRA solid teal pixel: B=0x30, G=0x90, R=0x20, A=0xff).
+      const width = 64;
+      const height = 64;
+      const stride = width * 4;
+      const slotBytes = height * stride;
+      const nslots = 2;
+      const ringBuf = Buffer.alloc(4096 + nslots * slotBytes, 0);
+      ringBuf.write("SFBR", 0, 4, "ascii");
+      ringBuf[4] = 3; // version = 3 (u32 LE)
+      ringBuf[8] = nslots; // nslots = 2
+      // slot_bytes at offset 12 (u32 LE)
+      ringBuf[12] = slotBytes & 0xff;
+      ringBuf[13] = (slotBytes >> 8) & 0xff;
+      ringBuf[14] = (slotBytes >> 16) & 0xff;
+      ringBuf[15] = (slotBytes >> 24) & 0xff;
+      // latest = 0 (u64 LE @ 40)
+      ringBuf.writeBigUInt64LE(0n, 40);
+      // slot 0 header @ 64: seq=7, time_ns=1000, w=64, h=64, stride=256
+      ringBuf.writeBigUInt64LE(7n, 64);
+      ringBuf.writeBigUInt64LE(1000n, 72);
+      ringBuf[64 + 16] = width;
+      ringBuf[64 + 20] = height;
+      ringBuf[64 + 24] = stride & 0xff;
+      ringBuf[64 + 25] = (stride >> 8) & 0xff;
+      for (let i = 0; i < width * height; i += 1) {
+        const p = 4096 + i * 4;
+        ringBuf[p] = 0x30; // B
+        ringBuf[p + 1] = 0x90; // G
+        ringBuf[p + 2] = 0x20; // R
+        ringBuf[p + 3] = 0xff; // A
+      }
+      await writeFile(join(simfbDir, "x86sim-a64-shm-slot-1-simfb.ring"), ringBuf);
+
+      // Provide a failing stub x86sim binary: if SHM fast path didn't run, both calls would fail!
+      const stubBin = join(tmpRoot, "fail-x86sim.sh");
+      await writeFile(stubBin, "#!/usr/bin/env bash\necho 'CLI SHOULD NOT RUN' >&2\nexit 99\n");
+      await chmod(stubBin, 0o755);
+
+      const token = "simfb-shm-test-token";
+      const agent = createNodeAgentServer({
+        nodeId: "bm-simfb-test",
+        host: "127.0.0.1",
+        port: 0,
+        authToken: token,
+        dryRun: false,
+        envX86SimBin: stubBin,
+        procDir: emptyProcDir,
+        simfbDirs: [simfbDir],
+        initialSlots: [{ slotId: "shm-slot-1", state: "active", installedBundleIds: [] }],
+      });
+      await new Promise<void>((r) => agent.server.listen(0, "127.0.0.1", r));
+      const baseUrl = agent.getAddressUrl();
+      const auth = { authorization: `Bearer ${token}` };
+
+      try {
+        // 1. Direct zero-copy SHM PNG screenshot (must NEVER invoke fail-x86sim.sh!)
+        const shotResp = await fetch(`${baseUrl}/slot/shm-slot-1/screenshot`, {
+          headers: auth,
+        });
+        assert.equal(shotResp.status, 200);
+        assert.equal(shotResp.headers.get("content-type"), "image/png");
+        assert.equal(shotResp.headers.get("x-iosmux-capture-source"), "simfb-shm");
+        const pngBuf = Buffer.from(await shotResp.arrayBuffer());
+        assert.equal(pngBuf.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+        // Verify IHDR width & height (big-endian u32 at offsets 16 and 20)
+        assert.equal(pngBuf[19], width);
+        assert.equal(pngBuf[23], height);
+        assert.equal(
+          pngBuf.subarray(pngBuf.length - 8, pngBuf.length - 4).toString("ascii"),
+          "IEND",
+        );
+
+        // 2. Direct zero-copy SHM wait-still (must settle cleanly without invoking fail-x86sim.sh!)
+        const stillResp = await fetch(`${baseUrl}/slot/shm-slot-1/wait-still`, {
+          method: "POST",
+          headers: { ...auth, "content-type": "application/json" },
+          body: JSON.stringify({ timeoutSecs: 2 }),
+        });
+        assert.equal(stillResp.status, 200);
+        const stillJson = (await stillResp.json()) as {
+          ok: boolean;
+          source: string;
+          settled: boolean;
+          durationMs: number;
+          raw: string;
+        };
+        assert.equal(stillJson.ok, true);
+        assert.equal(stillJson.source, "simfb-shm");
+        assert.equal(stillJson.settled, true);
+        assert.ok(stillJson.raw.includes("simfb_shm_quiet"));
+        assert.ok(stillJson.durationMs >= 200 && stillJson.durationMs < 1500);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("disables shared JIT cache autosave by default on multi-slot nodes while preserving single-slot training & explicit overrides", async () => {
+    const fakeBinary = {
+      path: "/usr/local/bin/x86sim",
+      appImageBypassed: false,
+      estimatedOverheadSavedMs: 0,
+      source: "path-fallback" as const,
+      context: null,
+    };
+
+    // Multi-slot protection enabled -> injects X86SIM_A64_JITCACHE_AUTOSAVE=0 and X86SIM_A64_AOT_LIVE=0
+    const protectedEnv = await buildX86SimSpawnEnv(fakeBinary, {
+      baseEnv: {},
+      homeDir: "/tmp",
+      disableSharedJitCacheAutosave: true,
+    });
+    assert.equal(protectedEnv.injected.X86SIM_A64_JITCACHE_AUTOSAVE, "0");
+    assert.equal(protectedEnv.injected.X86SIM_A64_AOT_LIVE, "0");
+    assert.equal(protectedEnv.fullEnv.X86SIM_A64_JITCACHE_AUTOSAVE, "0");
+    assert.equal(protectedEnv.fullEnv.X86SIM_A64_AOT_LIVE, "0");
+
+    // Explicit caller override in baseEnv is respected
+    const overridden = await buildX86SimSpawnEnv(fakeBinary, {
+      baseEnv: { X86SIM_A64_JITCACHE_AUTOSAVE: "1", X86SIM_A64_AOT_LIVE: "1" },
+      homeDir: "/tmp",
+      disableSharedJitCacheAutosave: true,
+    });
+    assert.equal(overridden.injected.X86SIM_A64_JITCACHE_AUTOSAVE, undefined);
+    assert.equal(overridden.injected.X86SIM_A64_AOT_LIVE, undefined);
+    assert.equal(overridden.fullEnv.X86SIM_A64_JITCACHE_AUTOSAVE, "1");
+    assert.equal(overridden.fullEnv.X86SIM_A64_AOT_LIVE, "1");
+
+    // Server config defaults: multi-slot -> true, single-slot burst -> false
+    const multiAgent = createNodeAgentServer({
+      nodeId: "bm-multi-jit",
+      authToken: "tok",
+      maxActiveSlots: 16,
+      dryRun: true,
+    });
+    assert.equal(multiAgent.config.disableSharedJitCacheAutosave, true);
+    await multiAgent.close();
+
+    const burstAgent = createNodeAgentServer({
+      nodeId: "cf-single-jit",
+      authToken: "tok",
+      maxActiveSlots: 1,
+      dryRun: true,
+    });
+    assert.equal(burstAgent.config.disableSharedJitCacheAutosave, false);
+    await burstAgent.close();
+  });
 });

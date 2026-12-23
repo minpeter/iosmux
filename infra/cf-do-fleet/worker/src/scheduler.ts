@@ -424,6 +424,119 @@ function clampPct(value: number): number {
   return Math.max(0, Math.min(100, value));
 }
 
+interface AcquireCandidate {
+  node: FleetNode;
+  slot: FleetSlot | null;
+  slotId: string;
+  wakeAction: WakeAction;
+  affinityHit: boolean;
+  estimatedWakeMs: number;
+  /**
+   * Lower rank is better within a tier:
+   * 0 = clean frozen + affinity
+   * 1 = rotation-recommended frozen + affinity
+   * 2 = clean frozen
+   * 3 = rotation-recommended frozen
+   * 4 = cold boot / container wake
+   */
+  warmRank: number;
+  utilizationRatio: number;
+}
+
+function isBetterAcquireCandidate(
+  candNode: FleetNode,
+  candSlotId: string,
+  candWarmRank: number,
+  candUtil: number,
+  best: AcquireCandidate | null,
+): boolean {
+  if (best === null) return true;
+  if (candWarmRank !== best.warmRank) return candWarmRank < best.warmRank;
+  if (candNode.hourlyCostUsd !== best.node.hourlyCostUsd) {
+    return candNode.hourlyCostUsd < best.node.hourlyCostUsd;
+  }
+  if (candNode.freeRamPct !== best.node.freeRamPct) {
+    return candNode.freeRamPct > best.node.freeRamPct;
+  }
+  if (candUtil !== best.utilizationRatio) {
+    return candUtil < best.utilizationRatio;
+  }
+  const nodeCmp = compareId(candNode.nodeId, best.node.nodeId);
+  if (nodeCmp !== 0) return nodeCmp < 0;
+  return compareId(candSlotId, best.slotId) < 0;
+}
+
+function canNodeBeatBestAtRank(
+  node: FleetNode,
+  util: number,
+  minPossibleRank: number,
+  best: AcquireCandidate | null,
+): boolean {
+  if (best === null) return true;
+  if (minPossibleRank !== best.warmRank) return minPossibleRank < best.warmRank;
+  if (node.hourlyCostUsd !== best.node.hourlyCostUsd) {
+    return node.hourlyCostUsd < best.node.hourlyCostUsd;
+  }
+  if (node.freeRamPct !== best.node.freeRamPct) {
+    return node.freeRamPct > best.node.freeRamPct;
+  }
+  if (util !== best.utilizationRatio) {
+    return util < best.utilizationRatio;
+  }
+  return compareId(node.nodeId, best.node.nodeId) <= 0;
+}
+
+function compareId(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+interface NodeSlotIndex {
+  slots: Map<string, FleetSlot>;
+  activeCount: number;
+  frozenCount: number;
+  rotatingCount: number;
+  sleepingCount: number;
+  coldBootCount: number;
+  cleanFrozen: Set<FleetSlot>;
+  dirtyFrozen: Set<FleetSlot>;
+  sleeping: Set<FleetSlot>;
+  frozenByBundle: Map<string, Set<FleetSlot>>;
+  warmBundleRefCounts: Map<string, number>;
+  rotationRecommendedSlots: Set<string>;
+  minCleanFrozen: FleetSlot | null;
+  minCleanFrozenValid: boolean;
+  minDirtyFrozen: FleetSlot | null;
+  minDirtyFrozenValid: boolean;
+  nextSynthIdx: number;
+}
+
+interface LeaseExpiryHeapEntry {
+  leaseId: string;
+  deadlineMs: number;
+}
+
+function createNodeSlotIndex(): NodeSlotIndex {
+  return {
+    slots: new Map(),
+    activeCount: 0,
+    frozenCount: 0,
+    rotatingCount: 0,
+    sleepingCount: 0,
+    coldBootCount: 0,
+    cleanFrozen: new Set(),
+    dirtyFrozen: new Set(),
+    sleeping: new Set(),
+    frozenByBundle: new Map(),
+    warmBundleRefCounts: new Map(),
+    rotationRecommendedSlots: new Set(),
+    minCleanFrozen: null,
+    minCleanFrozenValid: true,
+    minDirtyFrozen: null,
+    minDirtyFrozenValid: true,
+    nextSynthIdx: 1,
+  };
+}
+
 export function slotKey(nodeId: string, slotId: string): string {
   return `${nodeId}::${slotId}`;
 }
@@ -458,6 +571,15 @@ export class FleetScheduler {
   private idempotencyIndex: Map<string, string> = new Map();
   private leaseSeq = 0;
 
+  // O(1) secondary indexes maintained symmetrically on every node/slot/lease mutation.
+  private nodeSlotIndexes: Map<string, NodeSlotIndex> = new Map();
+  private globalColdBootSlots: Set<FleetSlot> = new Set();
+  private provisioningLeases: Set<string> = new Set();
+  private expiryHeap: LeaseExpiryHeapEntry[] = [];
+  private leaseHeapPos: Map<string, number> = new Map();
+  private sortedNodesForAcquireCache: FleetNode[] | null = null;
+  private sortedNodesForStatusCache: FleetNode[] | null = null;
+
   // Row-level dirty sets for incremental SQLite persistence.
   private dirtyLeaseSeq = false;
   private dirtyNodes: Set<string> = new Set();
@@ -472,6 +594,345 @@ export class FleetScheduler {
       ...DEFAULT_SCHEDULER_CONFIG,
       ...config,
     };
+  }
+
+  private getOrCreateNodeSlotIndex(nodeId: string): NodeSlotIndex {
+    let idx = this.nodeSlotIndexes.get(nodeId);
+    if (!idx) {
+      idx = createNodeSlotIndex();
+      this.nodeSlotIndexes.set(nodeId, idx);
+    }
+    return idx;
+  }
+
+  private addSlotToIndex(slot: FleetSlot): void {
+    const idx = this.getOrCreateNodeSlotIndex(slot.nodeId);
+    idx.slots.set(slot.slotId, slot);
+
+    if (slot.state === "active") {
+      idx.activeCount += 1;
+    } else if (slot.state === "frozen") {
+      idx.frozenCount += 1;
+    } else if (slot.state === "rotating") {
+      idx.rotatingCount += 1;
+    } else if (slot.state === "sleeping") {
+      idx.sleepingCount += 1;
+    }
+
+    if (slot.coldBootPending) {
+      idx.coldBootCount += 1;
+      this.globalColdBootSlots.add(slot);
+    }
+
+    if (slot.rotationRecommended) {
+      idx.rotationRecommendedSlots.add(slot.slotId);
+    }
+
+    if (slot.state === "frozen" || slot.state === "active") {
+      const bundles = slot.installedBundleIds;
+      for (let i = 0; i < bundles.length; i += 1) {
+        const bid = bundles[i];
+        idx.warmBundleRefCounts.set(bid, (idx.warmBundleRefCounts.get(bid) ?? 0) + 1);
+      }
+    }
+
+    if (slot.activeLeaseId === null) {
+      if (slot.state === "frozen") {
+        if (slot.rotationRecommended) {
+          idx.dirtyFrozen.add(slot);
+          if (
+            idx.minDirtyFrozenValid &&
+            (idx.minDirtyFrozen === null ||
+              slot.slotId < idx.minDirtyFrozen.slotId)
+          ) {
+            idx.minDirtyFrozen = slot;
+          }
+        } else {
+          idx.cleanFrozen.add(slot);
+          if (
+            idx.minCleanFrozenValid &&
+            (idx.minCleanFrozen === null ||
+              slot.slotId < idx.minCleanFrozen.slotId)
+          ) {
+            idx.minCleanFrozen = slot;
+          }
+        }
+        const bundles = slot.installedBundleIds;
+        for (let i = 0; i < bundles.length; i += 1) {
+          const bid = bundles[i];
+          let set = idx.frozenByBundle.get(bid);
+          if (!set) {
+            set = new Set();
+            idx.frozenByBundle.set(bid, set);
+          }
+          set.add(slot);
+        }
+      } else if (slot.state === "sleeping") {
+        idx.sleeping.add(slot);
+      }
+    }
+  }
+
+  private removeSlotFromIndex(slot: FleetSlot, deleting = false): void {
+    const idx = this.nodeSlotIndexes.get(slot.nodeId);
+    if (!idx) return;
+
+    if (deleting) {
+      idx.slots.delete(slot.slotId);
+      idx.nextSynthIdx = 1;
+    }
+
+    if (slot.state === "active") {
+      idx.activeCount -= 1;
+    } else if (slot.state === "frozen") {
+      idx.frozenCount -= 1;
+    } else if (slot.state === "rotating") {
+      idx.rotatingCount -= 1;
+    } else if (slot.state === "sleeping") {
+      idx.sleepingCount -= 1;
+    }
+
+    if (slot.coldBootPending) {
+      idx.coldBootCount -= 1;
+      this.globalColdBootSlots.delete(slot);
+    }
+
+    if (slot.rotationRecommended) {
+      idx.rotationRecommendedSlots.delete(slot.slotId);
+    }
+
+    if (slot.state === "frozen" || slot.state === "active") {
+      const bundles = slot.installedBundleIds;
+      for (let i = 0; i < bundles.length; i += 1) {
+        const bid = bundles[i];
+        const next = (idx.warmBundleRefCounts.get(bid) ?? 0) - 1;
+        if (next <= 0) {
+          idx.warmBundleRefCounts.delete(bid);
+        } else {
+          idx.warmBundleRefCounts.set(bid, next);
+        }
+      }
+    }
+
+    if (slot.activeLeaseId === null) {
+      if (slot.state === "frozen") {
+        if (slot.rotationRecommended) {
+          idx.dirtyFrozen.delete(slot);
+          if (idx.minDirtyFrozen === slot) {
+            idx.minDirtyFrozen = null;
+            idx.minDirtyFrozenValid = false;
+          }
+        } else {
+          idx.cleanFrozen.delete(slot);
+          if (idx.minCleanFrozen === slot) {
+            idx.minCleanFrozen = null;
+            idx.minCleanFrozenValid = false;
+          }
+        }
+        const bundles = slot.installedBundleIds;
+        for (let i = 0; i < bundles.length; i += 1) {
+          const bid = bundles[i];
+          const set = idx.frozenByBundle.get(bid);
+          if (set) {
+            set.delete(slot);
+            if (set.size === 0) {
+              idx.frozenByBundle.delete(bid);
+            }
+          }
+        }
+      } else if (slot.state === "sleeping") {
+        idx.sleeping.delete(slot);
+      }
+    }
+  }
+
+  private getMinFrozenSlot(idx: NodeSlotIndex, clean: boolean): FleetSlot | null {
+    if (clean) {
+      if (idx.cleanFrozen.size === 0) {
+        idx.minCleanFrozen = null;
+        idx.minCleanFrozenValid = true;
+        return null;
+      }
+      if (idx.minCleanFrozenValid) {
+        return idx.minCleanFrozen;
+      }
+      let best: FleetSlot | null = null;
+      for (const s of idx.cleanFrozen) {
+        if (best === null || s.slotId < best.slotId) {
+          best = s;
+        }
+      }
+      idx.minCleanFrozen = best;
+      idx.minCleanFrozenValid = true;
+      return best;
+    }
+
+    if (idx.dirtyFrozen.size === 0) {
+      idx.minDirtyFrozen = null;
+      idx.minDirtyFrozenValid = true;
+      return null;
+    }
+    if (idx.minDirtyFrozenValid) {
+      return idx.minDirtyFrozen;
+    }
+    let best: FleetSlot | null = null;
+    for (const s of idx.dirtyFrozen) {
+      if (best === null || s.slotId < best.slotId) {
+        best = s;
+      }
+    }
+    idx.minDirtyFrozen = best;
+    idx.minDirtyFrozenValid = true;
+    return best;
+  }
+
+  private effectiveLeaseDeadlineMs(lease: FleetLease): number {
+    if (lease.status === "provisioning") {
+      const deadline =
+        lease.provisioningDeadlineMs ??
+        lease.acquiredAtMs + this.config.provisioningTimeoutMs;
+      return deadline < lease.expiresAtMs ? deadline : lease.expiresAtMs;
+    }
+    return lease.expiresAtMs;
+  }
+
+  private heapSiftUp(i: number): void {
+    const heap = this.expiryHeap;
+    const pos = this.leaseHeapPos;
+    const entry = heap[i];
+    const d = entry.deadlineMs;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      const pEntry = heap[parent];
+      if (pEntry.deadlineMs <= d) break;
+      heap[i] = pEntry;
+      pos.set(pEntry.leaseId, i);
+      i = parent;
+    }
+    heap[i] = entry;
+    pos.set(entry.leaseId, i);
+  }
+
+  private heapSiftDown(i: number): void {
+    const heap = this.expiryHeap;
+    const pos = this.leaseHeapPos;
+    const len = heap.length;
+    const half = len >> 1;
+    const entry = heap[i];
+    const d = entry.deadlineMs;
+    while (i < half) {
+      let child = (i << 1) + 1;
+      const right = child + 1;
+      if (right < len && heap[right].deadlineMs < heap[child].deadlineMs) {
+        child = right;
+      }
+      const cEntry = heap[child];
+      if (d <= cEntry.deadlineMs) break;
+      heap[i] = cEntry;
+      pos.set(cEntry.leaseId, i);
+      i = child;
+    }
+    heap[i] = entry;
+    pos.set(entry.leaseId, i);
+  }
+
+  private heapPop(): LeaseExpiryHeapEntry | undefined {
+    const heap = this.expiryHeap;
+    const len = heap.length;
+    if (len === 0) return undefined;
+    const top = heap[0];
+    this.leaseHeapPos.delete(top.leaseId);
+    const last = heap.pop()!;
+    if (len > 1) {
+      heap[0] = last;
+      this.leaseHeapPos.set(last.leaseId, 0);
+      this.heapSiftDown(0);
+    }
+    return top;
+  }
+
+  private indexLeaseExpiry(lease: FleetLease): void {
+    const deadlineMs = this.effectiveLeaseDeadlineMs(lease);
+    const existingIdx = this.leaseHeapPos.get(lease.leaseId);
+    if (existingIdx !== undefined) {
+      const entry = this.expiryHeap[existingIdx];
+      const prev = entry.deadlineMs;
+      if (deadlineMs !== prev) {
+        entry.deadlineMs = deadlineMs;
+        if (deadlineMs < prev) {
+          this.heapSiftUp(existingIdx);
+        } else {
+          this.heapSiftDown(existingIdx);
+        }
+      }
+    } else {
+      const idx = this.expiryHeap.length;
+      this.expiryHeap.push({ leaseId: lease.leaseId, deadlineMs });
+      this.leaseHeapPos.set(lease.leaseId, idx);
+      this.heapSiftUp(idx);
+    }
+    if (lease.status === "provisioning") {
+      this.provisioningLeases.add(lease.leaseId);
+    } else {
+      this.provisioningLeases.delete(lease.leaseId);
+    }
+  }
+
+  private unindexLeaseExpiry(leaseId: string): void {
+    const idx = this.leaseHeapPos.get(leaseId);
+    if (idx !== undefined) {
+      this.leaseHeapPos.delete(leaseId);
+      const heap = this.expiryHeap;
+      const last = heap.pop()!;
+      if (idx < heap.length) {
+        const prev = last.deadlineMs;
+        heap[idx] = last;
+        this.leaseHeapPos.set(last.leaseId, idx);
+        const parent = (idx - 1) >> 1;
+        if (idx > 0 && prev < heap[parent].deadlineMs) {
+          this.heapSiftUp(idx);
+        } else {
+          this.heapSiftDown(idx);
+        }
+      }
+    }
+    this.provisioningLeases.delete(leaseId);
+  }
+
+  private peekValidMinLeaseEntry(): LeaseExpiryHeapEntry | null {
+    return this.expiryHeap.length > 0 ? this.expiryHeap[0] : null;
+  }
+
+  private getSortedNodesForAcquire(): FleetNode[] {
+    if (!this.sortedNodesForAcquireCache) {
+      this.sortedNodesForAcquireCache = Array.from(this.nodes.values()).sort(
+        (a, b) => {
+          if (a.priority !== b.priority) return a.priority - b.priority;
+          if (a.hourlyCostUsd !== b.hourlyCostUsd) {
+            return a.hourlyCostUsd - b.hourlyCostUsd;
+          }
+          return compareId(a.nodeId, b.nodeId);
+        },
+      );
+    }
+    return this.sortedNodesForAcquireCache;
+  }
+
+  private getSortedNodesForStatus(): FleetNode[] {
+    if (!this.sortedNodesForStatusCache) {
+      this.sortedNodesForStatusCache = Array.from(this.nodes.values()).sort(
+        (a, b) => {
+          if (a.priority !== b.priority) return a.priority - b.priority;
+          return compareId(a.nodeId, b.nodeId);
+        },
+      );
+    }
+    return this.sortedNodesForStatusCache;
+  }
+
+  private invalidateSortedNodes(): void {
+    this.sortedNodesForAcquireCache = null;
+    this.sortedNodesForStatusCache = null;
   }
 
   private markNodeDirty(nodeId: string): void {
@@ -504,33 +965,65 @@ export class FleetScheduler {
    * dirty trackers yet. Call `commitMutations()` only after SQLite commits cleanly.
    */
   peekMutations(): StateMutationDelta {
+    const leaseSeq = this.dirtyLeaseSeq ? this.leaseSeq : null;
+    if (
+      leaseSeq === null &&
+      this.dirtyNodes.size === 0 &&
+      this.deletedNodes.size === 0 &&
+      this.dirtySlots.size === 0 &&
+      this.deletedSlots.size === 0 &&
+      this.dirtyLeases.size === 0 &&
+      this.deletedLeases.size === 0
+    ) {
+      return {
+        hasChanges: false,
+        leaseSeq: null,
+        upsertNodes: [],
+        deleteNodeIds: [],
+        upsertSlots: [],
+        deleteSlots: [],
+        upsertLeases: [],
+        deleteLeaseIds: [],
+      };
+    }
+
     const upsertNodes: FleetNode[] = [];
-    for (const nodeId of this.dirtyNodes) {
-      const node = this.nodes.get(nodeId);
-      if (node) upsertNodes.push({ ...node });
+    if (this.dirtyNodes.size > 0) {
+      for (const nodeId of this.dirtyNodes) {
+        const node = this.nodes.get(nodeId);
+        if (node) upsertNodes.push({ ...node });
+      }
     }
 
     const upsertSlots: FleetSlot[] = [];
-    for (const key of this.dirtySlots) {
-      const slot = this.slots.get(key);
-      if (slot) {
-        upsertSlots.push({
-          ...slot,
-          installedBundleIds: [...slot.installedBundleIds],
-        });
+    if (this.dirtySlots.size > 0) {
+      for (const key of this.dirtySlots) {
+        const slot = this.slots.get(key);
+        if (slot) {
+          upsertSlots.push({
+            ...slot,
+            installedBundleIds: [...slot.installedBundleIds],
+          });
+        }
       }
     }
 
     const upsertLeases: FleetLease[] = [];
-    for (const leaseId of this.dirtyLeases) {
-      const lease = this.leases.get(leaseId);
-      if (lease) upsertLeases.push({ ...lease });
+    if (this.dirtyLeases.size > 0) {
+      for (const leaseId of this.dirtyLeases) {
+        const lease = this.leases.get(leaseId);
+        if (lease) upsertLeases.push({ ...lease });
+      }
     }
 
-    const deleteNodeIds = Array.from(this.deletedNodes);
-    const deleteSlots = Array.from(this.deletedSlots, parseSlotKey);
-    const deleteLeaseIds = Array.from(this.deletedLeases);
-    const leaseSeq = this.dirtyLeaseSeq ? this.leaseSeq : null;
+    const deleteNodeIds =
+      this.deletedNodes.size > 0 ? Array.from(this.deletedNodes) : [];
+    const deleteSlots =
+      this.deletedSlots.size > 0
+        ? Array.from(this.deletedSlots, parseSlotKey)
+        : [];
+    const deleteLeaseIds =
+      this.deletedLeases.size > 0 ? Array.from(this.deletedLeases) : [];
 
     const hasChanges =
       leaseSeq !== null ||
@@ -556,12 +1049,12 @@ export class FleetScheduler {
   /** Clear dirty mutation trackers after durable persistence succeeds. */
   commitMutations(): void {
     this.dirtyLeaseSeq = false;
-    this.dirtyNodes.clear();
-    this.deletedNodes.clear();
-    this.dirtySlots.clear();
-    this.deletedSlots.clear();
-    this.dirtyLeases.clear();
-    this.deletedLeases.clear();
+    if (this.dirtyNodes.size > 0) this.dirtyNodes.clear();
+    if (this.deletedNodes.size > 0) this.deletedNodes.clear();
+    if (this.dirtySlots.size > 0) this.dirtySlots.clear();
+    if (this.deletedSlots.size > 0) this.deletedSlots.clear();
+    if (this.dirtyLeases.size > 0) this.dirtyLeases.clear();
+    if (this.deletedLeases.size > 0) this.deletedLeases.clear();
   }
 
   /**
@@ -593,6 +1086,12 @@ export class FleetScheduler {
     this.slots.clear();
     this.leases.clear();
     this.idempotencyIndex.clear();
+    this.nodeSlotIndexes.clear();
+    this.globalColdBootSlots.clear();
+    this.provisioningLeases.clear();
+    this.expiryHeap.length = 0;
+    this.leaseHeapPos.clear();
+    this.invalidateSortedNodes();
     this.leaseSeq = snapshot.leaseSeq;
 
     for (const node of snapshot.nodes) {
@@ -610,13 +1109,15 @@ export class FleetScheduler {
       if (normalizedFence > this.leaseSeq) {
         this.leaseSeq = normalizedFence;
       }
-      this.slots.set(slotKey(slot.nodeId, slot.slotId), {
+      const normalizedSlot: FleetSlot = {
         ...slot,
         fenceToken: normalizedFence,
         darlingPssMb: slot.darlingPssMb ?? null,
         rotationRecommended: slot.rotationRecommended ?? false,
         installedBundleIds: [...slot.installedBundleIds],
-      });
+      };
+      this.slots.set(slotKey(slot.nodeId, slot.slotId), normalizedSlot);
+      this.addSlotToIndex(normalizedSlot);
     }
     for (const lease of snapshot.leases) {
       const status = lease.status ?? "active";
@@ -638,6 +1139,7 @@ export class FleetScheduler {
             : null,
       };
       this.leases.set(normalized.leaseId, normalized);
+      this.indexLeaseExpiry(normalized);
       if (normalized.idempotencyKey) {
         this.idempotencyIndex.set(normalized.idempotencyKey, normalized.leaseId);
       }
@@ -775,6 +1277,7 @@ export class FleetScheduler {
     };
 
     this.nodes.set(node.nodeId, node);
+    this.invalidateSortedNodes();
     this.markNodeDirty(node.nodeId);
 
     const driftSlotsToPark: HeartbeatDriftSlot[] = [];
@@ -879,7 +1382,11 @@ export class FleetScheduler {
           rotationRecommended,
         };
 
+        if (prev) {
+          this.removeSlotFromIndex(prev);
+        }
         this.slots.set(key, nextSlot);
+        this.addSlotToIndex(nextSlot);
         this.markSlotDirty(key);
       }
     }
@@ -957,9 +1464,20 @@ export class FleetScheduler {
   }
 
   listSlots(nodeId?: string): FleetSlot[] {
+    if (nodeId) {
+      const idx = this.nodeSlotIndexes.get(nodeId);
+      if (!idx) return [];
+      const out: FleetSlot[] = [];
+      for (const slot of idx.slots.values()) {
+        out.push({
+          ...slot,
+          installedBundleIds: [...slot.installedBundleIds],
+        });
+      }
+      return out;
+    }
     const out: FleetSlot[] = [];
     for (const slot of this.slots.values()) {
-      if (nodeId && slot.nodeId !== nodeId) continue;
       out.push({
         ...slot,
         installedBundleIds: [...slot.installedBundleIds],
@@ -1012,12 +1530,16 @@ export class FleetScheduler {
     if (lease.status !== "active" || lease.provisioningDeadlineMs !== null) {
       lease.status = "active";
       lease.provisioningDeadlineMs = null;
+      this.indexLeaseExpiry(lease);
       this.markLeaseDirty(leaseId);
     }
 
     this.recordNodeDispatchSuccess(lease.nodeId);
 
     if (options.completeColdBoot && slot.coldBootPending) {
+      const idx = this.nodeSlotIndexes.get(slot.nodeId);
+      if (idx) idx.coldBootCount -= 1;
+      this.globalColdBootSlots.delete(slot);
       slot.coldBootPending = false;
       slot.coldBootStartedAtMs = null;
       slot.lastUsedAtMs = nowMs;
@@ -1058,9 +1580,17 @@ export class FleetScheduler {
         message: `Slot ${slotId} on node ${nodeId} was not found`,
       };
     }
-    slot.coldBootPending = false;
-    slot.coldBootStartedAtMs = null;
-    slot.lastUsedAtMs = nowMs;
+    if (slot.coldBootPending) {
+      const idx = this.nodeSlotIndexes.get(slot.nodeId);
+      if (idx) idx.coldBootCount -= 1;
+      this.globalColdBootSlots.delete(slot);
+      slot.coldBootPending = false;
+      slot.coldBootStartedAtMs = null;
+      slot.lastUsedAtMs = nowMs;
+    } else {
+      slot.coldBootStartedAtMs = null;
+      slot.lastUsedAtMs = nowMs;
+    }
     this.markSlotDirty(key);
     return {
       ok: true,
@@ -1236,27 +1766,34 @@ export class FleetScheduler {
     }
 
     const ttlMs = this.clampTtl(req.ttlMs);
-    const excludeNodes = new Set(req.excludeNodeIds ?? []);
-    const excludeSlots = new Set(req.excludeSlotKeys ?? []);
+    const excludeNodes =
+      req.excludeNodeIds && req.excludeNodeIds.length > 0
+        ? new Set(req.excludeNodeIds)
+        : null;
+    const excludeSlots =
+      req.excludeSlotKeys && req.excludeSlotKeys.length > 0
+        ? new Set(req.excludeSlotKeys)
+        : null;
 
-    const eligibleNodes: FleetNode[] = [];
     let lowRamBlocks = 0;
     let circuitBlocks = 0;
     let coldBootBlocks = 0;
     let totalHealthyMatchingTier = 0;
+    let eligibleCount = 0;
 
-    const sortedNodes = Array.from(this.nodes.values()).sort((a, b) => {
-      if (a.priority !== b.priority) return a.priority - b.priority;
-      if (a.hourlyCostUsd !== b.hourlyCostUsd) {
-        return a.hourlyCostUsd - b.hourlyCostUsd;
+    const sortedNodes = this.getSortedNodesForAcquire();
+    let chosen: AcquireCandidate | null = null;
+    let chosenPriority = Number.POSITIVE_INFINITY;
+
+    for (let nIdx = 0; nIdx < sortedNodes.length; nIdx += 1) {
+      const node = sortedNodes[nIdx];
+      // Once a strictly better priority tier produced a candidate, stop immediately.
+      if (chosen !== null && node.priority > chosenPriority) {
+        break;
       }
-      return a.nodeId.localeCompare(b.nodeId);
-    });
-
-    for (const node of sortedNodes) {
       if (req.preferredTier && node.tier !== req.preferredTier) continue;
       if (req.nodeId && node.nodeId !== req.nodeId) continue;
-      if (excludeNodes.has(node.nodeId)) continue;
+      if (excludeNodes && excludeNodes.has(node.nodeId)) continue;
 
       const health = this.evaluateNodeAdmission(node, nowMs);
       if (health.healthy) {
@@ -1270,10 +1807,247 @@ export class FleetScheduler {
         }
         continue;
       }
-      eligibleNodes.push(node);
+      eligibleCount += 1;
+
+      const idx = this.nodeSlotIndexes.get(node.nodeId);
+      const activeCount = idx ? idx.activeCount : 0;
+      if (activeCount >= node.maxActiveSlots) {
+        continue;
+      }
+
+      const utilizationRatio = activeCount / node.maxActiveSlots;
+      const minPossibleNodeRank =
+        idx && idx.frozenCount > 0 ? (requestedBundle !== null ? 0 : 2) : 4;
+      if (
+        chosen !== null &&
+        !canNodeBeatBestAtRank(node, utilizationRatio, minPossibleNodeRank, chosen)
+      ) {
+        continue;
+      }
+
+      const pinnedSlotId = req.slotId;
+
+      // 1. Check frozen warm slots on this node first (O(1) via per-node indexes).
+      let bestNodeFrozenSlot: FleetSlot | null = null;
+      let bestNodeWarmRank = 5;
+      let bestNodeAffinity = false;
+
+      if (pinnedSlotId) {
+        const pinned = idx?.slots.get(pinnedSlotId);
+        if (
+          pinned &&
+          pinned.state === "frozen" &&
+          pinned.activeLeaseId === null &&
+          !(excludeSlots && excludeSlots.has(slotKey(node.nodeId, pinnedSlotId)))
+        ) {
+          bestNodeAffinity =
+            requestedBundle !== null &&
+            pinned.installedBundleIds.includes(requestedBundle);
+          bestNodeWarmRank =
+            (bestNodeAffinity ? 0 : 2) + (pinned.rotationRecommended ? 1 : 0);
+          bestNodeFrozenSlot = pinned;
+        }
+      } else if (idx && idx.frozenCount > 0) {
+        // 1a. Warm `--app` affinity hit (warmRank 0 or 1).
+        if (requestedBundle !== null) {
+          const affSet = idx.frozenByBundle.get(requestedBundle);
+          if (affSet && affSet.size > 0) {
+            for (const s of affSet) {
+              if (excludeSlots && excludeSlots.has(slotKey(node.nodeId, s.slotId))) {
+                continue;
+              }
+              const rank = s.rotationRecommended ? 1 : 0;
+              if (
+                bestNodeFrozenSlot === null ||
+                rank < bestNodeWarmRank ||
+                (rank === bestNodeWarmRank && s.slotId < bestNodeFrozenSlot.slotId)
+              ) {
+                bestNodeFrozenSlot = s;
+                bestNodeWarmRank = rank;
+                bestNodeAffinity = true;
+              }
+            }
+          }
+        }
+
+        // 1b. Clean non-affinity frozen slot (warmRank 2) — only needed if no rank 0/1 found.
+        if (
+          bestNodeFrozenSlot === null &&
+          canNodeBeatBestAtRank(node, utilizationRatio, 2, chosen)
+        ) {
+          if (excludeSlots === null) {
+            const minClean = this.getMinFrozenSlot(idx, true);
+            if (minClean) {
+              bestNodeFrozenSlot = minClean;
+              bestNodeWarmRank = 2;
+              bestNodeAffinity = false;
+            }
+          } else {
+            for (const s of idx.cleanFrozen) {
+              if (excludeSlots.has(slotKey(node.nodeId, s.slotId))) continue;
+              if (
+                bestNodeFrozenSlot === null ||
+                s.slotId < bestNodeFrozenSlot.slotId
+              ) {
+                bestNodeFrozenSlot = s;
+                bestNodeWarmRank = 2;
+                bestNodeAffinity = false;
+              }
+            }
+          }
+        }
+
+        // 1c. Rotation-recommended non-affinity frozen slot (warmRank 3).
+        if (
+          bestNodeFrozenSlot === null &&
+          canNodeBeatBestAtRank(node, utilizationRatio, 3, chosen)
+        ) {
+          if (excludeSlots === null) {
+            const minDirty = this.getMinFrozenSlot(idx, false);
+            if (minDirty) {
+              bestNodeFrozenSlot = minDirty;
+              bestNodeWarmRank = 3;
+              bestNodeAffinity = false;
+            }
+          } else {
+            for (const s of idx.dirtyFrozen) {
+              if (excludeSlots.has(slotKey(node.nodeId, s.slotId))) continue;
+              if (
+                bestNodeFrozenSlot === null ||
+                s.slotId < bestNodeFrozenSlot.slotId
+              ) {
+                bestNodeFrozenSlot = s;
+                bestNodeWarmRank = 3;
+                bestNodeAffinity = false;
+              }
+            }
+          }
+        }
+      }
+
+      if (
+        bestNodeFrozenSlot !== null &&
+        isBetterAcquireCandidate(
+          node,
+          bestNodeFrozenSlot.slotId,
+          bestNodeWarmRank,
+          utilizationRatio,
+          chosen,
+        )
+      ) {
+        chosen = {
+          node,
+          slot: bestNodeFrozenSlot,
+          slotId: bestNodeFrozenSlot.slotId,
+          wakeAction: "thaw",
+          affinityHit: bestNodeAffinity,
+          estimatedWakeMs: 140,
+          warmRank: bestNodeWarmRank,
+          utilizationRatio,
+        };
+        chosenPriority = node.priority;
+      }
+
+      if (req.requireWarm) {
+        continue;
+      }
+
+      // Skip cold-boot evaluation once we already have a warm frozen winner in this tier
+      // (a cold boot has warmRank 4 and can never beat warmRank < 4, nor can acquire fail).
+      if (chosen !== null && chosen.warmRank < 4) {
+        continue;
+      }
+
+      // 2. Check cold/sleeping slot or allocate a fresh slot ID up to maxActiveSlots.
+      const coldBootsInFlight = idx ? idx.coldBootCount : 0;
+      if (coldBootsInFlight >= node.maxConcurrentColdBoots) {
+        coldBootBlocks += 1;
+        continue;
+      }
+
+      let sleepingSlot: FleetSlot | null = null;
+      if (pinnedSlotId) {
+        const pinned = idx?.slots.get(pinnedSlotId);
+        if (
+          pinned &&
+          pinned.state === "sleeping" &&
+          pinned.activeLeaseId === null &&
+          !(excludeSlots && excludeSlots.has(slotKey(node.nodeId, pinnedSlotId)))
+        ) {
+          sleepingSlot = pinned;
+        }
+      } else if (idx && idx.sleeping.size > 0) {
+        for (const s of idx.sleeping) {
+          if (excludeSlots && excludeSlots.has(slotKey(node.nodeId, s.slotId))) {
+            continue;
+          }
+          sleepingSlot = s;
+          break;
+        }
+      }
+
+      if (sleepingSlot) {
+        if (
+          isBetterAcquireCandidate(
+            node,
+            sleepingSlot.slotId,
+            4,
+            utilizationRatio,
+            chosen,
+          )
+        ) {
+          const affinityHit =
+            requestedBundle !== null &&
+            sleepingSlot.installedBundleIds.includes(requestedBundle);
+          chosen = {
+            node,
+            slot: sleepingSlot,
+            slotId: sleepingSlot.slotId,
+            wakeAction:
+              node.tier === "cf-container" ? "container_wake" : "cold_boot",
+            affinityHit,
+            estimatedWakeMs: node.tier === "cf-container" ? 2_500 : 46_700,
+            warmRank: 4,
+            utilizationRatio,
+          };
+          chosenPriority = node.priority;
+        }
+      } else {
+        // Synthesize a new slot ID if requested slot isn't active/frozen/rotating/excluded.
+        const newSlotId =
+          pinnedSlotId ?? this.allocateNextSlotId(node.nodeId, excludeSlots);
+        const existingPinned = idx?.slots.get(newSlotId);
+        if (
+          !existingPinned &&
+          !(excludeSlots && excludeSlots.has(slotKey(node.nodeId, newSlotId)))
+        ) {
+          if (
+            isBetterAcquireCandidate(
+              node,
+              newSlotId,
+              4,
+              utilizationRatio,
+              chosen,
+            )
+          ) {
+            chosen = {
+              node,
+              slot: null,
+              slotId: newSlotId,
+              wakeAction:
+                node.tier === "cf-container" ? "container_wake" : "cold_boot",
+              affinityHit: false,
+              estimatedWakeMs: node.tier === "cf-container" ? 2_500 : 46_700,
+              warmRank: 4,
+              utilizationRatio,
+            };
+            chosenPriority = node.priority;
+          }
+        }
+      }
     }
 
-    if (eligibleNodes.length === 0) {
+    if (eligibleCount === 0) {
       if (lowRamBlocks > 0 && totalHealthyMatchingTier > 0) {
         return {
           ok: false,
@@ -1302,153 +2076,6 @@ export class FleetScheduler {
         },
         reapedTransitions: reaped.reaped,
       };
-    }
-
-    // Group eligible nodes by priority tier (priority 1 bare-metal strictly before priority 2 burst).
-    const priorities = Array.from(
-      new Set(eligibleNodes.map((n) => n.priority)),
-    ).sort((a, b) => a - b);
-
-    interface Candidate {
-      node: FleetNode;
-      slot: FleetSlot | null;
-      slotId: string;
-      wakeAction: WakeAction;
-      affinityHit: boolean;
-      estimatedWakeMs: number;
-      /**
-       * Lower rank is better within a tier:
-       * 0 = clean frozen + affinity
-       * 1 = rotation-recommended frozen + affinity
-       * 2 = clean frozen
-       * 3 = rotation-recommended frozen
-       * 4 = cold boot / container wake
-       */
-      warmRank: number;
-      utilizationRatio: number;
-    }
-
-    let chosen: Candidate | null = null;
-
-    for (const priority of priorities) {
-      const tierNodes = eligibleNodes.filter((n) => n.priority === priority);
-      const candidates: Candidate[] = [];
-
-      for (const node of tierNodes) {
-        const nodeSlots = this.getNodeSlotsInternal(node.nodeId);
-        const activeCount = nodeSlots.filter((s) => s.state === "active").length;
-        if (activeCount >= node.maxActiveSlots) {
-          continue;
-        }
-
-        const utilizationRatio = activeCount / node.maxActiveSlots;
-
-        // 1. Check frozen warm slots on this node first.
-        const frozenSlots = nodeSlots.filter((s) => {
-          if (s.state !== "frozen" || s.activeLeaseId !== null) return false;
-          if (req.slotId && s.slotId !== req.slotId) return false;
-          if (excludeSlots.has(slotKey(node.nodeId, s.slotId))) return false;
-          return true;
-        });
-
-        for (const slot of frozenSlots) {
-          const affinityHit =
-            requestedBundle !== null &&
-            slot.installedBundleIds.includes(requestedBundle);
-          const rotPenalty = slot.rotationRecommended ? 1 : 0;
-          candidates.push({
-            node,
-            slot,
-            slotId: slot.slotId,
-            wakeAction: "thaw",
-            affinityHit,
-            estimatedWakeMs: 140,
-            warmRank: (affinityHit ? 0 : 2) + rotPenalty,
-            utilizationRatio,
-          });
-        }
-
-        if (req.requireWarm) {
-          continue;
-        }
-
-        // 2. Check cold/sleeping slot or allocate a fresh slot ID up to maxActiveSlots.
-        const coldBootsInFlight = nodeSlots.filter(
-          (s) => s.coldBootPending,
-        ).length;
-        if (coldBootsInFlight >= node.maxConcurrentColdBoots) {
-          coldBootBlocks += 1;
-          continue;
-        }
-
-        const sleepingSlot = nodeSlots.find((s) => {
-          if (s.state !== "sleeping" || s.activeLeaseId !== null) return false;
-          if (req.slotId && s.slotId !== req.slotId) return false;
-          if (excludeSlots.has(slotKey(node.nodeId, s.slotId))) return false;
-          return true;
-        });
-
-        if (sleepingSlot) {
-          const affinityHit =
-            requestedBundle !== null &&
-            sleepingSlot.installedBundleIds.includes(requestedBundle);
-          candidates.push({
-            node,
-            slot: sleepingSlot,
-            slotId: sleepingSlot.slotId,
-            wakeAction:
-              node.tier === "cf-container" ? "container_wake" : "cold_boot",
-            affinityHit,
-            estimatedWakeMs: node.tier === "cf-container" ? 2_500 : 46_700,
-            warmRank: 4,
-            utilizationRatio,
-          });
-        } else {
-          // Synthesize a new slot ID if requested slot isn't active/frozen/rotating/excluded.
-          const newSlotId =
-            req.slotId ?? this.allocateNextSlotId(node.nodeId, excludeSlots);
-          const candidateKey = slotKey(node.nodeId, newSlotId);
-          const existingPinned = this.slots.get(candidateKey);
-          if (!existingPinned && !excludeSlots.has(candidateKey)) {
-            candidates.push({
-              node,
-              slot: null,
-              slotId: newSlotId,
-              wakeAction:
-                node.tier === "cf-container" ? "container_wake" : "cold_boot",
-              affinityHit: false,
-              estimatedWakeMs: node.tier === "cf-container" ? 2_500 : 46_700,
-              warmRank: 4,
-              utilizationRatio,
-            });
-          }
-        }
-      }
-
-      if (candidates.length > 0) {
-        candidates.sort((a, b) => {
-          // Prefer warm affinity hit -> generic warm frozen -> cold boot / container wake.
-          if (a.warmRank !== b.warmRank) return a.warmRank - b.warmRank;
-          // Prefer cheaper hourly slot cost within same tier.
-          if (a.node.hourlyCostUsd !== b.node.hourlyCostUsd) {
-            return a.node.hourlyCostUsd - b.node.hourlyCostUsd;
-          }
-          // Prefer higher free RAM headroom.
-          if (a.node.freeRamPct !== b.node.freeRamPct) {
-            return b.node.freeRamPct - a.node.freeRamPct;
-          }
-          // Prefer lower active utilization to spread load evenly.
-          if (a.utilizationRatio !== b.utilizationRatio) {
-            return a.utilizationRatio - b.utilizationRatio;
-          }
-          // Deterministic tie-breaker.
-          const nodeCmp = a.node.nodeId.localeCompare(b.node.nodeId);
-          if (nodeCmp !== 0) return nodeCmp;
-          return a.slotId.localeCompare(b.slotId);
-        });
-        chosen = candidates[0] ?? null;
-        break;
-      }
     }
 
     if (!chosen) {
@@ -1518,6 +2145,8 @@ export class FleetScheduler {
         rotationRecommended: false,
       };
       this.slots.set(key, slot);
+    } else {
+      this.removeSlotFromIndex(slot);
     }
 
     slot.state = "active";
@@ -1538,6 +2167,7 @@ export class FleetScheduler {
       slot.coldBootPending = false;
       slot.coldBootStartedAtMs = null;
     }
+    this.addSlotToIndex(slot);
     this.markSlotDirty(key);
 
     const lease: FleetLease = {
@@ -1562,6 +2192,7 @@ export class FleetScheduler {
     };
 
     this.leases.set(leaseId, lease);
+    this.indexLeaseExpiry(lease);
     if (idempotencyKey) {
       this.idempotencyIndex.set(idempotencyKey, leaseId);
     }
@@ -1607,6 +2238,7 @@ export class FleetScheduler {
     }
 
     this.leases.delete(leaseId);
+    this.unindexLeaseExpiry(leaseId);
     if (lease.idempotencyKey) {
       if (this.idempotencyIndex.get(lease.idempotencyKey) === leaseId) {
         this.idempotencyIndex.delete(lease.idempotencyKey);
@@ -1618,9 +2250,11 @@ export class FleetScheduler {
     const slot = this.slots.get(key);
     if (slot && slot.activeLeaseId === leaseId) {
       if (options.deleteCreatedSlot) {
+        this.removeSlotFromIndex(slot, true);
         this.slots.delete(key);
         this.markSlotDeleted(key);
       } else {
+        this.removeSlotFromIndex(slot);
         slot.activeLeaseId = null;
         slot.coldBootPending = false;
         slot.coldBootStartedAtMs = null;
@@ -1632,6 +2266,7 @@ export class FleetScheduler {
             (b) => b !== options.revertBundleId,
           );
         }
+        this.addSlotToIndex(slot);
         this.markSlotDirty(key);
       }
     }
@@ -1696,6 +2331,7 @@ export class FleetScheduler {
     const clamped = this.clampTtl(ttlMs);
     lease.expiresAtMs = nowMs + clamped;
     lease.renewCount += 1;
+    this.indexLeaseExpiry(lease);
     this.markLeaseDirty(leaseId);
 
     const key = slotKey(lease.nodeId, lease.slotId);
@@ -1746,12 +2382,12 @@ export class FleetScheduler {
     nowMs: number = Date.now(),
     excludeLeaseIds?: ReadonlySet<string>,
   ): ReleaseTransition[] {
+    if (this.provisioningLeases.size === 0) return [];
     const orphans: FleetLease[] = [];
-    for (const lease of this.leases.values()) {
-      if (
-        lease.status === "provisioning" &&
-        !excludeLeaseIds?.has(lease.leaseId)
-      ) {
+    for (const leaseId of this.provisioningLeases) {
+      if (excludeLeaseIds?.has(leaseId)) continue;
+      const lease = this.leases.get(leaseId);
+      if (lease && lease.status === "provisioning") {
         orphans.push(lease);
       }
     }
@@ -1765,39 +2401,58 @@ export class FleetScheduler {
   /**
    * Reap all expired leases (including overdue `provisioning` leases) and stale cold-boot permits
    * (driven by Durable Object `alarm()`).
+   *
+   * O(1) fast path via min-heap + `globalColdBootSlots` when nothing is expired.
    */
   reapExpired(nowMs: number = Date.now()): ReapResult {
-    const reaped: ReleaseTransition[] = [];
-    const expiredLeases: FleetLease[] = [];
+    const topLease = this.peekValidMinLeaseEntry();
+    const hasExpiredLeases = topLease !== null && topLease.deadlineMs <= nowMs;
+    const hasColdBoots = this.globalColdBootSlots.size > 0;
 
-    for (const lease of this.leases.values()) {
-      const provisioningDeadline =
-        lease.status === "provisioning"
-          ? (lease.provisioningDeadlineMs ??
-            lease.acquiredAtMs + this.config.provisioningTimeoutMs)
-          : null;
-      if (
-        lease.expiresAtMs <= nowMs ||
-        (provisioningDeadline !== null && provisioningDeadline <= nowMs)
-      ) {
-        expiredLeases.push(lease);
+    if (!hasExpiredLeases && !hasColdBoots) {
+      return {
+        reaped: [],
+        expiredColdBootPermits: [],
+        nextAlarmMs: topLease ? topLease.deadlineMs : null,
+      };
+    }
+
+    const reaped: ReleaseTransition[] = [];
+    if (hasExpiredLeases) {
+      const expiredLeases: FleetLease[] = [];
+      while (true) {
+        const entry = this.peekValidMinLeaseEntry();
+        if (!entry || entry.deadlineMs > nowMs) break;
+        this.heapPop();
+        const lease = this.leases.get(entry.leaseId);
+        if (lease) {
+          expiredLeases.push(lease);
+        }
+      }
+      for (let i = 0; i < expiredLeases.length; i += 1) {
+        reaped.push(this.releaseLeaseInternal(expiredLeases[i], "expired", nowMs));
       }
     }
 
-    for (const lease of expiredLeases) {
-      reaped.push(this.releaseLeaseInternal(lease, "expired", nowMs));
-    }
-
     const expiredColdBootPermits: Array<{ nodeId: string; slotId: string }> = [];
-    for (const [key, slot] of this.slots.entries()) {
-      if (
-        slot.coldBootPending &&
-        slot.coldBootStartedAtMs !== null &&
-        slot.coldBootStartedAtMs + this.config.coldBootTimeoutMs <= nowMs
-      ) {
+    if (this.globalColdBootSlots.size > 0) {
+      const expiredSlots: FleetSlot[] = [];
+      for (const slot of this.globalColdBootSlots) {
+        if (
+          slot.coldBootPending &&
+          slot.coldBootStartedAtMs !== null &&
+          slot.coldBootStartedAtMs + this.config.coldBootTimeoutMs <= nowMs
+        ) {
+          expiredSlots.push(slot);
+        }
+      }
+      for (let i = 0; i < expiredSlots.length; i += 1) {
+        const slot = expiredSlots[i];
+        this.removeSlotFromIndex(slot);
         slot.coldBootPending = false;
         slot.coldBootStartedAtMs = null;
-        this.markSlotDirty(key);
+        this.addSlotToIndex(slot);
+        this.markSlotDirty(slotKey(slot.nodeId, slot.slotId));
         expiredColdBootPermits.push({
           nodeId: slot.nodeId,
           slotId: slot.slotId,
@@ -1815,24 +2470,21 @@ export class FleetScheduler {
   /**
    * Earliest expiration timestamp among active leases, provisioning deadlines,
    * AND pending cold-boot permits (used to schedule DO `ctx.storage.setAlarm`).
+   *
+   * O(1) via min-heap + active cold-boot set.
    */
   nextAlarmMs(): number | null {
-    let earliest: number | null = null;
-    for (const lease of this.leases.values()) {
-      const effectiveExpiry =
-        lease.status === "provisioning" && lease.provisioningDeadlineMs !== null
-          ? Math.min(lease.expiresAtMs, lease.provisioningDeadlineMs)
-          : lease.expiresAtMs;
-      if (earliest === null || effectiveExpiry < earliest) {
-        earliest = effectiveExpiry;
-      }
-    }
-    for (const slot of this.slots.values()) {
-      if (slot.coldBootPending && slot.coldBootStartedAtMs !== null) {
-        const permitExpiry =
-          slot.coldBootStartedAtMs + this.config.coldBootTimeoutMs;
-        if (earliest === null || permitExpiry < earliest) {
-          earliest = permitExpiry;
+    const topLease = this.peekValidMinLeaseEntry();
+    let earliest: number | null = topLease ? topLease.deadlineMs : null;
+
+    if (this.globalColdBootSlots.size > 0) {
+      for (const slot of this.globalColdBootSlots) {
+        if (slot.coldBootPending && slot.coldBootStartedAtMs !== null) {
+          const permitExpiry =
+            slot.coldBootStartedAtMs + this.config.coldBootTimeoutMs;
+          if (earliest === null || permitExpiry < earliest) {
+            earliest = permitExpiry;
+          }
         }
       }
     }
@@ -1871,29 +2523,21 @@ export class FleetScheduler {
     const nodeSummaries: NodeStatusSummary[] = [];
     let totalColdBootsInFlight = 0;
 
-    const sortedNodes = Array.from(this.nodes.values()).sort((a, b) => {
-      if (a.priority !== b.priority) return a.priority - b.priority;
-      return a.nodeId.localeCompare(b.nodeId);
-    });
+    const sortedNodes = this.getSortedNodesForStatus();
 
-    for (const node of sortedNodes) {
+    for (let nIdx = 0; nIdx < sortedNodes.length; nIdx += 1) {
+      const node = sortedNodes[nIdx];
       const health = this.evaluateNodeAdmission(node, nowMs);
-      const nodeSlots = this.getNodeSlotsInternal(node.nodeId);
-      const activeSlots = nodeSlots.filter((s) => s.state === "active").length;
-      const frozenSlots = nodeSlots.filter((s) => s.state === "frozen").length;
-      const rotatingSlots = nodeSlots.filter(
-        (s) => s.state === "rotating",
-      ).length;
-      const explicitSleeping = nodeSlots.filter(
-        (s) => s.state === "sleeping",
-      ).length;
+      const idx = this.nodeSlotIndexes.get(node.nodeId);
+      const activeSlots = idx ? idx.activeCount : 0;
+      const frozenSlots = idx ? idx.frozenCount : 0;
+      const rotatingSlots = idx ? idx.rotatingCount : 0;
+      const explicitSleeping = idx ? idx.sleepingCount : 0;
       const sleepingSlots = Math.max(
         explicitSleeping,
         Math.max(0, node.maxActiveSlots - activeSlots - frozenSlots - rotatingSlots),
       );
-      const coldBootsInFlight = nodeSlots.filter(
-        (s) => s.coldBootPending,
-      ).length;
+      const coldBootsInFlight = idx ? idx.coldBootCount : 0;
       totalColdBootsInFlight += coldBootsInFlight;
 
       const activeHourlyUsd = roundUsd(
@@ -1901,17 +2545,12 @@ export class FleetScheduler {
           (frozenSlots + rotatingSlots + sleepingSlots) * node.idleHourlyCostUsd,
       );
 
-      const warmBundles = new Set<string>();
-      const rotationRecommendedSlots: string[] = [];
-      for (const s of nodeSlots) {
-        if (s.state === "frozen" || s.state === "active") {
-          for (const b of s.installedBundleIds) warmBundles.add(b);
-        }
-        if (s.rotationRecommended) {
-          rotationRecommendedSlots.push(s.slotId);
-        }
-      }
-      rotationRecommendedSlots.sort();
+      const warmBundleIds = idx && idx.warmBundleRefCounts.size > 0
+        ? Array.from(idx.warmBundleRefCounts.keys()).sort()
+        : [];
+      const rotationRecommendedSlots = idx && idx.rotationRecommendedSlots.size > 0
+        ? Array.from(idx.rotationRecommendedSlots).sort()
+        : [];
 
       const bucket = node.tier === "bare-metal" ? bareMetal : burstContainer;
       bucket.nodes += 1;
@@ -1961,7 +2600,7 @@ export class FleetScheduler {
         activeHourlyUsd,
         rawBinaryBypassed: node.rawBinaryBypassed,
         instanceType: node.instanceType,
-        warmBundleIds: Array.from(warmBundles).sort(),
+        warmBundleIds,
         rotationRecommendedSlots,
         lastHeartbeatAgeMs: Math.max(0, nowMs - node.lastHeartbeatAtMs),
       });
@@ -2075,31 +2714,26 @@ export class FleetScheduler {
     };
   }
 
-  private getNodeSlotsInternal(nodeId: string): FleetSlot[] {
-    const out: FleetSlot[] = [];
-    for (const slot of this.slots.values()) {
-      if (slot.nodeId === nodeId) out.push(slot);
-    }
-    return out;
-  }
-
   private allocateNextSlotId(
     nodeId: string,
-    excludeSlots: Set<string>,
+    excludeSlots: Set<string> | null,
   ): string {
-    const existing = new Set(
-      this.getNodeSlotsInternal(nodeId).map((s) => s.slotId),
-    );
-    let idx = 1;
+    const idx = this.nodeSlotIndexes.get(nodeId);
+    const existingSlots = idx?.slots;
+    let i = idx ? idx.nextSynthIdx : 1;
     while (true) {
-      const candidate = `slot-${String(idx).padStart(3, "0")}`;
+      const candidate =
+        i < 10 ? `slot-00${i}` : i < 100 ? `slot-0${i}` : `slot-${i}`;
       if (
-        !existing.has(candidate) &&
-        !excludeSlots.has(slotKey(nodeId, candidate))
+        !(existingSlots && existingSlots.has(candidate)) &&
+        !(excludeSlots && excludeSlots.has(slotKey(nodeId, candidate)))
       ) {
+        if (idx && !excludeSlots) {
+          idx.nextSynthIdx = i;
+        }
         return candidate;
       }
-      idx += 1;
+      i += 1;
     }
   }
 
@@ -2109,6 +2743,7 @@ export class FleetScheduler {
     nowMs: number,
   ): ReleaseTransition {
     this.leases.delete(lease.leaseId);
+    this.unindexLeaseExpiry(lease.leaseId);
     if (lease.idempotencyKey) {
       if (this.idempotencyIndex.get(lease.idempotencyKey) === lease.leaseId) {
         this.idempotencyIndex.delete(lease.idempotencyKey);
@@ -2128,6 +2763,7 @@ export class FleetScheduler {
     const evictedSlotFences: Record<string, number> = {};
 
     if (slot) {
+      this.removeSlotFromIndex(slot);
       slot.activeLeaseId = null;
       slot.coldBootPending = false;
       slot.coldBootStartedAtMs = null;
@@ -2153,39 +2789,52 @@ export class FleetScheduler {
           slot.state = "frozen";
           parkAction = "freeze";
           newSlotState = "frozen";
+        }
+      }
+      this.addSlotToIndex(slot);
+      this.markSlotDirty(key);
 
-          // Enforce maxWarmSlots idle-frozen retention budget by evicting ALL excess LRU frozen slots.
-          const nodeSlots = this.getNodeSlotsInternal(lease.nodeId);
-          const frozenSlots = nodeSlots.filter(
-            (s) => s.state === "frozen" && s.activeLeaseId === null,
-          );
-          const excess = frozenSlots.length - maxWarm;
-          if (excess > 0) {
-            const evictCandidates = frozenSlots
-              .filter((s) => s.slotId !== slot.slotId)
-              .sort((a, b) => {
-                if (a.lastUsedAtMs !== b.lastUsedAtMs) {
-                  return a.lastUsedAtMs - b.lastUsedAtMs;
-                }
-                return a.slotId.localeCompare(b.slotId);
-              });
-            for (const victim of evictCandidates.slice(0, excess)) {
-              // Allocate a fresh monotonic fenceToken strictly above `victim.fenceToken`
-              // so `POST /slots/:victim/stop` clears the `+1` tombstone left by `victim`'s
-              // earlier `freeze`, while any subsequent acquire allocates above this stop's tombstone.
-              const evictFence = this.allocateNextFenceToken(
-                victim.fenceToken ?? 0,
-              );
-              victim.state = "sleeping";
-              victim.fenceToken = evictFence;
-              evictedSlotIds.push(victim.slotId);
-              evictedSlotFences[victim.slotId] = evictFence;
-              this.markSlotDirty(slotKey(lease.nodeId, victim.slotId));
+      if (newSlotState === "frozen") {
+        // Enforce maxWarmSlots idle-frozen retention budget by evicting ALL excess LRU frozen slots.
+        const maxWarm = node?.maxWarmSlots ?? 0;
+        const idx = this.nodeSlotIndexes.get(lease.nodeId);
+        const totalFreeFrozen = idx
+          ? idx.cleanFrozen.size + idx.dirtyFrozen.size
+          : 0;
+        const excess = totalFreeFrozen - maxWarm;
+        if (idx && excess > 0) {
+          const evictCandidates: FleetSlot[] = [];
+          for (const s of idx.cleanFrozen) {
+            if (s.slotId !== slot.slotId) evictCandidates.push(s);
+          }
+          for (const s of idx.dirtyFrozen) {
+            if (s.slotId !== slot.slotId) evictCandidates.push(s);
+          }
+          evictCandidates.sort((a, b) => {
+            if (a.lastUsedAtMs !== b.lastUsedAtMs) {
+              return a.lastUsedAtMs - b.lastUsedAtMs;
             }
+            return compareId(a.slotId, b.slotId);
+          });
+          const limit = Math.min(excess, evictCandidates.length);
+          for (let i = 0; i < limit; i += 1) {
+            const victim = evictCandidates[i];
+            // Allocate a fresh monotonic fenceToken strictly above `victim.fenceToken`
+            // so `POST /slots/:victim/stop` clears the `+1` tombstone left by `victim`'s
+            // earlier `freeze`, while any subsequent acquire allocates above this stop's tombstone.
+            const evictFence = this.allocateNextFenceToken(
+              victim.fenceToken ?? 0,
+            );
+            this.removeSlotFromIndex(victim);
+            victim.state = "sleeping";
+            victim.fenceToken = evictFence;
+            this.addSlotToIndex(victim);
+            evictedSlotIds.push(victim.slotId);
+            evictedSlotFences[victim.slotId] = evictFence;
+            this.markSlotDirty(slotKey(lease.nodeId, victim.slotId));
           }
         }
       }
-      this.markSlotDirty(key);
     }
 
     return {

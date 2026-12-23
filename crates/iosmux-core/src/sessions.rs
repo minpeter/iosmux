@@ -199,6 +199,7 @@ pub fn local_hostname() -> String {
 ///
 /// Correctly handles process `comm` names containing spaces or parentheses by locating the
 /// **last** `)` delimiter before parsing field 3 (`state`) and field 22 (`starttime`).
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_proc_stat(contents: &str) -> Option<(char, u64)> {
     let open_paren = contents.find('(')?;
     let close_paren = contents.rfind(')')?;
@@ -217,6 +218,7 @@ pub(crate) fn parse_proc_stat(contents: &str) -> Option<(char, u64)> {
     Some((state, start_ticks))
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[inline]
 fn is_proc_stat_dead_state(state: char) -> bool {
     matches!(state, 'Z' | 'X' | 'x')

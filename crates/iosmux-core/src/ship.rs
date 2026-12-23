@@ -124,9 +124,10 @@ pub struct ShipOptions {
     /// Whether to enforce device auto-lease before USB installation (defaults to `true`).
     pub enforce_device_lease: bool,
     /// Optional fencing token for a device lease already held by the caller (e.g. MCP session).
-    /// When set, USB distribution verifies fencing only via [`LeaseManager::verify_fencing`]
-    /// instead of calling `ensure_auto_lease`, so a torn-down session can never reacquire an
-    /// orphan lease or proceed with USB installation.
+    /// When set, USB distribution extends and verifies the existing fenced lease via
+    /// [`LeaseManager::renew_fenced`] (300s extend-only) instead of calling `ensure_auto_lease`,
+    /// guaranteeing install TTL coverage while ensuring a torn-down session can never reacquire
+    /// an orphan lease or proceed with USB installation.
     pub lease_fencing_token: Option<u64>,
 }
 
@@ -622,6 +623,39 @@ fn any_remote_lock_lost(build: Option<&BuildPermit>, upload: Option<&UploadPermi
 }
 
 /// Execute (or dry-run plan) the full `iosmux ship` pipeline.
+/// Enforce (or extend via fenced renewal) the USB destination device lease right before install.
+fn enforce_usb_ship_device_lease(
+    opts: &ShipOptions,
+    lease_mgr: &LeaseManager,
+) -> Result<Option<DeviceLease>> {
+    if !opts.execute || !opts.enforce_device_lease {
+        return Ok(None);
+    }
+    let Some(dev_id) = opts
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let owner = opts
+        .lease_owner
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| LeaseManager::default_owner("iosmux-ship"));
+    if let Some(expected_token) = opts.lease_fencing_token {
+        Ok(Some(lease_mgr.renew_fenced(
+            dev_id,
+            &owner,
+            expected_token,
+            300,
+        )?))
+    } else {
+        lease_mgr.ensure_auto_lease(dev_id, &owner, 300, Some("ship:usb".into()))
+    }
+}
+
 pub async fn run_ship_pipeline(opts: &ShipOptions) -> Result<ShipReport> {
     let lease_mgr = LeaseManager::default_store();
     run_ship_pipeline_with_lease_manager(opts, &lease_mgr).await
@@ -967,26 +1001,14 @@ pub async fn run_ship_pipeline_with_lease_manager(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let owner = opts
-                        .lease_owner
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| LeaseManager::default_owner("iosmux-ship"));
                     if opts.execute {
-                        if opts.enforce_device_lease {
-                            let acquired = if let Some(expected_token) = opts.lease_fencing_token {
-                                Some(lease_mgr.verify_fencing(dev_id, &owner, expected_token)?)
-                            } else {
-                                lease_mgr.ensure_auto_lease(
-                                    dev_id,
-                                    &owner,
-                                    300,
-                                    Some("ship:usb".into()),
-                                )?
-                            };
-                            device_lease = acquired;
-                        }
+                        device_lease = enforce_usb_ship_device_lease(opts, lease_mgr)?;
                     } else {
+                        let owner = opts
+                            .lease_owner
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| LeaseManager::default_owner("iosmux-ship"));
                         next_steps.push(format!(
                             "USB install will acquire/verify device auto-lease for `{dev_id}` (owner `{owner}`) on `--execute`."
                         ));
@@ -1882,6 +1904,37 @@ mod tests {
         assert!(
             lease_mgr.list().unwrap().is_empty(),
             "fenced USB ship after teardown must not reacquire an orphan lease"
+        );
+
+        // Conversely, an active short-TTL fenced lease MUST be extended to >= 300s by Stage 4
+        // `renew_fenced` to cover the USB install window without shortening or reacquiring.
+        let short_active = lease_mgr
+            .acquire("usb-iphone-1", "ship-agent", 5, None)
+            .unwrap();
+        let active_opts = ShipOptions {
+            input: app_dir.clone(),
+            output_ipa: Some(app_dir.with_extension("ipa")),
+            destination: ShipDestination::Usb {
+                udid: Some("00000000-0000000000000000".into()),
+            },
+            execute: true,
+            device_id: Some("usb-iphone-1".into()),
+            lease_owner: Some("ship-agent".into()),
+            enforce_device_lease: true,
+            lease_fencing_token: Some(short_active.fencing_token),
+            ..Default::default()
+        };
+        let extended = enforce_usb_ship_device_lease(&active_opts, &lease_mgr)
+            .unwrap()
+            .expect("Stage 4 must return extended device lease");
+        assert_eq!(extended.fencing_token, short_active.fencing_token);
+        let remaining_secs = chrono::DateTime::parse_from_rfc3339(&extended.expires_at)
+            .unwrap()
+            .signed_duration_since(chrono::Utc::now())
+            .num_seconds();
+        assert!(
+            remaining_secs >= 250,
+            "expected Stage 4 renew_fenced to extend short TTL to ~300s, got {remaining_secs}s"
         );
 
         let _ = std::fs::remove_dir_all(&app_dir);

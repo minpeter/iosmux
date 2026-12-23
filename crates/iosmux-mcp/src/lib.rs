@@ -1261,7 +1261,13 @@ impl McpServer {
             args: sanitized,
         };
         if let Ok(line) = serde_json::to_string(&rec) {
-            let _guard = lock_arc.lock().await;
+            let _write_guard = lock_arc.lock().await;
+            // Re-check `finalized` while holding the session lock across the append so forced
+            // teardown cannot race past an earlier check and leave post-finalization JSONL writes.
+            let st = session_arc.lock().await;
+            if st.finalized {
+                return;
+            }
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -2348,38 +2354,66 @@ impl McpServer {
                             }
                         }
 
+                        let mut _ship_adhoc_lock: Option<tokio::sync::OwnedMutexGuard<()>> = None;
                         let mut _ship_hb_guard: Option<ShipHeartbeatGuard> = None;
                         let (ship_owner, enforce_device_lease, lease_fencing_token) = if execute
                             && matches!(destination, iosmux_core::ShipDestination::Usb { .. })
                             && let Some(ref dev_id) = ship_device_id
                         {
+                            if _mutation_guard.is_none() {
+                                _ship_adhoc_lock = Some(
+                                    self.sessions
+                                        .device_mutation_lock(dev_id)
+                                        .lock_owned()
+                                        .await,
+                                );
+                            }
                             let expected_session =
                                 self.sessions.require_active_session(session_id).await?;
                             let owner = expected_session.lock().await.lease_owner.clone();
                             if self.auto_lease && LeaseManager::auto_lease_enabled() {
-                                let existing_token =
-                                    expected_session.lock().await.fencing_token(dev_id);
-                                if let Some(tok) = existing_token {
+                                let guarded_token = _mutation_guard
+                                    .as_ref()
+                                    .and_then(|g| g.lease.as_ref())
+                                    .map(|l| l.fencing_token);
+                                if let Some(tok) = guarded_token {
                                     (owner, true, Some(tok))
                                 } else {
-                                    // Unconfigured ad-hoc USB device_id: acquire + record fenced
-                                    // lease upfront and register heartbeat so forced teardown
-                                    // releases it and Stage 4 verify_fencing fails closed.
+                                    // Unconfigured ad-hoc USB device_id: `_mutation_guard` acquired
+                                    // no lease/heartbeat, so always run fenced auto-lease + renewal
+                                    // + heartbeat here (passing any prior `existing_token` so idle
+                                    // expiry recovers cleanly and force-release clears the stale
+                                    // token instead of wedging the session).
+                                    let existing_token =
+                                        expected_session.lock().await.fencing_token(dev_id);
                                     let mgr = self.lease_manager().clone();
                                     let dev = dev_id.clone();
                                     let own = owner.clone();
-                                    let acquired = tokio::task::spawn_blocking(move || {
+                                    let acquired = match tokio::task::spawn_blocking(move || {
                                         mgr.ensure_auto_lease_fenced(
                                             &dev,
                                             &own,
-                                            None,
+                                            existing_token,
                                             300,
                                             Some("ship:usb".into()),
                                         )
                                     })
                                     .await
                                     .map_err(|e| format!("ship lease task error: {e}"))?
-                                    .map_err(|e| e.to_string())?;
+                                    {
+                                        Ok(opt) => opt,
+                                        Err(err) => {
+                                            if existing_token.is_some()
+                                                && matches!(err, IosmuxError::PhaseViolation { .. })
+                                            {
+                                                expected_session
+                                                    .lock()
+                                                    .await
+                                                    .clear_fencing_token(dev_id);
+                                            }
+                                            return Err(err.to_string());
+                                        }
+                                    };
                                     if let Some(lease) = acquired {
                                         self.sessions
                                             .record_lease_if_active(
@@ -2486,12 +2520,27 @@ impl McpServer {
                             enforce_device_lease,
                             lease_fencing_token,
                         };
-                        let rep = iosmux_core::run_ship_pipeline_with_lease_manager(
+                        let rep = match iosmux_core::run_ship_pipeline_with_lease_manager(
                             &opts,
                             self.lease_manager(),
                         )
                         .await
-                        .map_err(|e| e.to_string())?;
+                        {
+                            Ok(r) => r,
+                            Err(err) => {
+                                if lease_fencing_token.is_some()
+                                    && let Some(ref dev_id) = opts.device_id
+                                    && matches!(
+                                        &err,
+                                        IosmuxError::PhaseViolation { host, .. } if host == dev_id
+                                    )
+                                    && let Some(sess) = self.sessions.get_bound_session(session_id)
+                                {
+                                    sess.lock().await.clear_fencing_token(dev_id);
+                                }
+                                return Err(err.to_string());
+                            }
+                        };
                         Ok(ToolOutput::json_val(
                             &serde_json::to_value(rep).unwrap_or(Value::Null),
                         ))

@@ -2284,6 +2284,24 @@ async fn in_flight_request_spared_from_idle_eviction_and_delete_waits_for_drain(
     .await;
     assert_eq!(init2.status, 200);
     let sid2 = init2.headers.get("mcp-session-id").unwrap().clone();
+    let drain_record = dir.join("drain-record.jsonl");
+    let rec_setup = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Mcp-Session-Id", &sid2)],
+        &serde_json::to_string(&tool_call_msg(
+            101,
+            "iosmux_session",
+            json!({
+                "action": "set",
+                "record_path": drain_record.display().to_string(),
+            }),
+        ))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(rec_setup.status, 200);
 
     let barrier2 = Arc::new(tokio::sync::Barrier::new(2));
     dev_a.set_tap_barrier(Some(Arc::clone(&barrier2)));
@@ -2358,6 +2376,12 @@ async fn in_flight_request_spared_from_idle_eviction_and_delete_waits_for_drain(
     assert_eq!(del_resp.status, 204);
     assert!(srv.lease_manager().list().unwrap().is_empty());
     assert_eq!(srv.active_session_count(), 0);
+    // Successful in-flight call finishing inside the graceful drain window MUST still be recorded.
+    let drain_rec_txt = std::fs::read_to_string(&drain_record).unwrap_or_default();
+    assert!(
+        drain_rec_txt.contains("DrainA"),
+        "in-flight call completed during graceful drain must be recorded: {drain_rec_txt}"
+    );
 
     handle.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -3537,7 +3561,33 @@ async fn replaced_same_id_session_isolates_leases_snapshots_recordings_and_traje
         .unwrap();
     assert_eq!(setup_s2["result"]["isError"], false);
 
-    // Unblock both orphaned S1 requests.
+    // Unblock both orphaned S1 requests — also verify S2 can immediately acquire `dev-a`
+    // under its isolated post-forced-teardown generation owner (`...:g1`) without S1's
+    // finishing requests ever stealing or revoking S2's lease.
+    let s2_acq_a = srv
+        .handle_message(tool_call_msg(
+            41,
+            "iosmux_lease",
+            json!({
+                "_session_id": sid,
+                "action": "acquire",
+                "device_id": "dev-a",
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(s2_acq_a["result"]["isError"], false);
+    let s2_owner_a = parse_tool_json(&s2_acq_a)["owner"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        s2_owner_a,
+        session_lease_owner(sid),
+        "replacement S2 after forced teardown must use a distinct generation-scoped lease owner"
+    );
+    assert!(s2_owner_a.ends_with(":g1"), "got: {s2_owner_a}");
+
     lease_mgr
         .release("dev-b", Some("external-holder"), false)
         .unwrap();
@@ -3556,14 +3606,18 @@ async fn replaced_same_id_session_isolates_leases_snapshots_recordings_and_traje
             .contains("closed or expired"),
         "expected closed/expired error, got: {s1_lease_resp}"
     );
-    // Orphaned lease acquired by S1 must be released cleanly, never attached to S2.
+    // Orphaned lease acquired by S1 on dev-b must be released cleanly, while S2's live lease
+    // on dev-a MUST remain intact under S2's generation owner.
+    let active_after_s1 = lease_mgr.list().unwrap();
     assert!(
-        lease_mgr
-            .list()
-            .unwrap()
-            .into_iter()
-            .all(|l| l.device_id != "dev-b"),
-        "dev-b lease must not remain held after S1 was replaced by S2"
+        active_after_s1.iter().all(|l| l.device_id != "dev-b"),
+        "dev-b lease must not remain held after S1 was replaced by S2: {active_after_s1:?}"
+    );
+    assert!(
+        active_after_s1
+            .iter()
+            .any(|l| l.device_id == "dev-a" && l.owner == s2_owner_a),
+        "S2 live lease on dev-a must survive S1 teardown and completion: {active_after_s1:?}"
     );
 
     let _s1_tap_resp = s1_tap_task.await.unwrap();

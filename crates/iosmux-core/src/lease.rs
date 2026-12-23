@@ -1130,6 +1130,33 @@ impl LeaseManager {
         })
     }
 
+    /// Atomically release `device_id` ONLY if the active lease matches BOTH `owner` AND
+    /// `expected_fencing_token` under the exclusive `leases.json` flock.
+    ///
+    /// Returns `Ok(Some(lease))` when released, or `Ok(None)` when absent or when a newer
+    /// generation / different owner holds the device (eliminating TOCTOU races during orphan
+    /// lease cleanup when replacement sessions share an owner string).
+    pub fn release_if_fencing_matches(
+        &self,
+        device_id: &str,
+        owner: &str,
+        expected_fencing_token: u64,
+    ) -> Result<Option<DeviceLease>> {
+        self.with_exclusive_store(|store, _, dirty| {
+            let Some(idx) = store.leases.iter().position(|l| l.device_id == device_id) else {
+                return Ok(None);
+            };
+            if store.leases[idx].owner != owner
+                || store.leases[idx].fencing_token != expected_fencing_token
+            {
+                return Ok(None);
+            }
+            let removed = store.leases.remove(idx);
+            *dirty = true;
+            Ok(Some(removed))
+        })
+    }
+
     /// Wait in fair FIFO order for an exclusive lease on `device_id` up to `wait_secs`,
     /// bound to the current process PID.
     pub async fn acquire_wait(
@@ -2347,6 +2374,34 @@ mod tests {
         // The queued waiter itself IS allowed to acquire `sim-q`.
         let lease = mgr.acquire("sim-q", "waiter-1", 60, None).unwrap();
         assert_eq!(lease.owner, "waiter-1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_if_fencing_matches_is_atomic_across_same_owner_generations() {
+        let (dir, mgr) = temp_mgr("cas-release");
+
+        let gen1 = mgr.acquire("sim-cas", "same-owner", 60, None).unwrap();
+        mgr.release("sim-cas", Some("same-owner"), false).unwrap();
+        let gen2 = mgr.acquire("sim-cas", "same-owner", 60, None).unwrap();
+        assert!(gen2.fencing_token > gen1.fencing_token);
+
+        // Stale generation token MUST NOT release gen2 even though owner strings are identical.
+        assert!(
+            mgr.release_if_fencing_matches("sim-cas", "same-owner", gen1.fencing_token)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(mgr.list().unwrap().len(), 1);
+
+        // Matching generation token releases cleanly.
+        let released = mgr
+            .release_if_fencing_matches("sim-cas", "same-owner", gen2.fencing_token)
+            .unwrap()
+            .expect("matching fencing token must release");
+        assert_eq!(released.fencing_token, gen2.fencing_token);
+        assert!(mgr.list().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

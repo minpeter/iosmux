@@ -739,7 +739,7 @@ impl McpServer {
         wait_secs: u64,
     ) -> Result<DeviceMutationGuard, String> {
         let session_arc = self.sessions.require_active_session(session_id).await?;
-        let owner = session_lease_owner(session_id);
+        let owner = session_arc.lock().await.lease_owner.clone();
         let lease_managed = self.auto_lease
             && LeaseManager::auto_lease_enabled()
             && self.config.devices.iter().any(|d| d.id == device_id);
@@ -836,16 +836,19 @@ impl McpServer {
                     .is_ok_and(|cur| !Arc::ptr_eq(cur, &session_arc))
             {
                 let current_opt = self.sessions.get_existing_session(session_id);
-                let held_by_current = match &current_opt {
+                let held_by_same_closing = match &current_opt {
                     Some(cur) if Arc::ptr_eq(cur, &session_arc) => {
                         existing_token.is_some()
                             && cur.lock().await.leased_devices.contains(device_id)
                     }
-                    Some(cur) => cur.lock().await.leased_devices.contains(device_id),
-                    None => false,
+                    _ => false,
                 };
-                if !held_by_current {
-                    let _ = self.lease_manager().release(device_id, Some(&owner), false);
+                if !held_by_same_closing && let Some(ref l) = maybe_lease {
+                    let _ = self.lease_manager().release_if_fencing_matches(
+                        device_id,
+                        &owner,
+                        l.fencing_token,
+                    );
                 }
                 return Err(format!("session `{session_id}` is closed or expired"));
             }
@@ -956,16 +959,12 @@ impl McpServer {
             if !current_matches || st.closing {
                 let already_tracked = current_matches && st.leased_devices.contains(device_id);
                 drop(st);
-                let held_by_replacement = if !current_matches {
-                    match current_opt {
-                        Some(cur) => cur.lock().await.leased_devices.contains(device_id),
-                        None => false,
-                    }
-                } else {
-                    false
-                };
-                if !already_tracked && !held_by_replacement {
-                    let _ = self.lease_manager().release(device_id, Some(&owner), false);
+                if !already_tracked {
+                    let _ = self.lease_manager().release_if_fencing_matches(
+                        device_id,
+                        &owner,
+                        lease.fencing_token,
+                    );
                 }
                 return Err(format!("session `{session_id}` is closed or expired"));
             }
@@ -1030,7 +1029,7 @@ impl McpServer {
         };
         let (traj, session_device_id) = {
             let guard = session_arc.lock().await;
-            if guard.closing || !guard.trajectory.is_enabled() {
+            if !guard.trajectory.is_enabled() {
                 return;
             }
             (guard.trajectory.clone(), guard.device_id.clone())
@@ -1220,9 +1219,6 @@ impl McpServer {
         };
         let (path_opt, lock_arc, session_device_id) = {
             let guard = session_arc.lock().await;
-            if guard.closing {
-                return;
-            }
             let p = guard.record_path.clone().or_else(|| {
                 if session_id == DEFAULT_SESSION_ID {
                     self.default_record_path.clone()
@@ -1643,7 +1639,7 @@ impl McpServer {
         };
         let mgr = self.lease_manager().clone();
         let dev = device_id.to_string();
-        let owner = session_lease_owner(session_id);
+        let owner = sess_arc.lock().await.lease_owner.clone();
         let res = tokio::task::spawn_blocking(move || mgr.verify_fencing(&dev, &owner, token))
             .await
             .map_err(|e| format!("lease verify task error: {e}"))?;
@@ -1820,7 +1816,7 @@ impl McpServer {
                             .get("live_health")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        let owner = session_lease_owner(session_id);
+                        let owner = self.sessions.lease_owner_for(session_id).await;
                         let active_leases = self.lease_manager().list().unwrap_or_default();
                         let dec = if live_health {
                             let mut map = HashMap::new();
@@ -2040,7 +2036,7 @@ impl McpServer {
             "iosmux_lease" => {
                 let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
                 let mgr = self.lease_manager();
-                let default_owner = session_lease_owner(session_id);
+                let default_owner = self.sessions.lease_owner_for(session_id).await;
                 match action {
                     "list" => {
                         let leases = mgr.list().map_err(|e| e.to_string())?;
@@ -2356,7 +2352,7 @@ impl McpServer {
                                 .get("device_id")
                                 .and_then(Value::as_str)
                                 .map(ToOwned::to_owned),
-                            lease_owner: Some(session_lease_owner(session_id)),
+                            lease_owner: Some(self.sessions.lease_owner_for(session_id).await),
                         };
                         let rep = iosmux_core::run_ship_pipeline_with_lease_manager(
                             &opts,
@@ -3040,7 +3036,7 @@ impl McpServer {
                     driver_override,
                     require_native_ax,
                 };
-                let owner = session_lease_owner(session_id);
+                let owner = self.sessions.lease_owner_for(session_id).await;
                 let active_leases = self.lease_manager().list().unwrap_or_default();
                 let dec = if live_health {
                     let mut map = HashMap::new();
@@ -3195,7 +3191,7 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or("get")
             .to_ascii_lowercase();
-        let default_owner = session_lease_owner(&effective_sid);
+        let default_owner = self.sessions.lease_owner_for(&effective_sid).await;
         match action.as_str() {
             "release" => {
                 let rep = if has_self_in_flight && effective_sid == session_id {
@@ -3708,7 +3704,7 @@ impl McpServer {
         // mid-build (even when `device_id` was explicitly supplied). First verify the session
         // was not closed or removed while the build was running.
         let expected_session = self.sessions.require_active_session(session_id).await?;
-        let owner = session_lease_owner(session_id);
+        let owner = expected_session.lock().await.lease_owner.clone();
         let (device_id, drv, device_guard, lease) = if let Some(explicit) = args
             .get("device_id")
             .and_then(Value::as_str)
@@ -3803,13 +3799,14 @@ impl McpServer {
                     .await
                     .map_err(|e| e.to_string())?;
                 let chosen = waited_lease.device_id;
+                let waited_token = waited_lease.fencing_token;
                 self.sessions
                     .record_lease_if_active(
                         session_id,
                         Some(&expected_session),
                         &chosen,
                         &owner,
-                        waited_lease.fencing_token,
+                        waited_token,
                     )
                     .await?;
                 let d = match self.router.find(&chosen) {
@@ -3821,6 +3818,7 @@ impl McpServer {
                                 Some(&expected_session),
                                 &chosen,
                                 &owner,
+                                waited_token,
                             )
                             .await;
                         return Err(format!("routed device `{chosen}` missing"));
@@ -3838,6 +3836,7 @@ impl McpServer {
                                 Some(&expected_session),
                                 &chosen,
                                 &owner,
+                                waited_token,
                             )
                             .await;
                         return Err(err);
@@ -4989,7 +4988,7 @@ impl McpServer {
         let action = args.get("action").and_then(Value::as_str).ok_or_else(|| {
             "`iosmux_pool` requires `action` (status|up|take|release|down|ksm|ephemeral_checkout|ephemeral_checkin|ephemeral_list|ephemeral_gc)".to_string()
         })?;
-        let default_owner = session_lease_owner(session_id);
+        let default_owner = self.sessions.lease_owner_for(session_id).await;
 
         // Ephemeral macOS Simulator CoW clone pool actions
         match action {

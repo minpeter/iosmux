@@ -5,7 +5,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-38bdf8.svg?style=flat-square" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/rust-Edition%202024-f59e0b.svg?style=flat-square" alt="Rust Edition 2024" />
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.8.0-34d399.svg?style=flat-square" alt="Version v0.8.0" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.12.1-34d399.svg?style=flat-square" alt="Version v0.12.1" /></a>
   <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/minpeter/iosmux/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
   <img src="https://img.shields.io/badge/MCP-15%20Core%20%2F%2049%20Full-a78bfa.svg?style=flat-square" alt="MCP Tools" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-94a3b8.svg?style=flat-square" alt="Linux and macOS" />
@@ -132,7 +132,7 @@ iosmux ui --port 7777
 
 ---
 
-## Live Verified Performance Snapshot (`v0.8.0`)
+## Live Verified Performance Snapshot (`v0.12.1`)
 
 | Lane | Environment | Measured Latency / Throughput |
 | :--- | :--- | :--- |
@@ -246,15 +246,15 @@ iosmux lease list
 iosmux xctest --host macbox --xctestrun ./Build/App.xctestrun --devices sim-iphone,sim-ipad --timeout-secs 900 --wait-secs 60
 
 # Static .app/.ipa inspector (pure-Rust bplist00 + Fat Mach-O platform/FairPlay check)
-iosmux inspect-app ./Build/MyApp.app --json
+iosmux artifact size ./Build/MyApp.app --json
 
 # Linux signing & distribution pipeline (dry-run by default; pass --execute to run)
 iosmux ship ./Build/MyApp.app --p12 ./dev.p12 --p12-password-env P12_PASS --profile ./dev.mobileprovision --usb --device usb-iphone
 iosmux ship ./Build/MyApp.ipa --testflight --host macbox --lock-phase upload --execute
 
 # x86sim warm pools (cgroup v2 freeze + KSM) & persistent NDJSON daemon
-iosmux pool up 4 --preset lean --freeze on
-iosmux pool take --ttl 1800 --reset apps --json
+iosmux x86sim pool up 4 --preset lean --freeze on
+iosmux x86sim pool take --ttl 1800 --reset apps --json
 iosmux serve x86sim-local
 ```
 
@@ -279,10 +279,12 @@ Every crate in this workspace (`iosmux-core`, `iosmux-host`, `iosmux-farm`, `ios
 
 ## Documentation & Community
 
-- [Changelog](CHANGELOG.md) — Release history through `v0.8.0`
-- [Ecosystem Map](docs/ECOSYSTEM-MAP.md) — 27-tool Apple/iOS OSS inventory & integration matrix
+- [Changelog](CHANGELOG.md) — Release history through `v0.12.1`
+- [Ecosystem Map](docs/ECOSYSTEM-MAP.md) — 35-tool Apple/iOS OSS inventory & integration matrix
+- [Hybrid Cloudflare DO Fleet](docs/HYBRID-DO-FLEET.md) — Bare-metal `x86sim` + Cloudflare Containers burst architecture
 - [Linux x86_64 Tuning Guide](docs/LINUX-X86_64-TUNING.md) — Hardware, `x86sim`, `zram`, `macbox`, and iOS 27+ zero-WDA setup
-- [Example Config](iosmux.example.toml) — Annotated configuration template for all 4 lanes
+- [300-Sim Scale Benchmark](docs/BENCHMARK-300-SCALE.md) & [Jetsam Profiling Notes](docs/JETSAM-PROFILING-AND-PATCH.md) ([Upstream Patches](docs/patches/README.md))
+- [Example Config](iosmux.example.toml) — Annotated configuration template for all 5 lanes (including remote Fleet)
 - [Contributing](CONTRIBUTING.md) & [Security Policy](SECURITY.md)
 
 ## License

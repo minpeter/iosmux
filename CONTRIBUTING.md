@@ -16,11 +16,14 @@ cargo test --workspace
 
 # Build release binary
 cargo build --release
+
+# Run hybrid Cloudflare DO fleet tests (Node 22+ built-in TS & node:sqlite)
+(cd infra/cf-do-fleet && npm test)
 ```
 
 ## Pull Request Guidelines
 
 - Keep PRs focused on a single feature, driver improvement, or bug fix.
 - Add unit tests for parsers, command builders, routing rules, and state machines (never require live Apple hardware or proprietary runtimes in `cargo test`).
-- Never commit personal UDIDs, Tailscale/LAN IPs, `.p12` certificates, provisioning profiles, or `iosmux.local.toml`. Use synthetic test fixtures (`100.64.0.x`, `00008140-0000000000000001`).
+- Never commit personal UDIDs, Tailscale/LAN IPs, `.p12` certificates, provisioning profiles, `.dev.vars`, or `iosmux.local.toml`. Use synthetic test fixtures (`100.64.0.x`, `00008140-0000000000000001`).
 - Ensure secret inputs (`type_text(..., secret=true)`, `.p12` passwords, secret flow variables) are always redacted from logs, JSON output, and error messages.

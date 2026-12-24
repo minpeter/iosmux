@@ -36,3 +36,32 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace
+
+  fleet-and-scripts:
+    name: Fleet Tests & Script Syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run infra/cf-do-fleet tests
+        working-directory: infra/cf-do-fleet
+        run: npm test
+
+      - name: Typecheck infra/cf-do-fleet
+        working-directory: infra/cf-do-fleet
+        run: npx --yes -p typescript@5.8 tsc --noEmit -p tsconfig.json
+
+      - name: Syntax-check shell & Python scripts
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' sh_file; do
+            bash -n "$sh_file"
+          done < <(find infra scripts -type f -name '*.sh' -print0 2>/dev/null)
+          while IFS= read -r -d '' py_file; do
+            python3 -m py_compile "$py_file"
+          done < <(find infra scripts -type f -name '*.py' -print0 2>/dev/null)

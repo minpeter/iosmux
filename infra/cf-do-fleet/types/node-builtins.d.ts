@@ -250,6 +250,8 @@ declare module "node:http" {
     readonly listening: boolean;
     listen(port: number, host?: string, cb?: () => void): this;
     close(cb?: (err?: Error) => void): this;
+    closeIdleConnections?(): void;
+    closeAllConnections?(): void;
     address(): AddressInfo | string | null;
     once(event: "error", listener: (err: Error) => void): this;
     on(

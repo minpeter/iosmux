@@ -987,6 +987,7 @@ export function createNodeAgentServer(
         if (err) rejectClose(err);
         else resolveClose();
       });
+      server.closeIdleConnections?.();
     });
     if (activeRotationSweep) {
       await activeRotationSweep.catch(() => {});

@@ -900,14 +900,19 @@ export function createNodeAgentRequestHandler(
         } else if (method === "POST") {
           const parsedBody = await readRequestJson(req);
           if (!parsedBody.ok) {
-            sendJson(res, parsedBody.status, {
-              ok: false,
-              code:
-                parsedBody.status === 413
-                  ? "PAYLOAD_TOO_LARGE"
-                  : "INVALID_REQUEST",
-              message: parsedBody.message,
-            });
+            sendJson(
+              res,
+              parsedBody.status,
+              {
+                ok: false,
+                code:
+                  parsedBody.status === 413
+                    ? "PAYLOAD_TOO_LARGE"
+                    : "INVALID_REQUEST",
+                message: parsedBody.message,
+              },
+              parsedBody.status === 413 ? { connection: "close" } : undefined,
+            );
             return;
           }
           jsonBody = parsedBody.data;
@@ -1410,14 +1415,19 @@ export function createNodeAgentRequestHandler(
 
         const bodyOutcome = await readRequestJson(req);
         if (!bodyOutcome.ok) {
-          sendJson(res, bodyOutcome.status, {
-            ok: false,
-            code:
-              bodyOutcome.status === 413
-                ? "PAYLOAD_TOO_LARGE"
-                : "INVALID_JSON",
-            message: bodyOutcome.message,
-          });
+          sendJson(
+            res,
+            bodyOutcome.status,
+            {
+              ok: false,
+              code:
+                bodyOutcome.status === 413
+                  ? "PAYLOAD_TOO_LARGE"
+                  : "INVALID_JSON",
+              message: bodyOutcome.message,
+            },
+            bodyOutcome.status === 413 ? { connection: "close" } : undefined,
+          );
           return;
         }
         const body = bodyOutcome.data;

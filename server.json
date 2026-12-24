@@ -3,7 +3,7 @@
   "name": "io.github.minpeter/iosmux",
   "title": "iosmux",
   "description": "Unified Rust iOS device multiplexer, 2-phase host guard, parallel QA gate, and MCP server for macOS simulators, Linux x86sim, remote hybrid fleets, vphone, and physical USB/Wi-Fi/Tailscale iPhones/iPads.",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "websiteUrl": "https://github.com/minpeter/iosmux",
   "repository": {
     "url": "https://github.com/minpeter/iosmux",
@@ -13,7 +13,7 @@
     {
       "registryType": "cargo",
       "identifier": "iosmux-cli",
-      "version": "0.12.1",
+      "version": "0.13.0",
       "runtimeHint": "iosmux",
       "transport": {
         "type": "stdio"

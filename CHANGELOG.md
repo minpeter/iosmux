@@ -2,6 +2,24 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.13.0] — 2026-12-24
+
+### Highlights — Security/Locking Hardening, Slimmer MCP/CLI Surfaces & Full-Stack Modularization (#7)
+
+- **Core, Locking, Path Safety & Preflight Hardening (`iosmux-core`, `iosmux-host`, `iosmux-farm`, `iosmux-qa`)**:
+  - Unified shell escaping (`shell_escape`), SSH host validation (`validate_ssh_host`), and secret scrubbing (`sanitize_json_value`) as a single source of truth in `iosmux-core` and deduplicated across drivers, host, and farm crates.
+  - Hardened atomic JSON writes (`0o700`/`0o600`), symlink-safe lock/lease path handling, and `#[cfg(target_os = "linux")]` preflight guards for clean macOS builds.
+- **MCP Surface Slimming & Validation Hardening (`iosmux-mcp`)**:
+  - Removed the dead `compiler.rs` module (~1,218 LOC) and tightened all 49 tool schemas/descriptions, trimming the `tools/list` payload by >45% while preserving strict Layer-4 runtime validation.
+  - Guarded `iosmux_preview` port arithmetic against overflow (`<= 65435` + `checked_add`), hardened recursive secret redaction in recorded tool calls, and split the monolithic `lib.rs` into focused handler/session/transport modules.
+- **CLI Subcommand Consolidation, `iosmux report` Auto-Detection & Modularization (`iosmux-cli`)**:
+  - Consolidated `x86sim`-specific management subcommands under `iosmux x86sim <device|saved|runtime|pair|pool>`, moved `size` under `iosmux artifact size`, and removed the unused `argent` alias (`47 -> 41` top-level subcommands).
+  - Upgraded `iosmux report` to use `iosmux_core::render_report_auto()` so multi-device `iosmux run --json` outputs render cleanly with explicit kind detection instead of falling back to `unknown`.
+  - Split `iosmux-cli` command handlers, `iosmux ui` web mission control, and driver implementations (`iosmux-driver-sim`, `iosmux-driver-x86sim`, `iosmux-driver-usb`, `iosmux-driver-fleet`, `iosmux-driver-vphone`) into modular files and fixed live QA issues across drivers.
+- **Hybrid CF DO Fleet Modularization, Rust↔TS Wire Contract & Node 22 Hardening (`infra/cf-do-fleet/`)**:
+  - Removed the ~430 LOC echo-only WebSocket server in `node-agent` (replacing it with immediate `426 Upgrade Required` rejection), decomposed `node-agent` and the Cloudflare Worker into focused modules (`routes.ts`, `proc-telemetry.ts`, `simfb.ts`, `x86sim-cli.ts`, `coordinator-do.ts`, `auth-ssrf.ts`), and added cross-language `contract-fixtures.json` wire-contract tests verified by both Rust and TypeScript.
+  - Fixed Node 22 shutdown & timer lifecycle issues (`Connection: close` on 413 JSON responses, `server.closeIdleConnections()` in `agent.close()`, and ref-safe active request timeouts in `coordinator-do.ts` / `burst-container.ts`) and added `tsc --noEmit` to CI.
+
 ## [0.12.1] — 2026-12-24
 
 ### Highlights — Host/Kernel/Toolchain Preflight Diagnostics, Orphan/Stuck `x86sim` Scope Detection & `zsign` Auto-Fix

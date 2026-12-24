@@ -3,3 +3,12 @@
 *.swp
 .DS_Store
 iosmux.local.toml
+.dev.vars
+**/.dev.vars
+.wrangler/
+**/.wrangler/
+node_modules/
+**/node_modules/
+__pycache__/
+**/__pycache__/
+*.pyc

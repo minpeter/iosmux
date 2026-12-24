@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.minpeter/iosmux",
   "title": "iosmux",
-  "description": "Unified Rust iOS device multiplexer, 2-phase host guard, parallel QA gate, and MCP server for macOS simulators, Linux x86sim, vphone, and physical USB iPhones/iPads.",
+  "description": "Unified Rust iOS device multiplexer, 2-phase host guard, parallel QA gate, and MCP server for macOS simulators, Linux x86sim, remote hybrid fleets, vphone, and physical USB/Wi-Fi/Tailscale iPhones/iPads.",
   "version": "0.12.1",
   "websiteUrl": "https://github.com/minpeter/iosmux",
   "repository": {
@@ -43,6 +43,42 @@
           "type": "named",
           "name": "--trajectory-dir",
           "description": "Strictly opt-in agent-trajectory/v1 session capture directory (disabled by default).",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--http",
+          "description": "Serve Streamable HTTP MCP instead of stdio on HOST:PORT (e.g. 127.0.0.1:8931).",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--bearer-token-env",
+          "description": "Environment variable holding the Bearer token required for Streamable HTTP MCP requests.",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--allow-insecure-remote",
+          "description": "Explicitly allow unauthenticated non-loopback Streamable HTTP binds.",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--session-idle-timeout-secs",
+          "description": "Idle timeout in seconds before Streamable HTTP MCP sessions are reaped.",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--record",
+          "description": "Record interactive MCP tool calls to a JSONL file for `iosmux compile-flow`.",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--tool-groups",
+          "description": "Comma-separated tool groups to expose (core, qa, session, build, ops).",
           "isRequired": false
         }
       ]

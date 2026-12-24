@@ -79,6 +79,34 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --target "${{ matrix.target }}" -p iosmux-cli --bin iosmux
 
+      - name: Verify Cargo.toml, server.json & tag version parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          EXPECTED_VER="${TAG#v}"
+          python3 - "${EXPECTED_VER}" <<'PY'
+          import json, sys, tomllib
+          expected = sys.argv[1]
+          with open("Cargo.toml", "rb") as f:
+              cargo_ver = tomllib.load(f)["workspace"]["package"]["version"]
+          with open("server.json", "r", encoding="utf-8") as f:
+              srv = json.load(f)
+          srv_ver = srv.get("version")
+          pkg_vers = [p.get("version") for p in srv.get("packages", [])]
+          errors = []
+          if cargo_ver != expected:
+              errors.append(f"Cargo.toml workspace.package.version={cargo_ver!r} != {expected!r}")
+          if srv_ver != expected:
+              errors.append(f"server.json version={srv_ver!r} != {expected!r}")
+          for i, pv in enumerate(pkg_vers):
+              if pv != expected:
+                  errors.append(f"server.json packages[{i}].version={pv!r} != {expected!r}")
+          if errors:
+              raise SystemExit("Version parity check failed:\n  " + "\n  ".join(errors))
+          print(f"Version parity OK: {expected}")
+          PY
+
       - name: Package release archive
         shell: bash
         run: |

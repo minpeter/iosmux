@@ -31,16 +31,21 @@ pub fn encode(input: &[u8]) -> String {
 }
 
 pub fn decode(input: &str) -> Result<Vec<u8>, String> {
-    let mut vals = Vec::with_capacity(input.len());
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut chunk = [0u8; 4];
+    let mut chunk_len = 0usize;
+    let mut total_non_ws = 0usize;
+    let mut saw_pad = false;
+
     for b in input.bytes() {
         if b.is_ascii_whitespace() {
             continue;
         }
-        if b == b'=' {
-            vals.push(255u8);
-            continue;
+        if saw_pad {
+            return Err("unexpected base64 data after padding".into());
         }
         let v = match b {
+            b'=' => 255u8,
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
             b'0'..=b'9' => b - b'0' + 52,
@@ -48,28 +53,35 @@ pub fn decode(input: &str) -> Result<Vec<u8>, String> {
             b'/' => 63,
             _ => return Err(format!("invalid base64 byte: 0x{b:02x}")),
         };
-        vals.push(v);
+        chunk[chunk_len] = v;
+        chunk_len += 1;
+        total_non_ws += 1;
+
+        if chunk_len == 4 {
+            if chunk[0] == 255 || chunk[1] == 255 || (chunk[2] == 255 && chunk[3] != 255) {
+                return Err("unexpected base64 padding".into());
+            }
+            if chunk[2] == 255 || chunk[3] == 255 {
+                saw_pad = true;
+            }
+            let a = chunk[0] as u32;
+            let b = chunk[1] as u32;
+            let c = if chunk[2] == 255 { 0 } else { chunk[2] as u32 };
+            let d = if chunk[3] == 255 { 0 } else { chunk[3] as u32 };
+            let triple = (a << 18) | (b << 12) | (c << 6) | d;
+            out.push(((triple >> 16) & 0xff) as u8);
+            if chunk[2] != 255 {
+                out.push(((triple >> 8) & 0xff) as u8);
+            }
+            if chunk[3] != 255 {
+                out.push((triple & 0xff) as u8);
+            }
+            chunk_len = 0;
+        }
     }
-    if vals.len() % 4 != 0 {
-        return Err(format!("invalid base64 length: {}", vals.len()));
-    }
-    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
-    for chunk in vals.as_chunks::<4>().0 {
-        if chunk[0] == 255 || chunk[1] == 255 {
-            return Err("unexpected base64 padding".into());
-        }
-        let a = chunk[0] as u32;
-        let b = chunk[1] as u32;
-        let c = if chunk[2] == 255 { 0 } else { chunk[2] as u32 };
-        let d = if chunk[3] == 255 { 0 } else { chunk[3] as u32 };
-        let triple = (a << 18) | (b << 12) | (c << 6) | d;
-        out.push(((triple >> 16) & 0xff) as u8);
-        if chunk[2] != 255 {
-            out.push(((triple >> 8) & 0xff) as u8);
-        }
-        if chunk[3] != 255 {
-            out.push((triple & 0xff) as u8);
-        }
+
+    if chunk_len != 0 {
+        return Err(format!("invalid base64 length: {total_non_ws}"));
     }
     Ok(out)
 }
@@ -91,5 +103,23 @@ mod tests {
             assert_eq!(decode(expected).unwrap(), plain);
         }
         assert_eq!(decode("Zm9v\nYmFy\r\n").unwrap(), b"foobar");
+        assert_eq!(decode("Zg==\n  \r\n").unwrap(), b"f");
+    }
+
+    #[test]
+    fn rejects_corrupt_and_midstream_padding() {
+        for bad in [
+            "Zm=v",
+            "Zg==Zm9v",
+            "Zm8=Zg==",
+            "Zm8=\nZg==",
+            "====",
+            "A===",
+            "=m9v",
+            "Z=9v",
+            "Zg=",
+        ] {
+            assert!(decode(bad).is_err(), "expected decode({bad:?}) to fail");
+        }
     }
 }

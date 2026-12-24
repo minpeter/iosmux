@@ -367,10 +367,7 @@ async function readJsonBodyLimited(
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    if (typeof timer === "object" && timer !== null && "unref" in timer) {
-      (timer as { unref?: () => void }).unref?.();
-    }
+    setTimeout(resolve, ms);
   });
 }
 
@@ -707,10 +704,7 @@ export class BurstSimulatorContainer {
     let attempts = 0;
     let lastError = "Container port did not respond";
 
-    while (
-      (attempts === 0 && this.now() < deadlineMs) ||
-      this.now() < deadlineMs
-    ) {
+    while (this.now() < deadlineMs) {
       if (this.ctx.container && !this.ctx.container.running) {
         return {
           ready: false,

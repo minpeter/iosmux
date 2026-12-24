@@ -381,12 +381,31 @@ fn inspect_ipa_zip(path: &Path) -> Result<AppInspectionReport> {
     Ok(report)
 }
 
+/// Update `<dict>` nesting depth across an XML plist fragment.
+fn update_dict_depth(segment: &str, depth: &mut usize) {
+    let mut s = segment;
+    while let Some(pos) = s.find('<') {
+        s = &s[pos + 1..];
+        let Some(end) = s.find('>') else {
+            break;
+        };
+        let tag = s[..end].trim();
+        if tag == "dict" {
+            *depth += 1;
+        } else if tag == "/dict" {
+            *depth = depth.saturating_sub(1);
+        }
+        s = &s[end + 1..];
+    }
+}
+
 /// Lightweight XML `Info.plist` extractor for core metadata, URL schemes, and TCC usage strings.
 pub fn populate_from_xml_plist(xml: &str, report: &mut AppInspectionReport) {
     let mut cursor = xml;
-    let mut in_url_schemes = false;
+    let mut dict_depth = 0usize;
 
     while let Some(k_start) = cursor.find("<key>") {
+        update_dict_depth(&cursor[..k_start], &mut dict_depth);
         let after_open = &cursor[k_start + 5..];
         let Some(k_end) = after_open.find("</key>") else {
             break;
@@ -395,7 +414,6 @@ pub fn populate_from_xml_plist(xml: &str, report: &mut AppInspectionReport) {
         let rest = &after_open[k_end + 6..];
 
         if key == "CFBundleURLSchemes" {
-            in_url_schemes = true;
             if let Some(arr_start) = rest.find("<array>")
                 && let Some(arr_end) = rest[arr_start..].find("</array>")
             {
@@ -415,29 +433,41 @@ pub fn populate_from_xml_plist(xml: &str, report: &mut AppInspectionReport) {
             cursor = rest;
             continue;
         }
-        let _ = in_url_schemes;
 
-        // Grab immediately following `<string>...</string>` before the next `<key>`
-        let next_key_pos = rest.find("<key>").unwrap_or(rest.len());
-        let window = &rest[..next_key_pos];
-        if let Some(s_start) = window.find("<string>") {
-            let s_after = &window[s_start + 8..];
-            if let Some(s_end) = s_after.find("</string>") {
-                let val = s_after[..s_end].trim().to_string();
-                match key {
-                    "CFBundleIdentifier" => report.bundle_id = Some(val),
-                    "CFBundleDisplayName" => report.display_name = Some(val),
-                    "CFBundleName" if report.display_name.is_none() => {
-                        report.display_name = Some(val);
+        // Only populate top-level app metadata from the root `<dict>` (`dict_depth <= 1`)
+        // so nested `<dict>` blocks (e.g. `NSExtension` or `CFBundleDocumentTypes`) cannot
+        // overwrite `CFBundleIdentifier` or other top-level keys.
+        if dict_depth <= 1 {
+            // Grab immediately following `<string>...</string>` before the next `<key>` or dict boundary.
+            let next_bound = [
+                rest.find("<key>"),
+                rest.find("</dict>"),
+                rest.find("<dict>"),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(rest.len());
+            let window = &rest[..next_bound];
+            if let Some(s_start) = window.find("<string>") {
+                let s_after = &window[s_start + 8..];
+                if let Some(s_end) = s_after.find("</string>") {
+                    let val = s_after[..s_end].trim().to_string();
+                    match key {
+                        "CFBundleIdentifier" => report.bundle_id = Some(val),
+                        "CFBundleDisplayName" => report.display_name = Some(val),
+                        "CFBundleName" if report.display_name.is_none() => {
+                            report.display_name = Some(val);
+                        }
+                        "CFBundleShortVersionString" => report.short_version = Some(val),
+                        "CFBundleVersion" => report.build_version = Some(val),
+                        "MinimumOSVersion" => report.minimum_os_version = Some(val),
+                        "CFBundleExecutable" => report.executable_name = Some(val),
+                        other if other.starts_with("NS") && other.ends_with("UsageDescription") => {
+                            report.tcc_permissions.insert(other.to_string(), val);
+                        }
+                        _ => {}
                     }
-                    "CFBundleShortVersionString" => report.short_version = Some(val),
-                    "CFBundleVersion" => report.build_version = Some(val),
-                    "MinimumOSVersion" => report.minimum_os_version = Some(val),
-                    "CFBundleExecutable" => report.executable_name = Some(val),
-                    other if other.starts_with("NS") && other.ends_with("UsageDescription") => {
-                        report.tcc_permissions.insert(other.to_string(), val);
-                    }
-                    _ => {}
                 }
             }
         }
@@ -500,5 +530,29 @@ mod tests {
         assert_eq!(rep.largest_files[0].path, "DemoBin");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_dict_does_not_overwrite_top_level_bundle_identifier() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.MainApp</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>CFBundleIdentifier</key><string>com.example.NestedExtension</string>
+    <key>CFBundleDisplayName</key><string>NestedName</string>
+  </dict>
+  <key>CFBundleShortVersionString</key><string>3.0.0</string>
+  <key>CFBundleURLTypes</key>
+  <array><dict>
+    <key>CFBundleURLSchemes</key><array><string>mainapp</string></array>
+  </dict></array>
+</dict></plist>"#;
+        let mut rep = AppInspectionReport::default();
+        populate_from_xml_plist(xml, &mut rep);
+        assert_eq!(rep.bundle_id.as_deref(), Some("com.example.MainApp"));
+        assert_eq!(rep.display_name, None);
+        assert_eq!(rep.short_version.as_deref(), Some("3.0.0"));
+        assert_eq!(rep.url_schemes, vec!["mainapp"]);
     }
 }

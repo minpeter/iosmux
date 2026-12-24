@@ -7,6 +7,7 @@
   "description": "Hybrid Cloudflare Durable Objects Fleet Coordinator + Bare-Metal Linux x86sim Worker Pool + Cloudflare Containers Burst",
   "scripts": {
     "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
     "agent:dry-run": "FLEET_DRY_RUN=1 FLEET_AGENT_TOKEN=dev-local-token node node-agent/src/agent.ts",
     "worker:dev:local": "wrangler dev --local --config worker/wrangler.jsonc"
   },

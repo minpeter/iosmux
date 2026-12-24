@@ -1,4 +1,4 @@
-# `x86sim` Multi-Instance Scale Benchmark & 300-Parallel Sizing Report (Track 1B)
+# `x86sim` Multi-Instance Scale Benchmark & 300-Parallel Sizing Report
 
 Empirical multi-instance scaling benchmark of `x86sim v0.18.0` (`iOS 27.2 / 24B8117`, `iPhone 17 Pro`, `--preset minimal`, `--freeze on`) measured progressively across **$N \in \{1, 2, 4, 6, 8, 10\}$** real booted simulators on Linux `x86_64` to pin down 300-parallel RAM, CPU, GPU (`mtlvk`), disk, and cloud/bare-metal cost sizing within **$<5\%$ standard error**.
 
@@ -8,17 +8,17 @@ Empirical multi-instance scaling benchmark of `x86sim v0.18.0` (`iOS 27.2 / 24B8
 
 | Parameter | Value |
 | --- | --- |
-| **Host CPU** | AMD Ryzen Threadripper PRO 3945WX (12 physical cores / 24 threads; `x86sim` reports `nproc=16` via cgroup/topology check) |
+| **Host CPU** | 12-core / 24-thread x86_64 Linux workstation (`x86sim` reports `nproc=16` via cgroup/topology check) |
 | **Host Memory / Swap** | `125.7 GiB` DDR4 (`131,827,600 kB`) · `31.4 GiB` `/dev/zram0` (`zstd`, observed `2.82×` compression ratio, zero disk swap) |
 | **Host GPU** | AMD Radeon RX 570 (`RADV POLARIS10`, Mesa `26.2.4`) + `/dev/udmabuf` zero-copy (`"mirrored": 0`) |
 | **Host OS / FS** | Ubuntu Linux `7.0.0-48-generic` · `ext4` (`reflink: false`, full-copy clones) |
 | **Runtime Binary** | `~/.local/share/x86sim/app/0.18.0/tools/launcher/target/release/x86sim` (`X86SIM_ROOT=~/.local/share/x86sim`) |
 | **Isolated Pool** | `--pool iosmux-bench` (`--model "iPhone 17 Pro"`, `--preset minimal`, `--freeze on`). Note: `iosmux-scale-bench` (18 chars) is rejected by `x86sim pool`'s 1–16 char validator, so `iosmux-bench` (12 chars) was used. |
 | **Host Env / Config** | Existing `~/.config/x86sim/limits.env` (`X86SIM_IO_BOOT_MAX=400M`) and `sim.env` (`SIMFB_MAX_INFLIGHT=1`, `DARLING_RPC_SPIN=256`, `SIMFB_SURFACE_LOCK=0`, `SIMFB_COPY_THREADS=4`) left unmodified; `X86SIM_MAX_LOAD=0` passed strictly per-subprocess because the workstation had concurrent background QEMU/FFmpeg jobs (`loadavg` 42–130). |
-| **Safety Rails** | Pre-step hard abort floors: `MemAvailable >= 30 GiB` (observed minimum: `61.1 GiB`), free disk `>= 150 GB` (observed minimum: `467.3 GB`). Zero existing user devices (`bench-ocr`, `bench-omni`, `vision`, `watch`) or Docker containers modified. |
+| **Safety Rails** | Pre-step hard abort floors: `MemAvailable >= 30 GiB` (observed minimum: `61.1 GiB`), free disk `>= 150 GB` (observed minimum: `467.3 GB`). Zero pre-existing devices or Docker containers modified. |
 
 ### Measurement Method (Why Cgroup + `smaps_rollup` + `MemAvailable` Were All Captured)
-Because the workstation ran concurrent non-benchmark workloads, raw `/proc/meminfo` `MemAvailable` drifted by `±5–10 GiB` between steps. Therefore, every scale step captured **both** host-wide `/proc/meminfo` deltas **and** exact, zero-noise per-instance attribution strictly scoped to the `iosmux-bench` cgroup scopes in `/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/x86sim.slice/` (explicitly excluding the 4 pre-existing scopes: `x86sim-444447.scope`, `x86sim-3116494.scope`, `x86sim-1247729.scope`, and isolating `x86sim-mtlvk-444447-782267.scope` separately):
+Because the host ran concurrent non-benchmark workloads, raw `/proc/meminfo` `MemAvailable` drifted by `±5–10 GiB` between steps. Therefore, every scale step captured **both** host-wide `/proc/meminfo` deltas **and** exact, zero-noise per-instance attribution strictly scoped to the `iosmux-bench` cgroup scopes under the user `x86sim.slice` (explicitly excluding pre-existing scopes and isolating shared `mtlvk` separately):
 - **Frozen/Parked state**: All $N$ scopes verified `cgroup.freeze == 1`, sampled over a 5 s CPU window.
 - **Thawed/Active state**: All $N$ members simultaneously leased via `x86sim pool take --reset none`, settled 15 s, then sampled over a 10 s window for cgroup `memory.current`/`memory.swap.current`/`memory.stat`, summed `/proc/<pid>/smaps_rollup`, cgroup `cpu.stat` (`usage_usec`), per-instance `jetsam` `/proc/<pid>/io` (`syscr/s`), and shared `mtlvk` memory & Vulkan descriptor indices (`sampler_used`, `texture_used`).
 
@@ -187,11 +187,9 @@ Prices verified December 2026 from official Hetzner (`matrix-ax`), OVHcloud (`ba
 
 ---
 
-## 8. Mandatory Cleanup Verification
+## 8. Post-Benchmark Teardown Verification
 
 Executed `x86sim pool down --delete --force --pool iosmux-bench` (`rc = 0`, `58.0 s`) immediately after the $N=10$ latency & KSM scan:
 - **Pool members remaining:** `0` (`iosmux-bench-1..10` and `iosmux-bench-template` stopped and deleted).
-- **Leftover cgroup scopes:** `0` (`x86sim.slice` contains exclusively the 4 pre-existing scopes: `x86sim-1247729.scope`, `x86sim-3116494.scope`, `x86sim-444447.scope`, `x86sim-mtlvk-444447-782267.scope`).
-- **Leftover processes / directories:** `0` (`pgrep -af iosmux-bench` empty; zero `iosmux-bench` paths under `~/.local/share/x86sim/var` or `~/.cache/x86sim`).
-- **Existing user devices verified untouched:** `bench-ocr`, `bench-omni`, `vision`, `watch` all intact.
+- **Leftover cgroup scopes / processes / directories:** `0` (`pgrep -af iosmux-bench` empty; zero `iosmux-bench` paths under `~/.local/share/x86sim/var` or `~/.cache/x86sim`).
 - **Host post-cleanup headroom:** `78.01 GiB` available RAM, `484.3 GB` free disk.

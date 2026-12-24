@@ -1,6 +1,6 @@
 # Linux x86_64 Workstation Operator Tuning Guide
 
-Practical tuning notes for running `iosmux` on Linux x86_64 workstations (for example, AMD Threadripper CPUs paired with AMD Polaris RX 570, RDNA 2/3, or NVIDIA GPUs) across VM-less [`x86sim`](https://github.com/x86sim/x86sim), KVM `macbox` / `reims-vgpu`, and USB physical iOS 27+ devices.
+Practical tuning notes for running `iosmux` on Linux x86_64 workstations (for example, 12+ core x86_64 CPUs paired with AMD Polaris/RDNA or NVIDIA GPUs) across VM-less [`x86sim`](https://github.com/x86sim/x86sim), KVM `macbox` / `reims-vgpu`, and USB physical iOS 27+ devices.
 
 > `iosmux` invokes all backends out-of-process and never links GPL or PolyForm Noncommercial code. Install and license each backend separately from its upstream project.
 
@@ -53,7 +53,7 @@ Export these variables in your workstation shell, systemd unit, or wrapper invok
 
 ```bash
 export SIMFB_MAX_INFLIGHT=1       # Bound framebuffer queue depth to 1 frame (eliminates stale/laggy frames)
-export DARLING_RPC_SPIN=256       # Cap user-space RPC spin count (prevents Threadripper core burn under load)
+export DARLING_RPC_SPIN=256       # Cap user-space RPC spin count (prevents high-core-count CPU burn under load)
 export SIMFB_SURFACE_LOCK=0       # Disable redundant surface lock contention during high-rate capture
 export SIMFB_COPY_THREADS=4       # Cap CPU copy worker threads if a fallback copy path is triggered
 export X86SIM_IO_BOOT_MAX=400M    # Matches v0.19.0+ default (#825); lifts <0.19.0's 40 MB/s boot cap on NVMe hosts
@@ -115,15 +115,15 @@ For local workstation inspection, computer-vision pipelines, or ultra-low-latenc
 
 ### Remote Browser Streaming (`x86sim serve` & `serve-sim`)
 
-For remote operators, headless servers, or embedded previews inside **T3 Code**:
+For remote operators, headless servers, or embedded browser previews:
 
 - **`x86sim serve`**: Streams hardware- or software-encoded **H.264** frames to browsers using **WebCodecs** with interactive pointer/keyboard forwarding over WebSocket.
-- **`serve-sim` routes**: Expose per-device stream endpoints behind your reverse proxy or T3 Code preview routes so remote agents and users can observe live iOS simulator sessions directly in a browser tab without X11/VNC forwarding.
+- **`serve-sim` routes**: Expose per-device stream endpoints behind your reverse proxy or embedded web preview routes so remote agents and users can observe live iOS simulator sessions directly in a browser tab without X11/VNC forwarding.
 
 | Mode | Video Path | Input Path | Best Used For |
 | :--- | :--- | :--- | :--- |
 | **Local SHM (`tomacco` pattern)** | `SIMFB` + `/dev/udmabuf` zero-copy | `simhid.sock` (Unix socket) | Local workstation viewer, high-FPS QA capture, lowest latency |
-| **Remote Web (`x86sim serve` / `serve-sim`)** | H.264 over WebCodecs | WebSocket HID bridge | Remote operators, headless Linux boxes, T3 Code browser previews |
+| **Remote Web (`x86sim serve` / `serve-sim`)** | H.264 over WebCodecs | WebSocket HID bridge | Remote operators, headless Linux boxes, embedded browser previews |
 
 ---
 
@@ -182,7 +182,7 @@ On Linux x86_64, physical iPhones and iPads running **iOS 27+** can be driven di
 
 ## 5. Verified Production Benchmarks (Linux x86_64 · RX 570 · `x86sim` v0.18.0 · zram-only)
 
-Measured end-to-end on AMD Ryzen Threadripper PRO 3945WX + AMD Radeon RX 570 (RADV POLARIS10) + Linux 7.0 + `zram` (`31.4 GiB zstd`, `zswap=N`, zero disk swap) + `x86sim v0.18.0` (`codegen 0x4d` AOT, `fidelity fast`, `SIMFB_MAX_INFLIGHT=1`, `DARLING_RPC_SPIN=256`, `SIMFB_SURFACE_LOCK=0`, `SIMFB_COPY_THREADS=4`, `X86SIM_IO_BOOT_MAX=400M`):
+Measured end-to-end on a 12-core / 24-thread Linux x86_64 workstation + AMD Radeon RX 570 (RADV POLARIS10) + Linux 7.0 + `zram` (`31.4 GiB zstd`, `zswap=N`, zero disk swap) + `x86sim v0.18.0` (`codegen 0x4d` AOT, `fidelity fast`, `SIMFB_MAX_INFLIGHT=1`, `DARLING_RPC_SPIN=256`, `SIMFB_SURFACE_LOCK=0`, `SIMFB_COPY_THREADS=4`, `X86SIM_IO_BOOT_MAX=400M`):
 
 | Metric | Baseline (`v0.12.9`, `high`, disk swap, CLI) | Tuned `iosmux` (`v0.18.0`, `zram-only`, cached `SIMFB` v3 + Round 6) | Speedup |
 | --- | --- | --- | --- |

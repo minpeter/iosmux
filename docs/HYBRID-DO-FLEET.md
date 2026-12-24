@@ -110,8 +110,7 @@ sequenceDiagram
 | `POST /slots/:id/freeze` | Teardown slot WebSockets + `x86sim pause <id>` (`0%` CPU) |
 | `POST /slots/:id/stop` | Teardown slot WebSockets + `x86sim stop <id>` (sleeping / LRU eviction) |
 | `POST /slots/:id/rotate` | Teardown slot WS → `stop <id>` → symlink-safe jetsam mark GC → optional re-boot & `pause` (safe `try/catch` recovery to `sleeping`) |
-| `POST /slots/:id/prune-marks` | Track 2 zero-mod symlink-safe stale `x86sim-{jetsam,suspended}` PID mark cleanup (requires `sleeping` slot under `withSlotLock`) |
-| `WS /ws/slot/:id` | Strict RFC 6455 WebSocket channel per slot (masked-only, bounded 256 KiB cap, fragment reassembly, auto-closed on park) |
+| `POST /slots/:id/prune-marks` | Symlink-safe stale `x86sim-{jetsam,suspended}` PID mark cleanup (requires `sleeping` slot under `withSlotLock`) |
 
 ### C. `iosmux` Native Client Driver (`driver = "fleet"`, [crates/iosmux-driver-fleet/](../crates/iosmux-driver-fleet))
 
@@ -130,7 +129,7 @@ fleet_ttl_secs = 300                              # 30..=3600s, auto-renewed & f
 fleet_prefer_tier = "bare-metal"                  # optional: "bare-metal" | "cf-container"
 ```
 
-Every standard `iosmux` CLI and MCP command (`doctor`, `prepare`, `install`, `open`, `ax`, `shot`, `tap`, `type`, `key`, `scroll`, `appearance`, `open-url`, `wait-still`, `logs`, `recover`, `park`, `stop`) automatically acquires/reuses a lease (`flock`-synchronized across CLI invocations, `0o700`/`0o600` state files) and proxies slot-scoped actions through `/proxy/:leaseId/slot/:slotId/*`.
+Every standard `iosmux` CLI and MCP command (`doctor`, `prepare`, `install`, `open`, `ax`, `screenshot`, `tap`, `type`, `key`, `scroll`, `appearance`, `open-url`, `wait-still`, `logs`, `recover`, `park`, `stop`) automatically acquires/reuses a lease (`flock`-synchronized across CLI invocations, `0o700`/`0o600` state files) and proxies slot-scoped actions through `/proxy/:leaseId/slot/:slotId/*`.
 
 ---
 

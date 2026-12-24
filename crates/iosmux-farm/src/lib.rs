@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
 
-use iosmux_core::{IosmuxError, Result, base64};
+use iosmux_core::{IosmuxError, Result, base64, shell_escape, validate_ssh_host};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -64,17 +64,19 @@ async fn run_maybe_ssh(
     args: &[String],
     timeout: Duration,
 ) -> Result<FarmCommandResult> {
-    if let Some(host) = ssh_host.filter(|s| !s.trim().is_empty()) {
-        let mut remote = shell_quote(bin);
+    if let Some(raw_host) = ssh_host.filter(|s| !s.trim().is_empty()) {
+        let host = validate_ssh_host(raw_host)?;
+        let mut remote = shell_escape(bin);
         for a in args {
             remote.push(' ');
-            remote.push_str(&shell_quote(a));
+            remote.push_str(&shell_escape(a));
         }
         let ssh_args = vec![
             "-o".to_string(),
             "BatchMode=yes".to_string(),
             "-o".to_string(),
             "ConnectTimeout=8".to_string(),
+            "--".to_string(),
             host.to_string(),
             remote,
         ];
@@ -85,13 +87,6 @@ async fn run_maybe_ssh(
     } else {
         run_local(bin, args, timeout).await
     }
-}
-
-fn shell_quote(s: &str) -> String {
-    if s.is_empty() {
-        return "''".to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn validate_busid(busid: &str) -> Result<()> {
@@ -380,7 +375,7 @@ impl WdaClient {
             None => Vec::new(),
         };
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            "{method} {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             body_bytes.len()
         );
         tokio::time::timeout(WDA_TIMEOUT, async {
@@ -653,15 +648,6 @@ pub fn reloc_url_scheme(action: &str, lat: Option<f64>, lon: Option<f64>) -> Str
     }
 }
 
-/// Legacy compatibility helper returning the `reloc://` deep-link invocation summary.
-pub fn reloc_set_location_command(lat: f64, lon: f64, udid: Option<&str>) -> Vec<String> {
-    let url = reloc_url_scheme("start", Some(lat), Some(lon));
-    match udid.filter(|s| !s.trim().is_empty()) {
-        Some(u) => vec!["open_url".into(), "--udid".into(), u.to_string(), url],
-        None => vec!["open_url".into(), url],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,15 +684,6 @@ mod tests {
             "reloc://start?lat=37.5665&lon=126.978"
         );
         assert_eq!(reloc_url_scheme("stop", None, None), "reloc://stop");
-        assert_eq!(
-            reloc_set_location_command(37.5665, 126.978, Some("UDID-9")),
-            vec![
-                "open_url",
-                "--udid",
-                "UDID-9",
-                "reloc://start?lat=37.5665&lon=126.978"
-            ]
-        );
     }
 
     #[tokio::test]

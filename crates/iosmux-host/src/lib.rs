@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use iosmux_core::{HostConfig, HostProviderKind, HostTransport, IosmuxError, Result};
+use iosmux_core::{
+    HostConfig, HostProviderKind, HostTransport, IosmuxError, Result, shell_escape,
+    validate_ssh_host,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -105,10 +108,7 @@ pub fn validate_safe_identifier(label: &str, value: &str) -> Result<()> {
 }
 
 pub fn shell_quote(s: &str) -> String {
-    if s.is_empty() {
-        return "''".to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
+    shell_escape(s)
 }
 
 async fn run_cmd(program: &str, args: &[String], timeout: Duration) -> Result<Output> {
@@ -136,12 +136,14 @@ async fn run_provider_shell(
     script: &str,
     timeout: Duration,
 ) -> Result<Output> {
-    if let Some(target) = provider_ssh.filter(|s| !s.trim().is_empty()) {
+    if let Some(raw_target) = provider_ssh.filter(|s| !s.trim().is_empty()) {
+        let target = validate_ssh_host(raw_target)?;
         let args = vec![
             "-o".to_string(),
             "BatchMode=yes".to_string(),
             "-o".to_string(),
             "ConnectTimeout=8".to_string(),
+            "--".to_string(),
             target.to_string(),
             script.to_string(),
         ];
@@ -158,6 +160,7 @@ async fn probe_ssh(ssh_target: &str) -> bool {
         "BatchMode=yes".to_string(),
         "-o".to_string(),
         "ConnectTimeout=4".to_string(),
+        "--".to_string(),
         ssh_target.to_string(),
         "true".to_string(),
     ];
@@ -820,15 +823,20 @@ impl HostProvider for MacboxHostProvider {
         if let Some(d_state) = self.docker_state().await
             && d_state != "running"
         {
-            let args = vec!["start".to_string(), self.container_name().to_string()];
+            let (subcmd, verb) = if d_state == "paused" {
+                ("unpause", "unpaused")
+            } else {
+                ("start", "started")
+            };
+            let args = vec![subcmd.to_string(), self.container_name().to_string()];
             let out = run_cmd("docker", &args, CMD_TIMEOUT).await?;
             if !out.status.success() {
                 return Err(cmd_failed(
-                    format!("docker start {}", self.container_name()),
+                    format!("docker {subcmd} {}", self.container_name()),
                     &out,
                 ));
             }
-            steps.push(format!("docker started `{}`", self.container_name()));
+            steps.push(format!("docker {verb} `{}`", self.container_name()));
         }
 
         if let Some(sock) = self.qmp_socket()
@@ -1083,7 +1091,7 @@ impl HostProvider for TartHostProvider {
             format!("tart vm `{vm}` already running")
         } else {
             let cmd = format!(
-                "nohup tart run --no-graphics {} >/tmp/iosmux-tart-{}.log 2>&1 &",
+                "nohup tart run --no-graphics {} </dev/null >/tmp/iosmux-tart-{}.log 2>&1 &",
                 shell_quote(vm),
                 vm
             );
@@ -1721,13 +1729,22 @@ impl HostProvider for LumeHostProvider {
         let started = Instant::now();
         let vm = self.vm_name()?;
         validate_safe_identifier("vm_name", vm)?;
-        let out = self
-            .run_lume(&format!("run {} --no-display &", shell_quote(vm)))
-            .await?;
-        let mut detail = format!(
-            "lume run {vm} ({})",
-            first_line(&String::from_utf8_lossy(&out.stdout))
-        );
+        let st = self.status().await?;
+        let mut detail = if st.state == HostState::Running {
+            format!("lume vm `{vm}` already running")
+        } else {
+            let cmd = format!(
+                "nohup lume run {} --no-display </dev/null >/dev/null 2>&1 &",
+                shell_quote(vm)
+            );
+            let out =
+                run_provider_shell(self.cfg.provider_ssh_target.as_deref(), &cmd, CMD_TIMEOUT)
+                    .await?;
+            if !out.status.success() {
+                return Err(cmd_failed(cmd, &out));
+            }
+            format!("launched lume vm `{vm}`")
+        };
         if wait_ssh && self.cfg.transport == HostTransport::Ssh {
             wait_for_ssh(&self.cfg).await?;
             detail = format!("{detail}; ssh ready");
@@ -1765,7 +1782,24 @@ impl HostProvider for LumeHostProvider {
     }
 
     async fn snapshot(&self, name: &str) -> Result<HostActionResult> {
-        self.clone_from_template(name).await
+        let started = Instant::now();
+        let vm = self.vm_name()?;
+        validate_safe_identifier("vm_name", vm)?;
+        validate_safe_identifier("snapshot", name)?;
+        let out = self
+            .run_lume(&format!("clone {} {}", shell_quote(vm), shell_quote(name)))
+            .await?;
+        if !out.status.success() {
+            return Err(cmd_failed(format!("lume clone {vm} {name}"), &out));
+        }
+        Ok(HostActionResult {
+            host_id: self.id.clone(),
+            provider: HostProviderKind::Lume,
+            action: format!("snapshot:{name}"),
+            ok: true,
+            detail: output_summary(&out),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
     }
 
     async fn rollback(&self, name: &str) -> Result<HostActionResult> {
@@ -2011,7 +2045,9 @@ impl HostProvider for AgentSimHostProvider {
 
 /// Parse tab-separated `agent-sim status` output (`<name>\t<state>\t<model>`).
 pub fn parse_agent_sim_status(output: &str, device_filter: Option<&str>) -> HostState {
+    let filter = device_filter.map(str::trim).filter(|s| !s.is_empty());
     let mut saw_any = false;
+    let mut saw_tabular = false;
     let mut saw_running = false;
     let mut saw_paused = false;
     for line in output.lines() {
@@ -2019,7 +2055,8 @@ pub fn parse_agent_sim_status(output: &str, device_filter: Option<&str>) -> Host
         if cols.len() < 2 {
             continue;
         }
-        if let Some(target) = device_filter.filter(|s| !s.trim().is_empty())
+        saw_tabular = true;
+        if let Some(target) = filter
             && cols[0] != target
         {
             continue;
@@ -2037,6 +2074,10 @@ pub fn parse_agent_sim_status(output: &str, device_filter: Option<&str>) -> Host
     } else if saw_paused {
         HostState::Paused
     } else if saw_any {
+        HostState::Stopped
+    } else if filter.is_some() || saw_tabular {
+        // Never fall back to scanning raw output when a specific device was requested
+        // (or tabular output was already parsed), so another device's state cannot leak.
         HostState::Stopped
     } else {
         let low = output.to_ascii_lowercase();
@@ -2067,16 +2108,21 @@ mod tests {
         );
         assert_eq!(
             parse_agent_sim_status(
-                "bench-ocr\tstopped\tiPhone18,1\nwatch\trunning\tWatch8,1\n",
+                "sim-main\tstopped\tiPhone18,1\nwatch\trunning\tWatch8,1\n",
                 None
             ),
             HostState::Running
         );
         assert_eq!(
             parse_agent_sim_status(
-                "bench-ocr\tstopped\tiPhone18,1\nwatch\trunning\tWatch8,1\n",
-                Some("bench-ocr")
+                "sim-main\tstopped\tiPhone18,1\nwatch\trunning\tWatch8,1\n",
+                Some("sim-main")
             ),
+            HostState::Stopped
+        );
+        // Unmatched device filter must NOT leak another device's running state
+        assert_eq!(
+            parse_agent_sim_status("watch\trunning\tWatch8,1\n", Some("missing-device")),
             HostState::Stopped
         );
         assert_eq!(

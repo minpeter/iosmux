@@ -230,79 +230,100 @@ def chunk_and_stage_file(
     if total <= 0:
         raise ValueError(f"Cannot stage empty file: {file_path}")
 
-    jobs: list[tuple[int, int, int, str]] = []
-    offset = 0
-    idx = 0
-    while offset < total:
-        length = min(chunk_size, total - offset)
-        key = f"{prefix}/part-{idx:04d}"
-        jobs.append((idx, offset, length, key))
-        offset += length
-        idx += 1
+    worker_count = max(1, workers)
+    num_parts = (total + chunk_size - 1) // chunk_size
 
     print(
         f"[stage] {os.path.basename(file_path)}: {total / (1024**3):.2f} GiB -> "
-        f"{len(jobs)} parts ({prefix}/part-*)",
+        f"{num_parts} parts ({prefix}/part-*)",
         flush=True,
     )
 
-    # Compute full-file SHA-256 sequentially while checking/uploading chunks in parallel.
+    # Single-pass sequential stream: hash full file + per-chunk SHA-256 once in memory and
+    # dispatch uploads bounded by a semaphore (`workers * 2`) so peak RAM stays bounded
+    # without a second multi-GiB disk read.
     full_hasher = hashlib.sha256()
-    part_digests: dict[int, str] = {}
-    with open(file_path, "rb") as f:
-        for i, _off, ln, _key in jobs:
-            h = hashlib.sha256()
-            remaining = ln
-            while remaining > 0:
-                buf = f.read(min(4 * 1024 * 1024, remaining))
-                if not buf:
-                    raise EOFError(f"Unexpected EOF reading {file_path}")
-                h.update(buf)
-                full_hasher.update(buf)
-                remaining -= len(buf)
-            part_digests[i] = h.hexdigest()
+    parts_meta: list[dict[str, Any]] = []
+    sem = threading.BoundedSemaphore(worker_count * 2)
 
-    def process_chunk(job: tuple[int, int, int, str]) -> tuple[int, int, bool]:
-        i, off, ln, key = job
-        if skip_existing:
-            existing = sink.head_size(key)
-            if existing == ln:
-                return (i, ln, True)
-        with open(file_path, "rb") as f:
-            f.seek(off)
-            data = f.read(ln)
-        if len(data) != ln:
-            raise OSError(f"Short read for {key}: {len(data)} != {ln}")
-        sink.put_bytes(key, data)
-        return (i, ln, False)
+    def upload_chunk(i: int, ln: int, key: str, data: bytes) -> tuple[int, int, bool]:
+        try:
+            if skip_existing:
+                existing = sink.head_size(key)
+                if existing == ln:
+                    return (i, ln, True)
+            sink.put_bytes(key, data)
+            return (i, ln, False)
+        finally:
+            sem.release()
 
     t0 = time.time()
     done_bytes = 0
     done_count = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(process_chunk, job) for job in jobs]
-        for fut in concurrent.futures.as_completed(futs):
-            _i, ln, _skipped = fut.result()
-            done_bytes += ln
-            done_count += 1
-            if done_count % 15 == 0 or done_count == len(jobs):
-                dt = max(time.time() - t0, 0.1)
-                mbps = (done_bytes / (1024 * 1024)) / dt
-                print(
-                    f"[stage] {prefix}: {done_count}/{len(jobs)} "
-                    f"({done_bytes / (1024**3):.2f}/{total / (1024**3):.2f} GiB, {mbps:.1f} MiB/s)",
-                    flush=True,
-                )
+
+    def record_done(fut: concurrent.futures.Future[tuple[int, int, bool]]) -> None:
+        nonlocal done_bytes, done_count
+        _i, ln, _skipped = fut.result()
+        done_bytes += ln
+        done_count += 1
+        if done_count % 15 == 0 or done_count == num_parts:
+            dt = max(time.time() - t0, 0.1)
+            mbps = (done_bytes / (1024 * 1024)) / dt
+            print(
+                f"[stage] {prefix}: {done_count}/{num_parts} "
+                f"({done_bytes / (1024**3):.2f}/{total / (1024**3):.2f} GiB, {mbps:.1f} MiB/s)",
+                flush=True,
+            )
+
+    pending: set[concurrent.futures.Future[tuple[int, int, bool]]] = set()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as ex:
+        with open(file_path, "rb") as f:
+            offset = 0
+            idx = 0
+            while offset < total:
+                ln = min(chunk_size, total - offset)
+                key = f"{prefix}/part-{idx:04d}"
+
+                # Reap any completed futures to release references and fail fast on upload errors.
+                for done_fut in [fut for fut in pending if fut.done()]:
+                    pending.remove(done_fut)
+                    record_done(done_fut)
+
+                sem.acquire()
+                try:
+                    chunks: list[bytes] = []
+                    remaining = ln
+                    while remaining > 0:
+                        buf = f.read(min(4 * 1024 * 1024, remaining))
+                        if not buf:
+                            raise EOFError(f"Unexpected EOF reading {file_path}")
+                        chunks.append(buf)
+                        remaining -= len(buf)
+                    data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+                    if len(data) != ln:
+                        raise OSError(f"Short read for {key}: {len(data)} != {ln}")
+
+                    full_hasher.update(data)
+                    part_sha = hashlib.sha256(data).hexdigest()
+                    parts_meta.append({"key": key, "size": ln, "sha256": part_sha})
+                    fut = ex.submit(upload_chunk, idx, ln, key, data)
+                except BaseException:
+                    sem.release()
+                    raise
+
+                pending.add(fut)
+                offset += ln
+                idx += 1
+
+        for fut in concurrent.futures.as_completed(pending):
+            record_done(fut)
 
     return {
         "filename": os.path.basename(file_path),
         "total_bytes": total,
         "chunk_size": chunk_size,
         "sha256": full_hasher.hexdigest(),
-        "parts": [
-            {"key": key, "size": ln, "sha256": part_digests[i]}
-            for i, _off, ln, key in jobs
-        ],
+        "parts": parts_meta,
     }
 
 

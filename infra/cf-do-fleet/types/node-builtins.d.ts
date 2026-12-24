@@ -35,6 +35,7 @@ interface Buffer extends Uint8Array {
   write(string: string, offset?: number, length?: number, encoding?: string): number;
   writeUInt16BE(value: number, offset?: number): number;
   writeUInt32BE(value: number, offset?: number): number;
+  writeUInt32LE(value: number, offset?: number): number;
   writeBigUInt64BE(value: bigint, offset?: number): number;
   writeBigUInt64LE(value: bigint, offset?: number): number;
   indexOf(value: string | Uint8Array | number, byteOffset?: number): number;
@@ -148,16 +149,51 @@ declare module "node:zlib" {
     memLevel?: number;
     strategy?: number;
   }
+  export function deflate(
+    buf: Uint8Array | string,
+    options: ZlibOptions,
+    callback: (err: Error | null, result: Buffer) => void,
+  ): void;
+  export function deflate(
+    buf: Uint8Array | string,
+    callback: (err: Error | null, result: Buffer) => void,
+  ): void;
   export function deflateSync(buf: Uint8Array | string, options?: ZlibOptions): Buffer;
+}
+
+declare module "node:util" {
+  export function promisify<T1, T2, R>(
+    fn: (arg1: T1, arg2: T2, cb: (err: Error | null, result: R) => void) => void,
+  ): (arg1: T1, arg2: T2) => Promise<R>;
+  export function promisify<T1, R>(
+    fn: (arg1: T1, cb: (err: Error | null, result: R) => void) => void,
+  ): (arg1: T1) => Promise<R>;
 }
 
 declare module "node:fs/promises" {
   import type { Dirent, Stats } from "node:fs";
+  export interface FileHandle {
+    read<TBuffer extends Uint8Array>(
+      buffer: TBuffer,
+      offset?: number | null,
+      length?: number | null,
+      position?: number | null,
+    ): Promise<{ bytesRead: number; buffer: TBuffer }>;
+    write<TBuffer extends Uint8Array>(
+      buffer: TBuffer,
+      offset?: number | null,
+      length?: number | null,
+      position?: number | null,
+    ): Promise<{ bytesWritten: number; buffer: TBuffer }>;
+    stat(): Promise<Stats>;
+    close(): Promise<void>;
+  }
   export function access(path: string, mode?: number): Promise<void>;
   export function chmod(path: string, mode: number): Promise<void>;
   export function lstat(path: string): Promise<Stats>;
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>;
   export function mkdtemp(prefix: string): Promise<string>;
+  export function open(path: string, flags?: string | number, mode?: number): Promise<FileHandle>;
   export function readdir(path: string): Promise<string[]>;
   export function readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>;
   export function readFile(path: string, encoding: "utf8"): Promise<string>;
@@ -214,6 +250,8 @@ declare module "node:http" {
     readonly listening: boolean;
     listen(port: number, host?: string, cb?: () => void): this;
     close(cb?: (err?: Error) => void): this;
+    closeIdleConnections?(): void;
+    closeAllConnections?(): void;
     address(): AddressInfo | string | null;
     once(event: "error", listener: (err: Error) => void): this;
     on(
@@ -228,7 +266,10 @@ declare module "node:http" {
 
 declare module "node:net" {
   import type { Duplex } from "node:stream";
-  export function connect(port: number, host: string, cb?: () => void): Duplex;
+  export interface Socket extends Duplex {
+    setTimeout(timeout: number, callback?: () => void): this;
+  }
+  export function connect(port: number, host: string, cb?: () => void): Socket;
 }
 
 declare module "node:os" {

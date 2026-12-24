@@ -3,15 +3,15 @@ name = "iosmux-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Stdio JSON-RPC 2.0 MCP server exposing iosmux device routing, health checks, unified actions, and parallel QA."
+description = "Stdio and Streamable HTTP JSON-RPC 2.0 MCP server exposing iosmux device routing, health checks, unified actions, and parallel QA."
 
 [dependencies]
 image = { workspace = true }
 iosmux-core = { workspace = true }
 iosmux-host = { workspace = true }
 iosmux-farm = { workspace = true }
-iosmux-driver-sim = { path = "../iosmux-driver-sim" }
-iosmux-driver-x86sim = { path = "../iosmux-driver-x86sim" }
+iosmux-driver-sim = { workspace = true }
+iosmux-driver-x86sim = { workspace = true }
 iosmux-qa = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }

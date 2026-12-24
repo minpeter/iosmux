@@ -9,7 +9,11 @@
 //! - bounded nesting depth and payload byte size (C33 DoS guard),
 //! - sanitized error messages (strips ANSI/bidi/control sequences and truncates echoed input <= 40 chars).
 
-use regex::RegexBuilder;
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::{Mutex as StdMutex, OnceLock};
+
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -18,6 +22,45 @@ use crate::schema::canonical_json_string;
 const MAX_ARGUMENT_BYTES: usize = 512 * 1024;
 const MAX_VALIDATION_DEPTH: usize = 16;
 const MAX_ECHO_CHARS: usize = 40;
+const MAX_CACHED_REGEXES: usize = 256;
+
+static REGEX_CACHE: OnceLock<StdMutex<HashMap<String, Regex>>> = OnceLock::new();
+
+fn get_or_compile_regex(pat: &str) -> Result<Regex, regex::Error> {
+    let cache = REGEX_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    if let Some(re) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(pat) {
+        return Ok(re.clone());
+    }
+    let compiled = RegexBuilder::new(pat).size_limit(1 << 16).build()?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_CACHED_REGEXES {
+        guard.clear();
+    }
+    guard.insert(pat.to_string(), compiled.clone());
+    Ok(compiled)
+}
+
+struct LimitedByteCounter {
+    count: usize,
+    limit: usize,
+}
+
+impl Write for LimitedByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.count = self.count.saturating_add(buf.len());
+        if self.count > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "payload exceeds byte limit",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Small stable MCP error code vocabulary for actionable model recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,8 +197,11 @@ pub fn validate_tool_arguments(
     schema: &Value,
     args: &Value,
 ) -> Result<(), ToolError> {
-    let payload_bytes = serde_json::to_string(args).map(|s| s.len()).unwrap_or(0);
-    if payload_bytes > MAX_ARGUMENT_BYTES {
+    let mut counter = LimitedByteCounter {
+        count: 0,
+        limit: MAX_ARGUMENT_BYTES,
+    };
+    if serde_json::to_writer(&mut counter, args).is_err() && counter.count > MAX_ARGUMENT_BYTES {
         return Err(ToolError::validation(
             format!("arguments payload for `{tool_name}` exceeds {MAX_ARGUMENT_BYTES} byte limit"),
             "Reduce payload size (e.g., pass a file path instead of inline data).",
@@ -322,7 +368,7 @@ fn validate_node(
 
     // Const check
     if let Some(expected_const) = sobj.get("const")
-        && value != expected_const
+        && !json_values_equal(value, expected_const)
     {
         return Err(ToolError::validation(
             format!("invalid constant value at `{path}`"),
@@ -332,7 +378,9 @@ fn validate_node(
 
     // Enum check
     if let Some(allowed) = sobj.get("enum").and_then(Value::as_array)
-        && !allowed.contains(value)
+        && !allowed
+            .iter()
+            .any(|candidate| json_values_equal(value, candidate))
     {
         let allowed_strs: Vec<String> = allowed
             .iter()
@@ -379,15 +427,12 @@ fn validate_node(
             ));
         }
         if let Some(pat) = sobj.get("pattern").and_then(Value::as_str) {
-            let re = RegexBuilder::new(pat)
-                .size_limit(1 << 16)
-                .build()
-                .map_err(|_| {
-                    ToolError::validation(
-                        format!("invalid regex pattern in schema at `{path}`"),
-                        "Contact server maintainer to fix schema pattern.",
-                    )
-                })?;
+            let re = get_or_compile_regex(pat).map_err(|_| {
+                ToolError::validation(
+                    format!("invalid regex pattern in schema at `{path}`"),
+                    "Contact server maintainer to fix schema pattern.",
+                )
+            })?;
             if !re.is_match(s) {
                 return Err(ToolError::validation(
                     format!("string at `{path}` does not match required pattern `{pat}`"),

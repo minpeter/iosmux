@@ -97,8 +97,8 @@ pub async fn simbox_exec(
     for (k, v) in build_simbox_env(ignore_load_limit) {
         if matches!(
             k.as_str(),
-            "X86SIM_A64_JITCACHE_AUTOSAVE" | "X86SIM_A64_AOT_LIVE"
-        ) && std::env::var_os(&k).is_some()
+            "X86SIM_A64_JITCACHE_AUTOSAVE" | "X86SIM_A64_AOT_LIVE" | "SSL_CERT_FILE"
+        ) && std::env::var_os(&k).is_some_and(|val| !val.is_empty())
         {
             continue;
         }
@@ -267,15 +267,18 @@ pub fn extract_json_tolerant(raw: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
         return Some(v);
     }
-    let first_obj = trimmed.find('{');
-    let first_arr = trimmed.find('[');
-    let start = match (first_obj, first_arr) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => return None,
-    };
-    serde_json::from_str::<Value>(&trimmed[start..]).ok()
+    for (idx, ch) in trimmed.char_indices() {
+        if ch != '{' && ch != '[' {
+            continue;
+        }
+        let mut de = serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Value>();
+        if let Some(Ok(v)) = de.next()
+            && (v.is_object() || v.is_array())
+        {
+            return Some(v);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -347,5 +350,9 @@ mod tests {
         let v = extract_json_tolerant(raw).expect("should extract trailing JSON");
         assert_eq!(v["passed"], true);
         assert_eq!(v["checks"], 2);
+
+        let noisy = "[WARN] cache stale\n{\"passed\": true}\nDone in 0.2s\n";
+        let v2 = extract_json_tolerant(noisy).expect("should skip [WARN] and trailing log");
+        assert_eq!(v2["passed"], true);
     }
 }

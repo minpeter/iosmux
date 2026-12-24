@@ -131,15 +131,21 @@ impl AppArtifact {
     /// Heuristic classifier for CLI/MCP string targets.
     pub fn parse(input: &str) -> Self {
         let trimmed = input.trim();
-        let lower = trimmed.to_ascii_lowercase();
+        let effective = if trimmed.len() > 1 {
+            let stripped = trimmed.trim_end_matches('/');
+            if stripped.is_empty() { "/" } else { stripped }
+        } else {
+            trimmed
+        };
+        let lower = effective.to_ascii_lowercase();
         if lower.ends_with(".ipa") || lower.ends_with(".xcarchive") {
             return Self::IpaFile {
-                path: PathBuf::from(trimmed),
+                path: PathBuf::from(effective),
             };
         }
         if lower.ends_with(".app") || lower.ends_with(".app.zip") {
             return Self::AppBundle {
-                path: PathBuf::from(trimmed),
+                path: PathBuf::from(effective),
             };
         }
         if lower.starts_with("http://")
@@ -148,15 +154,15 @@ impl AppArtifact {
             || lower.ends_with(".git")
             || lower.ends_with(".xcodeproj")
             || lower.ends_with(".xcworkspace")
-            || trimmed.contains('/')
+            || effective.contains('/')
         {
             return Self::SourceRepo {
-                url_or_path: trimmed.to_string(),
+                url_or_path: effective.to_string(),
                 scheme: None,
             };
         }
         Self::BundleId {
-            id: trimmed.to_string(),
+            id: effective.to_string(),
         }
     }
 
@@ -349,6 +355,21 @@ impl AxNode {
             .clone()
             .unwrap_or_else(|| format!("@e{}", idx + 1))
     }
+
+    /// Returns `true` when this node belongs to the iOS system status bar band or indicators.
+    pub fn is_status_bar(&self) -> bool {
+        let role_l = self.role.to_ascii_lowercase();
+        let label_l = self.label.to_ascii_lowercase();
+        role_l.contains("statusbar")
+            || role_l.contains("status_bar")
+            || (self.frame.y >= 0.0
+                && self.frame.y < 54.0
+                && self.frame.h > 0.0
+                && self.frame.h <= 44.0)
+            || label_l.contains("battery power")
+            || label_l == "cellular"
+            || label_l.contains("wi-fi")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -403,27 +424,17 @@ impl AxSnapshot {
             .iter()
             .filter(|n| {
                 let r = n.role.to_ascii_lowercase();
-                !matches!(r.as_str(), "text" | "ocr" | "statictext")
-                    && !r.contains("statusbar")
-                    && !r.contains("status_bar")
-                    && !(n.frame.y > 0.0 && n.frame.y < 54.0 && n.frame.h <= 44.0)
+                !matches!(r.as_str(), "text" | "ocr" | "statictext") && !n.is_status_bar()
             })
             .count();
         let has_native_structure = structured_count >= 3;
 
         let mut item_keys: Vec<String> = Vec::with_capacity(self.nodes.len());
         for n in &self.nodes {
-            let role_l = n.role.to_ascii_lowercase();
-            let label_l = n.label.to_ascii_lowercase();
-            if role_l.contains("statusbar")
-                || role_l.contains("status_bar")
-                || (n.frame.y > 0.0 && n.frame.y < 54.0 && n.frame.h <= 44.0)
-                || label_l.contains("battery power")
-                || label_l == "cellular"
-                || label_l.contains("wi-fi")
-            {
+            if n.is_status_bar() {
                 continue;
             }
+            let role_l = n.role.to_ascii_lowercase();
             // Ignore sporadic supplemental OCR / anonymous text nodes on screens with rich native AX structure.
             if has_native_structure
                 && !n.clickable
@@ -730,6 +741,23 @@ pub struct HealthReport {
     pub checked_at: DateTime<Utc>,
 }
 
+impl HealthReport {
+    pub fn unavailable(
+        device_id: impl Into<String>,
+        kind: DeviceKind,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self {
+            device_id: device_id.into(),
+            kind,
+            status: HealthStatus::Unavailable,
+            summary: summary.into(),
+            details: Vec::new(),
+            checked_at: Utc::now(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RouteRequest {
     pub artifact: Option<AppArtifact>,
@@ -755,129 +783,6 @@ pub struct RouteDecision {
     pub lane: String,
     pub selected: Vec<RouteCandidate>,
     pub rejected: Vec<(String, String)>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ax_snapshot_computes_rev_redacts_secrets_and_diffs() {
-        let s1 = AxSnapshot {
-            source: AxSource::X86Sim,
-            point_width: 402.0,
-            point_height: 874.0,
-            front_bundle_id: Some("com.apple.Preferences".into()),
-            rev: String::new(),
-            screen_identity: String::new(),
-            nodes: vec![
-                AxNode {
-                    id: "pw".into(),
-                    role: "secureTextField".into(),
-                    label: "Password".into(),
-                    value: Some("super-secret-123".into()),
-                    clickable: true,
-                    frame: RectF32 {
-                        x: 20.0,
-                        y: 100.0,
-                        w: 360.0,
-                        h: 44.0,
-                    },
-                    ..Default::default()
-                },
-                AxNode {
-                    id: "gen".into(),
-                    role: "button".into(),
-                    label: "General".into(),
-                    clickable: true,
-                    frame: RectF32 {
-                        x: 20.0,
-                        y: 200.0,
-                        w: 360.0,
-                        h: 44.0,
-                    },
-                    ..Default::default()
-                },
-            ],
-        }
-        .finalize();
-
-        assert_eq!(s1.nodes[0].value.as_deref(), Some("[REDACTED]"));
-        assert!(s1.nodes[0].is_secure);
-        assert_eq!(s1.rev.len(), 16);
-        assert!(
-            s1.diff_against(&s1)
-                .starts_with("The screen did not change.")
-        );
-        let compact = s1.to_compact_text(true, None);
-        assert!(compact.contains("@e1"));
-        assert!(compact.contains("[REDACTED]"));
-        assert!(!compact.contains("super-secret-123"));
-
-        // Status-bar band jitter (y < 54, h <= 44) should not invalidate rev.
-        let mut s2 = s1.clone();
-        s2.nodes.push(AxNode {
-            id: "clock".into(),
-            role: "text".into(),
-            label: "9:42".into(),
-            frame: RectF32 {
-                x: 20.0,
-                y: 12.0,
-                w: 50.0,
-                h: 22.0,
-            },
-            ..Default::default()
-        });
-        let s2 = s2.finalize();
-        assert_eq!(s1.rev, s2.rev);
-
-        // Supplemental OCR/anonymous text echoes on a structured screen (>=3 native nodes)
-        // must not cause spurious rev invalidation.
-        let mut s3 = s1.clone();
-        s3.nodes.push(AxNode {
-            id: "about".into(),
-            role: "button".into(),
-            label: "About".into(),
-            clickable: true,
-            frame: RectF32 {
-                x: 20.0,
-                y: 300.0,
-                w: 360.0,
-                h: 44.0,
-            },
-            ..Default::default()
-        });
-        let s3 = s3.finalize();
-        let mut s4 = s3.clone();
-        s4.nodes.push(AxNode {
-            id: "@e29".into(),
-            ref_id: Some("@e29".into()),
-            role: "text".into(),
-            label: "About".into(),
-            clickable: false,
-            frame: RectF32 {
-                x: 100.0,
-                y: 320.0,
-                w: 40.0,
-                h: 16.0,
-            },
-            ..Default::default()
-        });
-        let s4 = s4.finalize();
-        assert_eq!(s3.rev, s4.rev);
-    }
-
-    #[test]
-    fn artifact_parse_handles_xcarchive_and_app_zip() {
-        assert!(matches!(
-            AppArtifact::parse("/tmp/MyApp.xcarchive"),
-            AppArtifact::IpaFile { .. }
-        ));
-        assert!(matches!(
-            AppArtifact::parse("/tmp/MyApp.app.zip"),
-            AppArtifact::AppBundle { .. }
-        ));
-    }
 }
 
 /// Device orientation for rotation testing.
@@ -1403,5 +1308,153 @@ impl EdgeSwipeKind {
             Self::BackEdge => "back_edge",
             Self::HomeIndicator => "home_indicator",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ax_snapshot_computes_rev_redacts_secrets_and_diffs() {
+        let s1 = AxSnapshot {
+            source: AxSource::X86Sim,
+            point_width: 402.0,
+            point_height: 874.0,
+            front_bundle_id: Some("com.apple.Preferences".into()),
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![
+                AxNode {
+                    id: "pw".into(),
+                    role: "secureTextField".into(),
+                    label: "Password".into(),
+                    value: Some("super-secret-123".into()),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 20.0,
+                        y: 100.0,
+                        w: 360.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "gen".into(),
+                    role: "button".into(),
+                    label: "General".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 20.0,
+                        y: 200.0,
+                        w: 360.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                },
+            ],
+        }
+        .finalize();
+
+        assert_eq!(s1.nodes[0].value.as_deref(), Some("[REDACTED]"));
+        assert!(s1.nodes[0].is_secure);
+        assert_eq!(s1.rev.len(), 16);
+        assert!(
+            s1.diff_against(&s1)
+                .starts_with("The screen did not change.")
+        );
+        let compact = s1.to_compact_text(true, None);
+        assert!(compact.contains("@e1"));
+        assert!(compact.contains("[REDACTED]"));
+        assert!(!compact.contains("super-secret-123"));
+
+        // Status-bar band jitter (y >= 0 && y < 54, 0 < h <= 44) should not invalidate rev.
+        let mut s2 = s1.clone();
+        s2.nodes.push(AxNode {
+            id: "clock".into(),
+            role: "text".into(),
+            label: "9:42".into(),
+            frame: RectF32 {
+                x: 20.0,
+                y: 0.0,
+                w: 50.0,
+                h: 22.0,
+            },
+            ..Default::default()
+        });
+        assert!(s2.nodes.last().unwrap().is_status_bar());
+        let s2 = s2.finalize();
+        assert_eq!(s1.rev, s2.rev);
+
+        // Zero-height default frame should not be misclassified as a status bar.
+        let default_btn = AxNode {
+            id: "unplaced".into(),
+            role: "button".into(),
+            label: "Continue".into(),
+            ..Default::default()
+        };
+        assert!(!default_btn.is_status_bar());
+
+        // Supplemental OCR/anonymous text echoes on a structured screen (>=3 native nodes)
+        // must not cause spurious rev invalidation.
+        let mut s3 = s1.clone();
+        s3.nodes.push(AxNode {
+            id: "about".into(),
+            role: "button".into(),
+            label: "About".into(),
+            clickable: true,
+            frame: RectF32 {
+                x: 20.0,
+                y: 300.0,
+                w: 360.0,
+                h: 44.0,
+            },
+            ..Default::default()
+        });
+        let s3 = s3.finalize();
+        let mut s4 = s3.clone();
+        s4.nodes.push(AxNode {
+            id: "@e29".into(),
+            ref_id: Some("@e29".into()),
+            role: "text".into(),
+            label: "About".into(),
+            clickable: false,
+            frame: RectF32 {
+                x: 100.0,
+                y: 320.0,
+                w: 40.0,
+                h: 16.0,
+            },
+            ..Default::default()
+        });
+        let s4 = s4.finalize();
+        assert_eq!(s3.rev, s4.rev);
+    }
+
+    #[test]
+    fn artifact_parse_handles_xcarchive_app_zip_and_trailing_slashes() {
+        assert_eq!(
+            AppArtifact::parse("/tmp/MyApp.xcarchive/"),
+            AppArtifact::IpaFile {
+                path: PathBuf::from("/tmp/MyApp.xcarchive"),
+            }
+        );
+        assert_eq!(
+            AppArtifact::parse("/tmp/MyApp.app/"),
+            AppArtifact::AppBundle {
+                path: PathBuf::from("/tmp/MyApp.app"),
+            }
+        );
+        assert!(matches!(
+            AppArtifact::parse("/tmp/MyApp.app.zip"),
+            AppArtifact::AppBundle { .. }
+        ));
+        assert_eq!(
+            AppArtifact::parse("/"),
+            AppArtifact::SourceRepo {
+                url_or_path: "/".into(),
+                scheme: None,
+            }
+        );
     }
 }

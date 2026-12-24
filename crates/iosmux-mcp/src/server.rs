@@ -1,0 +1,2376 @@
+use std::future::Future;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use image::codecs::jpeg::JpegEncoder;
+use image::{ExtendedColorType, ImageEncoder};
+use iosmux_core::lease::{DEFAULT_AUTO_LEASE_TTL_SECS, LeaseHeartbeatGuard};
+use iosmux_core::{
+    A11ySettings, AppArtifact, Appearance, AxAuditReport, AxSnapshot, BiometricAction,
+    BiometricKind, DeviceCondition, DeviceKind, DeviceLease, DeviceOrientation, DriverCapabilities,
+    DynamicTypeSize, EdgeSwipeKind, FpsProfileReport, FrameMeta, HardwareAction, HealthReport,
+    HostPhaseManager, InstalledApp, IosDriver, IosmuxConfig, IosmuxError, KeyAction, LaunchOptions,
+    LeaseManager, LocationSpec, NetworkAction, PrivacyAction, RecordAction, RecoverResult,
+    RgbFrame, ScrollDir, SensorAction, SettleResult, StatusBarSpec, TapTarget, TaskRouter,
+    TrajectoryCollector, TrajectoryRecordInput, TrajectoryStatus, base64, downscale_rgb,
+    render_som_overlay,
+};
+use iosmux_driver_sim::EphemeralSimPool;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::task::JoinSet;
+
+use crate::resources::{ResourceReadError, prompt_schemas, render_prompt};
+use crate::schema::{
+    all_tool_definitions_slice, canonicalize_json, tool_group_for, tool_schema_ref,
+};
+use crate::session::{
+    self, DEFAULT_SESSION_ID, SessionRegistry, SessionReleaseReport, SessionState,
+    sanitize_session_id,
+};
+use crate::validator::{ToolError, classify_runtime_error, validate_tool_arguments};
+
+/// Structured MCP tool return payload supporting text + inline multimodal image blocks.
+pub(crate) struct ToolOutput {
+    pub(crate) content: Vec<Value>,
+}
+
+/// Fence untrusted device/app-originated text (AX trees, syslog streams, alert labels)
+/// to mitigate indirect prompt injection from arbitrary app content.
+pub(crate) fn fence_untrusted_text(source: &str, text: &str) -> String {
+    let escaped = text.replace("</untrusted>", "&lt;/untrusted&gt;");
+    format!("<untrusted source=\"{source}\">\n{escaped}\n</untrusted>")
+}
+
+impl ToolOutput {
+    pub(crate) fn text(s: impl Into<String>) -> Self {
+        Self {
+            content: vec![json!({ "type": "text", "text": s.into() })],
+        }
+    }
+
+    pub(crate) fn json_val(v: &Value) -> Self {
+        Self::text(serde_json::to_string(v).unwrap_or_else(|_| v.to_string()))
+    }
+
+    pub(crate) fn text_and_image(text: impl Into<String>, b64_data: String, mime: &str) -> Self {
+        Self {
+            content: vec![
+                json!({ "type": "text", "text": text.into() }),
+                json!({
+                    "type": "image",
+                    "data": b64_data,
+                    "mimeType": mime,
+                }),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+
+pub enum McpProfile {
+    /// Organic 15-tool agent facade covering dev loop, observation, interaction,
+    /// flows, managed streaming/preview services, devices/doctor/route/ecosystem,
+    /// session+leases, and device exec escape hatch.
+    Agent,
+    /// Full catalog exposing all 49 tools (including raw ecosystem bridges).
+    #[default]
+    Full,
+}
+
+impl McpProfile {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "agent" | "core" | "compact" => Ok(Self::Agent),
+            "full" | "all" => Ok(Self::Full),
+            other => Err(format!(
+                "unknown MCP profile `{other}` (expected `agent` or `full`)"
+            )),
+        }
+    }
+}
+
+/// The 15 organic core tools advertised in `McpProfile::Agent`.
+pub const AGENT_CORE_TOOLS: [&str; 15] = [
+    "iosmux_dev",
+    "iosmux_observe",
+    "iosmux_tap",
+    "iosmux_type",
+    "iosmux_key",
+    "iosmux_scroll",
+    "iosmux_gesture",
+    "iosmux_wait_for",
+    "iosmux_assert",
+    "iosmux_batch",
+    "iosmux_flow",
+    "iosmux_service",
+    "iosmux_devices",
+    "iosmux_session",
+    "iosmux_exec",
+];
+
+/// Mutation classification for every MCP tool, driving centralized lease enforcement
+/// and per-device in-process serialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMutationKind {
+    /// Strictly read-only inspection / observation / assertions / routing. Never acquires a
+    /// device lease and never blocks on per-device mutation locks.
+    ReadOnly,
+    /// Mutates state on a specific iOS device. Enforces per-device serialization, session-scoped
+    /// auto-leasing, fencing-token verification, and heartbeat guards for long-running calls.
+    MutatingDevice,
+    /// Mutates host, pool, lease, session, proxy, or local build state (not a single target device).
+    HostLevel,
+}
+
+/// Explicitly classify EVERY MCP tool invocation as `ReadOnly`, `MutatingDevice`, or `HostLevel`.
+pub fn classify_tool_mutation(tool_name: &str, args: &Value) -> ToolMutationKind {
+    match tool_name {
+        // Strictly read-only tools
+        "iosmux_devices" | "iosmux_doctor" | "iosmux_host_status" | "iosmux_ecosystem"
+        | "iosmux_route" | "iosmux_observe" | "iosmux_wait_still" | "iosmux_wait_for"
+        | "iosmux_assert" | "iosmux_logs" | "iosmux_perf" | "iosmux_visual_diff"
+        | "iosmux_maestro" => ToolMutationKind::ReadOnly,
+
+        // Unconditionally mutating device tools
+        "iosmux_tap"
+        | "iosmux_type"
+        | "iosmux_key"
+        | "iosmux_scroll"
+        | "iosmux_open_url"
+        | "iosmux_batch"
+        | "iosmux_gesture"
+        | "iosmux_flow"
+        | "iosmux_crawl"
+        | "iosmux_condition"
+        | "iosmux_env"
+        | "iosmux_recover"
+        | "iosmux_launch_bench" => ToolMutationKind::MutatingDevice,
+
+        // Mode/action-dependent device tools
+        "iosmux_dev" => {
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("run")
+                .to_ascii_lowercase();
+            match mode.as_str() {
+                "plan" => ToolMutationKind::ReadOnly,
+                "preview" => ToolMutationKind::HostLevel,
+                _ => ToolMutationKind::MutatingDevice,
+            }
+        }
+        "iosmux_defaults" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("read")
+                .to_ascii_lowercase();
+            if action == "read" {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::MutatingDevice
+            }
+        }
+        "iosmux_system" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match action.as_str() {
+                "clipboard_get" | "file_pull" | "list_apps" | "app_state" | "crashes" => {
+                    ToolMutationKind::ReadOnly
+                }
+                "record_video" => {
+                    let rec_action = args
+                        .get("record_action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("status")
+                        .to_ascii_lowercase();
+                    if rec_action == "status" {
+                        ToolMutationKind::ReadOnly
+                    } else {
+                        ToolMutationKind::MutatingDevice
+                    }
+                }
+                _ => ToolMutationKind::MutatingDevice,
+            }
+        }
+        "iosmux_network" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match action.as_str() {
+                "log" | "mock_list" => ToolMutationKind::ReadOnly,
+                _ => ToolMutationKind::MutatingDevice,
+            }
+        }
+        "iosmux_sensors" => {
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if mode == "status" {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::MutatingDevice
+            }
+        }
+        "iosmux_audit" => {
+            if args
+                .get("dynamic_type")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                ToolMutationKind::MutatingDevice
+            } else {
+                ToolMutationKind::ReadOnly
+            }
+        }
+        "iosmux_exec" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match action.as_str() {
+                "ax" | "screenshot" | "logs" | "wait_still" | "clipboard_get" => {
+                    ToolMutationKind::ReadOnly
+                }
+                "alert" => {
+                    let alert_action = args
+                        .get("alert_action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("status")
+                        .to_ascii_lowercase();
+                    if alert_action == "status" {
+                        ToolMutationKind::ReadOnly
+                    } else {
+                        ToolMutationKind::MutatingDevice
+                    }
+                }
+                _ => ToolMutationKind::MutatingDevice,
+            }
+        }
+
+        // Host / pool / lease / session / artifact / ecosystem bridge tools
+        "iosmux_build" => ToolMutationKind::HostLevel,
+        "iosmux_host_lifecycle" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if action == "lock_status" {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::HostLevel
+            }
+        }
+        "iosmux_pool" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match action.as_str() {
+                "status" | "ephemeral_list" => ToolMutationKind::ReadOnly,
+                "ksm" => {
+                    let mode = args
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("status")
+                        .to_ascii_lowercase();
+                    if mode == "status" {
+                        ToolMutationKind::ReadOnly
+                    } else {
+                        ToolMutationKind::HostLevel
+                    }
+                }
+                _ => ToolMutationKind::HostLevel,
+            }
+        }
+        "iosmux_lease" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("list")
+                .to_ascii_lowercase();
+            if action == "list" {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::HostLevel
+            }
+        }
+        "iosmux_session" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("get")
+                .to_ascii_lowercase();
+            if matches!(action.as_str(), "get" | "lease_list") {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::HostLevel
+            }
+        }
+        "iosmux_artifact" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("inspect")
+                .to_ascii_lowercase();
+            match action.as_str() {
+                "inspect" => ToolMutationKind::ReadOnly,
+                "ship" => {
+                    let execute = args
+                        .get("execute")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let is_usb = args
+                        .get("destination")
+                        .and_then(Value::as_str)
+                        .is_some_and(|d| d.eq_ignore_ascii_case("usb"));
+                    let has_device = args
+                        .get("device_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    if execute && is_usb && has_device {
+                        ToolMutationKind::MutatingDevice
+                    } else {
+                        ToolMutationKind::HostLevel
+                    }
+                }
+                _ => ToolMutationKind::HostLevel,
+            }
+        }
+        "iosmux_service" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("list")
+                .to_ascii_lowercase();
+            if matches!(action.as_str(), "list" | "logs" | "probe") {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::HostLevel
+            }
+        }
+        "iosmux_farm" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                action.as_str(),
+                "usbip_list"
+                    | "usbip_ports"
+                    | "pmd3_list"
+                    | "uhubctl_list"
+                    | "devicectl_list"
+                    | "wda_status"
+                    | "go_ios_list"
+            ) {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::HostLevel
+            }
+        }
+        "iosmux_proxy" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status")
+                .to_ascii_lowercase();
+            if action == "status" {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::HostLevel
+            }
+        }
+        "iosmux_simbox" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status")
+                .to_ascii_lowercase();
+            if matches!(action.as_str(), "status" | "doctor" | "verify" | "diff") {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::HostLevel
+            }
+        }
+        "iosmux_xtool" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status")
+                .to_ascii_lowercase();
+            if action == "status" {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::HostLevel
+            }
+        }
+        "iosmux_preview" => {
+            let run_now = args.get("run").and_then(Value::as_bool).unwrap_or(false);
+            let bg = args
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !run_now && !bg {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::HostLevel
+            }
+        }
+        "iosmux_argent" => ToolMutationKind::HostLevel,
+        "iosmux_runtime" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("list")
+                .to_ascii_lowercase();
+            if action == "list" {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::HostLevel
+            }
+        }
+        "iosmux_saved" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+            if matches!(action.as_str(), "list" | "device_list")
+                || (action == "device_prune" && dry_run)
+            {
+                ToolMutationKind::ReadOnly
+            } else {
+                ToolMutationKind::HostLevel
+            }
+        }
+        "iosmux_qa" => {
+            if args.get("fix").and_then(Value::as_bool).unwrap_or(false) {
+                ToolMutationKind::HostLevel
+            } else {
+                ToolMutationKind::ReadOnly
+            }
+        }
+
+        // Conservative fail-closed default for any future unknown tool
+        _ => ToolMutationKind::HostLevel,
+    }
+}
+
+/// Active RAII guard held across every `MutatingDevice` MCP tool invocation.
+///
+/// Enforces:
+/// 1. Per-device in-process serialization (`OwnedMutexGuard`).
+/// 2. Session-scoped TTL lease + atomic monotonic fencing token verification / idle recovery.
+/// 3. Progress-gated `LeaseHeartbeatGuard` covering both crawl-permit waits and tool execution
+///    (stopped automatically on drop).
+pub(crate) struct DeviceMutationGuard {
+    device_id: String,
+    pub(crate) lease: Option<DeviceLease>,
+    heartbeat: Option<Arc<LeaseHeartbeatGuard>>,
+    session_arc: Arc<Mutex<SessionState>>,
+    _device_lock: OwnedMutexGuard<()>,
+}
+
+impl DeviceMutationGuard {
+    pub(crate) fn pulse(&self) -> Result<(), String> {
+        if let Some(ref hb) = self.heartbeat {
+            if hb.is_stopped() {
+                return Err(format!(
+                    "fencing check failed for `{}`: lease heartbeat stopped (lease expired or superseded)",
+                    self.device_id
+                ));
+            }
+            hb.pulse();
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn pulse_or_clear(&self) -> Result<(), String> {
+        if let Err(err) = self.pulse() {
+            self.session_arc
+                .lock()
+                .await
+                .clear_fencing_token(&self.device_id);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DeviceMutationGuard {
+    fn drop(&mut self) {
+        if let Some(hb) = self.heartbeat.take() {
+            hb.stop();
+            if let Ok(mut state) = self.session_arc.try_lock() {
+                state.clear_heartbeat(&self.device_id, Some(&hb));
+            } else {
+                let dev = self.device_id.clone();
+                let sess = Arc::clone(&self.session_arc);
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let mut state = sess.lock().await;
+                        state.clear_heartbeat(&dev, Some(&hb));
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+
+pub struct McpServer {
+    pub config: Arc<IosmuxConfig>,
+    pub router: Arc<TaskRouter>,
+    pub phase_manager: HostPhaseManager,
+    pub(crate) sessions: SessionRegistry,
+    profile: McpProfile,
+    pub(crate) auto_lease: bool,
+    tool_groups: Option<Vec<String>>,
+    /// Default JSONL recording path used only by the un-scoped `default` stdio session
+    /// when it has no session-specific `record_path`.
+    pub(crate) default_record_path: Option<PathBuf>,
+    default_record_lock: Arc<Mutex<()>>,
+    pub(crate) ephemeral_pool: EphemeralSimPool,
+    session_drain_timeout: Duration,
+}
+
+impl McpServer {
+    pub fn new(config: IosmuxConfig, router: Arc<TaskRouter>) -> Self {
+        let phase_manager = HostPhaseManager::from_config(&config);
+        let lease_manager = LeaseManager::default_store();
+        Self {
+            config: Arc::new(config),
+            router,
+            phase_manager,
+            sessions: SessionRegistry::new(lease_manager),
+            profile: McpProfile::Full,
+            auto_lease: true,
+            tool_groups: None,
+            default_record_path: None,
+            default_record_lock: Arc::new(Mutex::new(())),
+            ephemeral_pool: EphemeralSimPool::default_store(),
+            session_drain_timeout: session::DEFAULT_SESSION_DRAIN_TIMEOUT,
+        }
+    }
+
+    /// Override the `LeaseManager` store (useful for hermetic tests and custom cache dirs).
+    pub fn with_lease_manager(mut self, lease_manager: LeaseManager) -> Self {
+        let prev_traj = self.sessions.default_trajectory();
+        self.sessions = SessionRegistry::new(lease_manager);
+        self.sessions.set_default_trajectory(prev_traj);
+        self
+    }
+
+    /// Override the `HostPhaseManager` (useful for hermetic tests with isolated lock dirs).
+    pub fn with_phase_manager(mut self, phase_manager: HostPhaseManager) -> Self {
+        self.phase_manager = phase_manager;
+        self
+    }
+
+    /// Override the `EphemeralSimPool` (useful for tests with mock `SimctlRunner`).
+    pub fn with_ephemeral_pool(mut self, pool: EphemeralSimPool) -> Self {
+        self.ephemeral_pool = pool;
+        self
+    }
+
+    /// Override the bounded drain timeout waited by `release_session` / `DELETE /mcp` before
+    /// forcing teardown of in-flight requests (default: 30s).
+    pub fn with_session_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.session_drain_timeout = timeout;
+        self
+    }
+
+    /// Access the active `LeaseManager` used by all MCP sessions and tools.
+    pub fn lease_manager(&self) -> &LeaseManager {
+        self.sessions.lease_manager()
+    }
+
+    /// Number of currently registered active MCP sessions.
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.active_session_count()
+    }
+
+    /// Release all leases held by `session_id`, check in any session-owned ephemeral clones,
+    /// and remove its isolated `SessionState` after draining in-flight requests.
+    pub async fn release_session(&self, session_id: &str) -> SessionReleaseReport {
+        self.release_session_with_residual(session_id, 0).await
+    }
+
+    /// Release all currently active sessions, freeing their leases, stopping heartbeats,
+    /// finalizing trajectories, and checking in any ephemeral clones.
+    pub async fn release_all_sessions(&self) -> Vec<SessionReleaseReport> {
+        let session_ids = self.sessions.all_session_ids();
+        let mut reports = Vec::with_capacity(session_ids.len());
+        for sid in session_ids {
+            reports.push(self.release_session(&sid).await);
+        }
+        reports
+    }
+
+    pub(crate) async fn release_session_with_residual(
+        &self,
+        session_id: &str,
+        expected_residual_in_flight: usize,
+    ) -> SessionReleaseReport {
+        self.release_session_internal(session_id, expected_residual_in_flight, false)
+            .await
+    }
+
+    pub(crate) async fn release_session_internal(
+        &self,
+        session_id: &str,
+        expected_residual_in_flight: usize,
+        already_claimed_closing: bool,
+    ) -> SessionReleaseReport {
+        self.sessions
+            .release_session_with_cleanup(
+                session_id,
+                expected_residual_in_flight,
+                already_claimed_closing,
+                self.session_drain_timeout,
+                |owner, clones| async move {
+                    self.cleanup_session_ephemeral_clones(owner, clones).await
+                },
+            )
+            .await
+    }
+
+    async fn cleanup_session_ephemeral_clones(
+        &self,
+        owner: String,
+        clones: Vec<(String, String)>,
+    ) -> Vec<String> {
+        let mut checked_in = Vec::new();
+        for (host_name, clone_udid) in clones {
+            let Some(hcfg) = self.config.hosts.get(&host_name) else {
+                continue;
+            };
+            if let Ok(true) = self
+                .ephemeral_pool
+                .checkin(hcfg, &clone_udid, Some(&owner))
+                .await
+            {
+                checked_in.push(clone_udid);
+            }
+        }
+        checked_in
+    }
+
+    /// Evict all idle HTTP sessions with zero in-flight requests whose `last_active_at` exceeds
+    /// `idle_timeout`, releasing their leases and best-effort checking in their ephemeral clones.
+    pub async fn evict_idle_sessions(&self, idle_timeout: Duration) -> Vec<SessionReleaseReport> {
+        let expired_ids = self.sessions.collect_idle_evictable_sessions(idle_timeout);
+        let mut reports = Vec::with_capacity(expired_ids.len());
+        for id in expired_ids {
+            reports.push(self.release_session_internal(&id, 0, true).await);
+        }
+        reports
+    }
+
+    /// Select the tool disclosure profile (`McpProfile::Agent` = 15 core tools, `McpProfile::Full` = all tools).
+    pub fn with_profile(mut self, profile: McpProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Enable or disable automatic TTL lease guarding on mutating device calls.
+    pub fn with_auto_lease(mut self, enabled: bool) -> Self {
+        self.auto_lease = enabled;
+        self
+    }
+
+    /// Compute the lease heartbeat `max_idle_secs` for `device_id`, scaled to cover the target
+    /// host's `effective_lock_timeout_secs()` (and device timeout) with a 300s minimum floor,
+    /// matching CLI `exec_single_device`.
+    pub(crate) fn device_heartbeat_max_idle_secs(&self, device_id: &str) -> u64 {
+        let dev_cfg = self.config.devices.iter().find(|d| d.id == device_id);
+        let host_lock_timeout = dev_cfg
+            .and_then(|d| d.host.as_deref())
+            .and_then(|h| self.config.hosts.get(h))
+            .or_else(|| {
+                let drv = self.router.find(device_id)?;
+                let h = drv.host_name()?;
+                self.config.hosts.get(h)
+            })
+            .map(|h| h.effective_lock_timeout_secs())
+            .unwrap_or(0);
+        let device_timeout = dev_cfg.map(|d| d.timeout_secs).unwrap_or(0);
+        host_lock_timeout.saturating_add(device_timeout).max(300)
+    }
+
+    /// Acquire the centralized per-device serialization lock, enforce session-scoped auto-lease
+    /// with atomic fencing verification / idle-expiry recovery, and attach a progress-gated
+    /// `LeaseHeartbeatGuard` covering both crawl-permit waits and tool execution.
+    pub(crate) async fn acquire_device_mutation_guard(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        op: &str,
+        wait_secs: u64,
+    ) -> Result<DeviceMutationGuard, String> {
+        let session_arc = self.sessions.require_active_session(session_id).await?;
+        let owner = session_arc.lock().await.lease_owner.clone();
+        let lease_managed = self.auto_lease
+            && LeaseManager::auto_lease_enabled()
+            && self.config.devices.iter().any(|d| d.id == device_id);
+
+        let (device_lock, acquired_lease) = if lease_managed && wait_secs > 0 {
+            // Wait path: acquire/wait on FIFO lease queue BEFORE locking the in-process device
+            // mutex so the current lease owner can continue running and release cleanly.
+            let existing_token = {
+                let st = session_arc.lock().await;
+                if st.closing {
+                    return Err(format!("session `{session_id}` is closed or expired"));
+                }
+                st.fencing_token(device_id)
+            };
+            let maybe_lease = if let Some(token) = existing_token {
+                let mgr = self.lease_manager().clone();
+                let dev = device_id.to_string();
+                let own = owner.clone();
+                let note = Some(format!("mcp:{op}"));
+                let res = tokio::task::spawn_blocking(move || {
+                    mgr.ensure_auto_lease_fenced(
+                        &dev,
+                        &own,
+                        Some(token),
+                        DEFAULT_AUTO_LEASE_TTL_SECS,
+                        note,
+                    )
+                })
+                .await
+                .map_err(|e| format!("lease verify task error: {e}"))?;
+                match res {
+                    Ok(opt) => {
+                        if let Some(ref l) = opt {
+                            self.sessions
+                                .record_lease_if_active(
+                                    session_id,
+                                    Some(&session_arc),
+                                    device_id,
+                                    &owner,
+                                    l.fencing_token,
+                                )
+                                .await?;
+                        } else {
+                            let active_arc =
+                                self.sessions.require_active_session(session_id).await?;
+                            if !Arc::ptr_eq(&active_arc, &session_arc) {
+                                return Err(format!("session `{session_id}` is closed or expired"));
+                            }
+                        }
+                        opt
+                    }
+                    Err(err) => {
+                        if matches!(err, IosmuxError::PhaseViolation { .. }) {
+                            session_arc.lock().await.clear_fencing_token(device_id);
+                        }
+                        return Err(err.to_string());
+                    }
+                }
+            } else {
+                let acquired = self
+                    .lease_manager()
+                    .acquire_wait(
+                        device_id,
+                        &owner,
+                        DEFAULT_AUTO_LEASE_TTL_SECS,
+                        Some(format!("mcp:{op}")),
+                        wait_secs,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.sessions
+                    .record_lease_if_active(
+                        session_id,
+                        Some(&session_arc),
+                        device_id,
+                        &owner,
+                        acquired.fencing_token,
+                    )
+                    .await?;
+                Some(acquired)
+            };
+
+            let lock = self
+                .sessions
+                .device_mutation_lock(device_id)
+                .lock_owned()
+                .await;
+
+            // Re-verify session liveness after waiting on device_lock.
+            let active_res = self.sessions.require_active_session(session_id).await;
+            if active_res.is_err()
+                || active_res
+                    .as_ref()
+                    .is_ok_and(|cur| !Arc::ptr_eq(cur, &session_arc))
+            {
+                let current_opt = self.sessions.get_existing_session(session_id);
+                let held_by_same_closing = match &current_opt {
+                    Some(cur) if Arc::ptr_eq(cur, &session_arc) => {
+                        existing_token.is_some()
+                            && cur.lock().await.leased_devices.contains(device_id)
+                    }
+                    _ => false,
+                };
+                if !held_by_same_closing && let Some(ref l) = maybe_lease {
+                    let _ = self.lease_manager().release_if_fencing_matches(
+                        device_id,
+                        &owner,
+                        l.fencing_token,
+                    );
+                }
+                return Err(format!("session `{session_id}` is closed or expired"));
+            }
+
+            // Re-verify fencing under device_lock to close any TOCTOU window.
+            let verified = if let Some(lease) = maybe_lease {
+                let mgr = self.lease_manager().clone();
+                let dev = device_id.to_string();
+                let own = owner.clone();
+                let token = lease.fencing_token;
+                let res =
+                    tokio::task::spawn_blocking(move || mgr.verify_fencing(&dev, &own, token))
+                        .await
+                        .map_err(|e| format!("lease verify task error: {e}"))?;
+                match res {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        if matches!(err, IosmuxError::PhaseViolation { .. }) {
+                            session_arc.lock().await.clear_fencing_token(device_id);
+                        }
+                        return Err(err.to_string());
+                    }
+                }
+            } else {
+                None
+            };
+            (lock, verified)
+        } else {
+            // Fast path (`wait_secs == 0` or unmanaged mock device): serialize per-device first,
+            // then run immediate non-blocking atomic lease / fencing enforcement.
+            let lock = self
+                .sessions
+                .device_mutation_lock(device_id)
+                .lock_owned()
+                .await;
+            let active_arc = self.sessions.require_active_session(session_id).await?;
+            if !Arc::ptr_eq(&active_arc, &session_arc) {
+                return Err(format!("session `{session_id}` is closed or expired"));
+            }
+            let lease = if lease_managed {
+                let existing_token = {
+                    let st = session_arc.lock().await;
+                    if st.closing {
+                        return Err(format!("session `{session_id}` is closed or expired"));
+                    }
+                    st.fencing_token(device_id)
+                };
+                let mgr = self.lease_manager().clone();
+                let dev = device_id.to_string();
+                let own = owner.clone();
+                let note = Some(format!("mcp:{op}"));
+                let res = tokio::task::spawn_blocking(move || {
+                    mgr.ensure_auto_lease_fenced(
+                        &dev,
+                        &own,
+                        existing_token,
+                        DEFAULT_AUTO_LEASE_TTL_SECS,
+                        note,
+                    )
+                })
+                .await
+                .map_err(|e| format!("lease guard task error: {e}"))?;
+                match res {
+                    Ok(opt) => {
+                        if let Some(ref l) = opt {
+                            self.sessions
+                                .record_lease_if_active(
+                                    session_id,
+                                    Some(&session_arc),
+                                    device_id,
+                                    &owner,
+                                    l.fencing_token,
+                                )
+                                .await?;
+                        } else {
+                            let cur = self.sessions.require_active_session(session_id).await?;
+                            if !Arc::ptr_eq(&cur, &session_arc) {
+                                return Err(format!("session `{session_id}` is closed or expired"));
+                            }
+                        }
+                        opt
+                    }
+                    Err(err) => {
+                        if existing_token.is_some()
+                            && matches!(err, IosmuxError::PhaseViolation { .. })
+                        {
+                            session_arc.lock().await.clear_fencing_token(device_id);
+                        }
+                        return Err(err.to_string());
+                    }
+                }
+            } else {
+                None
+            };
+            (lock, lease)
+        };
+
+        // Always start a progress-gated heartbeat guard whenever a device lease is held so
+        // waiting >60s behind a Phase A host build or executing multi-step tools never lets
+        // the lease expire mid-call. Scale max_idle_secs with the target host's lock timeout.
+        let heartbeat_max_idle_secs = self.device_heartbeat_max_idle_secs(device_id);
+        let heartbeat = if let Some(ref lease) = acquired_lease {
+            let current_opt = self.sessions.get_existing_session(session_id);
+            let current_matches = current_opt
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &session_arc));
+            let mut st = session_arc.lock().await;
+            if !current_matches || st.closing {
+                let already_tracked = current_matches && st.leased_devices.contains(device_id);
+                drop(st);
+                if !already_tracked {
+                    let _ = self.lease_manager().release_if_fencing_matches(
+                        device_id,
+                        &owner,
+                        lease.fencing_token,
+                    );
+                }
+                return Err(format!("session `{session_id}` is closed or expired"));
+            }
+            let hb = Arc::new(LeaseHeartbeatGuard::start(
+                self.lease_manager().clone(),
+                device_id.to_string(),
+                owner,
+                lease.fencing_token,
+                DEFAULT_AUTO_LEASE_TTL_SECS,
+                heartbeat_max_idle_secs,
+            ));
+            hb.pulse();
+            st.register_heartbeat(device_id, Arc::clone(&hb));
+            Some(hb)
+        } else {
+            let active_arc = self.sessions.require_active_session(session_id).await?;
+            if !Arc::ptr_eq(&active_arc, &session_arc) {
+                return Err(format!("session `{session_id}` is closed or expired"));
+            }
+            None
+        };
+
+        Ok(DeviceMutationGuard {
+            device_id: device_id.to_string(),
+            lease: acquired_lease,
+            heartbeat,
+            session_arc,
+            _device_lock: device_lock,
+        })
+    }
+
+    /// Record successful action tool calls as JSONL (`iosmux compile-flow` input) for the
+    /// default stdio session. Named/HTTP sessions must opt in via `iosmux_session` `record_path`
+    /// so recordings never cross-contaminate across sessions.
+    pub fn with_record_path(mut self, path: PathBuf) -> Self {
+        self.default_record_path = Some(path);
+        self
+    }
+
+    /// Attach a strictly opt-in `agent-trajectory/v1` collector.
+    pub fn with_trajectory(self, collector: TrajectoryCollector) -> Self {
+        self.sessions.set_default_trajectory(collector);
+        self
+    }
+
+    /// Inspect current opt-in trajectory collector state.
+    pub fn trajectory_status(&self) -> TrajectoryStatus {
+        self.sessions.default_trajectory().status()
+    }
+
+    async fn record_trajectory_step(
+        &self,
+        session_id: &str,
+        name: &str,
+        args: &Value,
+        mcp_meta: Option<Value>,
+        duration_ms: u64,
+        result: &Result<ToolOutput, String>,
+    ) {
+        let Some(session_arc) = self.sessions.get_bound_session(session_id) else {
+            return;
+        };
+        let (traj, session_device_id) = {
+            let guard = session_arc.lock().await;
+            if guard.finalized || !guard.trajectory.is_enabled() {
+                return;
+            }
+            (guard.trajectory.clone(), guard.device_id.clone())
+        };
+        let device_id = args
+            .get("device_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(session_device_id);
+        let driver = device_id.as_deref().and_then(|did| {
+            self.config
+                .devices
+                .iter()
+                .find(|d| d.id == did)
+                .map(|d| d.driver.clone())
+                .or_else(|| {
+                    self.router
+                        .find(did)
+                        .map(|d| format!("{:?}", d.kind()).to_ascii_lowercase())
+                })
+        });
+
+        match result {
+            Ok(output) => {
+                let mut response_bytes = 0u64;
+                let mut short_circuited = false;
+                let mut inline_image: Option<(Vec<u8>, String)> = None;
+                let mut text_preview: Option<String> = None;
+
+                for block in &output.content {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(txt) = block.get("text").and_then(Value::as_str) {
+                                response_bytes = response_bytes.saturating_add(txt.len() as u64);
+                                if txt.starts_with("The screen did not change.") {
+                                    short_circuited = true;
+                                }
+                                if text_preview.is_none() {
+                                    let preview = if txt.len() > 512 {
+                                        let mut end = 512;
+                                        while !txt.is_char_boundary(end) && end > 0 {
+                                            end -= 1;
+                                        }
+                                        format!("{}...", &txt[..end])
+                                    } else {
+                                        txt.to_string()
+                                    };
+                                    text_preview = Some(preview);
+                                }
+                            }
+                        }
+                        Some("image") => {
+                            if let Some(b64) = block.get("data").and_then(Value::as_str) {
+                                response_bytes = response_bytes.saturating_add(b64.len() as u64);
+                                if inline_image.is_none()
+                                    && let Ok(bytes) = base64::decode(b64)
+                                {
+                                    let mime = block
+                                        .get("mimeType")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("image/jpeg")
+                                        .to_string();
+                                    inline_image = Some((bytes, mime));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let response_summary = text_preview.map(|preview| {
+                    json!({
+                        "blocks": output.content.len(),
+                        "preview": preview,
+                    })
+                });
+
+                traj.record_step(TrajectoryRecordInput {
+                    source: "mcp".into(),
+                    method: name.to_string(),
+                    device_id,
+                    driver,
+                    duration_ms,
+                    mcp_meta,
+                    request: args.clone(),
+                    ok: true,
+                    error_message: None,
+                    response_bytes: Some(response_bytes),
+                    short_circuited,
+                    response: response_summary,
+                    inline_image,
+                });
+            }
+            Err(err_msg) => {
+                traj.record_step(TrajectoryRecordInput {
+                    source: "mcp".into(),
+                    method: name.to_string(),
+                    device_id,
+                    driver,
+                    duration_ms,
+                    mcp_meta,
+                    request: args.clone(),
+                    ok: false,
+                    error_message: Some(err_msg.clone()),
+                    response_bytes: Some(err_msg.len() as u64),
+                    short_circuited: false,
+                    response: None,
+                    inline_image: None,
+                });
+            }
+        }
+    }
+
+    /// Filter advertised tools in `tools/list` to specific groups (`core`, `qa`, `system`, `flow`, `session`).
+    pub fn with_tool_groups(mut self, groups: Vec<String>) -> Self {
+        let normalized: Vec<String> = groups
+            .into_iter()
+            .map(|g| g.trim().to_ascii_lowercase())
+            .filter(|g| !g.is_empty())
+            .collect();
+        if !normalized.is_empty() {
+            self.tool_groups = Some(normalized);
+        }
+        self
+    }
+
+    /// Export the canonicalized `tools/list` JSON array for the active profile/groups.
+    pub fn export_tools_json(&self) -> Value {
+        self.filtered_tool_schemas()
+    }
+
+    fn is_tool_enabled(&self, name: &str) -> bool {
+        if let Some(ref groups) = self.tool_groups {
+            let grp = tool_group_for(name);
+            return groups.iter().any(|g| g == "all" || g == grp);
+        }
+        if self.profile == McpProfile::Agent {
+            return AGENT_CORE_TOOLS.contains(&name);
+        }
+        true
+    }
+
+    /// Validate a `tools/call` invocation strictly against the active filtered tool catalog
+    /// and its semantic source contract before handler dispatch.
+    pub fn validate_tool_call(&self, name: &str, args: &Value) -> Result<(), ToolError> {
+        let Some(tool_def) = tool_schema_ref(name) else {
+            let known: Vec<&str> = all_tool_definitions_slice()
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .filter(|n| self.is_tool_enabled(n))
+                .collect();
+            return Err(ToolError::unknown_tool(name, &known));
+        };
+        if !self.is_tool_enabled(name) {
+            return Err(ToolError::hidden_tool(name));
+        }
+        let Some(input_schema) = tool_def.get("inputSchema") else {
+            return Ok(());
+        };
+        validate_tool_arguments(name, input_schema, args)
+    }
+
+    fn filtered_tool_schemas(&self) -> Value {
+        let items = all_tool_definitions_slice();
+        if self.tool_groups.is_none() && self.profile == McpProfile::Full {
+            return Value::Array(items.to_vec());
+        }
+        let filtered: Vec<Value> = items
+            .iter()
+            .filter(|t| {
+                let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+                self.is_tool_enabled(name)
+            })
+            .cloned()
+            .collect();
+        Value::Array(filtered)
+    }
+
+    async fn record_tool_call(&self, session_id: &str, name: &str, args: &Value) {
+        let Some(session_arc) = self.sessions.get_bound_session(session_id) else {
+            return;
+        };
+        let (path_opt, lock_arc, session_device_id) = {
+            let guard = session_arc.lock().await;
+            if guard.finalized {
+                return;
+            }
+            let p = guard.record_path.clone().or_else(|| {
+                if session_id == DEFAULT_SESSION_ID {
+                    self.default_record_path.clone()
+                } else {
+                    None
+                }
+            });
+            let l = if guard.record_path.is_some() {
+                Arc::clone(&guard.record_lock)
+            } else {
+                Arc::clone(&self.default_record_lock)
+            };
+            (p, l, guard.device_id.clone())
+        };
+        let Some(path) = path_opt else {
+            return;
+        };
+        let mut sanitized = iosmux_core::sanitize_json_value(args, false);
+        if let Some(obj) = sanitized.as_object_mut() {
+            let is_secret = obj.get("secret").and_then(Value::as_bool).unwrap_or(false);
+            if is_secret && obj.contains_key("text") {
+                obj.insert("text".into(), Value::String("[REDACTED]".into()));
+            }
+        }
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let rec = iosmux_core::RecordedAction {
+            timestamp: ts_ms.to_string(),
+            tool: name.to_string(),
+            device_id: args
+                .get("device_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or(session_device_id),
+            args: sanitized,
+        };
+        if let Ok(line) = serde_json::to_string(&rec) {
+            let _write_guard = lock_arc.lock().await;
+            // Re-check `finalized` while holding the session lock across the append so forced
+            // teardown cannot race past an earlier check and leave post-finalization JSONL writes.
+            let st = session_arc.lock().await;
+            if st.finalized {
+                return;
+            }
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
+    /// Run stdio JSON-RPC 2.0 loop with concurrent per-request dispatch so slow operations
+    /// on one device never head-of-line block `ping`, `devices`, or calls to other devices.
+    pub async fn run_stdio(&self) -> std::io::Result<()> {
+        let stdin = tokio::io::stdin();
+        let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+        let mut reader = BufReader::new(stdin);
+        let mut line = String::new();
+        let mut inflight = JoinSet::new();
+
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let req: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err_resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("parse error: {e}") }
+                    });
+                    let mut out = stdout.lock().await;
+                    let serialized = serde_json::to_string(&err_resp).unwrap_or_else(|_| {
+                        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}".into()
+                    });
+                    out.write_all(format!("{serialized}\n").as_bytes()).await?;
+                    out.flush().await?;
+                    continue;
+                }
+            };
+
+            let srv = self.clone();
+            let out_w = Arc::clone(&stdout);
+            inflight.spawn(async move {
+                if let Some(resp) = srv.handle_message(req).await
+                    && let Ok(serialized) = serde_json::to_string(&resp)
+                {
+                    let line = format!("{serialized}\n");
+                    let mut out = out_w.lock().await;
+                    let _ = out.write_all(line.as_bytes()).await;
+                    let _ = out.flush().await;
+                }
+            });
+
+            // Reap completed tasks without blocking reads.
+            while inflight.try_join_next().is_some() {}
+        }
+
+        while inflight.join_next().await.is_some() {}
+        self.release_all_sessions().await;
+        self.sessions.default_trajectory().finish("shutdown");
+        Ok(())
+    }
+
+    /// Handle a single JSON-RPC 2.0 message over stdio (or programmatic callers).
+    ///
+    /// Supports optional named session isolation via `params.arguments._session_id`,
+    /// `params._meta.session_id`, or `iosmux_session`'s `session_id` argument.
+    pub async fn handle_message(&self, mut msg: Value) -> Option<Value> {
+        let session_id = extract_stdio_session_id(&mut msg);
+        let create_if_missing = !is_session_release_call(&msg);
+        let req_guard = match self
+            .sessions
+            .try_enter_or_create_session(&session_id, create_if_missing)
+            .await
+        {
+            session::SessionEnter::Entered(g) => Some(g),
+            session::SessionEnter::Missing => None,
+            session::SessionEnter::Closing => return session_closing_jsonrpc_error(&msg),
+        };
+        let resp = if let Some(ref g) = req_guard {
+            session::scope_request_session(
+                session_id.clone(),
+                g.state_arc(),
+                Box::pin(self.handle_jsonrpc_inner(&session_id, msg, false, true)),
+            )
+            .await
+        } else {
+            Box::pin(self.handle_jsonrpc_inner(&session_id, msg, false, false)).await
+        };
+        if let Some(g) = req_guard {
+            g.finish().await;
+        }
+        resp
+    }
+
+    /// Handle a single JSON-RPC 2.0 message bound strictly to an isolated session ID
+    /// (used by the Streamable HTTP MCP transport via `Mcp-Session-Id` and programmatic callers).
+    pub async fn handle_jsonrpc_for_session(
+        &self,
+        session_id: &str,
+        mut msg: Value,
+    ) -> Option<Value> {
+        let sid = sanitize_session_id(session_id).unwrap_or_else(|| DEFAULT_SESSION_ID.to_string());
+        let create_if_missing = !is_session_release_call(&msg);
+        let req_guard = match self
+            .sessions
+            .try_enter_or_create_session(&sid, create_if_missing)
+            .await
+        {
+            session::SessionEnter::Entered(g) => Some(g),
+            session::SessionEnter::Missing => None,
+            session::SessionEnter::Closing => return session_closing_jsonrpc_error(&msg),
+        };
+        let resp = if let Some(err_resp) = check_and_strip_http_session_override(&sid, &mut msg) {
+            Some(err_resp)
+        } else if let Some(ref g) = req_guard {
+            session::scope_request_session(
+                sid.clone(),
+                g.state_arc(),
+                Box::pin(self.handle_jsonrpc_inner(&sid, msg, true, true)),
+            )
+            .await
+        } else {
+            Box::pin(self.handle_jsonrpc_inner(&sid, msg, true, false)).await
+        };
+        if let Some(g) = req_guard {
+            g.finish().await;
+        }
+        resp
+    }
+
+    /// Handle an HTTP `/mcp` JSON-RPC 2.0 message whose [`SessionRequestGuard`] was already
+    /// atomically acquired via [`SessionRegistry::try_enter_existing_session`].
+    pub(crate) async fn handle_http_jsonrpc_with_guard(
+        &self,
+        session_id: &str,
+        mut msg: Value,
+        req_guard: session::SessionRequestGuard,
+    ) -> Option<Value> {
+        let sid = sanitize_session_id(session_id).unwrap_or_else(|| DEFAULT_SESSION_ID.to_string());
+        let resp = if let Some(err_resp) = check_and_strip_http_session_override(&sid, &mut msg) {
+            Some(err_resp)
+        } else {
+            session::scope_request_session(
+                sid.clone(),
+                req_guard.state_arc(),
+                Box::pin(self.handle_jsonrpc_inner(&sid, msg, true, true)),
+            )
+            .await
+        };
+        req_guard.finish().await;
+        resp
+    }
+
+    async fn handle_jsonrpc_inner(
+        &self,
+        session_id: &str,
+        msg: Value,
+        strict_http_session: bool,
+        has_self_in_flight: bool,
+    ) -> Option<Value> {
+        const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
+            ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+        if !msg.is_object() {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "invalid request: expected JSON-RPC object" }
+            }));
+        }
+
+        let raw_id = msg.get("id").cloned().unwrap_or(Value::Null);
+        if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": raw_id,
+                "error": { "code": -32600, "message": "invalid request: jsonrpc must be \"2.0\"" }
+            }));
+        }
+
+        let Some(method) = msg
+            .get("method")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+        else {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": raw_id,
+                "error": { "code": -32600, "message": "invalid request: missing or non-string `method`" }
+            }));
+        };
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        // Notifications (`notifications/*` or legacy `initialized`) expect no reply.
+        let is_notification_method =
+            method.starts_with("notifications/") || method == "initialized";
+        if is_notification_method {
+            return None;
+        }
+        let id = match msg.get("id") {
+            Some(v) if v.is_string() || v.is_number() => v.clone(),
+            _ => {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "invalid request: missing required non-null `id`" }
+                }));
+            }
+        };
+
+        if let Some(state_arc) = self.sessions.get_bound_session(session_id) {
+            state_arc.lock().await.touch();
+        }
+
+        match method {
+            "initialize" => {
+                let requested = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let negotiated = SUPPORTED_PROTOCOL_VERSIONS
+                    .iter()
+                    .copied()
+                    .find(|&v| v == requested)
+                    .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": negotiated,
+                        "capabilities": {
+                            "tools": {},
+                            "resources": {},
+                            "prompts": {}
+                        },
+                        "serverInfo": {
+                            "name": "iosmux",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                }))
+            }
+            "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+            "resources/list" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "resources": self.list_resources() }
+            })),
+            "resources/read" => {
+                let Some(uri) = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "invalid params: `resources/read` requires string `params.uri`" }
+                    }));
+                };
+                match self.read_resource(session_id, uri).await {
+                    Ok(contents) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "contents": contents }
+                    })),
+                    Err(ResourceReadError::NotFound(msg)) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32002, "message": msg }
+                    })),
+                    Err(ResourceReadError::Internal(msg)) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32603, "message": msg }
+                    })),
+                }
+            }
+            "prompts/list" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "prompts": prompt_schemas() }
+            })),
+            "prompts/get" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                match render_prompt(name, &args) {
+                    Ok(res) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": res
+                    })),
+                    Err(msg) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": msg }
+                    })),
+                }
+            }
+            "tools/list" => Some(json!({
+                "id": canonicalize_json(&id),
+                "jsonrpc": "2.0",
+                "result": { "tools": self.filtered_tool_schemas() }
+            })),
+            "tools/call" => {
+                let Some(name) = params.get("name").and_then(Value::as_str) else {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32602,
+                            "message": "invalid params: `tools/call` requires string `params.name`"
+                        }
+                    }));
+                };
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let mcp_meta = params.get("_meta").cloned();
+                let started = Instant::now();
+                let dispatch_res = match self.validate_tool_call(name, &args) {
+                    Ok(()) => Box::pin(self.dispatch_tool_for_session(
+                        session_id,
+                        name,
+                        args.clone(),
+                        strict_http_session,
+                        has_self_in_flight,
+                    ))
+                    .await
+                    .map_err(|raw| classify_runtime_error(name, &raw).to_mcp_json_string()),
+                    Err(tool_err) => Err(tool_err.to_mcp_json_string()),
+                };
+                let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                self.record_trajectory_step(
+                    session_id,
+                    name,
+                    &args,
+                    mcp_meta,
+                    duration_ms,
+                    &dispatch_res,
+                )
+                .await;
+                match dispatch_res {
+                    Ok(output) => {
+                        self.record_tool_call(session_id, name, &args).await;
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": output.content,
+                                "isError": false
+                            }
+                        }))
+                    }
+                    Err(err_msg) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": err_msg }],
+                            "isError": true
+                        }
+                    })),
+                }
+            }
+            _ => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("method not found: {method}") }
+            })),
+        }
+    }
+
+    pub(crate) async fn acquire_crawl_if_needed(
+        &self,
+        drv: &Arc<dyn IosDriver>,
+    ) -> Result<Option<iosmux_core::CrawlPermit>, String> {
+        let Some(host) = drv.host_name() else {
+            return Ok(None);
+        };
+        let enforce = self
+            .config
+            .hosts
+            .get(host)
+            .map(|h| h.enforce_two_phase)
+            .unwrap_or(false);
+        if !enforce {
+            return Ok(None);
+        }
+        let guard = self.phase_manager.guard_for(host);
+        let permit = guard.acquire_crawl().await.map_err(|e| e.to_string())?;
+        Ok(Some(permit))
+    }
+
+    pub(crate) async fn verify_active_device_lease(
+        &self,
+        session_id: &str,
+        device_id: &str,
+    ) -> Result<(), String> {
+        let lease_managed = self.auto_lease
+            && LeaseManager::auto_lease_enabled()
+            && self.config.devices.iter().any(|d| d.id == device_id);
+        if !lease_managed {
+            return Ok(());
+        }
+        let sess_arc = self.sessions.require_active_session(session_id).await?;
+        let (token_opt, hb_stopped) = {
+            let guard = sess_arc.lock().await;
+            if guard.closing {
+                return Err(format!("session `{session_id}` is closed or expired"));
+            }
+            let stopped = guard.is_heartbeat_stopped(device_id);
+            if !stopped {
+                guard.pulse_heartbeat(device_id);
+            }
+            (guard.fencing_token(device_id), stopped)
+        };
+        if hb_stopped {
+            sess_arc.lock().await.clear_fencing_token(device_id);
+            return Err(format!(
+                "fencing check failed for `{device_id}`: lease heartbeat stopped (lease expired or superseded)"
+            ));
+        }
+        let Some(token) = token_opt else {
+            return Err(format!(
+                "fencing check failed for `{device_id}`: no active fencing token held by session"
+            ));
+        };
+        let mgr = self.lease_manager().clone();
+        let dev = device_id.to_string();
+        let owner = sess_arc.lock().await.lease_owner.clone();
+        let res = tokio::task::spawn_blocking(move || mgr.verify_fencing(&dev, &owner, token))
+            .await
+            .map_err(|e| format!("lease verify task error: {e}"))?;
+        if let Err(err) = res {
+            if matches!(err, IosmuxError::PhaseViolation { .. }) {
+                sess_arc.lock().await.clear_fencing_token(device_id);
+            }
+            return Err(err.to_string());
+        }
+        Ok(())
+    }
+
+    /// Acquire a Phase B host `CrawlPermit` (when `enforce_two_phase` is enabled on the device's
+    /// host), pulse/verify the active device lease and remote lock status before running `fut`,
+    /// race `fut` against `permit.wait_remote_lock_lost()`, and unconditionally await
+    /// `permit.release().await` on every exit path.
+    pub(crate) async fn with_crawl_permit<T, F>(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        drv: &Arc<dyn IosDriver>,
+        verify_lease: bool,
+        fut: F,
+    ) -> Result<T, String>
+    where
+        F: Future<Output = Result<T, String>>,
+    {
+        if verify_lease {
+            self.sessions.require_active_session(session_id).await?;
+            self.sessions
+                .pulse_device_heartbeat(session_id, device_id)
+                .await?;
+        }
+        let permit = self.acquire_crawl_if_needed(drv).await?;
+        let res = async {
+            if let Some(ref p) = permit
+                && p.is_remote_lock_lost()
+            {
+                return Err(format!(
+                    "phase violation: remote host lock lost on `{}` before executing operation on `{device_id}`",
+                    p.host
+                ));
+            }
+            if verify_lease {
+                self.sessions.require_active_session(session_id).await?;
+                if permit.is_some() {
+                    self.verify_active_device_lease(session_id, device_id)
+                        .await?;
+                }
+            }
+            if let Some(ref p) = permit {
+                tokio::select! {
+                    biased;
+                    _ = p.wait_remote_lock_lost() => Err(format!(
+                        "phase violation: remote host lock lost on `{}` during operation on `{device_id}`",
+                        p.host
+                    )),
+                    out = fut => out,
+                }
+            } else {
+                fut.await
+            }
+        }
+        .await;
+        if let Some(p) = permit {
+            let _ = p.release().await;
+        }
+        res
+    }
+
+    pub(crate) async fn resolve_target_device_id(
+        &self,
+        session_id: &str,
+        args: &Value,
+    ) -> Option<String> {
+        if let Some(explicit) = args
+            .get("device_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(explicit.to_string());
+        }
+        let session_arc = self.sessions.get_bound_session(session_id)?;
+        session_arc.lock().await.device_id.clone()
+    }
+
+    async fn dispatch_tool_for_session(
+        &self,
+        session_id: &str,
+        name: &str,
+        args: Value,
+        strict_http_session: bool,
+        has_self_in_flight: bool,
+    ) -> Result<ToolOutput, String> {
+        // Centralized mutating device guard: enforces per-device in-process serialization,
+        // session-scoped auto-leasing, fencing-token verification, and progress-gated heartbeats
+        // for EVERY `MutatingDevice` tool so no handler can bypass lease isolation.
+        //
+        // `iosmux_dev` always defers device guard acquisition until AFTER its build stage
+        // finishes so a >300s `xcodebuild` never holds a device idle or expires its lease mid-build.
+        let mutation_kind = classify_tool_mutation(name, &args);
+        let mut _mutation_guard: Option<DeviceMutationGuard> = None;
+
+        if mutation_kind == ToolMutationKind::MutatingDevice
+            && name != "iosmux_dev"
+            && let Some(did) = self.resolve_target_device_id(session_id, &args).await
+            && (self.router.find(&did).is_some() || self.config.devices.iter().any(|d| d.id == did))
+        {
+            let wait_secs = args
+                .get("wait_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .clamp(0, 3600);
+            let op_label = name.strip_prefix("iosmux_").unwrap_or(name);
+            let guard = self
+                .acquire_device_mutation_guard(session_id, &did, op_label, wait_secs)
+                .await?;
+            _mutation_guard = Some(guard);
+        }
+
+        match name {
+            // Core interactive device & session tools (`tools_core.rs`)
+            "iosmux_devices" => self.devices_tool(session_id, args).await,
+            "iosmux_session" => {
+                self.session_tool(session_id, args, strict_http_session, has_self_in_flight)
+                    .await
+            }
+            "iosmux_observe" => self.observe_tool(session_id, args).await,
+            "iosmux_tap" => self.tap_tool(session_id, args).await,
+            "iosmux_type" => self.type_tool(session_id, args).await,
+            "iosmux_key" => self.key_tool(session_id, args).await,
+            "iosmux_scroll" => self.scroll_tool(session_id, args).await,
+            "iosmux_open_url" => self.open_url_tool(session_id, args).await,
+            "iosmux_wait_still" => self.wait_still_tool(session_id, args).await,
+            "iosmux_wait_for" => self.wait_for_tool(session_id, args).await,
+            "iosmux_assert" => self.assert_tool(session_id, args).await,
+            "iosmux_batch" => self.batch_tool(session_id, args).await,
+            "iosmux_logs" => self.logs_tool(session_id, args).await,
+            "iosmux_recover" => self.recover_tool(session_id, args).await,
+            "iosmux_gesture" => self.gesture_tool(session_id, args).await,
+            "iosmux_env" => self.env_tool(session_id, args).await,
+            "iosmux_system" => self.system_tool(session_id, args).await,
+            "iosmux_network" => self.network_tool(session_id, args).await,
+            "iosmux_sensors" => self.sensors_tool(session_id, args).await,
+            "iosmux_defaults" => self.defaults_tool(session_id, args).await,
+            "iosmux_condition" => self.condition_tool(session_id, args).await,
+            "iosmux_flow" => self.flow_tool(session_id, args).await,
+            "iosmux_exec" => self.exec_tool(session_id, args).await,
+
+            // QA, vision, audit, crawl, diff, benchmark & flow-bridge tools (`tools_qa.rs`)
+            "iosmux_qa" => self.qa_tool(args).await,
+            "iosmux_audit" => self.audit_tool(session_id, args).await,
+            "iosmux_perf" => self.perf_tool(session_id, args).await,
+            "iosmux_visual_diff" => self.visual_diff_tool(session_id, args).await,
+            "iosmux_crawl" => self.crawl_tool(session_id, args).await,
+            "iosmux_launch_bench" => self.launch_bench_tool(session_id, args).await,
+            "iosmux_maestro" => self.maestro_tool(args).await,
+            "iosmux_simbox" => self.simbox_tool(args).await,
+            "iosmux_argent" => self.argent_tool(args).await,
+
+            // Dev, build, host, farm, lease, service, preview, proxy & pool tools (`tools_ops.rs`)
+            "iosmux_doctor" => self.doctor_tool().await,
+            "iosmux_ecosystem" => self.ecosystem_tool().await,
+            "iosmux_route" => self.route_tool(session_id, args).await,
+            "iosmux_host_status" => self.host_status_tool(args).await,
+            "iosmux_host_lifecycle" => self.host_lifecycle_tool(args).await,
+            "iosmux_lease" => self.lease_tool(session_id, args, strict_http_session).await,
+            "iosmux_artifact" => {
+                self.artifact_tool(session_id, args, _mutation_guard.as_ref())
+                    .await
+            }
+            "iosmux_farm" => self.farm_tool(args).await,
+            "iosmux_proxy" => self.proxy_tool(args).await,
+            "iosmux_service" => self.service_tool(args).await,
+            "iosmux_dev" => self.dev_tool(session_id, args).await,
+            "iosmux_xtool" => self.xtool_tool(args).await,
+            "iosmux_preview" => self.preview_tool(args).await,
+            "iosmux_runtime" => self.runtime_tool(args).await,
+            "iosmux_pool" => self.pool_tool(session_id, args, strict_http_session).await,
+            "iosmux_build" => self.build_tool(args).await,
+            "iosmux_saved" => self.saved_tool(args).await,
+
+            other => Err(format!("unknown tool: {other}")),
+        }
+    }
+
+    pub(crate) async fn run_doctor(&self) -> Vec<Result<HealthReport, String>> {
+        let mut set: JoinSet<(usize, Result<HealthReport, String>)> = JoinSet::new();
+        for (idx, drv) in self.router.drivers().iter().enumerate() {
+            let drv: Arc<dyn IosDriver> = Arc::clone(drv);
+            set.spawn(async move {
+                let res = drv.health_check().await.map_err(|e| e.to_string());
+                (idx, res)
+            });
+        }
+        let mut ordered = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((idx, res)) => ordered.push((idx, res)),
+                Err(e) => ordered.push((usize::MAX, Err(e.to_string()))),
+            }
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+        ordered.into_iter().map(|(_, r)| r).collect()
+    }
+
+    pub(crate) async fn resolve_driver(
+        &self,
+        session_id: &str,
+        args: &Value,
+    ) -> Result<(String, Arc<dyn IosDriver>), String> {
+        let device_id = self
+            .resolve_target_device_id(session_id, args)
+            .await
+            .ok_or_else(|| {
+                "missing required argument `device_id` (or set a default via `iosmux_session`)"
+                    .to_string()
+            })?;
+        let drv = self.router.find(&device_id).ok_or_else(|| {
+            let valid: Vec<&str> = self.router.drivers().iter().map(|d| d.id()).collect();
+            format!(
+                "device `{device_id}` not found; available devices: [{}]",
+                valid.join(", ")
+            )
+        })?;
+        Ok((device_id, drv))
+    }
+
+    pub(crate) async fn resolve_bundle_id(&self, session_id: &str, args: &Value) -> Option<String> {
+        if let Some(explicit) = args
+            .get("bundle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(explicit.to_string());
+        }
+        let session_arc = self.sessions.get_bound_session(session_id)?;
+        session_arc.lock().await.bundle_id.clone()
+    }
+}
+
+/// Thin `IosDriver` proxy that pulses the active `LeaseHeartbeatGuard` before every driver call
+/// inside long multi-step `iosmux-core` loops (`run_flow`, `shrink_flow_on_driver`, `crawl_app`,
+/// `measure_cold_launch`) and aborts immediately with `PhaseViolation` if the heartbeat stopped.
+pub(crate) struct HeartbeatPulsingDriver {
+    inner: Arc<dyn IosDriver>,
+    heartbeat: Option<Arc<LeaseHeartbeatGuard>>,
+}
+
+impl HeartbeatPulsingDriver {
+    pub(crate) fn new(
+        inner: Arc<dyn IosDriver>,
+        heartbeat: Option<Arc<LeaseHeartbeatGuard>>,
+    ) -> Self {
+        Self { inner, heartbeat }
+    }
+
+    fn pulse_or_err(&self) -> iosmux_core::Result<()> {
+        if let Some(ref hb) = self.heartbeat {
+            if hb.is_stopped() {
+                return Err(IosmuxError::PhaseViolation {
+                    host: self.inner.host_name().unwrap_or("local").to_string(),
+                    detail: format!(
+                        "fencing check failed for `{}`: lease heartbeat stopped (lease expired or superseded)",
+                        self.inner.id()
+                    ),
+                });
+            }
+            hb.pulse();
+        }
+        Ok(())
+    }
+}
+
+macro_rules! delegate_pulsing_async {
+    ($fn_name:ident < $($lt:lifetime),* > ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty) => {
+        fn $fn_name<'life0, $($lt,)* 'async_trait>(
+            &'life0 self,
+            $($arg: $ty,)*
+        ) -> Pin<Box<dyn Future<Output = iosmux_core::Result<$ret>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            $($lt: 'async_trait,)*
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.pulse_or_err()?;
+                self.inner.$fn_name($($arg,)*).await
+            })
+        }
+    };
+}
+
+impl IosDriver for HeartbeatPulsingDriver {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn kind(&self) -> DeviceKind {
+        self.inner.kind()
+    }
+
+    fn host_name(&self) -> Option<&str> {
+        self.inner.host_name()
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn stream_command(&self, port: Option<u16>) -> iosmux_core::Result<Vec<String>> {
+        self.inner.stream_command(port)
+    }
+
+    delegate_pulsing_async!(health_check<>() -> HealthReport);
+    delegate_pulsing_async!(prepare<>() -> ());
+    delegate_pulsing_async!(install<'a>(artifact: &'a AppArtifact) -> String);
+    delegate_pulsing_async!(open<'a>(bundle_id: &'a str) -> ());
+    delegate_pulsing_async!(terminate<'a>(bundle_id: &'a str) -> ());
+    delegate_pulsing_async!(snapshot_ax<>() -> AxSnapshot);
+    delegate_pulsing_async!(screenshot<'a>(out_path: &'a Path) -> FrameMeta);
+    delegate_pulsing_async!(screenshot_rgb<>() -> Option<RgbFrame>);
+    delegate_pulsing_async!(tap<>(x: f32, y: f32) -> ());
+    delegate_pulsing_async!(scroll<>(dir: ScrollDir, distance_ratio: f32) -> ());
+    delegate_pulsing_async!(set_appearance<>(mode: Appearance) -> ());
+    delegate_pulsing_async!(park<>() -> ());
+    delegate_pulsing_async!(force_stop<>() -> ());
+    delegate_pulsing_async!(tap_target<'a>(target: &'a TapTarget) -> ());
+    delegate_pulsing_async!(type_text<'a>(text: &'a str, secret: bool) -> ());
+    delegate_pulsing_async!(press_key<'a>(key: &'a KeyAction) -> ());
+    delegate_pulsing_async!(open_url<'a>(url: &'a str) -> ());
+    delegate_pulsing_async!(wait_still<>(timeout_secs: u32) -> SettleResult);
+    delegate_pulsing_async!(logs<'a>(bundle_id: Option<&'a str>, lines: usize) -> String);
+    delegate_pulsing_async!(recover<>() -> RecoverResult);
+    delegate_pulsing_async!(long_press<'a>(target: &'a TapTarget, duration_ms: u64) -> ());
+    delegate_pulsing_async!(drag<'a, 'b>(from: &'a TapTarget, to: &'b TapTarget, hold_ms: u64, duration_ms: u64) -> ());
+    delegate_pulsing_async!(pinch<>(cx: f32, cy: f32, r1: f32, r2: f32, duration_ms: u64) -> ());
+    delegate_pulsing_async!(set_value<'a, 'b>(target: &'a TapTarget, value: &'b str) -> ());
+    delegate_pulsing_async!(fill_form<'a>(fields: &'a [(String, String)], submit: bool) -> ());
+    delegate_pulsing_async!(set_orientation<>(orientation: DeviceOrientation) -> ());
+    delegate_pulsing_async!(hardware_action<>(action: HardwareAction) -> ());
+    delegate_pulsing_async!(set_content_size<>(size: DynamicTypeSize) -> ());
+    delegate_pulsing_async!(set_a11y_settings<'a>(settings: &'a A11ySettings) -> ());
+    delegate_pulsing_async!(set_locale<'a, 'b, 'c>(language: Option<&'a str>, locale: Option<&'b str>, timezone: Option<&'c str>) -> ());
+    delegate_pulsing_async!(set_status_bar<'a>(spec: &'a StatusBarSpec) -> ());
+    delegate_pulsing_async!(privacy<'a, 'b>(action: PrivacyAction, service: &'a str, bundle_id: Option<&'b str>) -> ());
+    delegate_pulsing_async!(biometric<>(action: BiometricAction, kind: BiometricKind) -> ());
+    delegate_pulsing_async!(push_notification<'a, 'b>(bundle_id: &'a str, payload: &'b Value) -> ());
+    delegate_pulsing_async!(keychain_reset<>() -> ());
+    delegate_pulsing_async!(set_location<'a>(spec: &'a LocationSpec) -> ());
+    delegate_pulsing_async!(clipboard_set<'a>(text: &'a str) -> ());
+    delegate_pulsing_async!(clipboard_get<>() -> String);
+    delegate_pulsing_async!(add_media<'a>(paths: &'a [PathBuf]) -> ());
+    delegate_pulsing_async!(file_push<'a, 'b>(local: &'a Path, remote: &'b str) -> ());
+    delegate_pulsing_async!(file_pull<'a, 'b>(remote: &'a str, local: &'b Path) -> ());
+    delegate_pulsing_async!(uninstall<'a>(bundle_id: &'a str) -> ());
+    delegate_pulsing_async!(list_apps<>() -> Vec<InstalledApp>);
+    delegate_pulsing_async!(app_state<'a>(bundle_id: Option<&'a str>) -> Value);
+    delegate_pulsing_async!(launch_app<'a, 'b>(bundle_id: &'a str, opts: &'b LaunchOptions) -> ());
+    delegate_pulsing_async!(crashes<'a>(process_or_bundle: Option<&'a str>, limit: usize) -> Value);
+    delegate_pulsing_async!(ax_audit<>(dynamic_type: bool) -> AxAuditReport);
+    delegate_pulsing_async!(record_video<'a>(action: &'a RecordAction) -> Value);
+    delegate_pulsing_async!(profile_fps<>(duration_secs: f64) -> FpsProfileReport);
+    delegate_pulsing_async!(network_ctl<'a>(action: &'a NetworkAction) -> Value);
+    delegate_pulsing_async!(sensor_ctl<'a>(action: &'a SensorAction) -> Value);
+    delegate_pulsing_async!(clone_device<'a>(new_name: &'a str) -> String);
+    delegate_pulsing_async!(erase_device<>() -> ());
+    delegate_pulsing_async!(defaults_read<'a, 'b>(bundle_id: &'a str, key: Option<&'b str>) -> Value);
+    delegate_pulsing_async!(defaults_write<'a, 'b, 'c, 'd>(bundle_id: &'a str, key: &'b str, value: &'c str, value_type: Option<&'d str>) -> ());
+    delegate_pulsing_async!(defaults_delete<'a, 'b>(bundle_id: &'a str, key: &'b str) -> ());
+    delegate_pulsing_async!(trust_cert<'a>(cert_path: &'a Path) -> ());
+    delegate_pulsing_async!(set_condition<>(cond: DeviceCondition) -> ());
+    delegate_pulsing_async!(edge_swipe<>(edge: EdgeSwipeKind) -> ());
+    delegate_pulsing_async!(key_combo<'a>(keys: &'a [String]) -> ());
+    delegate_pulsing_async!(handle_alert<'a, 'b>(action: &'a str, label: Option<&'b str>, confirm_risky: bool) -> Value);
+    delegate_pulsing_async!(ax_action<'a, 'b>(target: &'a TapTarget, action: &'b str) -> Value);
+}
+
+fn is_session_release_call(msg: &Value) -> bool {
+    if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return false;
+    }
+    let Some(params) = msg.get("params") else {
+        return false;
+    };
+    if params.get("name").and_then(Value::as_str) != Some("iosmux_session") {
+        return false;
+    }
+    params
+        .get("arguments")
+        .and_then(|a| a.get("action"))
+        .and_then(Value::as_str)
+        .is_some_and(|a| a.eq_ignore_ascii_case("release"))
+}
+
+fn session_closing_jsonrpc_error(msg: &Value) -> Option<Value> {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    if id.is_null() {
+        return None;
+    }
+    Some(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32001,
+            "message": "session is closing or expired",
+        }
+    }))
+}
+
+fn extract_stdio_session_id(msg: &mut Value) -> String {
+    let mut resolved: Option<String> = None;
+    let is_tools_call = msg.get("method").and_then(Value::as_str) == Some("tools/call");
+
+    if let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut) {
+        if is_tools_call {
+            let tool_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if let Some(args_obj) = params.get_mut("arguments").and_then(Value::as_object_mut) {
+                if let Some(raw_val) = args_obj.remove("_session_id")
+                    && let Some(raw_str) = raw_val.as_str()
+                    && let Some(clean) = sanitize_session_id(raw_str)
+                {
+                    resolved = Some(clean);
+                }
+                if resolved.is_none()
+                    && tool_name == "iosmux_session"
+                    && let Some(raw_str) = args_obj.get("session_id").and_then(Value::as_str)
+                    && let Some(clean) = sanitize_session_id(raw_str)
+                {
+                    resolved = Some(clean);
+                }
+            }
+        }
+        if resolved.is_none()
+            && let Some(meta_sid) = params
+                .get("_meta")
+                .and_then(|m| m.get("session_id"))
+                .and_then(Value::as_str)
+            && let Some(clean) = sanitize_session_id(meta_sid)
+        {
+            resolved = Some(clean);
+        }
+    }
+
+    resolved.unwrap_or_else(|| DEFAULT_SESSION_ID.to_string())
+}
+
+fn check_and_strip_http_session_override(bound_session_id: &str, msg: &mut Value) -> Option<Value> {
+    let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let is_tools_call = msg.get("method").and_then(Value::as_str) == Some("tools/call");
+    if !is_tools_call {
+        return None;
+    }
+    if let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut)
+        && let Some(args_obj) = params.get_mut("arguments").and_then(Value::as_object_mut)
+        && let Some(raw_val) = args_obj.remove("_session_id")
+    {
+        let valid_match = raw_val
+            .as_str()
+            .and_then(sanitize_session_id)
+            .is_some_and(|s| s == bound_session_id);
+        if !valid_match {
+            let err_text = ToolError::validation(
+                "cannot override HTTP Mcp-Session-Id via `_session_id`".to_string(),
+                format!(
+                    "Omit `_session_id` or set it to the bound Mcp-Session-Id `{bound_session_id}`."
+                ),
+            )
+            .to_mcp_json_string();
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{ "type": "text", "text": err_text }],
+                    "isError": true
+                }
+            }));
+        }
+    }
+    None
+}
+
+pub(crate) fn matching_enabled_device_ids(
+    config: &IosmuxConfig,
+    driver_filter: Option<&str>,
+    kind_filter: Option<&str>,
+) -> Vec<String> {
+    config
+        .devices
+        .iter()
+        .filter(|d| d.enabled)
+        .filter(|d| driver_filter.is_none_or(|f| d.driver.eq_ignore_ascii_case(f)))
+        .filter(|d| {
+            kind_filter.is_none_or(|k| {
+                let ks = format!("{:?}", d.kind).to_ascii_lowercase();
+                ks.contains(&k.to_ascii_lowercase())
+            })
+        })
+        .map(|d| d.id.clone())
+        .collect()
+}
+
+pub(crate) fn parse_scroll_dir(s: &str) -> Result<ScrollDir, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "up" => Ok(ScrollDir::Up),
+        "down" => Ok(ScrollDir::Down),
+        "left" => Ok(ScrollDir::Left),
+        "right" => Ok(ScrollDir::Right),
+        other => Err(format!("invalid scroll direction `{other}`")),
+    }
+}
+
+pub(crate) fn parse_tap_target_from_obj(obj: &Value) -> Result<TapTarget, String> {
+    if let Some(r) = obj.get("ref_id").and_then(Value::as_str) {
+        Ok(TapTarget::Ref {
+            ref_id: r.to_string(),
+        })
+    } else if let Some(t) = obj.get("text").and_then(Value::as_str) {
+        Ok(TapTarget::Text {
+            query: t.to_string(),
+        })
+    } else if let (Some(x), Some(y)) = (
+        obj.get("x").and_then(Value::as_f64),
+        obj.get("y").and_then(Value::as_f64),
+    ) {
+        Ok(TapTarget::Point {
+            x: x as f32,
+            y: y as f32,
+        })
+    } else {
+        Err("target requires `ref_id`, `text`, or numeric `x` & `y`".into())
+    }
+}
+
+pub(crate) fn parse_location_spec(val: &Value) -> Result<LocationSpec, String> {
+    if let Some(s) = val.as_str()
+        && s.eq_ignore_ascii_case("clear")
+    {
+        return Ok(LocationSpec::Clear);
+    }
+    if val.get("clear").and_then(Value::as_bool).unwrap_or(false) {
+        return Ok(LocationSpec::Clear);
+    }
+    if let Some(sc) = val.get("scenario").and_then(Value::as_str) {
+        return Ok(LocationSpec::Scenario {
+            name: sc.to_string(),
+        });
+    }
+    if let Some(arr) = val.get("waypoints").and_then(Value::as_array) {
+        let mut pts = Vec::with_capacity(arr.len());
+        for pt in arr {
+            if let Some(pair) = pt.as_array()
+                && pair.len() >= 2
+                && let (Some(lat), Some(lon)) = (pair[0].as_f64(), pair[1].as_f64())
+            {
+                pts.push((lat, lon));
+            } else if let (Some(lat), Some(lon)) = (
+                pt.get("lat").and_then(Value::as_f64),
+                pt.get("lon").and_then(Value::as_f64),
+            ) {
+                pts.push((lat, lon));
+            }
+        }
+        return Ok(LocationSpec::Route {
+            waypoints: pts,
+            speed_mps: val.get("speed_mps").and_then(Value::as_f64),
+            interval_secs: val.get("interval_secs").and_then(Value::as_f64),
+        });
+    }
+    if let (Some(lat), Some(lon)) = (
+        val.get("lat").and_then(Value::as_f64),
+        val.get("lon").and_then(Value::as_f64),
+    ) {
+        return Ok(LocationSpec::Point { lat, lon });
+    }
+    serde_json::from_value(val.clone()).map_err(|e| format!("invalid location spec: {e}"))
+}
+
+pub(crate) fn temp_screenshot_path(device_id: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let safe: String = device_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    std::env::temp_dir().join(format!(
+        "iosmux-mcp-{safe}-{}-{nanos}.png",
+        std::process::id()
+    ))
+}
+
+/// Capture an inline JPEG directly from zero-copy RGB SHM when available (zero disk I/O,
+/// zero PNG encode/decode), falling back to temp PNG only for drivers without SHM capture.
+pub(crate) async fn capture_inline_image_for_mcp(
+    drv: &Arc<dyn IosDriver>,
+    device_id: &str,
+    max_dim: u32,
+    annotate: Option<(&AxSnapshot, bool)>,
+) -> Result<(String, &'static str, u32, u32), String> {
+    if let Ok(Some(frame)) = drv.screenshot_rgb().await {
+        return encode_rgb_for_mcp(frame.width, frame.height, &frame.rgb, max_dim, annotate);
+    }
+    let tmp_path = temp_screenshot_path(device_id);
+    let meta = drv.screenshot(&tmp_path).await.map_err(|e| e.to_string())?;
+    let res = encode_path_image_for_mcp(&meta.path, max_dim, annotate);
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    res
+}
+
+pub(crate) fn encode_rgb_for_mcp(
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    max_dim: u32,
+    annotate: Option<(&AxSnapshot, bool)>,
+) -> Result<(String, &'static str, u32, u32), String> {
+    let (dw, dh, mut scaled) = if max_dim > 0 {
+        downscale_rgb(width, height, rgb, max_dim)
+    } else {
+        (width, height, rgb.to_vec())
+    };
+    if let Some((snap, interactive_only)) = annotate {
+        render_som_overlay(dw, dh, &mut scaled, snap, interactive_only);
+    }
+    let mut buf = Cursor::new(Vec::with_capacity((dw as usize * dh as usize) / 4));
+    let encoder = JpegEncoder::new_with_quality(&mut buf, 80);
+    encoder
+        .write_image(&scaled, dw, dh, ExtendedColorType::Rgb8)
+        .map_err(|e| format!("failed to encode JPEG: {e}"))?;
+    Ok((base64::encode(buf.get_ref()), "image/jpeg", dw, dh))
+}
+
+pub(crate) fn encode_path_image_for_mcp(
+    path: &Path,
+    max_dim: u32,
+    annotate: Option<(&AxSnapshot, bool)>,
+) -> Result<(String, &'static str, u32, u32), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("failed to read screenshot: {e}"))?;
+    if let Ok(img) = image::load_from_memory(&bytes) {
+        let rgb_img = img.to_rgb8();
+        return encode_rgb_for_mcp(
+            rgb_img.width(),
+            rgb_img.height(),
+            rgb_img.as_raw(),
+            max_dim,
+            annotate,
+        );
+    }
+    Ok((base64::encode(&bytes), "image/png", 0, 0))
+}
+
+pub(crate) fn string_array(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}

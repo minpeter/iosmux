@@ -137,8 +137,9 @@ impl ResilientDriver {
         let mut guard = self.timers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(opened) = guard.opened_at {
             let cooldown = Duration::from_secs(self.cfg.cooldown_secs);
-            if opened.elapsed() < cooldown {
-                let remaining = (cooldown - opened.elapsed()).as_secs().max(1);
+            let elapsed = opened.elapsed();
+            if elapsed < cooldown {
+                let remaining = cooldown.saturating_sub(elapsed).as_secs().max(1);
                 self.circuit_rejects.fetch_add(1, Ordering::Relaxed);
                 return Err(IosmuxError::CommandFailed {
                     cmd: format!("{}:{op}", self.inner.id()),
@@ -266,7 +267,13 @@ impl ResilientDriver {
 /// vs. deterministic (`Unsupported`, `Config`, `Parse`, target-not-found).
 pub fn is_transient_error(err: &IosmuxError) -> bool {
     match err {
-        IosmuxError::Timeout { .. } | IosmuxError::Io(_) | IosmuxError::Qmp(_) => true,
+        IosmuxError::Timeout { .. } | IosmuxError::Qmp(_) => true,
+        IosmuxError::Io(io_err) => !matches!(
+            io_err.kind(),
+            std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::InvalidInput
+        ),
         IosmuxError::CommandFailed { stderr, .. } => {
             let s = stderr.to_ascii_lowercase();
             s.contains("timed out")
@@ -649,6 +656,30 @@ impl IosDriver for ResilientDriver {
         self.exec_write("key_combo", || self.inner.key_combo(keys))
             .await
     }
+
+    async fn handle_alert(
+        &self,
+        action: &str,
+        label: Option<&str>,
+        confirm_risky: bool,
+    ) -> Result<Value> {
+        if action.eq_ignore_ascii_case("status") {
+            self.exec_read("handle_alert", || {
+                self.inner.handle_alert(action, label, confirm_risky)
+            })
+            .await
+        } else {
+            self.exec_write("handle_alert", || {
+                self.inner.handle_alert(action, label, confirm_risky)
+            })
+            .await
+        }
+    }
+
+    async fn ax_action(&self, target: &TapTarget, action: &str) -> Result<Value> {
+        self.exec_write("ax_action", || self.inner.ax_action(target, action))
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -754,6 +785,24 @@ mod tests {
                 detail: "healed".into(),
             })
         }
+        async fn handle_alert(
+            &self,
+            action: &str,
+            label: Option<&str>,
+            confirm_risky: bool,
+        ) -> Result<Value> {
+            Ok(serde_json::json!({
+                "action": action,
+                "label": label,
+                "confirm_risky": confirm_risky,
+            }))
+        }
+        async fn ax_action(&self, target: &TapTarget, action: &str) -> Result<Value> {
+            Ok(serde_json::json!({
+                "target": target,
+                "action": action,
+            }))
+        }
     }
 
     #[tokio::test]
@@ -841,5 +890,56 @@ mod tests {
         let rec = drv.recover().await.unwrap();
         assert!(rec.recovered);
         assert_eq!(drv.metrics().circuit_state, "closed");
+    }
+
+    #[tokio::test]
+    async fn forwards_handle_alert_and_ax_action() {
+        let mock = Arc::new(FlakyMockDriver {
+            fail_remaining: AtomicUsize::new(0),
+            recover_calls: AtomicUsize::new(0),
+        });
+        let drv = ResilientDriver::wrap(mock, ResilienceConfig::default());
+
+        let alert_res = drv
+            .handle_alert("accept", Some("Allow"), true)
+            .await
+            .unwrap();
+        assert_eq!(alert_res["action"], "accept");
+        assert_eq!(alert_res["label"], "Allow");
+        assert_eq!(alert_res["confirm_risky"], true);
+
+        let ax_res = drv
+            .ax_action(
+                &TapTarget::Ref {
+                    ref_id: "@e1".into(),
+                },
+                "activate",
+            )
+            .await
+            .unwrap();
+        assert_eq!(ax_res["action"], "activate");
+    }
+
+    #[test]
+    fn non_transient_io_errors_are_not_classified_as_transient() {
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::InvalidInput,
+        ] {
+            assert!(!is_transient_error(&IosmuxError::Io(std::io::Error::new(
+                kind, "fatal"
+            ))));
+        }
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            assert!(is_transient_error(&IosmuxError::Io(std::io::Error::new(
+                kind,
+                "retryable"
+            ))));
+        }
     }
 }

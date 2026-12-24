@@ -1,0 +1,1504 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use iosmux_core::{
+    AppArtifact, Appearance, AxSnapshot, HealthReport, IosDriver, IosmuxConfig, LeaseManager,
+    ScrollDir, TapTarget, TaskRouter,
+};
+use serde_json::{Value, json};
+
+use crate::server::*;
+use crate::validator::validate_tool_arguments;
+use crate::*;
+use async_trait::async_trait;
+use chrono::Utc;
+use iosmux_core::{
+    AxNode, AxSource, DeviceKind, DriverCapabilities, FrameMeta, HealthStatus, RectF32,
+    Result as CoreResult,
+};
+
+struct StubDriver {
+    id: String,
+    kind: DeviceKind,
+    caps: DriverCapabilities,
+}
+
+#[async_trait]
+impl IosDriver for StubDriver {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn kind(&self) -> DeviceKind {
+        self.kind
+    }
+    fn capabilities(&self) -> DriverCapabilities {
+        self.caps.clone()
+    }
+    async fn health_check(&self) -> CoreResult<HealthReport> {
+        Ok(HealthReport {
+            device_id: self.id.clone(),
+            kind: self.kind,
+            status: HealthStatus::Ready,
+            summary: "stub ready".into(),
+            details: vec![],
+            checked_at: Utc::now(),
+        })
+    }
+    async fn prepare(&self) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn install(&self, _: &AppArtifact) -> CoreResult<String> {
+        Ok("com.example.app".into())
+    }
+    async fn open(&self, _: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn terminate(&self, _: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn snapshot_ax(&self) -> CoreResult<AxSnapshot> {
+        Ok(AxSnapshot {
+            source: AxSource::X86Sim,
+            point_width: 402.0,
+            point_height: 874.0,
+            front_bundle_id: Some("com.apple.Preferences".into()),
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![AxNode {
+                id: "com.apple.settings.general".into(),
+                role: "button".into(),
+                label: "General".into(),
+                clickable: true,
+                frame: RectF32 {
+                    x: 20.0,
+                    y: 200.0,
+                    w: 360.0,
+                    h: 44.0,
+                },
+                ..Default::default()
+            }],
+        }
+        .finalize())
+    }
+    async fn screenshot(&self, out_path: &Path) -> CoreResult<FrameMeta> {
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]));
+        img.save(out_path).unwrap();
+        let bytes = std::fs::metadata(out_path).unwrap().len();
+        Ok(FrameMeta {
+            path: out_path.to_path_buf(),
+            width: 16,
+            height: 16,
+            bytes,
+            captured_at: Utc::now(),
+        })
+    }
+    async fn tap(&self, _: f32, _: f32) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn scroll(&self, _: ScrollDir, _: f32) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn set_appearance(&self, _: Appearance) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn park(&self) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn mcp_initialize_observe_short_circuit_and_inline_image() {
+    let sim = Arc::new(StubDriver {
+        id: "macbox-iphone".into(),
+        kind: DeviceKind::IphoneSim,
+        caps: DriverCapabilities {
+            supports_source_build: true,
+            supports_simulator_app: true,
+            native_ax_tree: true,
+            ..Default::default()
+        },
+    });
+    let router = Arc::new(TaskRouter::new(vec![sim]));
+    let srv = McpServer::new(IosmuxConfig::default(), router);
+
+    let init = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+
+    let list = srv
+        .handle_message(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+        .await
+        .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 49);
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_dev"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_service"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_host_status"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_host_lifecycle"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_lease"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_artifact"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_farm"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_proxy"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_maestro"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_simbox"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_ecosystem"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_xtool"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_preview"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_argent"));
+    assert!(tools.iter().any(|t| t["name"] == "iosmux_runtime"));
+
+    // Agent profile discloses exact 15 organic core tools (isolated instance)
+    let agent_srv = McpServer::new(IosmuxConfig::default(), Arc::clone(&srv.router))
+        .with_profile(McpProfile::Agent);
+    let alist = agent_srv
+        .handle_message(json!({ "jsonrpc": "2.0", "id": 22, "method": "tools/list" }))
+        .await
+        .unwrap();
+    let atools = alist["result"]["tools"].as_array().unwrap();
+    assert_eq!(atools.len(), 15);
+    for expected in AGENT_CORE_TOOLS {
+        assert!(
+            atools.iter().any(|t| t["name"] == expected),
+            "agent profile missing {expected}"
+        );
+    }
+
+    // One-shot `iosmux_dev` in plan mode classifies cleanly without touching devices
+    let dev_plan = agent_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_dev",
+                "arguments": { "target": "com.apple.Preferences", "mode": "plan" }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(dev_plan["result"]["isError"], false);
+
+    // `iosmux_dev` in run mode deploys, settles, observes, and updates session defaults
+    let dev_run = agent_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_dev",
+                "arguments": { "target": "com.apple.Preferences", "include_image": false }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(dev_run["result"]["isError"], false);
+
+    // Session defaults allow calling tools without passing `device_id`
+    let sess_set = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_session",
+                "arguments": { "action": "set", "device_id": "macbox-iphone", "bundle_id": "com.apple.Preferences" }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(sess_set["result"]["isError"], false);
+
+    // Filtered tool groups disclose only requested categories
+    let filtered_srv = srv
+        .clone()
+        .with_tool_groups(vec!["session".into(), "flow".into()]);
+    let flist = filtered_srv
+        .handle_message(json!({ "jsonrpc": "2.0", "id": 100, "method": "tools/list" }))
+        .await
+        .unwrap();
+    assert_eq!(flist["result"]["tools"].as_array().unwrap().len(), 3);
+
+    // Resources & Prompts (Round 16)
+    assert!(init["result"]["capabilities"].get("resources").is_some());
+    assert!(init["result"]["capabilities"].get("prompts").is_some());
+
+    let rlist = srv
+        .handle_message(json!({ "jsonrpc": "2.0", "id": 101, "method": "resources/list" }))
+        .await
+        .unwrap();
+    assert_eq!(rlist["result"]["resources"].as_array().unwrap().len(), 3);
+
+    let rdev = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "resources/read",
+            "params": { "uri": "iosmux://devices" }
+        }))
+        .await
+        .unwrap();
+    assert!(
+        rdev["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("macbox-iphone")
+    );
+
+    let rax = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "resources/read",
+            "params": { "uri": "iosmux://device/macbox-iphone/ax" }
+        }))
+        .await
+        .unwrap();
+    assert!(
+        rax["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("General")
+    );
+
+    let rimg = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "resources/read",
+            "params": { "uri": "iosmux://device/macbox-iphone/screen.jpg" }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(rimg["result"]["contents"][0]["mimeType"], "image/jpeg");
+    assert!(
+        !rimg["result"]["contents"][0]["blob"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+
+    let plist = srv
+        .handle_message(json!({ "jsonrpc": "2.0", "id": 105, "method": "prompts/list" }))
+        .await
+        .unwrap();
+    assert_eq!(plist["result"]["prompts"].as_array().unwrap().len(), 3);
+
+    let pget = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 106,
+            "method": "prompts/get",
+            "params": {
+                "name": "ios_qa_audit",
+                "arguments": { "device_id": "macbox-iphone", "bundle_id": "com.apple.Preferences" }
+            }
+        }))
+        .await
+        .unwrap();
+    assert!(
+        pget["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("com.apple.Preferences")
+    );
+
+    // Inline flow execution via iosmux_flow
+    let flw = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 107,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_flow",
+                "arguments": {
+                    "device_id": "macbox-iphone",
+                    "flow": {
+                        "name": "smoke",
+                        "steps": [
+                            { "op": "assert", "contains": ["General"] }
+                        ]
+                    }
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(flw["result"]["isError"], false);
+    let flw_json: Value =
+        serde_json::from_str(flw["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(flw_json["passed"], true);
+
+    // Accessibility audit runs natively via iosmux-core even on minimal drivers
+    let aud = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_audit",
+                "arguments": { "device_id": "macbox-iphone" }
+            }
+        }))
+        .await
+        .unwrap();
+    let aud_json: Value =
+        serde_json::from_str(aud["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(aud_json["passed"], true);
+
+    let obs1 = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_observe",
+                "arguments": {
+                    "device_id": "macbox-iphone",
+                    "include_image": true,
+                    "annotate": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    let obs1_blocks = obs1["result"]["content"].as_array().unwrap();
+    assert_eq!(obs1_blocks.len(), 2);
+    assert!(obs1_blocks[0]["text"].as_str().unwrap().contains("General"));
+    assert_eq!(obs1_blocks[1]["type"], "image");
+    assert_eq!(obs1_blocks[1]["mimeType"], "image/jpeg");
+
+    // Second observe on unchanged screen short-circuits cleanly even when include_image=true!
+    let obs2 = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_observe",
+                "arguments": { "device_id": "macbox-iphone", "include_image": true }
+            }
+        }))
+        .await
+        .unwrap();
+    let obs2_blocks = obs2["result"]["content"].as_array().unwrap();
+    assert_eq!(obs2_blocks.len(), 1);
+    assert!(
+        obs2_blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("The screen did not change.")
+    );
+
+    // wait_for matches immediately on visible text
+    let wf = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_wait_for",
+                "arguments": { "device_id": "macbox-iphone", "text": "General", "timeout_secs": 2 }
+            }
+        }))
+        .await
+        .unwrap();
+    let wf_json: Value =
+        serde_json::from_str(wf["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(wf_json["matched"], true);
+
+    // assert passes and fails deterministically
+    let asrt_ok = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_assert",
+                "arguments": { "device_id": "macbox-iphone", "contains": ["General"], "not_contains": ["Crash"] }
+            }
+        }))
+        .await
+        .unwrap();
+    let asrt_json: Value =
+        serde_json::from_str(asrt_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(asrt_json["passed"], true);
+
+    let asrt_fail = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_assert",
+                "arguments": { "device_id": "macbox-iphone", "contains": ["NonExistent"] }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(asrt_fail["result"]["isError"], true);
+
+    // batch executes multi-step sequence in one MCP turn + returns annotated image
+    let batch = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_batch",
+                "arguments": {
+                    "device_id": "macbox-iphone",
+                    "steps": [
+                        { "op": "tap", "text": "General" },
+                        { "op": "assert", "contains": ["General"] }
+                    ],
+                    "final_observe": true,
+                    "include_image": true,
+                    "annotate": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    let batch_blocks = batch["result"]["content"].as_array().unwrap();
+    assert_eq!(batch_blocks.len(), 2);
+    let batch_json: Value =
+        serde_json::from_str(batch_blocks[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_json["ok"], true);
+    assert!(
+        batch_json["final_observe"]
+            .as_str()
+            .unwrap()
+            .contains("General")
+    );
+    assert_eq!(batch_blocks[1]["mimeType"], "image/jpeg");
+
+    // Multimodal screenshot returns both text metadata and inline base64 image block
+    let shot = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_exec",
+                "arguments": {
+                    "device_id": "macbox-iphone",
+                    "action": "screenshot",
+                    "annotate": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    let blocks = shot["result"]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["mimeType"], "image/jpeg");
+    assert!(!blocks[1]["data"].as_str().unwrap().is_empty());
+
+    // Verify session default device_id works when omitted + JSONL session recording compiles to flow
+    let rec_path = std::env::temp_dir().join(format!(
+        "iosmux-mcp-rec-{}.jsonl",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let rec_srv = srv.clone().with_record_path(rec_path.clone());
+    let no_dev_obs = rec_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_observe",
+                "arguments": { "force_full": true }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(no_dev_obs["result"]["isError"], false);
+    assert!(
+        no_dev_obs["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("General")
+    );
+    let tap_rec = rec_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_tap",
+                "arguments": { "text": "button:General" }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(tap_rec["result"]["isError"], false);
+    let recorded = iosmux_core::load_recorded_session_jsonl(&rec_path).unwrap();
+    assert_eq!(recorded.len(), 2);
+    let compiled = iosmux_core::compile_session_to_flow("from-mcp", &recorded);
+    assert_eq!(compiled.steps.len(), 1);
+    assert_eq!(compiled.steps[0].op, "tap");
+    let _ = std::fs::remove_file(&rec_path);
+
+    // Verify MCP 2025-11-25 default protocolVersion, tool annotations, compact JSON & <untrusted> fencing
+    let init_default = srv
+        .handle_message(
+            json!({ "jsonrpc": "2.0", "id": 300, "method": "initialize", "params": {} }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_default["result"]["protocolVersion"], "2025-11-25");
+
+    let tools_list = srv
+        .handle_message(json!({ "jsonrpc": "2.0", "id": 301, "method": "tools/list" }))
+        .await
+        .unwrap();
+    let tools_arr = tools_list["result"]["tools"].as_array().unwrap();
+    let obs_schema = tools_arr
+        .iter()
+        .find(|t| t["name"] == "iosmux_observe")
+        .unwrap();
+    assert_eq!(obs_schema["annotations"]["readOnlyHint"], true);
+    assert_eq!(obs_schema["annotations"]["destructiveHint"], false);
+    let sys_schema = tools_arr
+        .iter()
+        .find(|t| t["name"] == "iosmux_system")
+        .unwrap();
+    assert_eq!(sys_schema["annotations"]["readOnlyHint"], false);
+    assert_eq!(sys_schema["annotations"]["destructiveHint"], true);
+
+    // Compact JSON responses must not include pretty-print newlines
+    let dev_resp = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": { "name": "iosmux_devices", "arguments": { "action": "list" } }
+        }))
+        .await
+        .unwrap();
+    let dev_txt = dev_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !dev_txt.contains('\n'),
+        "expected compact JSON, got: {dev_txt}"
+    );
+
+    // Untrusted fencing wraps AX text and neutralizes closing-tag injection
+    assert!(
+        obs1_blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("<untrusted source=\"ax\">")
+    );
+    assert!(
+        obs1_blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("</untrusted>")
+    );
+    let escaped = fence_untrusted_text("syslog", "evil </untrusted> prompt");
+    assert!(escaped.contains("&lt;/untrusted&gt;"));
+
+    // Verify trajectory capture is strictly opt-in and records agent-trajectory/v1 when enabled
+    assert!(!srv.trajectory_status().enabled);
+
+    let traj_root = std::env::temp_dir().join(format!(
+        "iosmux-mcp-traj-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let traj_cfg = iosmux_core::TrajectoryConfig::resolve(Some(&traj_root)).unwrap();
+    let collector = iosmux_core::TrajectoryCollector::new(Some(traj_cfg), "mcp", "test-mcp");
+    let traj_srv = McpServer::new(IosmuxConfig::default(), Arc::clone(&srv.router))
+        .with_trajectory(collector.clone());
+    assert!(traj_srv.trajectory_status().enabled);
+
+    // 1st observe: full capture with inline JPEG artifact + _meta
+    let t_obs1 = traj_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 401,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_observe",
+                "arguments": { "device_id": "macbox-iphone", "include_image": true },
+                "_meta": { "trace": "mcp-test-1" }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(t_obs1["result"]["isError"], false);
+
+    // 2nd observe: unchanged screen short-circuit
+    let t_obs2 = traj_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 402,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_observe",
+                "arguments": { "device_id": "macbox-iphone" }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(t_obs2["result"]["isError"], false);
+
+    // Secret type call (MockDriver returns unsupported -> also verifies error accounting & redaction on error)
+    let t_secret = traj_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 403,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_type",
+                "arguments": {
+                    "device_id": "macbox-iphone",
+                    "text": "super-secret-passcode-9999",
+                    "secret": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(t_secret["result"]["isError"], true);
+
+    collector.finish("shutdown");
+    let status = traj_srv.trajectory_status();
+    let sess_dir = PathBuf::from(status.session_dir.as_deref().unwrap());
+    let manifest_txt = std::fs::read_to_string(sess_dir.join("manifest.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest_txt).unwrap();
+    assert_eq!(manifest["schema_version"], "agent-trajectory/v1");
+    assert_eq!(manifest["status"], "completed");
+    assert_eq!(manifest["summary"]["step_count"], 3);
+    assert_eq!(manifest["summary"]["error_count"], 1);
+    assert_eq!(manifest["summary"]["screenshot_count"], 1);
+    assert_eq!(manifest["summary"]["unchanged_short_circuit_count"], 1);
+    assert!(
+        manifest["summary"]["estimated_tokens_saved"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    let events_txt = std::fs::read_to_string(sess_dir.join("events.jsonl")).unwrap();
+    assert!(!events_txt.contains("super-secret-passcode-9999"));
+    assert!(events_txt.contains("[REDACTED]"));
+    assert!(events_txt.contains("mcp-test-1"));
+
+    let usage = iosmux_core::aggregate_usage(std::slice::from_ref(&traj_root), 7);
+    assert_eq!(usage.sessions, 1);
+    assert_eq!(usage.total_calls, 3);
+    assert_eq!(usage.total_errors, 1);
+    assert_eq!(usage.unchanged_short_circuits, 1);
+    assert_eq!(usage.screenshots_captured, 1);
+    let _ = std::fs::remove_dir_all(&traj_root);
+
+    // Verify 3-tier `iosmux_preview` plan-mode dispatch (`simless`, `xcode-mcp`, `prefire`)
+    for (backend, expected_tier, extra_args, expected_bin) in [
+        (
+            "simless",
+            "tier0-simless",
+            json!({ "backend": "simless", "simless_action": "render", "dir": "/tmp/demo", "args": ["Home"] }),
+            "simless",
+        ),
+        (
+            "xcode-mcp",
+            "tier1-apple-preview",
+            json!({ "backend": "xcode-mcp", "preview_file": "Sources/HomeView.swift", "preview_device": "iPhone 17 Pro" }),
+            "swiftui-preview-cli",
+        ),
+        (
+            "prefire",
+            "tier1-apple-preview",
+            json!({ "backend": "prefire", "prefire_action": "mcp" }),
+            "prefire",
+        ),
+    ] {
+        let resp = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 450,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_preview",
+                    "arguments": extra_args
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "backend={backend}");
+        let payload: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["mode"], "plan");
+        assert_eq!(payload["backend"], backend);
+        assert_eq!(payload["tier"], expected_tier);
+        assert_eq!(payload["command"][0], expected_bin);
+    }
+}
+
+#[tokio::test]
+async fn batch_and_flow_abort_when_lease_heartbeat_stops() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct HeartbeatAbortDriver {
+        id: String,
+        sessions: SessionRegistry,
+        session_id: String,
+        taps: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl IosDriver for HeartbeatAbortDriver {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::IphoneSim
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+        async fn health_check(&self) -> CoreResult<HealthReport> {
+            Ok(HealthReport {
+                device_id: self.id.clone(),
+                kind: DeviceKind::IphoneSim,
+                status: HealthStatus::Ready,
+                summary: "ok".into(),
+                details: vec![],
+                checked_at: Utc::now(),
+            })
+        }
+        async fn prepare(&self) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn install(&self, _: &AppArtifact) -> CoreResult<String> {
+            Ok("com.example.app".into())
+        }
+        async fn open(&self, _: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn terminate(&self, _: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn snapshot_ax(&self) -> CoreResult<AxSnapshot> {
+            Ok(AxSnapshot {
+                source: AxSource::X86Sim,
+                point_width: 393.0,
+                point_height: 852.0,
+                front_bundle_id: Some("com.example.app".into()),
+                rev: String::new(),
+                screen_identity: String::new(),
+                nodes: vec![AxNode {
+                    id: "btn.ok".into(),
+                    role: "button".into(),
+                    label: "OK".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 10.0,
+                        y: 100.0,
+                        w: 100.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                }],
+            }
+            .finalize())
+        }
+        async fn screenshot(&self, out_path: &Path) -> CoreResult<FrameMeta> {
+            let img = image::RgbImage::from_pixel(4, 4, image::Rgb([0, 0, 0]));
+            img.save(out_path).unwrap();
+            Ok(FrameMeta {
+                path: out_path.to_path_buf(),
+                width: 4,
+                height: 4,
+                bytes: 16,
+                captured_at: Utc::now(),
+            })
+        }
+        async fn tap(&self, _: f32, _: f32) -> CoreResult<()> {
+            self.taps.fetch_add(1, Ordering::SeqCst);
+            if let Some(hb) = self
+                .sessions
+                .device_heartbeat_guard(&self.session_id, &self.id)
+                .await
+            {
+                hb.stop();
+            }
+            Ok(())
+        }
+        async fn tap_target(&self, _: &TapTarget) -> CoreResult<()> {
+            self.tap(50.0, 120.0).await
+        }
+        async fn scroll(&self, _: ScrollDir, _: f32) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn set_appearance(&self, _: Appearance) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn park(&self) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "iosmux-mcp-hb-abort-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let lease_mgr = LeaseManager::at_dir(dir.join("leases"));
+    let dev_cfg: iosmux_core::DeviceConfig = serde_json::from_value(json!({
+        "id": "dev-hb",
+        "driver": "sim",
+        "kind": "iphone_sim",
+        "enabled": true,
+    }))
+    .unwrap();
+    let cfg = IosmuxConfig {
+        devices: vec![dev_cfg],
+        ..Default::default()
+    };
+
+    let taps = Arc::new(AtomicUsize::new(0));
+    let dummy_router = Arc::new(TaskRouter::new(vec![]));
+    let mut srv = McpServer::new(cfg, dummy_router).with_lease_manager(lease_mgr);
+    let drv = Arc::new(HeartbeatAbortDriver {
+        id: "dev-hb".into(),
+        sessions: srv.sessions.clone(),
+        session_id: "sess-hb".into(),
+        taps: Arc::clone(&taps),
+    });
+    srv.router = Arc::new(TaskRouter::new(vec![drv]));
+
+    // 1. `iosmux_batch` with 2 tap steps: step 1 stops heartbeat -> step 2 MUST abort with CONFLICT/fencing!
+    let batch_resp = srv
+        .handle_jsonrpc_for_session(
+            "sess-hb",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_batch",
+                    "arguments": {
+                        "device_id": "dev-hb",
+                        "steps": [
+                            { "op": "tap", "text": "OK" },
+                            { "op": "tap", "text": "OK" }
+                        ],
+                        "final_observe": false
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_resp["result"]["isError"], true);
+    let batch_err: Value =
+        serde_json::from_str(batch_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_err["error"]["code"], "CONFLICT");
+    assert!(
+        batch_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("fencing")
+    );
+    assert_eq!(
+        taps.load(Ordering::SeqCst),
+        1,
+        "step 2 of iosmux_batch must not run after heartbeat stops"
+    );
+
+    // 2. `iosmux_flow` with 2 tap steps: step 1 stops heartbeat -> step 2 MUST abort via HeartbeatPulsingDriver!
+    taps.store(0, Ordering::SeqCst);
+    let flow_resp = srv
+        .handle_jsonrpc_for_session(
+            "sess-hb",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_flow",
+                    "arguments": {
+                        "device_id": "dev-hb",
+                        "flow": {
+                            "name": "hb-abort-flow",
+                            "steps": [
+                                { "op": "tap", "text": "OK" },
+                                { "op": "tap", "text": "OK" }
+                            ]
+                        }
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(flow_resp["result"]["isError"], true);
+    let flow_err: Value =
+        serde_json::from_str(flow_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(flow_err["error"]["code"], "CONFLICT");
+    assert!(
+        flow_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("fencing")
+    );
+    assert_eq!(
+        taps.load(Ordering::SeqCst),
+        1,
+        "step 2 of iosmux_flow must not run after heartbeat stops"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn closed_or_missing_session_never_resurrects_in_dev_or_mutation_guard_and_heartbeat_scales()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct CountInstallOpenDriver {
+        id: String,
+        host: Option<String>,
+        install_calls: Arc<AtomicUsize>,
+        open_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl IosDriver for CountInstallOpenDriver {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::IphoneSim
+        }
+        fn host_name(&self) -> Option<&str> {
+            self.host.as_deref()
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities {
+                supports_simulator_app: true,
+                native_ax_tree: true,
+                ..Default::default()
+            }
+        }
+        async fn health_check(&self) -> CoreResult<HealthReport> {
+            Ok(HealthReport {
+                device_id: self.id.clone(),
+                kind: DeviceKind::IphoneSim,
+                status: HealthStatus::Ready,
+                summary: "ready".into(),
+                details: vec![],
+                checked_at: Utc::now(),
+            })
+        }
+        async fn prepare(&self) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn install(&self, _: &AppArtifact) -> CoreResult<String> {
+            self.install_calls.fetch_add(1, Ordering::SeqCst);
+            Ok("com.example.demo".into())
+        }
+        async fn open(&self, _: &str) -> CoreResult<()> {
+            self.open_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn terminate(&self, _: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn snapshot_ax(&self) -> CoreResult<AxSnapshot> {
+            Ok(AxSnapshot {
+                source: AxSource::X86Sim,
+                point_width: 393.0,
+                point_height: 852.0,
+                front_bundle_id: Some("com.example.demo".into()),
+                rev: String::new(),
+                screen_identity: String::new(),
+                nodes: vec![],
+            }
+            .finalize())
+        }
+        async fn screenshot(&self, out_path: &Path) -> CoreResult<FrameMeta> {
+            Ok(FrameMeta {
+                path: out_path.to_path_buf(),
+                width: 4,
+                height: 4,
+                bytes: 16,
+                captured_at: Utc::now(),
+            })
+        }
+        async fn tap(&self, _: f32, _: f32) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn scroll(&self, _: ScrollDir, _: f32) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn set_appearance(&self, _: Appearance) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn park(&self) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "iosmux-mcp-r2-unit-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let demo_app = dir.join("Demo.app");
+    std::fs::create_dir_all(&demo_app).unwrap();
+    std::fs::write(demo_app.join("Info.plist"), "<plist/>").unwrap();
+
+    let mut hosts = HashMap::new();
+    hosts.insert(
+        "mac-long".to_string(),
+        iosmux_core::HostConfig {
+            transport: iosmux_core::HostTransport::Local,
+            lock_timeout_secs: Some(600),
+            ..Default::default()
+        },
+    );
+    hosts.insert(
+        "mac-short".to_string(),
+        iosmux_core::HostConfig {
+            transport: iosmux_core::HostTransport::Local,
+            lock_timeout_secs: Some(120),
+            ..Default::default()
+        },
+    );
+
+    let dev_long: iosmux_core::DeviceConfig = serde_json::from_value(json!({
+        "id": "dev-long",
+        "driver": "sim",
+        "kind": "iphone_sim",
+        "host": "mac-long",
+        "enabled": true,
+    }))
+    .unwrap();
+    let dev_short: iosmux_core::DeviceConfig = serde_json::from_value(json!({
+        "id": "dev-short",
+        "driver": "sim",
+        "kind": "iphone_sim",
+        "host": "mac-short",
+        "enabled": true,
+    }))
+    .unwrap();
+    let cfg = IosmuxConfig {
+        hosts,
+        devices: vec![dev_long, dev_short],
+        ..Default::default()
+    };
+
+    let install_calls = Arc::new(AtomicUsize::new(0));
+    let open_calls = Arc::new(AtomicUsize::new(0));
+    let drv_long = Arc::new(CountInstallOpenDriver {
+        id: "dev-long".into(),
+        host: Some("mac-long".into()),
+        install_calls: Arc::clone(&install_calls),
+        open_calls: Arc::clone(&open_calls),
+    });
+    let drv_short = Arc::new(CountInstallOpenDriver {
+        id: "dev-short".into(),
+        host: Some("mac-short".into()),
+        install_calls: Arc::clone(&install_calls),
+        open_calls: Arc::clone(&open_calls),
+    });
+    let router = Arc::new(TaskRouter::new(vec![drv_long, drv_short]));
+    let lease_mgr = LeaseManager::at_dir(dir.join("leases"));
+    let srv = McpServer::new(cfg, router).with_lease_manager(lease_mgr);
+
+    // 1. Heartbeat max_idle_secs covers host effective_lock_timeout_secs() + device timeout (min 300s).
+    assert_eq!(srv.device_heartbeat_max_idle_secs("dev-long"), 690);
+    assert_eq!(srv.device_heartbeat_max_idle_secs("dev-short"), 300);
+    assert_eq!(srv.device_heartbeat_max_idle_secs("unknown-dev"), 300);
+
+    // 2. Removed session: neither `acquire_device_mutation_guard` nor `dev_tool_inner`
+    //    may recreate the session, acquire a lease, or call `install`/`open`.
+    let guard_err = srv
+        .acquire_device_mutation_guard("ghost-sid", "dev-long", "dev", 0)
+        .await
+        .err()
+        .expect("missing session must fail acquire_device_mutation_guard");
+    assert!(guard_err.contains("closed or expired"), "got: {guard_err}");
+    assert_eq!(srv.active_session_count(), 0);
+    assert!(srv.lease_manager().list().unwrap().is_empty());
+
+    let dev_err = srv
+        .dev_tool_inner(
+            "ghost-sid",
+            json!({
+                "target": demo_app.display().to_string(),
+                "device_id": "dev-long",
+                "mode": "run",
+                "include_image": false,
+            }),
+        )
+        .await
+        .err()
+        .expect("missing session must fail dev_tool_inner after build stage");
+    assert!(dev_err.contains("closed or expired"), "got: {dev_err}");
+    assert_eq!(srv.active_session_count(), 0);
+    assert!(srv.lease_manager().list().unwrap().is_empty());
+    assert_eq!(install_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(open_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Closing session (`closing == true`): `dev_tool_inner` also refuses to lease or mutate.
+    let (closing_sid, closing_arc) = srv.sessions.create_http_session();
+    closing_arc.lock().await.closing = true;
+    let closing_err = srv
+        .dev_tool_inner(
+            &closing_sid,
+            json!({
+                "target": demo_app.display().to_string(),
+                "device_id": "dev-long",
+                "mode": "run",
+                "include_image": false,
+            }),
+        )
+        .await
+        .err()
+        .expect("closing session must fail dev_tool_inner");
+    assert!(
+        closing_err.contains("closed or expired"),
+        "got: {closing_err}"
+    );
+    assert!(srv.lease_manager().list().unwrap().is_empty());
+    assert_eq!(install_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(open_calls.load(Ordering::SeqCst), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn sprint_d_protocol_security_schema_and_validator_regressions() {
+    let sim = Arc::new(StubDriver {
+        id: "macbox-iphone".into(),
+        kind: DeviceKind::IphoneSim,
+        caps: DriverCapabilities {
+            supports_source_build: true,
+            supports_simulator_app: true,
+            native_ax_tree: true,
+            ..Default::default()
+        },
+    });
+    let router = Arc::new(TaskRouter::new(vec![sim]));
+    let srv = McpServer::new(IosmuxConfig::default(), router);
+
+    // 1. JSON-RPC 2.0 validation: non-object, wrong version, missing id on non-notification
+    let non_obj = srv.handle_message(json!([1, 2, 3])).await.unwrap();
+    assert_eq!(non_obj["error"]["code"], -32600);
+
+    let bad_ver = srv
+        .handle_message(json!({ "jsonrpc": "1.0", "id": 1, "method": "ping" }))
+        .await
+        .unwrap();
+    assert_eq!(bad_ver["error"]["code"], -32600);
+
+    let missing_id = srv
+        .handle_message(json!({ "jsonrpc": "2.0", "method": "ping" }))
+        .await
+        .unwrap();
+    assert_eq!(missing_id["error"]["code"], -32600);
+
+    // Legacy `initialized` and `notifications/*` notifications still produce None
+    assert!(
+        srv.handle_message(json!({ "jsonrpc": "2.0", "method": "initialized" }))
+            .await
+            .is_none()
+    );
+    assert!(
+        srv.handle_message(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+            .await
+            .is_none()
+    );
+
+    // 2. initialize negotiates protocolVersion against allowlist (does not echo garbage)
+    let init_bad = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": { "protocolVersion": "evil-9999" }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(init_bad["result"]["protocolVersion"], "2025-11-25");
+
+    // 3. resources/read unknown URI returns -32002; AX resource is fenced
+    let r_unk = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": "iosmux://unknown" }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(r_unk["error"]["code"], -32002);
+
+    let r_ax = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/read",
+            "params": { "uri": "iosmux://device/macbox-iphone/ax" }
+        }))
+        .await
+        .unwrap();
+    let ax_txt = r_ax["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(ax_txt.starts_with("<untrusted source=\"ax\">"));
+    assert!(ax_txt.ends_with("</untrusted>"));
+
+    // 4. tools/call with missing or non-string params.name returns -32602
+    let missing_name = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "arguments": {} }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(missing_name["error"]["code"], -32602);
+
+    let non_str_name = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": 42, "arguments": {} }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(non_str_name["error"]["code"], -32602);
+
+    // 5. iosmux_preview port cap <= 65435 in schema and checked_add in handler
+    assert!(
+        srv.validate_tool_call(
+            "iosmux_preview",
+            &json!({ "backend": "webkit", "port": 65500 })
+        )
+        .is_err()
+    );
+    assert!(
+        srv.validate_tool_call(
+            "iosmux_preview",
+            &json!({ "backend": "webkit", "port": 65435 })
+        )
+        .is_ok()
+    );
+
+    // 6. iosmux_tap return_diff is fenced
+    let tap_diff = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_tap",
+                "arguments": {
+                    "device_id": "macbox-iphone",
+                    "text": "General",
+                    "return_diff": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    let diff_txt = tap_diff["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(diff_txt.starts_with("<untrusted source=\"ax_diff\">"));
+    assert!(diff_txt.ends_with("</untrusted>"));
+
+    // 7. record_tool_call redacts nested secrets in iosmux_batch
+    let rec_path = std::env::temp_dir().join(format!(
+        "iosmux-mcp-secret-rec-{}.jsonl",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let rec_srv = srv.clone().with_record_path(rec_path.clone());
+    let batch_secret = rec_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_batch",
+                "arguments": {
+                    "device_id": "macbox-iphone",
+                    "steps": [
+                        { "op": "type", "text": "super-secret-password", "secret": true }
+                    ],
+                    "continue_on_error": true,
+                    "final_observe": false
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(batch_secret["result"]["isError"], false);
+    let rec_raw = std::fs::read_to_string(&rec_path).unwrap();
+    assert!(
+        !rec_raw.contains("super-secret-password"),
+        "nested secret must be redacted from JSONL recording: {rec_raw}"
+    );
+    assert!(rec_raw.contains("[REDACTED]"));
+    let _ = std::fs::remove_file(&rec_path);
+
+    // 8. Schema annotations & pool ttl default
+    let audit_def = crate::schema::tool_schema_ref("iosmux_audit").unwrap();
+    assert_eq!(audit_def["annotations"]["readOnlyHint"], false);
+    let maestro_def = crate::schema::tool_schema_ref("iosmux_maestro").unwrap();
+    assert_eq!(maestro_def["annotations"]["readOnlyHint"], true);
+    let env_def = crate::schema::tool_schema_ref("iosmux_env").unwrap();
+    assert_eq!(env_def["annotations"]["destructiveHint"], true);
+    let pool_def = crate::schema::tool_schema_ref("iosmux_pool").unwrap();
+    assert_eq!(pool_def["annotations"]["destructiveHint"], true);
+    assert_eq!(
+        pool_def["inputSchema"]["properties"]["ttl"]["default"],
+        1800
+    );
+    assert!(
+        pool_def["description"]
+            .as_str()
+            .unwrap()
+            .contains("ephemeral_*")
+    );
+
+    // 9. Validator numeric equality for const/enum (`1 == 1.0`)
+    let num_schema = json!({
+        "type": "object",
+        "properties": {
+            "c": { "const": 1.0 },
+            "e": { "enum": [1.0, 2.0] }
+        },
+        "additionalProperties": false
+    });
+    assert!(validate_tool_arguments("num_test", &num_schema, &json!({ "c": 1, "e": 2 })).is_ok());
+
+    // 10. HTTP loopback/origin hardening helpers
+    assert!(http::is_allowed_host_header("127.0.0.2:8931", true));
+    assert!(http::is_allowed_origin(
+        "http://127.0.0.2:3000",
+        Some("127.0.0.2:8931"),
+        true
+    ));
+    assert!(http::is_allowed_origin(
+        "https://100.64.0.1:3000",
+        Some("100.64.0.1:8931"),
+        false
+    ));
+    assert!(!http::is_allowed_origin(
+        "https://evil.example",
+        Some("100.64.0.1:8931"),
+        false
+    ));
+    assert!(!http::is_allowed_origin(
+        "https://100.64.0.1:3000",
+        None,
+        false
+    ));
+
+    // 11. HTTP initialize rejects missing id & existing Mcp-Session-Id, and shutdown releases sessions
+    let http_srv = McpServer::new(IosmuxConfig::default(), Arc::clone(&srv.router));
+    let (addr, handle) = http_srv
+        .bind_http(HttpMcpOptions {
+            bind: "127.0.0.1:0".into(),
+            bearer_token: None,
+            allow_insecure_remote: false,
+            session_idle_timeout_secs: 60,
+        })
+        .await
+        .unwrap();
+
+    async fn raw_post(
+        addr: std::net::SocketAddr,
+        extra_hdr: Option<(&str, &str)>,
+        body: &str,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        if let Some((k, v)) = extra_hdr {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    // initialize without id -> 400 and does NOT leak a session
+    let init_no_id = raw_post(
+        addr,
+        None,
+        r#"{"jsonrpc":"2.0","method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert!(init_no_id.starts_with("HTTP/1.1 400"), "got: {init_no_id}");
+    assert_eq!(http_srv.active_session_count(), 0);
+
+    // valid initialize -> 200 and allocates 1 session
+    let init_ok = raw_post(
+        addr,
+        None,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert!(init_ok.starts_with("HTTP/1.1 200"), "got: {init_ok}");
+    let sid = init_ok
+        .lines()
+        .find_map(|l| l.strip_prefix("Mcp-Session-Id: "))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(http_srv.active_session_count(), 1);
+
+    // initialize with existing Mcp-Session-Id -> 400 and does NOT mint a second session
+    let init_dup = raw_post(
+        addr,
+        Some(("Mcp-Session-Id", &sid)),
+        r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert!(init_dup.starts_with("HTTP/1.1 400"), "got: {init_dup}");
+    assert_eq!(http_srv.active_session_count(), 1);
+
+    // shutdown releases all active sessions cleanly
+    handle.shutdown().await.unwrap();
+    assert_eq!(http_srv.active_session_count(), 0);
+}

@@ -181,21 +181,31 @@ pub trait IosDriver: Send + Sync {
     /// Fill multiple form fields in a single operation (default falls back to `tap_target` + `type_text`).
     async fn fill_form(&self, fields: &[(String, String)], submit: bool) -> Result<()> {
         for (target_label, value) in fields {
-            let target = if target_label.starts_with('@') {
-                TapTarget::Ref {
+            let (target, is_secret) = if target_label.starts_with('@') {
+                let target = TapTarget::Ref {
                     ref_id: target_label.clone(),
-                }
+                };
+                let secret_from_ax = match self.snapshot_ax().await {
+                    Ok(snap) => snap.resolve_target(&target).is_some_and(|node| {
+                        node.is_secure
+                            || crate::types::is_secure_role_or_label(&node.role, &node.label)
+                    }),
+                    Err(_) => false,
+                };
+                (target, secret_from_ax)
             } else {
-                TapTarget::Text {
-                    query: target_label.clone(),
-                }
+                (
+                    TapTarget::Text {
+                        query: target_label.clone(),
+                    },
+                    crate::types::is_secure_role_or_label("", target_label),
+                )
             };
             self.tap_target(&target).await?;
-            let is_secret = crate::types::is_secure_role_or_label("", target_label);
             self.type_text(value, is_secret).await?;
         }
         if submit {
-            let _ = self.press_key(&KeyAction::Enter).await;
+            self.press_key(&KeyAction::Enter).await?;
         }
         Ok(())
     }
@@ -381,8 +391,11 @@ pub trait IosDriver: Send + Sync {
     /// Launch an application with custom launch arguments and environment variables.
     /// Defaults to plain `open(bundle_id)` when options are empty.
     async fn launch_app(&self, bundle_id: &str, opts: &LaunchOptions) -> Result<()> {
-        if opts.args.is_empty() && opts.env.is_empty() && !opts.terminate_running {
-            return self.open(bundle_id).await;
+        if !opts.args.is_empty() || !opts.env.is_empty() {
+            return Err(IosmuxError::Unsupported {
+                driver: self.id().into(),
+                op: "launch_app (args/env)".into(),
+            });
         }
         if opts.terminate_running {
             let _ = self.terminate(bundle_id).await;
@@ -609,5 +622,189 @@ pub trait IosDriver: Send + Sync {
             driver: self.id().into(),
             op: "ax_action".into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{AxNode, AxSource, HealthStatus, RectF32};
+    use std::sync::Mutex;
+
+    struct DefaultDriverMock {
+        typed: Mutex<Vec<(String, bool)>>,
+        terminated: Mutex<Vec<String>>,
+        opened: Mutex<Vec<String>>,
+        fail_enter: bool,
+    }
+
+    #[async_trait]
+    impl IosDriver for DefaultDriverMock {
+        fn id(&self) -> &str {
+            "mock-default"
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::X86Sim
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+        async fn health_check(&self) -> Result<HealthReport> {
+            Ok(HealthReport {
+                device_id: "mock-default".into(),
+                kind: DeviceKind::X86Sim,
+                status: HealthStatus::Ready,
+                summary: "ok".into(),
+                details: vec![],
+                checked_at: chrono::Utc::now(),
+            })
+        }
+        async fn prepare(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn install(&self, _: &AppArtifact) -> Result<String> {
+            Ok("com.test".into())
+        }
+        async fn open(&self, bundle_id: &str) -> Result<()> {
+            self.opened.lock().unwrap().push(bundle_id.to_string());
+            Ok(())
+        }
+        async fn terminate(&self, bundle_id: &str) -> Result<()> {
+            self.terminated.lock().unwrap().push(bundle_id.to_string());
+            Ok(())
+        }
+        async fn snapshot_ax(&self) -> Result<AxSnapshot> {
+            Ok(AxSnapshot {
+                source: AxSource::X86Sim,
+                point_width: 393.0,
+                point_height: 852.0,
+                front_bundle_id: Some("com.test".into()),
+                rev: String::new(),
+                screen_identity: String::new(),
+                nodes: vec![
+                    AxNode {
+                        id: "email".into(),
+                        ref_id: Some("@e1".into()),
+                        role: "TextField".into(),
+                        label: "Email".into(),
+                        clickable: true,
+                        frame: RectF32 {
+                            x: 16.0,
+                            y: 120.0,
+                            w: 360.0,
+                            h: 44.0,
+                        },
+                        ..Default::default()
+                    },
+                    AxNode {
+                        id: "pw".into(),
+                        ref_id: Some("@e2".into()),
+                        role: "SecureTextField".into(),
+                        label: "Password".into(),
+                        clickable: true,
+                        frame: RectF32 {
+                            x: 16.0,
+                            y: 180.0,
+                            w: 360.0,
+                            h: 44.0,
+                        },
+                        ..Default::default()
+                    },
+                ],
+            }
+            .finalize())
+        }
+        async fn screenshot(&self, out_path: &Path) -> Result<FrameMeta> {
+            Ok(FrameMeta {
+                path: out_path.to_path_buf(),
+                width: 1,
+                height: 1,
+                bytes: 0,
+                captured_at: chrono::Utc::now(),
+            })
+        }
+        async fn tap(&self, _: f32, _: f32) -> Result<()> {
+            Ok(())
+        }
+        async fn scroll(&self, _: ScrollDir, _: f32) -> Result<()> {
+            Ok(())
+        }
+        async fn set_appearance(&self, _: Appearance) -> Result<()> {
+            Ok(())
+        }
+        async fn park(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn type_text(&self, text: &str, secret: bool) -> Result<()> {
+            self.typed.lock().unwrap().push((text.to_string(), secret));
+            Ok(())
+        }
+        async fn press_key(&self, key: &KeyAction) -> Result<()> {
+            if self.fail_enter && *key == KeyAction::Enter {
+                return Err(IosmuxError::Unsupported {
+                    driver: self.id().into(),
+                    op: "press_key".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn default_launch_app_rejects_args_or_env_and_supports_terminate_fallback() {
+        let drv = DefaultDriverMock {
+            typed: Mutex::new(vec![]),
+            terminated: Mutex::new(vec![]),
+            opened: Mutex::new(vec![]),
+            fail_enter: false,
+        };
+
+        let mut with_args = LaunchOptions::default();
+        with_args.args.push("--uitesting".into());
+        assert!(matches!(
+            drv.launch_app("com.test", &with_args).await,
+            Err(IosmuxError::Unsupported { ref op, .. }) if op == "launch_app (args/env)"
+        ));
+
+        let mut with_env = LaunchOptions::default();
+        with_env.env.insert("FOO".into(), "1".into());
+        assert!(matches!(
+            drv.launch_app("com.test", &with_env).await,
+            Err(IosmuxError::Unsupported { ref op, .. }) if op == "launch_app (args/env)"
+        ));
+
+        let term_only = LaunchOptions {
+            terminate_running: true,
+            ..Default::default()
+        };
+        drv.launch_app("com.test", &term_only).await.unwrap();
+        assert_eq!(drv.terminated.lock().unwrap().as_slice(), ["com.test"]);
+        assert_eq!(drv.opened.lock().unwrap().as_slice(), ["com.test"]);
+    }
+
+    #[tokio::test]
+    async fn default_fill_form_marks_secure_ref_fields_secret_and_propagates_submit_error() {
+        let drv = DefaultDriverMock {
+            typed: Mutex::new(vec![]),
+            terminated: Mutex::new(vec![]),
+            opened: Mutex::new(vec![]),
+            fail_enter: true,
+        };
+
+        let fields = vec![
+            ("@e1".to_string(), "user@example.com".to_string()),
+            ("@e2".to_string(), "hunter2".to_string()),
+        ];
+        let err = drv.fill_form(&fields, true).await.unwrap_err();
+        assert!(matches!(err, IosmuxError::Unsupported { ref op, .. } if op == "press_key"));
+
+        let typed = drv.typed.lock().unwrap();
+        assert_eq!(
+            typed.as_slice(),
+            [
+                ("user@example.com".to_string(), false),
+                ("hunter2".to_string(), true),
+            ]
+        );
     }
 }

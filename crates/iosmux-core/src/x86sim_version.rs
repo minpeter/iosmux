@@ -191,10 +191,27 @@ pub fn detect_x86sim_version_with_env(
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+
     let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_status)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -209,18 +226,15 @@ pub fn detect_x86sim_version_with_env(
                 return None;
             }
         }
+    };
+    if !status.success() {
+        return None;
     }
-    let mut stdout = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout);
-    }
+    let stdout = stdout_thread.join().unwrap_or_default();
     if let Some(ver) = parse_x86sim_version(&stdout) {
         return Some(ver);
     }
-    let mut stderr = String::new();
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut stderr);
-    }
+    let stderr = stderr_thread.join().unwrap_or_default();
     parse_x86sim_version(&stderr)
 }
 
@@ -342,5 +356,39 @@ mod tests {
         ));
         assert!(!should_disable_shared_jitcache_autosave(None, Some(&v19_1)));
         assert!(!should_disable_shared_jitcache_autosave(None, Some(&v20)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_version_drains_large_output_and_requires_success_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("iosmux-x86sim-ver-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Script writing >100 KiB to stdout (exceeding 64 KiB Linux pipe buffer) before version banner.
+        let large_bin = dir.join("large-x86sim");
+        std::fs::write(
+            &large_bin,
+            "#!/bin/sh\nprintf 'x86Sim 0.19.1 (test)\\n'\nhead -c 131072 /dev/zero | tr '\\0' 'a'\nprintf '\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&large_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ver = detect_x86sim_version_with_env(large_bin.to_str().unwrap(), &[]);
+        assert_eq!(ver, Some(X86SimVersion::new(0, 19, 1, None)));
+
+        // Non-zero exit must be rejected even if stdout contains a semver-looking string.
+        let fail_bin = dir.join("fail-x86sim");
+        std::fs::write(&fail_bin, "#!/bin/sh\necho 'x86Sim 0.19.1'\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            detect_x86sim_version_with_env(fail_bin.to_str().unwrap(), &[]),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

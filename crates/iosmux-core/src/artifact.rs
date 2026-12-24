@@ -617,7 +617,8 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
         }
     };
 
-    let vphone_compat = if (format == "ipa" && !is_sim_plat)
+    let has_arm64_or_unknown = macho.is_none() || has_arm64;
+    let vphone_compat = if (format == "ipa" && !is_sim_plat && has_arm64_or_unknown)
         || (is_dev_plat && has_arm64 && !encrypted)
     {
         LaneCompatibility {
@@ -642,14 +643,18 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
         LaneCompatibility {
             lane: "vphone".into(),
             compatible: false,
-            reason: "vphone ARM64 VM requires a decrypted device .ipa".into(),
+            reason: if format == "ipa" && macho.is_some() && !has_arm64 {
+                "vphone ARM64 VM requires an arm64 binary slice (none found in .ipa)".into()
+            } else {
+                "vphone ARM64 VM requires a decrypted device .ipa".into()
+            },
             suggested_action: Some(
                 "pack arm64 ios-device .app into .ipa via `iosmux artifact pack`".into(),
             ),
         }
     };
 
-    let usb_compat = if (format == "ipa" && !is_sim_plat)
+    let usb_compat = if (format == "ipa" && !is_sim_plat && has_arm64_or_unknown)
         || (is_dev_plat && has_arm64 && has_sig && has_prov)
     {
         let mut reason: String = if format == "ipa" {
@@ -825,8 +830,14 @@ fn extract_plist_string(xml: &str, key: &str) -> Option<String> {
     let needle = format!("<key>{key}</key>");
     let idx = xml.find(&needle)?;
     let rest = &xml[idx + needle.len()..];
-    let s_start = rest.find("<string>")? + "<string>".len();
-    let after = &rest[s_start..];
+    let bound = [rest.find("<key>"), rest.find("</dict>")]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(rest.len());
+    let window = &rest[..bound];
+    let s_start = window.find("<string>")? + "<string>".len();
+    let after = &window[s_start..];
     let s_end = after.find("</string>")?;
     let val = after[..s_end].trim();
     if val.is_empty() {
@@ -969,41 +980,146 @@ pub async fn unpack_ipa_to_app(ipa_path: &Path, out_dir: &Path) -> Result<PathBu
     })
 }
 
-/// Re-sign an `.ipa` using `zsign` (cross-platform Linux/macOS) or macOS `codesign`.
-/// Never echoes `.p12` password in returned error messages.
+async fn run_codesign_app(ident: &str, app_dir: &Path) -> Result<String> {
+    let mut cmd = Command::new("codesign");
+    cmd.args([
+        "--force",
+        "--deep",
+        "--sign",
+        ident,
+        "--",
+        &app_dir.display().to_string(),
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| IosmuxError::Timeout {
+            cmd: "codesign".into(),
+            timeout_secs: 120,
+        })?
+        .map_err(|e| IosmuxError::spawn_failed("codesign", e))?;
+    if !out.status.success() {
+        return Err(IosmuxError::command_failed_with_output(
+            "codesign",
+            out.status,
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stderr).trim().to_string())
+}
+
+async fn copy_app_bundle(src: &Path, dst: &Path) -> Result<()> {
+    let cp_out = Command::new("cp")
+        .arg("-R")
+        .arg("--")
+        .arg(src)
+        .arg(dst)
+        .output()
+        .await
+        .map_err(|e| IosmuxError::spawn_failed("cp", e))?;
+    if !cp_out.status.success() {
+        return Err(IosmuxError::command_failed_with_output(
+            "cp -R",
+            cp_out.status,
+            &String::from_utf8_lossy(&cp_out.stdout),
+            &String::from_utf8_lossy(&cp_out.stderr),
+        ));
+    }
+    Ok(())
+}
+
+/// Re-sign an `.ipa` or `.app` using `zsign` (cross-platform Linux/macOS) or macOS `codesign`.
+/// When using `codesign`, always signs the `.app` bundle BEFORE packing into an `.ipa` and
+/// honors `opts.output_path`. Never echoes `.p12` password in returned error messages.
 pub async fn resign_artifact(opts: &ResignOptions) -> Result<ResignResult> {
     if let Some(ref ident) = opts.codesign_identity {
-        let mut cmd = Command::new("codesign");
-        cmd.args([
-            "--force",
-            "--deep",
-            "--sign",
-            ident,
-            &opts.input_path.display().to_string(),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
-            .await
-            .map_err(|_| IosmuxError::Timeout {
-                cmd: "codesign".into(),
-                timeout_secs: 120,
-            })?
-            .map_err(|e| IosmuxError::spawn_failed("codesign", e))?;
-        if !out.status.success() {
-            return Err(IosmuxError::command_failed_with_output(
-                "codesign",
-                out.status,
-                &String::from_utf8_lossy(&out.stdout),
-                &String::from_utf8_lossy(&out.stderr),
-            ));
+        let out_is_ipa = opts
+            .output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ipa"));
+
+        if !opts.input_path.is_dir() {
+            // Input is an `.ipa`: unpack -> embed profile -> codesign `.app` -> pack to `output_path`
+            let stage = create_unique_private_stage_dir("iosmux-codesign")?;
+            let res = async {
+                let app_dir = unpack_ipa_to_app(&opts.input_path, &stage).await?;
+                if let Some(ref mp) = opts.mobileprovision_path {
+                    std::fs::copy(mp, app_dir.join("embedded.mobileprovision"))?;
+                }
+                let detail = run_codesign_app(ident, &app_dir).await?;
+                let packed = pack_app_to_ipa(&app_dir, &opts.output_path).await?;
+                Ok::<_, IosmuxError>((packed, detail))
+            }
+            .await;
+            let _ = std::fs::remove_dir_all(&stage);
+            let (packed, detail) = res?;
+            return Ok(ResignResult {
+                tool: "codesign".into(),
+                input_path: opts.input_path.display().to_string(),
+                output_path: packed.display().to_string(),
+                bundle_id_override: opts.bundle_id_override.clone(),
+                detail,
+            });
         }
+
+        if out_is_ipa {
+            // Input is a `.app`, output is an `.ipa`: stage copy -> sign `.app` FIRST -> pack `.ipa`
+            let stage = create_unique_private_stage_dir("iosmux-codesign")?;
+            let app_name = opts
+                .input_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("App.app");
+            let staged_app = stage.join(app_name);
+            let res = async {
+                copy_app_bundle(&opts.input_path, &staged_app).await?;
+                if let Some(ref mp) = opts.mobileprovision_path {
+                    std::fs::copy(mp, staged_app.join("embedded.mobileprovision"))?;
+                }
+                let detail = run_codesign_app(ident, &staged_app).await?;
+                let packed = pack_app_to_ipa(&staged_app, &opts.output_path).await?;
+                Ok::<_, IosmuxError>((packed, detail))
+            }
+            .await;
+            let _ = std::fs::remove_dir_all(&stage);
+            let (packed, detail) = res?;
+            return Ok(ResignResult {
+                tool: "codesign".into(),
+                input_path: opts.input_path.display().to_string(),
+                output_path: packed.display().to_string(),
+                bundle_id_override: opts.bundle_id_override.clone(),
+                detail,
+            });
+        }
+
+        let target_app =
+            if !opts.output_path.as_os_str().is_empty() && opts.output_path != opts.input_path {
+                if opts.output_path.exists() {
+                    let _ = std::fs::remove_dir_all(&opts.output_path);
+                }
+                if let Some(parent) = opts.output_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                copy_app_bundle(&opts.input_path, &opts.output_path).await?;
+                opts.output_path.clone()
+            } else {
+                opts.input_path.clone()
+            };
+        if let Some(ref mp) = opts.mobileprovision_path {
+            std::fs::copy(mp, target_app.join("embedded.mobileprovision"))?;
+        }
+        let detail = run_codesign_app(ident, &target_app).await?;
         return Ok(ResignResult {
             tool: "codesign".into(),
             input_path: opts.input_path.display().to_string(),
-            output_path: opts.input_path.display().to_string(),
+            output_path: target_app.display().to_string(),
             bundle_id_override: opts.bundle_id_override.clone(),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            detail,
         });
     }
 
@@ -1361,6 +1477,52 @@ mod tests {
                 .compatible
         );
 
+        let _ = std::fs::remove_file(&ipa_path);
+    }
+
+    #[test]
+    fn extract_plist_string_respects_key_boundary_and_vphone_checks_arm64() {
+        let xml = "<plist><dict><key>EmptyKey</key><integer>42</integer><key>Other</key><string>Wrong</string></dict></plist>";
+        assert_eq!(extract_plist_string(xml, "EmptyKey"), None);
+        assert_eq!(extract_plist_string(xml, "Other").as_deref(), Some("Wrong"));
+
+        // x86_64-only .ipa must NOT be marked compatible with vphone or usb
+        let plist = br#"<plist><dict><key>CFBundleIdentifier</key><string>com.demo.x86</string><key>CFBundleExecutable</key><string>X86App</string></dict></plist>"#;
+        let mut macho = vec![0u8; 64];
+        macho[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        macho[4..8].copy_from_slice(&CPU_TYPE_X86_64.to_le_bytes());
+        macho[16..20].copy_from_slice(&1u32.to_le_bytes());
+        macho[32..36].copy_from_slice(&LC_BUILD_VERSION.to_le_bytes());
+        macho[36..40].copy_from_slice(&24u32.to_le_bytes());
+        macho[40..44].copy_from_slice(&PLATFORM_IOS.to_le_bytes());
+
+        let zip_bytes = build_synthetic_zip(&[
+            ("Payload/X86App.app/Info.plist", plist, false),
+            ("Payload/X86App.app/X86App", &macho, false),
+        ]);
+        let ipa_path = std::env::temp_dir().join(format!(
+            "iosmux-x86-ipa-test-{}.ipa",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&ipa_path, &zip_bytes).unwrap();
+        let rep = inspect_artifact_for_lanes(&ipa_path).unwrap();
+        assert!(
+            !rep.lanes
+                .iter()
+                .find(|l| l.lane == "vphone")
+                .unwrap()
+                .compatible
+        );
+        assert!(
+            !rep.lanes
+                .iter()
+                .find(|l| l.lane == "usb")
+                .unwrap()
+                .compatible
+        );
         let _ = std::fs::remove_file(&ipa_path);
     }
 }

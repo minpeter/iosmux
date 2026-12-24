@@ -80,15 +80,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     psmisc \
     python3 \
-    squashfs-tools \
     tar \
     util-linux \
-    xz-utils \
     zstd \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Node 22 LTS with pinned SHA-256 checksum verification (zero npm runtime deps).
+# Install `xz-utils` ephemerally for `.tar.xz` extraction and purge in the same layer.
 RUN set -eux; \
+    apt-get update && apt-get install -y --no-install-recommends xz-utils; \
     case "${TARGETARCH:-amd64}" in \
       amd64) NODE_ARCH="x64"; EXPECTED_SHA="${NODE_SHA256_X64}" ;; \
       arm64) NODE_ARCH="arm64"; EXPECTED_SHA="${NODE_SHA256_ARM64}" ;; \
@@ -99,6 +99,8 @@ RUN set -eux; \
     echo "${EXPECTED_SHA}  /tmp/${TARBALL}" | sha256sum -c -; \
     tar -xJf "/tmp/${TARBALL}" -C /usr/local --strip-components=1; \
     rm -f "/tmp/${TARBALL}"; \
+    apt-get purge -y --auto-remove xz-utils; \
+    rm -rf /var/lib/apt/lists/*; \
     node -v
 
 # Create dedicated non-root runtime user `iosmux` (uid 10001).
@@ -119,7 +121,7 @@ RUN useradd --create-home --shell /bin/bash --uid 10001 iosmux \
     && chown -R iosmux:iosmux /opt/iosmux-fleet /home/iosmux/.local /home/iosmux/.cache /home/iosmux/.config
 
 WORKDIR /opt/iosmux-fleet
-COPY --chown=iosmux:iosmux node-agent/src/agent.ts ./node-agent/src/agent.ts
+COPY --chown=iosmux:iosmux node-agent/src/ ./node-agent/src/
 COPY worker/containers/burst-sim/entrypoint.sh ./entrypoint.sh
 COPY worker/containers/burst-sim/mount-runtime.sh ./mount-runtime.sh
 COPY worker/containers/burst-sim/hydrate-r2.py ./hydrate-r2.py

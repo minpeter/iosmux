@@ -366,16 +366,21 @@ impl EphemeralSimPool {
         let proc_pid = std::process::id();
         let proc_ticks = read_local_process_start_ticks(proc_pid);
         let proc_machine = local_hostname();
-        self.with_exclusive_registry(true, |registry, now| {
+        let host_name_owned = host_name.to_string();
+        let clone_name_owned = clone_name.clone();
+        let template_udid_owned = template_udid.to_string();
+        let owner_owned = owner.to_string();
+        let max_clones = spec.max_clones;
+        self.with_exclusive_registry_async(true, move |registry, now| {
             registry
                 .pending
-                .retain(|p| !(p.host_name == host_name && p.is_stale(now)));
-            check_host_capacity(registry, host_name, spec.max_clones, now)?;
+                .retain(|p| !(p.host_name == host_name_owned && p.is_stale(now)));
+            check_host_capacity(registry, &host_name_owned, max_clones, now)?;
             registry.pending.push(PendingEphemeralReservation {
-                name: clone_name.clone(),
-                host_name: host_name.to_string(),
-                template_udid: template_udid.to_string(),
-                owner: owner.to_string(),
+                name: clone_name_owned,
+                host_name: host_name_owned,
+                template_udid: template_udid_owned,
+                owner: owner_owned,
                 pid: Some(proc_pid),
                 proc_start_ticks: proc_ticks,
                 host_machine: Some(proc_machine),
@@ -383,7 +388,8 @@ impl EphemeralSimPool {
                 expires_at: now + Duration::seconds(PENDING_RESERVATION_TTL_SECS),
             });
             Ok(())
-        })?;
+        })
+        .await?;
 
         let clone_script = format!(
             "xcrun simctl clone {} {}",
@@ -398,7 +404,8 @@ impl EphemeralSimPool {
         {
             Ok(udid) => udid,
             Err(err) => {
-                self.remove_pending_best_effort(host_name, &clone_name);
+                self.remove_pending_best_effort_async(host_name, &clone_name)
+                    .await;
                 return Err(err);
             }
         };
@@ -441,30 +448,37 @@ impl EphemeralSimPool {
 
         // Promote pending reservation -> committed record IMMEDIATELY after `simctl clone`,
         // BEFORE optional `simctl boot`, so concurrent `reconcile_orphans` sees the UDID.
-        let persist_res = self.with_exclusive_registry(true, |registry, lock_now| {
-            registry.pending.retain(|p| {
-                !(p.host_name == host_name && (p.name == clone_name || p.is_stale(lock_now)))
-            });
-            check_host_capacity(registry, host_name, spec.max_clones, lock_now)?;
-            if registry
-                .records
-                .iter()
-                .any(|r| r.clone_udid == record.clone_udid)
-            {
-                return Err(IosmuxError::PhaseViolation {
-                    host: host_name.to_string(),
-                    detail: format!(
-                        "ephemeral simulator `{}` is already registered",
-                        record.clone_udid
-                    ),
+        let host_name_owned = host_name.to_string();
+        let clone_name_owned = clone_name.clone();
+        let record_to_insert = record.clone();
+        let persist_res = self
+            .with_exclusive_registry_async(true, move |registry, lock_now| {
+                registry.pending.retain(|p| {
+                    !(p.host_name == host_name_owned
+                        && (p.name == clone_name_owned || p.is_stale(lock_now)))
                 });
-            }
-            registry.records.push(record.clone());
-            Ok(())
-        });
+                check_host_capacity(registry, &host_name_owned, max_clones, lock_now)?;
+                if registry
+                    .records
+                    .iter()
+                    .any(|r| r.clone_udid == record_to_insert.clone_udid)
+                {
+                    return Err(IosmuxError::PhaseViolation {
+                        host: host_name_owned,
+                        detail: format!(
+                            "ephemeral simulator `{}` is already registered",
+                            record_to_insert.clone_udid
+                        ),
+                    });
+                }
+                registry.records.push(record_to_insert);
+                Ok(())
+            })
+            .await;
 
         if let Err(persist_err) = persist_res {
-            self.remove_pending_best_effort(host_name, &clone_name);
+            self.remove_pending_best_effort_async(host_name, &clone_name)
+                .await;
             self.rollback_delete(host, &clone_udid).await;
             return Err(persist_err);
         }
@@ -475,10 +489,13 @@ impl EphemeralSimPool {
                     Ok(permit) => Some(permit),
                     Err(lock_err) => {
                         self.rollback_delete(host, &clone_udid).await;
-                        let _ = self.with_exclusive_registry(true, |registry, _| {
-                            registry.records.retain(|r| r.clone_udid != clone_udid);
-                            Ok(())
-                        });
+                        let udid_to_remove = clone_udid.clone();
+                        let _ = self
+                            .with_exclusive_registry_async(true, move |registry, _| {
+                                registry.records.retain(|r| r.clone_udid != udid_to_remove);
+                                Ok(())
+                            })
+                            .await;
                         return Err(lock_err);
                     }
                 }
@@ -518,25 +535,32 @@ impl EphemeralSimPool {
 
             if let Err(boot_err) = boot_res {
                 self.rollback_delete(host, &clone_udid).await;
-                let _ = self.with_exclusive_registry(true, |registry, _| {
-                    registry.records.retain(|r| r.clone_udid != clone_udid);
-                    Ok(())
-                });
+                let udid_to_remove = clone_udid.clone();
+                let _ = self
+                    .with_exclusive_registry_async(true, move |registry, _| {
+                        registry.records.retain(|r| r.clone_udid != udid_to_remove);
+                        Ok(())
+                    })
+                    .await;
                 return Err(boot_err);
             }
             if short_ttl_during_boot {
                 let updated_expires = Utc::now() + Duration::seconds(ttl);
-                if let Ok(Some(updated)) = self.with_exclusive_registry(true, |registry, _| {
-                    if let Some(rec) = registry
-                        .records
-                        .iter_mut()
-                        .find(|r| r.clone_udid == clone_udid)
-                    {
-                        rec.expires_at = updated_expires;
-                        return Ok(Some(rec.clone()));
-                    }
-                    Ok(None)
-                }) {
+                let udid_to_update = clone_udid.clone();
+                if let Ok(Some(updated)) = self
+                    .with_exclusive_registry_async(true, move |registry, _| {
+                        if let Some(rec) = registry
+                            .records
+                            .iter_mut()
+                            .find(|r| r.clone_udid == udid_to_update)
+                        {
+                            rec.expires_at = updated_expires;
+                            return Ok(Some(rec.clone()));
+                        }
+                        Ok(None)
+                    })
+                    .await
+                {
                     record = updated;
                 }
             }
@@ -570,23 +594,27 @@ impl EphemeralSimPool {
             None => None,
         };
 
-        let found = self.with_exclusive_registry(false, |registry, _| {
-            let Some(rec) = registry.records.iter().find(|r| r.clone_udid == udid) else {
-                return Ok(None);
-            };
-            if let Some(exp) = expected_owner
-                && rec.owner != exp
-            {
-                return Err(IosmuxError::PhaseViolation {
-                    host: rec.host_name.clone(),
-                    detail: format!(
-                        "ephemeral simulator `{udid}` is owned by `{}`, cannot check in as `{exp}`",
-                        rec.owner
-                    ),
-                });
-            }
-            Ok(Some(rec.clone()))
-        })?;
+        let udid_owned = udid.to_string();
+        let expected_owner_owned = expected_owner.map(ToOwned::to_owned);
+        let found = self
+            .with_exclusive_registry_async(false, move |registry, _| {
+                let Some(rec) = registry.records.iter().find(|r| r.clone_udid == udid_owned) else {
+                    return Ok(None);
+                };
+                if let Some(ref exp) = expected_owner_owned
+                    && rec.owner != *exp
+                {
+                    return Err(IosmuxError::PhaseViolation {
+                        host: rec.host_name.clone(),
+                        detail: format!(
+                            "ephemeral simulator `{udid_owned}` is owned by `{}`, cannot check in as `{exp}`",
+                            rec.owner
+                        ),
+                    });
+                }
+                Ok(Some(rec.clone()))
+            })
+            .await?;
 
         if found.is_none() {
             return Ok(false);
@@ -594,24 +622,32 @@ impl EphemeralSimPool {
 
         self.shutdown_and_delete_sim(host, udid).await?;
 
-        let removed = self.with_exclusive_registry(true, |registry, _| {
-            let Some(pos) = registry.records.iter().position(|r| r.clone_udid == udid) else {
-                return Ok(false);
-            };
-            if let Some(exp) = expected_owner
-                && registry.records[pos].owner != exp
-            {
-                return Err(IosmuxError::PhaseViolation {
-                    host: registry.records[pos].host_name.clone(),
-                    detail: format!(
-                        "ephemeral simulator `{udid}` ownership changed to `{}` during checkin",
-                        registry.records[pos].owner
-                    ),
-                });
-            }
-            registry.records.remove(pos);
-            Ok(true)
-        })?;
+        let udid_owned = udid.to_string();
+        let expected_owner_owned = expected_owner.map(ToOwned::to_owned);
+        let removed = self
+            .with_exclusive_registry_async(true, move |registry, _| {
+                let Some(pos) = registry
+                    .records
+                    .iter()
+                    .position(|r| r.clone_udid == udid_owned)
+                else {
+                    return Ok(false);
+                };
+                if let Some(ref exp) = expected_owner_owned
+                    && registry.records[pos].owner != *exp
+                {
+                    return Err(IosmuxError::PhaseViolation {
+                        host: registry.records[pos].host_name.clone(),
+                        detail: format!(
+                            "ephemeral simulator `{udid_owned}` ownership changed to `{}` during checkin",
+                            registry.records[pos].owner
+                        ),
+                    });
+                }
+                registry.records.remove(pos);
+                Ok(true)
+            })
+            .await?;
 
         Ok(removed)
     }
@@ -708,11 +744,12 @@ impl EphemeralSimPool {
             DeadPid,
         }
 
+        let host_name_owned = host_name.to_string();
         let (stale_candidates, has_stale_pending): (Vec<(String, StaleReason)>, bool) = self
-            .with_exclusive_registry(false, |registry, now| {
+            .with_exclusive_registry_async(false, move |registry, now| {
                 let mut out = Vec::new();
                 for rec in &registry.records {
-                    if rec.host_name != host_name {
+                    if rec.host_name != host_name_owned {
                         continue;
                     }
                     if rec.is_expired(now) {
@@ -724,9 +761,10 @@ impl EphemeralSimPool {
                 let stale_pending = registry
                     .pending
                     .iter()
-                    .any(|p| p.host_name == host_name && p.is_stale(now));
+                    .any(|p| p.host_name == host_name_owned && p.is_stale(now));
                 Ok((out, stale_pending))
-            })?;
+            })
+            .await?;
 
         let mut report = EphemeralGcReport {
             host_name: host_name.to_string(),
@@ -758,15 +796,18 @@ impl EphemeralSimPool {
         }
 
         if !deleted_udids.is_empty() || has_stale_pending {
-            self.with_exclusive_registry(true, |registry, now| {
+            let host_name_owned = host_name.to_string();
+            let deleted_owned = deleted_udids;
+            self.with_exclusive_registry_async(true, move |registry, now| {
                 registry.records.retain(|r| {
-                    !(r.host_name == host_name && deleted_udids.contains(&r.clone_udid))
+                    !(r.host_name == host_name_owned && deleted_owned.contains(&r.clone_udid))
                 });
                 registry
                     .pending
-                    .retain(|p| !(p.host_name == host_name && p.is_stale(now)));
+                    .retain(|p| !(p.host_name == host_name_owned && p.is_stale(now)));
                 Ok(())
-            })?;
+            })
+            .await?;
         }
 
         if reconcile_orphans {
@@ -781,7 +822,7 @@ impl EphemeralSimPool {
             let host_ephemerals = parse_ephemeral_simctl_devices(&list_out)?;
 
             let (protected_udids, protected_names): (HashSet<String>, HashSet<String>) = self
-                .with_exclusive_registry(false, |registry, now| {
+                .with_exclusive_registry_async(false, |registry, now| {
                     let mut udids = HashSet::new();
                     let mut names = HashSet::new();
                     for rec in &registry.records {
@@ -796,7 +837,8 @@ impl EphemeralSimPool {
                         }
                     }
                     Ok((udids, names))
-                })?;
+                })
+                .await?;
 
             let local_prefix = local_ephemeral_name_prefix();
             for (orphan_udid, orphan_name) in host_ephemerals {
@@ -813,13 +855,16 @@ impl EphemeralSimPool {
             }
         }
 
-        report.remaining_active = self.with_exclusive_registry(false, |registry, now| {
-            Ok(registry
-                .records
-                .iter()
-                .filter(|r| r.host_name == host_name && !r.is_stale(now))
-                .count())
-        })?;
+        let host_name_owned = host_name.to_string();
+        report.remaining_active = self
+            .with_exclusive_registry_async(false, move |registry, now| {
+                Ok(registry
+                    .records
+                    .iter()
+                    .filter(|r| r.host_name == host_name_owned && !r.is_stale(now))
+                    .count())
+            })
+            .await?;
 
         Ok(report)
     }
@@ -844,13 +889,31 @@ impl EphemeralSimPool {
         let _ = self.shutdown_and_delete_sim(host, clone_udid).await;
     }
 
-    fn remove_pending_best_effort(&self, host_name: &str, clone_name: &str) {
-        let _ = self.with_exclusive_registry(true, |registry, _| {
-            registry
-                .pending
-                .retain(|p| !(p.host_name == host_name && p.name == clone_name));
-            Ok(())
-        });
+    async fn remove_pending_best_effort_async(&self, host_name: &str, clone_name: &str) {
+        let host_name_owned = host_name.to_string();
+        let clone_name_owned = clone_name.to_string();
+        let _ = self
+            .with_exclusive_registry_async(true, move |registry, _| {
+                registry
+                    .pending
+                    .retain(|p| !(p.host_name == host_name_owned && p.name == clone_name_owned));
+                Ok(())
+            })
+            .await;
+    }
+
+    async fn with_exclusive_registry_async<T: Send + 'static>(
+        &self,
+        write_back: bool,
+        f: impl FnOnce(&mut EphemeralSimRegistry, DateTime<Utc>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let pool = self.clone();
+        tokio::task::spawn_blocking(move || pool.with_exclusive_registry(write_back, f))
+            .await
+            .map_err(|e| IosmuxError::CommandFailed {
+                cmd: "ephemeral-registry".into(),
+                stderr: format!("blocking registry task join failed: {e}"),
+            })?
     }
 
     fn with_exclusive_registry<T>(
@@ -1130,11 +1193,11 @@ fn parse_cloned_udid(stdout: &str, template_udid: &str) -> Result<String> {
         .copied()
         .find(|line| is_canonical_uuid(line))
         .or_else(|| {
-            lines
-                .iter()
-                .rev()
-                .copied()
-                .find(|line| validate_udid(line).is_ok())
+            lines.iter().rev().copied().find(|line| {
+                line.len() >= 32
+                    && line.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                    && validate_udid(line).is_ok()
+            })
         })
         .ok_or_else(|| IosmuxError::Parse {
             context: "simctl clone".into(),
@@ -2522,5 +2585,26 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn parse_cloned_udid_rejects_short_status_words_and_accepts_real_uuids() {
+        let template = "11111111-2222-3333-4444-555555555555";
+        let cloned = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+        assert_eq!(
+            parse_cloned_udid(&format!("Cloning...\n{cloned}\nOK\n"), template).unwrap(),
+            cloned
+        );
+        // 32-char hex fallback accepted
+        let hex32 = "0123456789abcdef0123456789abcdef";
+        assert_eq!(parse_cloned_udid(hex32, template).unwrap(), hex32);
+
+        // Plain short status words MUST be rejected
+        for bogus in ["OK", "Done", "OK\nDone\n", "success-123"] {
+            assert!(
+                parse_cloned_udid(bogus, template).is_err(),
+                "expected parse_cloned_udid to reject `{bogus:?}`"
+            );
+        }
     }
 }

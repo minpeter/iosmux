@@ -622,7 +622,12 @@ impl IosmuxConfig {
 
     pub fn validate(&self) -> Result<()> {
         for (name, host) in &self.hosts {
-            if host.transport == HostTransport::Ssh && host.ssh_target.is_none() {
+            if host.transport == HostTransport::Ssh
+                && host
+                    .ssh_target
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
                 return Err(IosmuxError::Config(format!(
                     "host `{name}` uses ssh transport without `ssh_target`"
                 )));
@@ -639,6 +644,16 @@ impl IosmuxConfig {
             if host.build_jobs == 0 {
                 return Err(IosmuxError::Config(format!(
                     "host `{name}` has invalid `build_jobs = 0`"
+                )));
+            }
+            if host.max_concurrent_sims == 0 {
+                return Err(IosmuxError::Config(format!(
+                    "host `{name}` has invalid `max_concurrent_sims = 0` (expected >= 1)"
+                )));
+            }
+            if host.boot_timeout_secs == 0 {
+                return Err(IosmuxError::Config(format!(
+                    "host `{name}` has invalid `boot_timeout_secs = 0` (expected >= 1)"
                 )));
             }
             if host.min_free_ram_pct > 95 {
@@ -706,6 +721,17 @@ impl IosmuxConfig {
         }
         let mut seen = std::collections::HashSet::new();
         for dev in &self.devices {
+            if dev.id.trim().is_empty() {
+                return Err(IosmuxError::Config(
+                    "device entry has empty `id`".to_string(),
+                ));
+            }
+            if dev.timeout_secs == 0 {
+                return Err(IosmuxError::Config(format!(
+                    "device `{}` has invalid `timeout_secs = 0` (expected >= 1)",
+                    dev.id
+                )));
+            }
             if !seen.insert(dev.id.as_str()) {
                 return Err(IosmuxError::Config(format!(
                     "duplicate device id `{}`",
@@ -1212,12 +1238,17 @@ transport = "local"
         );
         assert_eq!(opt_out.max_ephemeral_clones, Some(4));
 
-        // Zero timeouts and remote_lock=true without ssh_target must fail closed.
+        // Zero timeouts, zero concurrency, empty ssh_target/device id, and remote_lock=true without ssh_target must fail closed.
         for bad in [
             "[hosts.bad]\nlock_timeout_secs = 0\n",
             "[hosts.bad]\nbuild_timeout_secs = 0\n",
             "[hosts.bad]\nxctest_timeout_secs = 0\n",
             "[hosts.bad]\ntransport = \"local\"\nremote_lock = true\n",
+            "[hosts.bad]\ntransport = \"ssh\"\nssh_target = \"   \"\n",
+            "[hosts.bad]\nmax_concurrent_sims = 0\n",
+            "[hosts.bad]\nboot_timeout_secs = 0\n",
+            "[[devices]]\nid = \"   \"\ndriver = \"x86sim\"\nkind = \"x86sim\"\n",
+            "[[devices]]\nid = \"dev-zero-timeout\"\ndriver = \"x86sim\"\nkind = \"x86sim\"\ntimeout_secs = 0\n",
         ] {
             let cfg: IosmuxConfig = toml::from_str(bad).unwrap();
             assert!(cfg.validate().is_err(), "expected invalid config: {bad}");

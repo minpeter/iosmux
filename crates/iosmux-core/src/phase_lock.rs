@@ -650,57 +650,53 @@ impl HostPhaseManager {
         });
     }
 
-    /// Register or replace a host's concurrency configuration from [`HostConfig`],
+    /// Register a host's concurrency configuration from [`HostConfig`] if not already present,
     /// automatically enabling [`RemoteHostLock`] when `config.uses_remote_lock()` is true.
+    ///
+    /// Preserves any existing `Arc<HostPhaseGuard>` in `self.hosts` so active in-process permits
+    /// are never orphaned or bypassed by a replacement lock instance.
     pub fn configure_host(&self, host: impl Into<String>, config: &HostConfig) {
         let host = host.into();
-        let (remote_lock, config_error) = if config.uses_remote_lock() {
-            match config
-                .ssh_target
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(ssh) => (Some(RemoteHostLock::for_ssh(host.clone(), ssh)), None),
-                None => (
-                    None,
-                    Some(format!(
-                        "host `{host}` has `remote_lock` enabled without `ssh_target`"
-                    )),
-                ),
-            }
-        } else {
-            (None, None)
-        };
-        let timeout = Duration::from_secs(config.effective_lock_timeout_secs());
-        let metadata_ttl = Duration::from_secs(
-            config
-                .effective_build_timeout_secs()
-                .max(DEFAULT_LOCAL_LOCK_METADATA_TTL_SECS),
-        );
-        let guard = self.build_guard(
-            host.clone(),
-            config.max_concurrent_sims,
-            timeout,
-            metadata_ttl,
-            remote_lock,
-            config_error,
-        );
         let mut map = self.hosts.lock().expect("phase manager mutex poisoned");
-        map.insert(host, guard);
+        map.entry(host.clone()).or_insert_with(|| {
+            let (remote_lock, config_error) = if config.uses_remote_lock() {
+                match config
+                    .ssh_target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(ssh) => (Some(RemoteHostLock::for_ssh(host.clone(), ssh)), None),
+                    None => (
+                        None,
+                        Some(format!(
+                            "host `{host}` has `remote_lock` enabled without `ssh_target`"
+                        )),
+                    ),
+                }
+            } else {
+                (None, None)
+            };
+            let timeout = Duration::from_secs(config.effective_lock_timeout_secs());
+            let metadata_ttl = Duration::from_secs(
+                config
+                    .effective_build_timeout_secs()
+                    .max(DEFAULT_LOCAL_LOCK_METADATA_TTL_SECS),
+            );
+            self.build_guard(
+                host,
+                config.max_concurrent_sims,
+                timeout,
+                metadata_ttl,
+                remote_lock,
+                config_error,
+            )
+        });
     }
 
     /// Configure a host from [`HostConfig`] ONLY if it is not already registered in this manager.
     pub fn ensure_host_configured(&self, host: impl Into<String>, config: &HostConfig) {
-        let host = host.into();
-        let already_exists = self
-            .hosts
-            .lock()
-            .expect("phase manager mutex poisoned")
-            .contains_key(&host);
-        if !already_exists {
-            self.configure_host(host, config);
-        }
+        self.configure_host(host, config);
     }
 
     /// Configure a host with an explicit [`RemoteHostLock`] (useful for tests with mock transports).
@@ -888,11 +884,6 @@ impl HostPhaseManager {
     /// Non-blocking probe of cross-process upload lock state for a host (`idle` | `uploading`).
     pub fn probe_upload_lock(host: &str) -> HostLockProbe {
         probe_upload_lock_in_dir(&default_lock_dir(), host)
-    }
-
-    /// Inspect all lock files, active crawl slots, and holder metadata for `host` in the default lock dir.
-    pub fn probe_host_locks(host: &str) -> Result<HostLockInspection> {
-        inspect_host_locks(host)
     }
 }
 
@@ -1494,11 +1485,6 @@ fn probe_upload_lock_in_dir(dir: &Path, host: &str) -> HostLockProbe {
 /// Inspect all local lock files and holder metadata for `host` in the default lock directory.
 pub fn inspect_host_locks(host: &str) -> Result<HostLockInspection> {
     inspect_host_locks_in_dir(&default_lock_dir(), host)
-}
-
-/// Alias for [`inspect_host_locks`] exposing full lock diagnostics for `host`.
-pub fn probe_host_locks(host: &str) -> Result<HostLockInspection> {
-    inspect_host_locks(host)
 }
 
 /// Inspect all local lock files and holder metadata for `host` in a specific directory.
@@ -2243,6 +2229,35 @@ ssh_target = "10.0.0.10"
         assert!(cold.is_remote_lock_lost());
         let _ = cold.release().await;
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn configure_host_does_not_replace_active_guard() {
+        let dir = temp_lock_dir("no-replace-guard");
+        let mgr = HostPhaseManager::with_lock_dir(&dir);
+        let cfg1 = HostConfig {
+            max_concurrent_sims: 2,
+            ..Default::default()
+        };
+        mgr.configure_host("macbox", &cfg1);
+        let g1 = mgr.guard_for("macbox");
+        let permit = g1.try_acquire_build().unwrap().expect("initial build lock");
+
+        // Re-configuring the same host must NOT swap out the live Arc<HostPhaseGuard>.
+        let cfg2 = HostConfig {
+            max_concurrent_sims: 4,
+            ..Default::default()
+        };
+        mgr.configure_host("macbox", &cfg2);
+        let g2 = mgr.guard_for("macbox");
+        assert!(Arc::ptr_eq(&g1, &g2));
+        assert!(
+            g2.try_acquire_crawl().unwrap().is_none(),
+            "existing BuildPermit must still block crawl on guard_for()"
+        );
+
+        drop(permit);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

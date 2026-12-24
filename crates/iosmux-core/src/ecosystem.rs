@@ -601,6 +601,7 @@ pub async fn probe_ecosystem_multi_host(hosts: &HashMap<String, HostConfig>) -> 
                         "BatchMode=yes",
                         "-o",
                         "ConnectTimeout=5",
+                        "--",
                         &target,
                         &script,
                     ])
@@ -904,12 +905,13 @@ async fn run_external(
     cwd: Option<&Path>,
     timeout_secs: u64,
 ) -> Result<ExternalToolOutput> {
+    let eff_timeout_secs = timeout_secs.max(5);
     run_external_with_timeout(
         program,
         args,
         cwd,
-        Duration::from_secs(timeout_secs.max(5)),
-        timeout_secs,
+        Duration::from_secs(eff_timeout_secs),
+        eff_timeout_secs,
     )
     .await
 }
@@ -953,6 +955,7 @@ pub async fn run_command_vec(
             "BatchMode=yes".to_string(),
             "-o".to_string(),
             "ConnectTimeout=10".to_string(),
+            "--".to_string(),
             host.to_string(),
             remote_cmd,
         ];
@@ -1013,6 +1016,7 @@ pub fn spawn_background_command(
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=10",
+            "--",
             host,
             &build_remote_shell_cmdline(cmd, cwd),
         ]);
@@ -1045,13 +1049,14 @@ pub fn spawn_background_command(
     })
 }
 
-/// Perform a minimal zero-dependency HTTP GET against a loopback endpoint (`127.0.0.1:<port><path>`).
+/// Perform a minimal zero-dependency HTTP/1.0 GET against a loopback endpoint (`127.0.0.1:<port><path>`).
 pub async fn probe_http_get_text(port: u16, path: &str, timeout_secs: u64) -> Result<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let eff_timeout_secs = timeout_secs.max(2);
     let fut = async {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
         let req =
-            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+            format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).await?;
         let mut buf = Vec::new();
         stream.read_to_end(&mut buf).await?;
@@ -1064,35 +1069,23 @@ pub async fn probe_http_get_text(port: u16, path: &str, timeout_secs: u64) -> Re
             .to_string();
         Ok::<String, std::io::Error>(body)
     };
-    tokio::time::timeout(Duration::from_secs(timeout_secs.max(2)), fut)
+    tokio::time::timeout(Duration::from_secs(eff_timeout_secs), fut)
         .await
         .map_err(|_| IosmuxError::Timeout {
             cmd: format!("GET http://127.0.0.1:{port}{path}"),
-            timeout_secs,
+            timeout_secs: eff_timeout_secs,
         })?
         .map_err(IosmuxError::Io)
 }
 
-fn shell_escape_arg(s: &str) -> String {
-    if !s.is_empty()
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':' | b'=' | b',')
-        })
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
-}
-
 fn build_remote_shell_cmdline(cmd: &[String], cwd: Option<&Path>) -> String {
-    let escaped: Vec<String> = cmd.iter().map(|a| shell_escape_arg(a)).collect();
+    let escaped: Vec<String> = cmd.iter().map(|a| crate::shell::shell_escape(a)).collect();
     let joined = escaped.join(" ");
     let prefix = "export PATH=\"/usr/local/bin:$HOME/.local/bin:$HOME/go/bin:$PATH\"; ";
     match cwd {
         Some(dir) => format!(
             "{prefix}cd {} && {joined}",
-            shell_escape_arg(&dir.display().to_string())
+            crate::shell::shell_escape(&dir.display().to_string())
         ),
         None => format!("{prefix}{joined}"),
     }
@@ -1351,7 +1344,7 @@ install -m 0755 \"$bin\" \"$HOME/.local/bin/zsign\"".to_string(),
                 "set -eu; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
 ver=$(curl -fsSL https://api.github.com/repos/zhlynn/zsign/releases/latest | sed -n 's/.*\"tag_name\": *\"\\([^\"]*\\)\".*/\\1/p' | head -n1); \
 test -n \"$ver\"; \
-asset=\"zsign-macos-arm64.tar.gz\"; \
+case \"$(uname -m)\" in arm64|aarch64) asset=\"zsign-macos-arm64.tar.gz\";; x86_64) asset=\"zsign-macos-x86_64.tar.gz\";; *) echo \"unsupported arch: $(uname -m)\" >&2; exit 1;; esac; \
 base=\"https://github.com/zhlynn/zsign/releases/download/$ver\"; \
 curl -fsSL \"$base/$asset\" -o \"$tmp/$asset\"; \
 curl -fsSL \"$base/SHA256SUMS.txt\" -o \"$tmp/SHA256SUMS.txt\"; \
@@ -1446,14 +1439,22 @@ pub async fn apply_ecosystem_installs(
                 });
             }
             Err(e) => {
+                let (exit_code, elapsed_ms, summary) = match &e {
+                    IosmuxError::Timeout { timeout_secs, .. } => (
+                        124,
+                        timeout_secs.saturating_mul(1000),
+                        format!("timed out after {timeout_secs}s: {e}"),
+                    ),
+                    _ => (-1, 0, e.to_string()),
+                };
                 results.push(EcosystemFixExecution {
                     tool_id: act.tool_id.clone(),
                     host: act.host.clone(),
                     command: cmd_str.clone(),
                     ok: false,
-                    exit_code: -1,
-                    elapsed_ms: 0,
-                    summary: e.to_string(),
+                    exit_code,
+                    elapsed_ms,
+                    summary,
                 });
             }
         }
@@ -1624,6 +1625,13 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("zsign-macos-arm64.tar.gz")
+        );
+        assert!(
+            zsign_macos[0]
+                .command
+                .as_deref()
+                .unwrap()
+                .contains("zsign-macos-x86_64.tar.gz")
         );
     }
 

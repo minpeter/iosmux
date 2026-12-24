@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -41,17 +41,6 @@ pub struct AxAuditReport {
     pub native_raw: Option<serde_json::Value>,
 }
 
-fn is_status_bar_node(n: &AxNode) -> bool {
-    let r = n.role.to_ascii_lowercase();
-    let l = n.label.to_ascii_lowercase();
-    r.contains("statusbar")
-        || r.contains("status_bar")
-        || (n.frame.y > 0.0 && n.frame.y < 54.0 && n.frame.h <= 44.0)
-        || l.contains("battery power")
-        || l == "cellular"
-        || l.contains("wi-fi")
-}
-
 fn is_interactive_control(n: &AxNode) -> bool {
     if n.clickable {
         return true;
@@ -81,10 +70,10 @@ fn is_interactive_control(n: &AxNode) -> bool {
 pub fn audit_ax_snapshot(snap: &AxSnapshot) -> AxAuditReport {
     let mut issues = Vec::new();
     let mut interactive: Vec<(usize, &AxNode)> = Vec::new();
-    let mut label_counts: HashMap<String, Vec<(usize, &AxNode)>> = HashMap::new();
+    let mut label_counts: BTreeMap<String, Vec<(usize, &AxNode)>> = BTreeMap::new();
 
     for (idx, n) in snap.nodes.iter().enumerate() {
-        if is_status_bar_node(n) {
+        if n.is_status_bar() {
             continue;
         }
         if !is_interactive_control(n) {
@@ -94,7 +83,10 @@ pub fn audit_ax_snapshot(snap: &AxSnapshot) -> AxAuditReport {
 
         let ref_id = Some(n.display_ref(idx));
         let trimmed_label = n.label.trim();
-        let trimmed_val = n.value.as_deref().unwrap_or("").trim();
+        let trimmed_val = match n.value.as_deref().map(str::trim) {
+            Some("[REDACTED]") | Some("") | None => "",
+            Some(v) => v,
+        };
 
         // Rule 1: Missing VoiceOver label on interactive control
         if trimmed_label.is_empty() && trimmed_val.is_empty() {
@@ -319,5 +311,117 @@ mod tests {
                 .iter()
                 .any(|i| i.rule == "duplicate_interactive_label")
         );
+    }
+
+    #[test]
+    fn audit_flags_unlabeled_redacted_secure_field_and_orders_duplicates_deterministically() {
+        let snap = AxSnapshot {
+            source: AxSource::X86Sim,
+            point_width: 390.0,
+            point_height: 844.0,
+            front_bundle_id: Some("com.example.app".into()),
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![
+                // Status bar at y = 0.0 should be ignored.
+                AxNode {
+                    id: "sb".into(),
+                    role: "button".into(),
+                    label: "".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 30.0,
+                        h: 20.0,
+                    },
+                    ..Default::default()
+                },
+                // Unlabeled secure text field whose value becomes "[REDACTED]" after finalize().
+                AxNode {
+                    id: "secret".into(),
+                    role: "secureTextField".into(),
+                    label: "".into(),
+                    value: Some("hunter2".into()),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 16.0,
+                        y: 120.0,
+                        w: 300.0,
+                        h: 48.0,
+                    },
+                    ..Default::default()
+                },
+                // Duplicates inserted in reverse alphabetical order to verify deterministic BTreeMap ordering.
+                AxNode {
+                    id: "z1".into(),
+                    role: "button".into(),
+                    label: "Zebra".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 16.0,
+                        y: 200.0,
+                        w: 120.0,
+                        h: 48.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "z2".into(),
+                    role: "button".into(),
+                    label: "Zebra".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 16.0,
+                        y: 260.0,
+                        w: 120.0,
+                        h: 48.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "a1".into(),
+                    role: "button".into(),
+                    label: "Alpha".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 16.0,
+                        y: 320.0,
+                        w: 120.0,
+                        h: 48.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "a2".into(),
+                    role: "button".into(),
+                    label: "Alpha".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 16.0,
+                        y: 380.0,
+                        w: 120.0,
+                        h: 48.0,
+                    },
+                    ..Default::default()
+                },
+            ],
+        }
+        .finalize();
+
+        let rep = audit_ax_snapshot(&snap);
+        assert_eq!(rep.interactive_nodes, 5);
+        assert!(
+            rep.issues
+                .iter()
+                .any(|i| i.rule == "missing_label" && i.role == "secureTextField")
+        );
+        let dup_labels: Vec<&str> = rep
+            .issues
+            .iter()
+            .filter(|i| i.rule == "duplicate_interactive_label")
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(dup_labels, vec!["Alpha", "Zebra"]);
     }
 }

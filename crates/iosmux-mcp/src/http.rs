@@ -21,6 +21,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use iosmux_core::http_util::check_bearer_auth;
+pub use iosmux_core::http_util::{constant_time_eq, is_allowed_host_header, is_allowed_origin};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -28,6 +30,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::McpServer;
+use crate::session::MAX_SESSIONS;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 128;
@@ -135,108 +138,6 @@ enum ReadHttpError {
 struct HttpRuntimeConfig {
     bearer_token: Option<String>,
     loopback_bind: bool,
-}
-
-/// Constant-time byte-slice comparison (prevents timing side-channels on bearer token checks).
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff: u8 = u8::from(a.len() != b.len());
-    for i in 0..max_len {
-        let ab = if i < a.len() { a[i] } else { 0 };
-        let bb = if i < b.len() { b[i] } else { 0 };
-        diff |= ab ^ bb;
-    }
-    std::hint::black_box(diff) == 0
-}
-
-fn check_bearer_auth(headers: &HashMap<String, String>, expected_token: &str) -> bool {
-    let Some(raw) = headers.get("authorization") else {
-        return false;
-    };
-    let trimmed = raw.trim();
-    let Some((scheme, token)) = trimmed.split_once(' ') else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
-    }
-    constant_time_eq(token.trim().as_bytes(), expected_token.as_bytes())
-}
-
-/// Extract host (without port) from an authority string (`host`, `host:port`, `[::1]`, `[::1]:port`).
-fn extract_authority_host(authority: &str) -> Option<&str> {
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority.contains('/')
-        || authority.contains('?')
-        || authority.contains('#')
-        || authority.chars().any(char::is_whitespace)
-    {
-        return None;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let close = rest.find(']')?;
-        let host = &rest[..close];
-        let after = &rest[close + 1..];
-        if !after.is_empty() {
-            let port_str = after.strip_prefix(':')?;
-            if port_str.is_empty() || !port_str.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-        }
-        return Some(host);
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port_str)) if !host.contains(':') => {
-            if host.is_empty()
-                || port_str.is_empty()
-                || !port_str.chars().all(|c| c.is_ascii_digit())
-            {
-                return None;
-            }
-            Some(host)
-        }
-        Some(_) => None,
-        None => Some(authority),
-    }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-}
-
-/// Validate an HTTP `Origin` header to block CSRF / cross-site browser attacks on localhost.
-pub fn is_allowed_origin(origin: &str, loopback_bind: bool) -> bool {
-    let trimmed = origin.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
-        return false;
-    }
-    let authority = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"));
-    let Some(authority) = authority else {
-        return false;
-    };
-    let Some(host) = extract_authority_host(authority) else {
-        return false;
-    };
-    if loopback_bind {
-        is_loopback_host(host)
-    } else {
-        !host.is_empty()
-    }
-}
-
-/// Validate the HTTP `Host` header on loopback binds to mitigate DNS rebinding attacks.
-pub fn is_allowed_host_header(host_header: &str, loopback_bind: bool) -> bool {
-    if !loopback_bind {
-        return true;
-    }
-    let trimmed = host_header.trim();
-    let Some(host) = extract_authority_host(trimmed) else {
-        return false;
-    };
-    is_loopback_host(host)
 }
 
 async fn resolve_and_validate_bind(opts: &HttpMcpOptions) -> io::Result<(SocketAddr, bool)> {
@@ -639,7 +540,11 @@ async fn handle_http_request(
 
     // 2. Validate `Origin` header whenever present to block cross-site browser CSRF.
     if let Some(origin) = req.headers.get("origin")
-        && !is_allowed_origin(origin, cfg.loopback_bind)
+        && !is_allowed_origin(
+            origin,
+            req.headers.get("host").map(String::as_str),
+            cfg.loopback_bind,
+        )
     {
         return json_http_response(
             403,
@@ -716,11 +621,79 @@ async fn handle_mcp_post(server: &McpServer, req: HttpRequest) -> Vec<u8> {
         }
     };
 
+    if !payload.is_object() {
+        return json_http_response(
+            400,
+            "Bad Request",
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "invalid request: expected JSON-RPC object" }
+            }),
+        );
+    }
+
     let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
     let req_id = payload.get("id").cloned().unwrap_or(Value::Null);
 
     if method == "initialize" {
-        let (session_id, _) = server.sessions.create_http_session();
+        if payload.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return json_http_response(
+                400,
+                "Bad Request",
+                &[],
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32600, "message": "invalid request: jsonrpc must be \"2.0\"" }
+                }),
+            );
+        }
+        let has_valid_id = payload
+            .get("id")
+            .is_some_and(|v| v.is_string() || v.is_number());
+        if !has_valid_id {
+            return json_http_response(
+                400,
+                "Bad Request",
+                &[],
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "invalid request: initialize requires a non-null string or number id" }
+                }),
+            );
+        }
+        if req
+            .headers
+            .get("mcp-session-id")
+            .map(|s| s.trim())
+            .is_some_and(|s| !s.is_empty())
+        {
+            return json_http_response(
+                400,
+                "Bad Request",
+                &[],
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32600, "message": "invalid request: initialize must not include an existing Mcp-Session-Id header" }
+                }),
+            );
+        }
+        let Some((session_id, _)) = server.sessions.try_create_http_session(MAX_SESSIONS) else {
+            return json_http_response(
+                503,
+                "Service Unavailable",
+                &[],
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32000, "message": format!("maximum active MCP sessions ({MAX_SESSIONS}) reached") }
+                }),
+            );
+        };
         let Some(req_guard) = server
             .sessions
             .try_enter_existing_session(&session_id)
@@ -951,6 +924,7 @@ impl McpServer {
                 }
             }
             while inflight.join_next().await.is_some() {}
+            accept_srv.release_all_sessions().await;
             Ok(())
         });
 

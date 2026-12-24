@@ -4,7 +4,7 @@
 [hosts.macbox]
 transport = "ssh"
 ssh_target = "macbox"
-provider = "macbox"           # static | proxmox | macbox | tart | qemu | custom
+provider = "macbox"           # static | proxmox | macbox | tart | lume | agent_sim | qemu | custom
 container_name = "macbox"
 memory_budget_gb = 16
 enforce_two_phase = true
@@ -83,7 +83,7 @@ split_view_min_diff = 0.65
 id = "x86sim-local"
 driver = "x86sim"
 kind = "x86sim"
-udid = "bench-ocr"
+udid = "iphone-dev"
 pixel_density = 3
 binary = "x86sim"
 fidelity = "fast"        # fast (2x, recommended for Polaris/iGPU) | high (3x native)
@@ -116,9 +116,11 @@ enabled = false
 # fleet_owner = "iosmux-agent"
 # fleet_ttl_secs = 300
 # fleet_prefer_tier = "bare-metal"  # bare-metal | cf-container
+# fleet_bundle_id = "com.example.App"
+# fleet_allow_insecure_http = false
 # pixel_density = 3
 # fidelity = "fast"
-# timeout_secs = 180
+# timeout_secs = 360
 # enabled = true
 
 [[devices]]

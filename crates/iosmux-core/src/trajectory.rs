@@ -560,6 +560,8 @@ pub fn sanitize_json_value(val: &Value, parent_is_secret: bool) -> Value {
                     || (obj_secret && (kl == "text" || kl == "value"));
                 if key_is_sensitive && !matches!(v, Value::Bool(_)) {
                     out.insert(k.clone(), Value::String("[REDACTED]".into()));
+                } else if matches!(v, Value::Object(_) | Value::Array(_)) {
+                    out.insert(k.clone(), sanitize_json_value(v, obj_secret));
                 } else {
                     out.insert(k.clone(), sanitize_json_value(v, false));
                 }
@@ -568,7 +570,10 @@ pub fn sanitize_json_value(val: &Value, parent_is_secret: bool) -> Value {
         }
         Value::Array(arr) => Value::Array(
             arr.iter()
-                .map(|v| sanitize_json_value(v, parent_is_secret))
+                .map(|v| match v {
+                    Value::Object(_) | Value::Array(_) => sanitize_json_value(v, parent_is_secret),
+                    _ => sanitize_json_value(v, false),
+                })
                 .collect(),
         ),
         Value::String(s) => {
@@ -887,7 +892,6 @@ pub fn aggregate_usage(roots: &[PathBuf], days: u32) -> UsageReport {
                 continue;
             }
 
-            sessions += 1;
             let default_dev = manifest_val
                 .as_ref()
                 .and_then(|m| m.get("device_id").and_then(Value::as_str))
@@ -897,25 +901,7 @@ pub fn aggregate_usage(roots: &[PathBuf], days: u32) -> UsageReport {
                 .and_then(|m| m.get("tool").and_then(Value::as_str))
                 .map(ToOwned::to_owned);
 
-            if let Some(ref m) = manifest_val {
-                screenshots_captured += m
-                    .pointer("/summary/screenshot_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                unchanged_short_circuits += m
-                    .pointer("/summary/unchanged_short_circuit_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                deduplicated_screenshots += m
-                    .pointer("/summary/deduplicated_screenshot_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                estimated_tokens_saved += m
-                    .pointer("/summary/estimated_tokens_saved")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-            }
-
+            let mut session_events_counted = 0u64;
             if let Ok(file) = fs::File::open(&events_path) {
                 for line in BufReader::new(file)
                     .lines()
@@ -928,7 +914,13 @@ pub fn aggregate_usage(roots: &[PathBuf], days: u32) -> UsageReport {
                     let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
                         continue;
                     };
-                    if let Some(ev_ts) = ev.get("ts_ms").and_then(Value::as_u64)
+                    let ev_ts = ev.get("ts_ms").and_then(Value::as_u64).or_else(|| {
+                        ev.get("ts_utc")
+                            .and_then(Value::as_str)
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.timestamp_millis().max(0) as u64)
+                    });
+                    if let Some(ev_ts) = ev_ts
                         && cutoff_ms > 0
                         && ev_ts < cutoff_ms
                     {
@@ -953,6 +945,7 @@ pub fn aggregate_usage(roots: &[PathBuf], days: u32) -> UsageReport {
                         .map(ToOwned::to_owned)
                         .or_else(|| default_tool_prefix.clone());
 
+                    session_events_counted += 1;
                     total_calls += 1;
                     if !ok {
                         total_errors += 1;
@@ -978,6 +971,32 @@ pub fn aggregate_usage(roots: &[PathBuf], days: u32) -> UsageReport {
                     }
                     d_acc.total_ms = d_acc.total_ms.saturating_add(dur);
                 }
+            }
+
+            // When a day filter is active and manifest had no timestamp, only count the session
+            // if at least one event fell within the requested window.
+            if cutoff_ms > 0 && session_ts_ms == 0 && session_events_counted == 0 {
+                continue;
+            }
+
+            sessions += 1;
+            if let Some(ref m) = manifest_val {
+                screenshots_captured += m
+                    .pointer("/summary/screenshot_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                unchanged_short_circuits += m
+                    .pointer("/summary/unchanged_short_circuit_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                deduplicated_screenshots += m
+                    .pointer("/summary/deduplicated_screenshot_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                estimated_tokens_saved += m
+                    .pointer("/summary/estimated_tokens_saved")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
             }
         }
     }
@@ -1278,6 +1297,67 @@ mod tests {
         assert_eq!(usage.by_tool[0].tool, "iosmux_observe");
         assert_eq!(usage.by_tool[0].calls, 2);
         assert_eq!(usage.by_device[0].device_id, "usb-iphone");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_json_value_redacts_nested_secret_objects_and_arrays() {
+        let payload = json!({
+            "steps": [
+                { "op": "type", "secret": true, "text": "hunter2", "value": "pin99" },
+                { "op": "type", "secret": false, "text": "public-user" }
+            ],
+            "outer": {
+                "secret": true,
+                "label": "Passcode",
+                "nested": {
+                    "text": "nested-secret",
+                    "value": "nested-val",
+                    "op": "type"
+                }
+            }
+        });
+        let sanitized = sanitize_json_value(&payload, false);
+        assert_eq!(sanitized["steps"][0]["op"], "type");
+        assert_eq!(sanitized["steps"][0]["secret"], true);
+        assert_eq!(sanitized["steps"][0]["text"], "[REDACTED]");
+        assert_eq!(sanitized["steps"][0]["value"], "[REDACTED]");
+        assert_eq!(sanitized["steps"][1]["text"], "public-user");
+        assert_eq!(sanitized["outer"]["label"], "Passcode");
+        assert_eq!(sanitized["outer"]["nested"]["op"], "type");
+        assert_eq!(sanitized["outer"]["nested"]["text"], "[REDACTED]");
+        assert_eq!(sanitized["outer"]["nested"]["value"], "[REDACTED]");
+    }
+
+    #[test]
+    fn aggregate_usage_filters_old_events_without_manifest_timestamp() {
+        let root = std::env::temp_dir().join(format!(
+            "iosmux-traj-days-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let old_sess = root.join("old-session");
+        fs::create_dir_all(&old_sess).unwrap();
+        let old_ts_utc = "2020-01-01T00:00:00Z";
+        fs::write(
+            old_sess.join("events.jsonl"),
+            format!(
+                "{}\n",
+                json!({"ts_utc": old_ts_utc, "method": "iosmux_tap", "duration_ms": 10, "ok": true})
+            ),
+        )
+        .unwrap();
+
+        let filtered = aggregate_usage(std::slice::from_ref(&root), 7);
+        assert_eq!(filtered.sessions, 0);
+        assert_eq!(filtered.total_calls, 0);
+
+        let unfiltered = aggregate_usage(std::slice::from_ref(&root), 0);
+        assert_eq!(unfiltered.sessions, 1);
+        assert_eq!(unfiltered.total_calls, 1);
 
         let _ = fs::remove_dir_all(&root);
     }

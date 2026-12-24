@@ -109,7 +109,7 @@ fn map_maestro_command(
     let mut step = FlowStep::default();
     match cmd {
         "launchApp" => {
-            step.op = "launch".into();
+            step.op = "open".into();
             if let Some(id) = scalar.or_else(|| map.get("appId").map(String::as_str)) {
                 step.bundle_id = Some(id.to_string());
             }
@@ -255,14 +255,14 @@ pub fn export_maestro_yaml(spec: &FlowSpec) -> String {
     if !spec.vars.is_empty() {
         out.push_str("env:\n");
         for (k, v) in &spec.vars {
-            out.push_str(&format!("  {k}: \"{}\"\n", v.replace('"', "\\\"")));
+            out.push_str(&format!("  {k}: \"{}\"\n", escape_yaml(v)));
         }
     }
     out.push_str("---\n");
 
     for step in &spec.steps {
         match step.op.as_str() {
-            "launch" => {
+            "open" | "launch" => {
                 if let Some(ref bid) = step.bundle_id {
                     out.push_str(&format!("- launchApp:\n    appId: {bid}\n"));
                 } else {
@@ -365,8 +365,14 @@ pub fn export_maestro_yaml(spec: &FlowSpec) -> String {
 fn strip_yaml_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
     for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match ch {
+            '\\' if in_double => escaped = true,
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
             '#' if !in_single && !in_double => return &line[..idx],
@@ -378,17 +384,51 @@ fn strip_yaml_comment(line: &str) -> &str {
 
 fn unquote(s: &str) -> String {
     let t = s.trim();
-    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
-        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
-    {
-        t[1..t.len() - 1].to_string()
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('\'') => out.push('\''),
+                    Some('/') => out.push('/'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
+        t[1..t.len() - 1].replace("''", "'")
     } else {
         t.to_string()
     }
 }
 
 fn escape_yaml(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -421,7 +461,7 @@ env:
             Some("demo@example.com")
         );
         assert_eq!(spec.steps.len(), 8);
-        assert_eq!(spec.steps[0].op, "launch");
+        assert_eq!(spec.steps[0].op, "open");
         assert_eq!(spec.steps[1].op, "tap");
         assert_eq!(spec.steps[1].text.as_deref(), Some("Sign In"));
         assert_eq!(spec.steps[4].op, "wait_for");
@@ -429,8 +469,38 @@ env:
 
         let exported = export_maestro_yaml(&spec);
         assert!(exported.contains("appId: com.example.shop"));
+        assert!(exported.contains("- launchApp"));
         assert!(exported.contains("- tapOn: \"Sign In\""));
         assert!(exported.contains("- assertVisible: \"Dashboard\""));
         assert!(exported.contains("- takeScreenshot: home_screen"));
+    }
+
+    #[test]
+    fn handles_quotes_escapes_and_legacy_launch_export() {
+        let yaml = r#"
+appId: com.example.app
+---
+- tapOn: "Say \"hi\" #1\nnext" # trailing comment
+- inputText: 'It''s a \path'
+"#;
+        let spec = import_maestro_yaml("quotes", yaml).unwrap();
+        assert_eq!(spec.steps[0].text.as_deref(), Some("Say \"hi\" #1\nnext"));
+        assert_eq!(spec.steps[1].text.as_deref(), Some("It's a \\path"));
+
+        let exported = export_maestro_yaml(&spec);
+        let reimported = import_maestro_yaml("quotes-rt", &exported).unwrap();
+        assert_eq!(reimported.steps[0].text, spec.steps[0].text);
+        assert_eq!(reimported.steps[1].text, spec.steps[1].text);
+
+        let legacy_spec = FlowSpec {
+            name: "legacy".into(),
+            bundle_id: Some("com.example.app".into()),
+            vars: BTreeMap::new(),
+            steps: vec![FlowStep {
+                op: "launch".into(),
+                ..FlowStep::default()
+            }],
+        };
+        assert!(export_maestro_yaml(&legacy_spec).contains("- launchApp"));
     }
 }

@@ -15,25 +15,44 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
+pub use iosmux_core::http_util::is_loopback_host;
+use iosmux_core::http_util::{
+    check_bearer_auth, is_allowed_host_header, is_allowed_origin, percent_decode,
+};
 use iosmux_core::{
-    EcosystemReport, HealthReport, HostConfig, HostPhaseManager, HostTransport, IosDriver,
-    IosmuxConfig, LeaseManager, ServiceBackend, ServiceStartSpec, downscale_rgb,
+    DeviceKind, EcosystemReport, HealthReport, HostConfig, HostPhaseManager, HostTransport,
+    IosDriver, IosmuxConfig, LeaseManager, ServiceBackend, ServiceStartSpec, downscale_rgb,
     list_managed_services, probe_ecosystem_multi_host, start_managed_service, stop_managed_service,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+
+const MAX_HEADER_BYTES: usize = 32 * 1024;
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_CONCURRENT_CONNS: usize = 256;
+const REQUEST_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Default)]
+pub struct UiServerOptions {
+    pub allow_insecure_remote: bool,
+    pub bearer_token: Option<String>,
+}
 
 pub struct UiServerState {
     pub config: IosmuxConfig,
     pub drivers: Vec<Arc<dyn IosDriver>>,
     pub phase_manager: HostPhaseManager,
+    pub loopback_bind: bool,
+    pub bearer_token: Option<String>,
     pub ecosystem_cache: Mutex<Option<(Instant, EcosystemReport)>>,
     pub health_cache: Mutex<Option<(Instant, Vec<HealthReport>)>>,
+    pub point_dims_cache: Mutex<HashMap<String, (f32, f32)>>,
 }
 
 /// Build detailed JSON lock snapshots (Phase A, Phase B crawl slots, Upload, ColdBoot, holder info)
@@ -119,7 +138,18 @@ pub struct ParsedHttpRequest {
     pub method: String,
     pub path: String,
     pub query: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+}
+
+fn default_point_size_for_kind(kind: DeviceKind) -> (f32, f32) {
+    match kind {
+        DeviceKind::IpadSim | DeviceKind::PhysicalIpad => (1032.0, 1376.0),
+        DeviceKind::X86SimWatch => (205.0, 251.0),
+        DeviceKind::X86SimVision => (1280.0, 720.0),
+        DeviceKind::X86SimTv => (1920.0, 1080.0),
+        _ => (402.0, 874.0),
+    }
 }
 
 /// Minimal HTTP/1.1 request parser supporting GET/POST + Content-Length JSON payloads.
@@ -138,9 +168,15 @@ pub fn parse_http_request(raw: &[u8]) -> Option<ParsedHttpRequest> {
     let mut query = HashMap::new();
     for pair in query_str.split('&').filter(|s| !s.is_empty()) {
         if let Some((k, v)) = pair.split_once('=') {
-            query.insert(k.to_string(), v.to_string());
+            query.insert(percent_decode(k), percent_decode(v));
         } else {
-            query.insert(pair.to_string(), "1".to_string());
+            query.insert(percent_decode(pair), "1".to_string());
+        }
+    }
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
     let body = raw[header_end + 4..].to_vec();
@@ -148,19 +184,37 @@ pub fn parse_http_request(raw: &[u8]) -> Option<ParsedHttpRequest> {
         method,
         path,
         query,
+        headers,
         body,
     })
 }
 
-pub fn build_http_response(status: u16, reason: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+pub fn build_http_response_with_headers(
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra_headers: &[(&str, String)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         body.len()
     );
+    for (k, v) in extra_headers {
+        header.push_str(k);
+        header.push_str(": ");
+        header.push_str(v);
+        header.push_str("\r\n");
+    }
+    header.push_str("\r\n");
     let mut out = Vec::with_capacity(header.len() + body.len());
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(body);
     out
+}
+
+pub fn build_http_response(status: u16, reason: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+    build_http_response_with_headers(status, reason, content_type, &[], body)
 }
 
 fn json_response(status: u16, reason: &str, val: &Value) -> Vec<u8> {
@@ -168,33 +222,100 @@ fn json_response(status: u16, reason: &str, val: &Value) -> Vec<u8> {
     build_http_response(status, reason, "application/json; charset=utf-8", &body)
 }
 
-async fn read_full_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
+async fn read_full_http_request(
+    stream: &mut TcpStream,
+) -> std::result::Result<ParsedHttpRequest, Option<(u16, &'static str, &'static str)>> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut header_end: Option<usize> = None;
     let mut content_len: usize = 0;
+    let deadline = tokio::time::Instant::now() + REQUEST_TOTAL_TIMEOUT;
 
     loop {
-        let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(if buf.is_empty() {
+                None
+            } else {
+                Some((408, "Request Timeout", "request timed out"))
+            });
+        }
+        let n = match tokio::time::timeout(deadline - now, stream.read(&mut chunk)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => n,
-            _ => return None,
+            Ok(Err(_)) => return Err(None),
+            Err(_) => {
+                return Err(if buf.is_empty() {
+                    None
+                } else {
+                    Some((408, "Request Timeout", "request timed out"))
+                });
+            }
         };
         buf.extend_from_slice(&chunk[..n]);
-        if buf.len() > 2 * 1024 * 1024 {
-            return None;
+        if header_end.is_none() && buf.len() > MAX_HEADER_BYTES {
+            return Err(Some((
+                431,
+                "Request Header Fields Too Large",
+                "request headers exceed limit",
+            )));
+        }
+        if buf.len() > MAX_HEADER_BYTES + MAX_BODY_BYTES {
+            return Err(Some((413, "Payload Too Large", "request body too large")));
         }
         if header_end.is_none()
             && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
         {
+            if pos > MAX_HEADER_BYTES {
+                return Err(Some((
+                    431,
+                    "Request Header Fields Too Large",
+                    "request headers exceed limit",
+                )));
+            }
             header_end = Some(pos);
-            if let Ok(head) = std::str::from_utf8(&buf[..pos]) {
-                for line in head.lines().skip(1) {
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("content-length")
+            let head = std::str::from_utf8(&buf[..pos])
+                .map_err(|_| Some((400, "Bad Request", "invalid UTF-8 in headers")))?;
+            let mut seen_cl: Option<usize> = None;
+            let mut header_count = 0usize;
+            for line in head.lines().skip(1) {
+                header_count += 1;
+                if header_count > MAX_HEADERS {
+                    return Err(Some((
+                        431,
+                        "Request Header Fields Too Large",
+                        "too many request headers",
+                    )));
+                }
+                let Some((k, v)) = line.split_once(':') else {
+                    return Err(Some((400, "Bad Request", "malformed HTTP header")));
+                };
+                if k.trim().eq_ignore_ascii_case("transfer-encoding") {
+                    return Err(Some((
+                        501,
+                        "Not Implemented",
+                        "Transfer-Encoding is not supported",
+                    )));
+                }
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    let parsed = v
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| Some((400, "Bad Request", "invalid Content-Length")))?;
+                    if let Some(prev) = seen_cl
+                        && prev != parsed
                     {
-                        content_len = v.trim().parse().unwrap_or(0);
+                        return Err(Some((
+                            400,
+                            "Bad Request",
+                            "conflicting Content-Length headers",
+                        )));
                     }
+                    if parsed > MAX_BODY_BYTES {
+                        return Err(Some((413, "Payload Too Large", "request body too large")));
+                    }
+                    seen_cl = Some(parsed);
+                    content_len = parsed;
                 }
             }
         }
@@ -205,7 +326,63 @@ async fn read_full_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequ
             break;
         }
     }
-    parse_http_request(&buf)
+    if buf.is_empty() {
+        return Err(None);
+    }
+    parse_http_request(&buf).ok_or(Some((400, "Bad Request", "malformed HTTP request")))
+}
+
+fn check_request_security(state: &UiServerState, req: &ParsedHttpRequest) -> Option<Vec<u8>> {
+    if let Some(host) = req.headers.get("host")
+        && !is_allowed_host_header(host, state.loopback_bind)
+    {
+        return Some(json_response(
+            403,
+            "Forbidden",
+            &json!({"error": "forbidden Host header for loopback UI server"}),
+        ));
+    }
+    if let Some(origin) = req.headers.get("origin")
+        && !is_allowed_origin(
+            origin,
+            req.headers.get("host").map(String::as_str),
+            state.loopback_bind,
+        )
+    {
+        return Some(json_response(
+            403,
+            "Forbidden",
+            &json!({"error": "cross-origin request rejected"}),
+        ));
+    }
+    if req.method == "POST" && req.path.starts_with("/api/") && !req.body.is_empty() {
+        let is_json = req.headers.get("content-type").is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .map(str::trim)
+                .is_some_and(|mime| mime.eq_ignore_ascii_case("application/json"))
+        });
+        if !is_json {
+            return Some(json_response(
+                415,
+                "Unsupported Media Type",
+                &json!({"error": "POST API endpoints require Content-Type: application/json"}),
+            ));
+        }
+    }
+    if let Some(ref expected) = state.bearer_token
+        && req.path.starts_with("/api/")
+        && !check_bearer_auth(&req.headers, expected)
+    {
+        return Some(build_http_response_with_headers(
+            401,
+            "Unauthorized",
+            "application/json; charset=utf-8",
+            &[("WWW-Authenticate", "Bearer".to_string())],
+            br#"{"error":"missing or invalid Bearer token"}"#,
+        ));
+    }
+    None
 }
 
 async fn get_health_reports(state: &UiServerState, force: bool) -> Vec<HealthReport> {
@@ -220,11 +397,20 @@ async fn get_health_reports(state: &UiServerState, force: bool) -> Vec<HealthRep
     let mut futs = Vec::with_capacity(state.drivers.len());
     for drv in &state.drivers {
         let d = Arc::clone(drv);
-        futs.push(tokio::spawn(async move { d.health_check().await }));
+        let dev_id = d.id().to_string();
+        let dev_kind = d.kind();
+        futs.push(tokio::spawn(async move {
+            match d.health_check().await {
+                Ok(rep) => rep,
+                Err(e) => {
+                    HealthReport::unavailable(dev_id, dev_kind, format!("health check error: {e}"))
+                }
+            }
+        }));
     }
     let mut out = Vec::new();
     for f in futs {
-        if let Ok(Ok(rep)) = f.await {
+        if let Ok(rep) = f.await {
             out.push(rep);
         }
     }
@@ -249,6 +435,9 @@ async fn get_ecosystem_report(state: &UiServerState, force: bool) -> EcosystemRe
 }
 
 async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Vec<u8> {
+    if let Some(err_resp) = check_request_security(&state, &req) {
+        return err_resp;
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
             build_http_response(200, "OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes())
@@ -257,9 +446,18 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
             let force = req.query.get("refresh").map(|v| v == "1").unwrap_or(false);
             let with_eco = req.query.get("ecosystem").map(|v| v == "1").unwrap_or(true);
 
-            let health = get_health_reports(&state, force).await;
+            let (health, ecosystem) = if with_eco {
+                let (h, e) = tokio::join!(
+                    get_health_reports(&state, force),
+                    get_ecosystem_report(&state, force)
+                );
+                (h, Some(e))
+            } else {
+                (get_health_reports(&state, force).await, None)
+            };
             let health_map: HashMap<String, &HealthReport> =
                 health.iter().map(|h| (h.device_id.clone(), h)).collect();
+            let cached_dims = state.point_dims_cache.lock().await.clone();
 
             let devices: Vec<Value> = state
                 .config
@@ -267,6 +465,10 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                 .iter()
                 .map(|d| {
                     let h = health_map.get(&d.id);
+                    let (pw, ph) = cached_dims
+                        .get(&d.id)
+                        .copied()
+                        .unwrap_or_else(|| default_point_size_for_kind(d.kind));
                     json!({
                         "id": d.id,
                         "driver": d.driver,
@@ -275,6 +477,8 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                         "host": d.host,
                         "udid": d.udid,
                         "sim_backend": d.sim_backend,
+                        "point_width": pw,
+                        "point_height": ph,
                         "status": h.map(|r| format!("{:?}", r.status)).unwrap_or_else(|| "Unknown".into()),
                         "summary": h.map(|r| r.summary.clone()).unwrap_or_default(),
                         "details": h.map(|r| r.details.clone()).unwrap_or_default(),
@@ -282,15 +486,15 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                 })
                 .collect();
 
-            let host_locks = build_host_locks_json(&state.config, &state.phase_manager);
-
-            let leases = LeaseManager::default_store().list().unwrap_or_default();
-            let services = list_managed_services(None, true).unwrap_or_default();
-            let ecosystem = if with_eco {
-                Some(get_ecosystem_report(&state, force).await)
-            } else {
-                None
-            };
+            let st_bg = Arc::clone(&state);
+            let (host_locks, leases, services) = tokio::task::spawn_blocking(move || {
+                let host_locks = build_host_locks_json(&st_bg.config, &st_bg.phase_manager);
+                let leases = LeaseManager::default_store().list().unwrap_or_default();
+                let services = list_managed_services(None, true).unwrap_or_default();
+                (host_locks, leases, services)
+            })
+            .await
+            .unwrap_or_else(|_| (vec![], vec![], vec![]));
 
             json_response(
                 200,
@@ -307,13 +511,32 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
         }
         ("POST", "/api/leases/release") => {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-            let Some(dev_id) = body.get("device_id").and_then(Value::as_str) else {
+            let Some(dev_id) = body
+                .get("device_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+            else {
                 return json_response(400, "Bad Request", &json!({"error": "missing device_id"}));
             };
-            match LeaseManager::default_store().release(dev_id, None, true) {
-                Ok(released) => {
-                    json_response(200, "OK", &json!({"ok": true, "released": released}))
+            let dev_id_bg = dev_id.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                LeaseManager::default_store().release(&dev_id_bg, None, true)
+            })
+            .await;
+            match res {
+                Ok(Ok(lease)) => json_response(
+                    200,
+                    "OK",
+                    &json!({"ok": true, "released": true, "lease": lease}),
+                ),
+                Ok(Err(iosmux_core::IosmuxError::DeviceNotFound(msg))) => {
+                    json_response(404, "Not Found", &json!({"error": msg}))
                 }
+                Ok(Err(e)) => json_response(
+                    500,
+                    "Internal Server Error",
+                    &json!({"error": e.to_string()}),
+                ),
                 Err(e) => json_response(
                     500,
                     "Internal Server Error",
@@ -335,7 +558,33 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                 );
             };
             let device_id = body.get("device_id").and_then(Value::as_str);
-            let dcfg = device_id.and_then(|id| state.config.devices.iter().find(|d| d.id == id));
+            let dcfg = if let Some(id) = device_id {
+                match state.config.devices.iter().find(|d| d.id == id) {
+                    Some(d) => Some(d),
+                    None => {
+                        return json_response(
+                            404,
+                            "Not Found",
+                            &json!({"error": format!("device `{id}` not found")}),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let port = match body.get("port") {
+                Some(v) if !v.is_null() => match v.as_u64().and_then(|p| u16::try_from(p).ok()) {
+                    Some(p) if p > 0 => Some(p),
+                    _ => {
+                        return json_response(
+                            400,
+                            "Bad Request",
+                            &json!({"error": "port must be an integer in 1..=65535"}),
+                        );
+                    }
+                },
+                _ => dcfg.and_then(|d| d.stream_port),
+            };
             let ssh_host = body
                 .get("ssh_host")
                 .and_then(Value::as_str)
@@ -351,11 +600,6 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
                 .or_else(|| dcfg.and_then(|d| d.udid.clone()));
-            let port = body
-                .get("port")
-                .and_then(Value::as_u64)
-                .map(|p| p as u16)
-                .or_else(|| dcfg.and_then(|d| d.stream_port));
 
             let spec = ServiceStartSpec {
                 backend,
@@ -399,8 +643,9 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
         _ => {
             // Dynamic `/api/devices/:id/{screen,screen.jpg,ax,tap}` routes
             if let Some(rest) = req.path.strip_prefix("/api/devices/")
-                && let Some((dev_id, action)) = rest.split_once('/')
+                && let Some((raw_dev_id, action)) = rest.split_once('/')
             {
+                let dev_id = percent_decode(raw_dev_id);
                 let Some(drv) = state.drivers.iter().find(|d| d.id() == dev_id) else {
                     return json_response(
                         404,
@@ -410,19 +655,49 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                 };
                 match (req.method.as_str(), action) {
                     ("GET", "screen") | ("GET", "screen.jpg") => {
-                        if let Ok(Some(frame)) = drv.screenshot_rgb().await {
-                            let (dw, dh, scaled) =
-                                downscale_rgb(frame.width, frame.height, &frame.rgb, 720);
-                            let mut buf = Cursor::new(Vec::new());
-                            if JpegEncoder::new_with_quality(&mut buf, 78)
-                                .write_image(&scaled, dw, dh, ExtendedColorType::Rgb8)
-                                .is_ok()
-                            {
-                                return build_http_response(
+                        let cached_dims = state.point_dims_cache.lock().await.get(&dev_id).copied();
+                        let (rgb_res, (pw, ph)) = if let Some(dims) = cached_dims {
+                            (drv.screenshot_rgb().await, dims)
+                        } else {
+                            let (rgb, ax) = tokio::join!(drv.screenshot_rgb(), drv.snapshot_ax());
+                            let dims = match ax {
+                                Ok(snap) if snap.point_width > 0.0 && snap.point_height > 0.0 => {
+                                    let d = (snap.point_width, snap.point_height);
+                                    state
+                                        .point_dims_cache
+                                        .lock()
+                                        .await
+                                        .insert(dev_id.clone(), d);
+                                    d
+                                }
+                                _ => default_point_size_for_kind(drv.kind()),
+                            };
+                            (rgb, dims)
+                        };
+                        let extra_headers = [
+                            ("X-Screen-Point-Width", format!("{pw:.1}")),
+                            ("X-Screen-Point-Height", format!("{ph:.1}")),
+                        ];
+                        if let Ok(Some(frame)) = rgb_res {
+                            let jpeg = tokio::task::spawn_blocking(move || {
+                                let (dw, dh, scaled) =
+                                    downscale_rgb(frame.width, frame.height, &frame.rgb, 720);
+                                let mut buf = Cursor::new(Vec::new());
+                                JpegEncoder::new_with_quality(&mut buf, 78)
+                                    .write_image(&scaled, dw, dh, ExtendedColorType::Rgb8)
+                                    .ok()
+                                    .map(|()| buf.into_inner())
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(bytes) = jpeg {
+                                return build_http_response_with_headers(
                                     200,
                                     "OK",
                                     "image/jpeg",
-                                    &buf.into_inner(),
+                                    &extra_headers,
+                                    &bytes,
                                 );
                             }
                         }
@@ -436,10 +711,26 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                         ));
                         match drv.screenshot(&tmp_png).await {
                             Ok(_) => {
-                                let bytes = std::fs::read(&tmp_png);
-                                let _ = std::fs::remove_file(&tmp_png);
+                                let p = tmp_png.clone();
+                                let bytes = tokio::task::spawn_blocking(move || {
+                                    let res = std::fs::read(&p);
+                                    let _ = std::fs::remove_file(&p);
+                                    res
+                                })
+                                .await;
                                 match bytes {
-                                    Ok(png) => build_http_response(200, "OK", "image/png", &png),
+                                    Ok(Ok(png)) => build_http_response_with_headers(
+                                        200,
+                                        "OK",
+                                        "image/png",
+                                        &extra_headers,
+                                        &png,
+                                    ),
+                                    Ok(Err(e)) => json_response(
+                                        500,
+                                        "Internal Server Error",
+                                        &json!({"error": e.to_string()}),
+                                    ),
                                     Err(e) => json_response(
                                         500,
                                         "Internal Server Error",
@@ -448,21 +739,32 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                                 }
                             }
                             Err(e) => {
-                                let _ = std::fs::remove_file(&tmp_png);
+                                let _ = tokio::fs::remove_file(&tmp_png).await;
                                 json_response(502, "Bad Gateway", &json!({"error": e.to_string()}))
                             }
                         }
                     }
                     ("GET", "ax") => match drv.snapshot_ax().await {
-                        Ok(snap) => json_response(
-                            200,
-                            "OK",
-                            &json!({
-                                "device_id": dev_id,
-                                "node_count": snap.nodes.len(),
-                                "compact": snap.to_compact_text(false, Some(80)),
-                            }),
-                        ),
+                        Ok(snap) => {
+                            if snap.point_width > 0.0 && snap.point_height > 0.0 {
+                                state
+                                    .point_dims_cache
+                                    .lock()
+                                    .await
+                                    .insert(dev_id.clone(), (snap.point_width, snap.point_height));
+                            }
+                            json_response(
+                                200,
+                                "OK",
+                                &json!({
+                                    "device_id": dev_id,
+                                    "point_width": snap.point_width,
+                                    "point_height": snap.point_height,
+                                    "node_count": snap.nodes.len(),
+                                    "compact": snap.to_compact_text(false, Some(80)),
+                                }),
+                            )
+                        }
                         Err(e) => {
                             json_response(502, "Bad Gateway", &json!({"error": e.to_string()}))
                         }
@@ -471,11 +773,11 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                         let x = body.get("x").and_then(Value::as_f64).unwrap_or(-1.0) as f32;
                         let y = body.get("y").and_then(Value::as_f64).unwrap_or(-1.0) as f32;
-                        if x < 0.0 || y < 0.0 {
+                        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
                             return json_response(
                                 400,
                                 "Bad Request",
-                                &json!({"error": "tap requires positive x and y"}),
+                                &json!({"error": "tap requires finite non-negative x and y"}),
                             );
                         }
                         match drv.tap(x, y).await {
@@ -502,19 +804,32 @@ pub async fn serve_mission_control_ui(
     port: u16,
     config: IosmuxConfig,
     drivers: Vec<Arc<dyn IosDriver>>,
+    opts: UiServerOptions,
 ) -> Result<()> {
-    let addr = format!("{bind}:{port}");
-    let listener = TcpListener::bind(&addr).await?;
+    let loopback_bind = is_loopback_host(bind);
+    if !loopback_bind && opts.bearer_token.is_none() && !opts.allow_insecure_remote {
+        bail!(
+            "refusing to bind Mission Control UI on non-loopback address `{bind}` without authentication; pass `--bearer-token-env <ENV>` or `--allow-insecure-remote`"
+        );
+    }
+    let listener = TcpListener::bind((bind, port)).await?;
+    let local_addr = listener.local_addr()?;
     let phase_manager = HostPhaseManager::from_config(&config);
     let state = Arc::new(UiServerState {
         config,
         drivers,
         phase_manager,
+        loopback_bind,
+        bearer_token: opts.bearer_token,
         ecosystem_cache: Mutex::new(None),
         health_cache: Mutex::new(None),
+        point_dims_cache: Mutex::new(HashMap::new()),
     });
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
-    eprintln!("iosmux Mission Control UI listening on http://{addr}/  (Press Ctrl-C to stop)");
+    eprintln!(
+        "iosmux Mission Control UI listening on http://{local_addr}/  (Press Ctrl-C to stop)"
+    );
 
     loop {
         tokio::select! {
@@ -523,14 +838,34 @@ pub async fn serve_mission_control_ui(
                 break;
             }
             accepted = listener.accept() => {
-                let Ok((mut stream, _peer)) = accepted else { continue };
+                let (mut stream, _peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    let resp = json_response(503, "Service Unavailable", &json!({"error": "too many concurrent UI connections"}));
+                    let _ = stream.write_all(&resp).await;
+                    let _ = stream.shutdown().await;
+                    continue;
+                };
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
-                    if let Some(req) = read_full_http_request(&mut stream).await {
-                        let resp = handle_request(st, req).await;
-                        let _ = stream.write_all(&resp).await;
-                        let _ = stream.shutdown().await;
+                    let _permit = permit;
+                    match read_full_http_request(&mut stream).await {
+                        Ok(req) => {
+                            let resp = handle_request(st, req).await;
+                            let _ = stream.write_all(&resp).await;
+                        }
+                        Err(Some((status, reason, msg))) => {
+                            let resp = json_response(status, reason, &json!({"error": msg}));
+                            let _ = stream.write_all(&resp).await;
+                        }
+                        Err(None) => {}
                     }
+                    let _ = stream.shutdown().await;
                 });
             }
         }
@@ -595,7 +930,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
     background: var(--obsidian);
     display: flex;
     flex-direction: column;
-    padding: clamp(40px, 7vh, 76px) clamp(28px, 4.4vw, 64px) clamp(28px, 4.6vh, 48px);
+    padding: clamp(22px, 3.4vh, 46px) clamp(24px, 3.6vw, 52px) clamp(18px, 2.6vh, 30px);
     min-width: 0;
   }
   /* sapphire fluted-glass light — explicit multi-stop beams, no repeating pattern, no grain */
@@ -659,42 +994,42 @@ const INDEX_HTML: &str = r##"<!doctype html>
     line-height: 1.2;
   }
   .wordmark {
-    margin: 22px 0 0;
+    margin: 12px 0 0;
     font-family: var(--serif);
     font-weight: 400;
-    font-size: 44px;
+    font-size: clamp(32px, 4.4vh, 42px);
     letter-spacing: -0.035em;
     line-height: 1;
     color: var(--ink);
   }
   .summary {
-    margin: 16px 0 0;
-    font-size: 16px;
+    margin: 10px 0 0;
+    font-size: 14.5px;
     letter-spacing: -0.011em;
     color: #c9dbee;
   }
   .sec-title {
-    margin: 0 0 12px;
+    margin: 0 0 8px;
     font-family: var(--mono);
     font-weight: 400;
-    font-size: 13px;
+    font-size: 12.5px;
     letter-spacing: 0.14em;
     text-transform: uppercase;
     color: var(--faint);
   }
-  .targets-sec { margin-top: clamp(36px, 6vh, 56px); }
+  .targets-sec { margin-top: clamp(18px, 2.8vh, 32px); }
 
   /* targets — flush hairline list */
-  .targets { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--hair); }
+  .targets { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--hair); max-height: min(36vh, 330px); overflow-y: auto; }
   .targets li { border-bottom: 1px solid var(--hair); }
   .target {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     column-gap: 16px;
-    row-gap: 3px;
+    row-gap: 2px;
     width: 100%;
-    min-height: 64px;
-    padding: 12px 4px 12px 18px;
+    min-height: 50px;
+    padding: 8px 4px 8px 16px;
     background: transparent;
     border: 0;
     border-radius: 0;
@@ -725,15 +1060,15 @@ const INDEX_HTML: &str = r##"<!doctype html>
   .target[aria-pressed="true"] .t-spec { color: #c3d6ea; }
 
   /* runtime ledger */
-  .ledger-sec { margin-top: 36px; }
+  .ledger-sec { margin-top: clamp(16px, 2.4vh, 26px); }
   .ledger { margin: 0; border-top: 1px solid var(--hair); }
   .lrow {
     display: grid;
-    grid-template-columns: 112px minmax(0, 1fr) auto;
+    grid-template-columns: 104px minmax(0, 1fr) auto;
     align-items: center;
-    column-gap: 16px;
-    min-height: 58px;
-    padding: 9px 0 9px 18px;
+    column-gap: 14px;
+    min-height: 46px;
+    padding: 6px 0 6px 16px;
     border-bottom: 1px solid var(--hair);
   }
   .lrow dt { font-family: var(--mono); font-size: 13px; letter-spacing: 0.14em; color: var(--faint); }
@@ -776,14 +1111,13 @@ const INDEX_HTML: &str = r##"<!doctype html>
 
   .strip {
     margin-top: auto;
-    padding-top: 36px;
+    padding-top: 18px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 10px 12px;
+    gap: 8px 10px;
   }
-  .strip-sep { width: 1px; height: 18px; background: var(--hair-strong); }
-  .sync { font-family: var(--mono); font-size: 13px; letter-spacing: 0.02em; color: var(--quiet); min-height: 44px; display: inline-flex; align-items: center; }
+  .sync { font-family: var(--mono); font-size: 12.5px; letter-spacing: 0.02em; color: var(--quiet); min-height: 36px; display: inline-flex; align-items: center; margin-left: 4px; max-width: 100%; overflow-wrap: anywhere; }
 
   /* ---------------------------------------------------------------- right · blueprint drafting stage */
   .stage {
@@ -794,7 +1128,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
     display: grid;
     grid-template-rows: auto 1fr auto auto;
     min-width: 0;
-    padding: 30px clamp(28px, 3.4vw, 52px) 28px;
+    padding: 20px clamp(24px, 3vw, 44px) 18px;
   }
   .reg { position: absolute; width: 16px; height: 16px; border: 0 solid rgba(164, 198, 232, 0.5); pointer-events: none; }
   .reg.tl { left: 14px; top: 14px; border-top-width: 1px; border-left-width: 1px; }
@@ -821,10 +1155,10 @@ const INDEX_HTML: &str = r##"<!doctype html>
     min-height: 0;
     padding: 14px 0 4px;
   }
-  .elev-wrap { position: relative; padding: 26px 64px 0 64px; }
+  .elev-wrap { position: relative; padding: 24px 64px 0 64px; }
   .elev {
     position: relative;
-    height: min(62vh, 620px);
+    height: min(56vh, 560px);
     aspect-ratio: 490 / 924;
     cursor: pointer;
     border-radius: 4px;
@@ -857,19 +1191,18 @@ const INDEX_HTML: &str = r##"<!doctype html>
     position: absolute;
     left: 7%;
     right: 7%;
-    top: 68%;
+    top: 66%;
     text-align: center;
     font-family: var(--mono);
-    font-size: 13px;
-    line-height: 1.6;
-    letter-spacing: 0.03em;
+    font-size: 12.5px;
+    line-height: 1.5;
+    letter-spacing: 0.02em;
     color: var(--ice);
-    text-wrap: balance;
     pointer-events: none;
   }
-  .callout i { display: block; font-style: normal; white-space: nowrap; }
-  .callout .cid { display: block; color: var(--ink); letter-spacing: 0.05em; margin-bottom: 2px; }
-  .callout .hint { display: block; margin-top: 12px; color: var(--faint); white-space: nowrap; }
+  .callout i { display: block; font-style: normal; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .callout .cid { display: block; color: var(--ink); letter-spacing: 0.05em; margin-bottom: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .callout .hint { display: block; margin-top: 10px; color: var(--faint); white-space: nowrap; }
   .stage[data-mode="live"] .callout { display: none; }
   .reticle { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; opacity: 0; transition: opacity 120ms ease; }
   .slot.tracking .reticle { opacity: 1; }
@@ -881,8 +1214,8 @@ const INDEX_HTML: &str = r##"<!doctype html>
   .ping { position: absolute; width: 28px; height: 28px; margin: -14px 0 0 -14px; border: 1.5px solid var(--ready); border-radius: 50%; pointer-events: none; animation: ping 520ms ease-out forwards; }
   @keyframes ping { from { transform: scale(0.5); opacity: 1; } to { transform: scale(2.2); opacity: 0; } }
 
-  .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; padding: 18px 0 4px; }
-  .stage-foot { margin-top: 18px; }
+  .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; padding: 12px 0 2px; }
+  .stage-foot { margin-top: 10px; }
 
   /* ---------------------------------------------------------------- dialogs */
   dialog {
@@ -983,7 +1316,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   <section class="control" aria-label="Mission control">
     <div class="beams" aria-hidden="true"></div>
     <header>
-      <p class="kicker" id="ver">MISSION CONTROL · V0.8.0</p>
+      <p class="kicker" id="ver">MISSION CONTROL</p>
       <h1 class="wordmark">iosmux</h1>
       <p class="summary" id="summary">Reading targets…</p>
     </header>
@@ -1005,7 +1338,6 @@ const INDEX_HTML: &str = r##"<!doctype html>
     <div class="strip">
       <button type="button" class="btn" data-act="refresh">Refresh</button>
       <button type="button" class="btn" data-act="tools" id="tools-btn" aria-haspopup="dialog">Tools (–/–)</button>
-      <span class="strip-sep" aria-hidden="true"></span>
       <span class="sync" id="sync" role="status" aria-live="polite">Syncing…</span>
     </div>
   </section>
@@ -1072,10 +1404,10 @@ const INDEX_HTML: &str = r##"<!doctype html>
             </g>
           </svg>
           <i class="ruler top" style="left:8.1633%;top:1.5152%">0</i>
-          <i class="ruler top" style="left:48.2653%;top:1.5152%">196.5</i>
-          <i class="ruler top" style="left:88.3673%;top:1.5152%">393 pt</i>
+          <i class="ruler top" id="ruler-mid-x" style="left:48.2653%;top:1.5152%">201</i>
+          <i class="ruler top" id="ruler-max-x" style="left:88.3673%;top:1.5152%">402 pt</i>
           <i class="ruler side" style="left:97.1429%;top:4.7619%">0</i>
-          <i class="ruler side" style="left:97.1429%;top:96.9697%">852 pt</i>
+          <i class="ruler side" id="ruler-max-y" style="left:97.1429%;top:96.9697%">874 pt</i>
           <div class="slot" id="slot">
             <div class="callout" id="callout"><b class="cid">—</b></div>
             <div class="reticle" aria-hidden="true"><div class="rx"></div><div class="ry"></div><div class="rc"></div><div class="rt"></div></div>
@@ -1142,7 +1474,21 @@ const INDEX_HTML: &str = r##"<!doctype html>
 (function () {
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const state = { data: null, sel: null, live: false, img: null, lastJson: null, statusHoldUntil: 0 };
+  const state = {
+    data: null,
+    sel: null,
+    live: false,
+    img: null,
+    imgUrl: null,
+    pointW: 402,
+    pointH: 874,
+    captureSeq: 0,
+    overviewInFlight: false,
+    lastTargetsJson: null,
+    lastLedgerJson: null,
+    lastToolsJson: null,
+    statusHoldUntil: 0
+  };
 
   function esc(v) {
     return String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1164,12 +1510,28 @@ const INDEX_HTML: &str = r##"<!doctype html>
   }
   function stateClass(s) { const k = String(s || '').toLowerCase(); return k === 'ready' ? 'is-ready' : (k === 'parked' ? 'is-parked' : ''); }
   function device() { return ((state.data && state.data.devices) || []).find((d) => d.id === state.sel) || null; }
+  function formatPt(v) { return Number.isInteger(v) ? String(v) : String(Math.round(v * 10) / 10); }
+  function updateRulers(pw, ph) {
+    if (!(pw > 0 && ph > 0)) return;
+    state.pointW = pw;
+    state.pointH = ph;
+    $('ruler-mid-x').textContent = formatPt(pw / 2);
+    $('ruler-max-x').textContent = `${formatPt(pw)} pt`;
+    $('ruler-max-y').textContent = `${formatPt(ph)} pt`;
+  }
 
   async function post(path, body, label) {
     say(label + '…', 6000);
     try {
       const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
+      if (!r.ok) {
+        let detail = 'HTTP ' + r.status;
+        try {
+          const errJson = await r.json();
+          if (errJson && errJson.error) detail = errJson.error;
+        } catch (_) {}
+        throw new Error(detail);
+      }
       state.statusHoldUntil = 0;
       return true;
     } catch (e) {
@@ -1222,11 +1584,17 @@ const INDEX_HTML: &str = r##"<!doctype html>
     const dev = device();
     $('elev-id').textContent = dev ? dev.id : '—';
     $('elev-driver').textContent = dev ? `${dev.driver} · ${dev.host || 'local'}`.toUpperCase() : '—';
-    const perf = dev ? String(dev.summary || '').split(' · ')[0] : '';
+    const pw = dev && dev.point_width > 0 ? dev.point_width : state.pointW;
+    const ph = dev && dev.point_height > 0 ? dev.point_height : state.pointH;
+    updateRulers(pw, ph);
+    const rawSummary = dev ? String(dev.summary || '').split(' · ')[0] : '';
+    const perf = rawSummary.replace(/\s*\([0-9A-Fa-f-]{12,}\)/g, '').trim();
     $('callout').innerHTML = dev
-      ? `<b class="cid">${esc(dev.id)}</b><i>393 × 852 pt</i>${perf ? `<i>${esc(perf)}</i>` : ''}<em class="hint">click to capture</em>`
+      ? `<b class="cid">${esc(dev.id)}</b><i>${formatPt(pw)} × ${formatPt(ph)} pt</i>${perf ? `<i title="${esc(rawSummary)}">${esc(perf)}</i>` : ''}<em class="hint">click to capture</em>`
       : '<b class="cid">no target</b>';
-    $('stream-btn').hidden = !(dev && dev.driver === 'sim');
+    const canStream = Boolean(dev && (dev.driver === 'sim' || dev.driver === 'x86sim'));
+    $('stream-btn').hidden = !canStream;
+    $('stream-btn').textContent = dev && dev.driver === 'x86sim' ? 'Hub Stream' : 'Stream';
     $('elev').setAttribute('aria-label', dev ? `Capture frame from ${dev.id}` : 'No target selected');
   }
 
@@ -1272,6 +1640,8 @@ const INDEX_HTML: &str = r##"<!doctype html>
   }
 
   async function loadOverview(force) {
+    if (state.overviewInFlight && !force) return;
+    state.overviewInFlight = true;
     if (force) {
       state.statusHoldUntil = 0;
       say('Refreshing…');
@@ -1280,35 +1650,56 @@ const INDEX_HTML: &str = r##"<!doctype html>
     }
     try {
       const r = await fetch(`/api/overview${force ? '?refresh=1' : ''}`);
-      const d = await r.json();
-      const raw = JSON.stringify(d);
-      const changed = raw !== state.lastJson;
-      state.data = d;
-      state.lastJson = raw;
-      if (changed) {
-        const activeKey = focusKey(document.activeElement);
-        const devs = d.devices || [];
-        if (!devs.some((x) => x.id === state.sel)) state.sel = devs.length ? devs[0].id : null;
-        const ready = devs.filter((x) => String(x.status).toLowerCase() === 'ready').length;
-        const nl = (d.leases || []).length;
-        $('ver').textContent = `MISSION CONTROL · V${String(d.version || '').toUpperCase()}`;
-        $('summary').textContent = `${ready} of ${devs.length} targets ready · ${nl} ${nl === 1 ? 'lease' : 'leases'} held`;
-        renderTargets(d);
-        renderLedger(d);
-        renderTools(d);
-        if (!state.live) renderStage();
-        if (activeKey && document.activeElement === document.body) restoreFocus(activeKey);
+      if (!r.ok) {
+        let detail = `HTTP ${r.status}`;
+        try {
+          const errJson = await r.json();
+          if (errJson && errJson.error) detail = errJson.error;
+        } catch (_) {}
+        throw new Error(detail);
       }
+      const d = await r.json();
+      state.data = d;
+      const activeKey = focusKey(document.activeElement);
+      const devs = d.devices || [];
+      const prevSel = state.sel;
+      if (!devs.some((x) => x.id === state.sel)) state.sel = devs.length ? devs[0].id : null;
+      const ready = devs.filter((x) => String(x.status).toLowerCase() === 'ready').length;
+      const nl = (d.leases || []).length;
+      $('ver').textContent = `MISSION CONTROL · V${String(d.version || '').toUpperCase()}`;
+      $('summary').textContent = `${ready} of ${devs.length} targets ready · ${nl} ${nl === 1 ? 'lease' : 'leases'} held`;
+
+      const targetsJson = JSON.stringify({ sel: state.sel, devs: devs.map((x) => [x.id, x.status, x.driver, x.kind]) });
+      if (targetsJson !== state.lastTargetsJson) {
+        state.lastTargetsJson = targetsJson;
+        renderTargets(d);
+      }
+      const ledgerJson = JSON.stringify({ locks: d.host_locks, leases: d.leases, svcs: (d.services || []).filter((s) => s.alive) });
+      if (ledgerJson !== state.lastLedgerJson) {
+        state.lastLedgerJson = ledgerJson;
+        renderLedger(d);
+      }
+      const toolsJson = JSON.stringify({ locks: d.host_locks, leases: d.leases, svcs: d.services, eco: d.ecosystem });
+      if (toolsJson !== state.lastToolsJson) {
+        state.lastToolsJson = toolsJson;
+        renderTools(d);
+      }
+      if (!state.live || prevSel !== state.sel) renderStage();
+      if (activeKey && document.activeElement === document.body) restoreFocus(activeKey);
       if (force || Date.now() >= state.statusHoldUntil) say(`Synced ${clock()}`);
     } catch (e) {
       if (force || Date.now() >= state.statusHoldUntil) say(`Sync failed · ${e && e.message ? e.message : e}`);
+    } finally {
+      state.overviewInFlight = false;
     }
   }
 
   /* ------------------------------------------------------------ live frame + click-to-tap */
   function toIdle() {
     state.live = false;
+    state.captureSeq += 1;
     if (state.img) { state.img.remove(); state.img = null; }
+    if (state.imgUrl) { URL.revokeObjectURL(state.imgUrl); state.imgUrl = null; }
     $('stage').dataset.mode = 'idle';
     $('slot').classList.remove('tracking');
     $('frame-state').textContent = 'IDLE ELEVATION';
@@ -1316,37 +1707,70 @@ const INDEX_HTML: &str = r##"<!doctype html>
     renderStage();
   }
 
-  function capture() {
+  async function capture() {
     const id = state.sel;
     if (!id) return;
+    const seq = ++state.captureSeq;
     say(`Capturing ${id}…`, 6000);
-    const img = new Image();
-    img.alt = `Live frame · ${id}`;
-    img.draggable = false;
-    img.onload = () => {
-      if (state.sel !== id) return;
-      if (state.img && state.img !== img) state.img.remove();
-      state.img = img;
-      state.live = true;
-      $('slot').insertBefore(img, $('slot').firstChild);
-      $('stage').dataset.mode = 'live';
-      $('frame-state').textContent = `FRAME ${clock()} · ${img.naturalWidth}×${img.naturalHeight}`;
-      say(`Frame ${id} · ${clock()}`, 6000);
-    };
-    img.onerror = () => { if (state.sel === id) say(`Frame unavailable · ${id} parked or offline`, 6000); };
-    img.src = `/api/devices/${encodeURIComponent(id)}/screen.jpg?t=${Date.now()}`;
+    try {
+      const r = await fetch(`/api/devices/${encodeURIComponent(id)}/screen.jpg?t=${Date.now()}`);
+      if (!r.ok) {
+        let detail = `HTTP ${r.status}`;
+        try {
+          const errJson = await r.json();
+          if (errJson && errJson.error) detail = errJson.error;
+        } catch (_) {}
+        throw new Error(detail);
+      }
+      const hdrW = parseFloat(r.headers.get('X-Screen-Point-Width') || '');
+      const hdrH = parseFloat(r.headers.get('X-Screen-Point-Height') || '');
+      const blob = await r.blob();
+      if (state.sel !== id || state.captureSeq !== seq) return;
+      const objUrl = URL.createObjectURL(blob);
+      const img = new Image();
+      img.alt = `Live frame · ${id}`;
+      img.draggable = false;
+      img.onload = () => {
+        if (state.sel !== id || state.captureSeq !== seq) {
+          URL.revokeObjectURL(objUrl);
+          return;
+        }
+        if (hdrW > 0 && hdrH > 0) updateRulers(hdrW, hdrH);
+        if (state.img && state.img !== img) state.img.remove();
+        if (state.imgUrl) URL.revokeObjectURL(state.imgUrl);
+        state.img = img;
+        state.imgUrl = objUrl;
+        state.live = true;
+        $('slot').insertBefore(img, $('slot').firstChild);
+        $('stage').dataset.mode = 'live';
+        $('frame-state').textContent = `FRAME ${clock()} · ${formatPt(state.pointW)}×${formatPt(state.pointH)} pt (${img.naturalWidth}×${img.naturalHeight} px)`;
+        say(`Frame ${id} · ${clock()}`, 6000);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        if (state.sel === id && state.captureSeq === seq) say(`Frame decode failed · ${id}`, 6000);
+      };
+      img.src = objUrl;
+    } catch (e) {
+      if (state.sel === id && state.captureSeq === seq) {
+        say(`Frame unavailable · ${id} (${e && e.message ? e.message : 'offline'})`, 6000);
+      }
+    }
   }
 
   function pointFromEvent(ev) {
     const img = state.img;
-    if (!img || !img.naturalWidth) return null;
+    if (!img || !img.naturalWidth || !img.naturalHeight) return null;
     const r = $('slot').getBoundingClientRect();
     const s = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
-    const ox = (r.width - img.naturalWidth * s) / 2, oy = (r.height - img.naturalHeight * s) / 2;
+    const dispW = img.naturalWidth * s, dispH = img.naturalHeight * s;
+    const ox = (r.width - dispW) / 2, oy = (r.height - dispH) / 2;
     const px = ev.clientX - r.left, py = ev.clientY - r.top;
-    const x = Math.round((px - ox) / s), y = Math.round((py - oy) / s);
-    if (x < 0 || y < 0 || x > img.naturalWidth || y > img.naturalHeight) return null;
-    return { x, y, px, py };
+    const u = (px - ox) / dispW, v = (py - oy) / dispH;
+    if (u < 0 || v < 0 || u > 1 || v > 1) return null;
+    const x = Math.round(u * state.pointW * 10) / 10;
+    const y = Math.round(v * state.pointH * 10) / 10;
+    return { x, y, px, py, u, v };
   }
 
   function track(ev) {
@@ -1359,8 +1783,12 @@ const INDEX_HTML: &str = r##"<!doctype html>
     ret.querySelector('.rx').style.top = p.py + 'px';
     ret.querySelector('.ry').style.left = p.px + 'px';
     const rc = ret.querySelector('.rc'); rc.style.left = p.px + 'px'; rc.style.top = p.py + 'px';
-    const rt = ret.querySelector('.rt'); rt.style.left = p.px + 'px'; rt.style.top = p.py + 'px'; rt.textContent = `${p.x}, ${p.y}`;
-    $('pointer').textContent = `POINTER X ${p.x} · Y ${p.y}`;
+    const rt = ret.querySelector('.rt');
+    rt.style.left = p.px + 'px';
+    rt.style.top = p.py + 'px';
+    rt.style.transform = `translate(${p.u > 0.5 ? 'calc(-100% - 10px)' : '10px'}, ${p.v > 0.85 ? 'calc(-100% - 10px)' : '10px'})`;
+    rt.textContent = `${formatPt(p.x)}, ${formatPt(p.y)} pt`;
+    $('pointer').textContent = `POINTER X ${formatPt(p.x)} · Y ${formatPt(p.y)} pt`;
   }
 
   async function tap(ev) {
@@ -1373,8 +1801,8 @@ const INDEX_HTML: &str = r##"<!doctype html>
     ping.style.top = p.py + 'px';
     $('slot').appendChild(ping);
     setTimeout(() => ping.remove(), 600);
-    const ok = await post(`/api/devices/${encodeURIComponent(id)}/tap`, { x: p.x, y: p.y }, `Tap ${p.x}, ${p.y}`);
-    if (ok) { say(`Tapped ${p.x}, ${p.y} · ${clock()}`, 6000); setTimeout(capture, 380); }
+    const ok = await post(`/api/devices/${encodeURIComponent(id)}/tap`, { x: p.x, y: p.y }, `Tap ${formatPt(p.x)}, ${formatPt(p.y)} pt`);
+    if (ok) { say(`Tapped ${formatPt(p.x)}, ${formatPt(p.y)} pt · ${clock()}`, 6000); setTimeout(capture, 380); }
   }
 
   async function inspectAx() {
@@ -1385,7 +1813,14 @@ const INDEX_HTML: &str = r##"<!doctype html>
     $('ax-modal').showModal();
     try {
       const r = await fetch(`/api/devices/${encodeURIComponent(id)}/ax`);
-      const d = await r.json();
+      const d = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+      if (!r.ok) {
+        $('ax-body').textContent = `AX tree unavailable · ${d.error || `HTTP ${r.status}`}`;
+        return;
+      }
+      if (d.point_width > 0 && d.point_height > 0 && state.sel === id) {
+        updateRulers(d.point_width, d.point_height);
+      }
       $('ax-body').textContent = d.compact || d.error || JSON.stringify(d, null, 2);
     } catch (e) {
       $('ax-body').textContent = `AX tree unavailable · ${e && e.message ? e.message : e}`;
@@ -1412,9 +1847,12 @@ const INDEX_HTML: &str = r##"<!doctype html>
       case 'manage': openTools(); break;
       case 'capture': capture(); break;
       case 'ax': inspectAx(); break;
-      case 'stream':
-        if (await post('/api/services/start', { backend: 'serve-sim', device_id: state.sel }, 'Starting serve-sim')) loadOverview(false);
+      case 'stream': {
+        const cur = device();
+        const streamBackend = cur && cur.driver === 'x86sim' ? 'x86sim-hub' : 'serve-sim';
+        if (await post('/api/services/start', { backend: streamBackend, device_id: state.sel }, `Starting ${streamBackend}`)) loadOverview(false);
         break;
+      }
       case 'start':
         if (await post('/api/services/start', { backend: el.dataset.backend, device_id: null }, `Starting ${el.dataset.backend}`)) loadOverview(false);
         break;
@@ -1531,5 +1969,74 @@ mod tests {
         let _ = upload.release().await;
         let _ = crawl.release().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_cross_origin_csrf_and_dns_rebinding_host() {
+        let cfg = IosmuxConfig::default();
+        let state = UiServerState {
+            phase_manager: HostPhaseManager::from_config(&cfg),
+            config: cfg,
+            drivers: vec![],
+            loopback_bind: true,
+            bearer_token: None,
+            ecosystem_cache: Mutex::new(None),
+            health_cache: Mutex::new(None),
+            point_dims_cache: Mutex::new(HashMap::new()),
+        };
+
+        let evil_origin = parse_http_request(
+            b"POST /api/leases/release HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        let resp =
+            String::from_utf8(check_request_security(&state, &evil_origin).unwrap()).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+        let dns_rebind =
+            parse_http_request(b"GET /api/overview HTTP/1.1\r\nHost: attacker.evil:7777\r\n\r\n")
+                .unwrap();
+        let resp2 =
+            String::from_utf8(check_request_security(&state, &dns_rebind).unwrap()).unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 403 Forbidden"));
+
+        let text_plain_csrf = parse_http_request(
+            b"POST /api/devices/x86sim-local/tap HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\n{\"x\":10,\"y\":5}",
+        )
+        .unwrap();
+        let resp3 =
+            String::from_utf8(check_request_security(&state, &text_plain_csrf).unwrap()).unwrap();
+        assert!(resp3.starts_with("HTTP/1.1 415 Unsupported Media Type"));
+
+        let ok_req = parse_http_request(
+            b"POST /api/leases/release HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nOrigin: http://127.0.0.1:7777\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        assert!(check_request_security(&state, &ok_req).is_none());
+    }
+
+    #[test]
+    fn percent_decodes_paths_and_loopback_hosts() {
+        assert_eq!(percent_decode("sim%20iphone%3A1"), "sim iphone:1");
+        assert!(is_loopback_host("127.0.0.1:7777"));
+        assert!(is_loopback_host("127.0.0.2:7777"));
+        assert!(is_loopback_host("[::1]:7777"));
+        assert!(is_loopback_host("localhost:7777"));
+        assert!(!is_loopback_host("0.0.0.0:7777"));
+        assert!(!is_loopback_host("evil.example:7777"));
+    }
+
+    #[tokio::test]
+    async fn refuses_unauthenticated_non_loopback_bind_by_default() {
+        let err = serve_mission_control_ui(
+            "0.0.0.0",
+            0,
+            IosmuxConfig::default(),
+            vec![],
+            UiServerOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("non-loopback"));
     }
 }

@@ -77,7 +77,7 @@ All notable changes to `iosmux` are documented in this file.
 - **Transparent Remote Mac Incremental `xcodebuild` Bridge (`iosmux dev` / `iosmux_dev`)**:
   - `iosmux dev <xcode-project-dir>` (and MCP `iosmux_dev`) now transparently builds `.xcodeproj` and `.xcworkspace` projects from Linux without manual SSH: incremental `rsync` push → cross-process 2-Phase Lock (`HostPhaseManager` + `xcrun simctl shutdown all`) → auto scheme discovery (`xcodebuild -list -json`) → bounded `xcodebuild -jobs N -sdk <sdk>` with compact Swift/Clang error extraction → `rsync` pull of compiled `.app` into `~/.cache/iosmux/builds/<slug>/` → Phase B auto-lease → deploy/launch/settle/AX!
   - Added `--build-host`, `--scheme`, `--configuration`, `--sdk`, and `--destination` flags to CLI `iosmux dev` and MCP `iosmux_dev`.
-  - **Live-verified end-to-end**: built a real SwiftUI `DogfoodCounter.xcodeproj` from Linux via `macbox` (`124.6s`), pulled universal `x86_64+arm64` `DogfoodCounter.app` back to Linux, auto-leased & booted `sim-iphone`, launched `dev.minpeter.iosmux.dogfood`, tapped `Increment` twice, and verified `Count: 0` → `Count: 2` in the live Accessibility tree.
+  - **Live-verified end-to-end**: built a real SwiftUI sample app (`CounterSample.xcodeproj`) from Linux via `macbox` (`124.6s`), pulled universal `x86_64+arm64` `.app` back to Linux, auto-leased & booted `sim-iphone`, launched `com.example.counter`, tapped `Increment` twice, and verified `Count: 0` → `Count: 2` in the live Accessibility tree.
 - **Built-in Single-Binary Local Web Mission Control UI (`iosmux ui`)**:
   - Zero-dependency async HTTP/1.1 dashboard (`iosmux ui --bind 127.0.0.1 --port 7777`) embedded directly into the Rust binary with no external frontend build step.
   - Exposes interactive SPA (`/`) + JSON/JPEG control API (`/api/overview`, `/api/devices/:id/screen.jpg`, `/api/devices/:id/ax`, `/api/devices/:id/tap`, `/api/leases/release`, `/api/services/start`, `/api/services/stop`) displaying live device health, on-demand JPEG snapshots, AX trees, host 2-phase locks, active TTL leases, managed background services + SSH tunnels, and the 27-tool multi-host ecosystem matrix.
@@ -89,7 +89,7 @@ All notable changes to `iosmux` are documented in this file.
 - **Linux End-to-End Signing & Distribution Pipeline (`iosmux ship` / `iosmux_artifact action="ship"`)**:
   - Added `iosmux-core::ship` chaining Mach-O + binary `Info.plist` inspection → `.app` → `.ipa` packing → `zsign`/`codesign` re-signing (env-var password isolation) → USB (`xtool`/`go-ios`/`agent-iphone`) or TestFlight (`xcrun altool` local or via SSH Mac) distribution, defaulting to safe dry-run unless `--execute` is passed.
 - **Pure-Rust Binary Plist (`bplist00`) Inspector Fix**:
-  - Discovered during real Xcode `.app` dogfooding: upgraded `iosmux-core::artifact` with a zero-dependency pure-Rust `bplist00` top-level dictionary parser + executable stem fallback so compiled Xcode `.app` bundles always resolve `CFBundleIdentifier` and universal Mach-O slices (`["x86_64", "arm64"]`) accurately on Linux.
+  - Upgraded `iosmux-core::artifact` with a zero-dependency pure-Rust `bplist00` top-level dictionary parser + executable stem fallback so compiled Xcode `.app` bundles always resolve `CFBundleIdentifier` and universal Mach-O slices (`["x86_64", "arm64"]`) accurately on Linux.
 
 ## [0.7.0] — 2026-12-21
 

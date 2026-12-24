@@ -1,4 +1,4 @@
-# Apple / iOS / watchOS / visionOS / tvOS Open-Source Ecosystem Map (`iosmux v0.8.0+`)
+# Apple / iOS / watchOS / visionOS / tvOS Open-Source Ecosystem Map (`iosmux v0.12+`)
 
 Comprehensive inventory of open-source runtimes, Linux builders, live previews, chaos/verification engines, UI automation frameworks, device farm bridges, and macOS VM hypervisors integrated or tracked by `iosmux`.
 
@@ -75,7 +75,7 @@ All external tools are invoked **strictly out-of-process** over CLI / SSH / QMP 
 | **`pymobiledevice3`** | `doronz88/pymobiledevice3` | ★4,000+ | GPL-3.0 (isolated) | Linux / macOS | Lockdown, DDI mount, DVT Instruments, crash logs, RSD tunnels | `iosmux farm pmd3`, `iosmux_farm` MCP |
 | **`go-ios`** | `danielpaulus/go-ios` | ★2,392 | MIT | Linux / macOS / Win | Single-binary Go iOS controller (RSD tunnel, DDI, WDA, syslog, crash reports, location) | `iosmux farm go-ios`, `iosmux_farm` MCP |
 | **`device-hub-pro`** | `gitemre/device-hub-pro` | — | MIT | Linux / macOS | Multi-device iOS/Android physical farm dashboard & remote session broker | Cataloged in `iosmux ecosystem` |
-| **`Reloc` / `iReloc`** | `Reukix/Reloc`, `copymuse/iReloc` | ★5,660 / ★1,356 | MIT | Linux / macOS | Accessory-level virtual GPS simulator (iAP2 / MFi-v3 / NMEA) | `iosmux farm reloc` |
+| **`Reloc` / `iReloc`** | `Reukix/Reloc`, `copymuse/iReloc` | ★5,660 / ★1,356 | AGPL-3.0 / MIT | iOS / Linux / macOS | Accessory-level virtual GPS simulator (iAP2 / MFi-v3 / NMEA) | `iosmux farm reloc` |
 | **`usbip` / `netmuxd` / `uhubctl`** | Linux kernel / `jkcoxson/netmuxd` / `mvp/uhubctl` | — | GPL-2.0 / MIT | Linux | Remote USB-over-IP passthrough, TCP usbmuxd bridge, per-port USB power cycling | `iosmux farm usbip/netmuxd/uhubctl` |
 | **`devicectl` / `WDA` / `idb`** | Apple / Appium / Meta | — | Proprietary / Apache-2.0 / MIT | macOS / HTTP | Official CoreDevice CLI, legacy iOS 15–18 WDA HTTP fallback, Facebook `idb` | `iosmux farm devicectl/wda/idb` |
 

@@ -155,9 +155,9 @@ pub async fn measure_cold_launch(
             let elapsed = t0.elapsed().as_millis() as u64;
             frames_sampled += 1;
 
-            let cur_dhash = dhash64(cur.width, cur.height, &cur.rgb, true);
-            last_dhash = cur_dhash;
             let health = analyze_screen_health(cur.width, cur.height, &cur.rgb);
+            let cur_dhash = u64::from_str_radix(&health.dhash_hex, 16).unwrap_or(0);
+            last_dhash = cur_dhash;
             let diff_from_base = body_mean_l1(&base_frame, &cur);
             let hdist = hamming_distance(base_dhash, cur_dhash);
 
@@ -174,7 +174,7 @@ pub async fn measure_cold_launch(
                 if step_l1 <= 1.2 && !health.likely_loading_spinner && !health.likely_blank {
                     quiet_streak += 1;
                     let (q_inst, q_ms) = *quiet_since.get_or_insert((now, elapsed));
-                    if q_inst.elapsed() >= Duration::from_millis(250) || quiet_streak >= 2 {
+                    if q_inst.elapsed() >= Duration::from_millis(250) && quiet_streak >= 2 {
                         ttfd_ms = Some(q_ms);
                         break;
                     }

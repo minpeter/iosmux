@@ -41,6 +41,10 @@ const MAX_DIMENSION: u32 = 16_384;
 const WANT_HORIZON_NS: u64 = 3_000_000_000;
 const HELD_WAIT_MAX_MS: u64 = 250;
 const MAX_SNAPSHOT_RETRIES: usize = 3;
+const MAX_CACHED_RINGS: usize = 64;
+
+static CACHE_ACCESS_SEQ: AtomicU64 = AtomicU64::new(1);
+static TMP_PNG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// RAII wrapper around an `mmap(2)` mapping so `munmap(2)` always runs.
 struct MmapGuard {
@@ -58,6 +62,7 @@ struct CachedRing {
     dev: u64,
     ino: u64,
     len: usize,
+    last_access: u64,
     map: Arc<MmapGuard>,
     hdr: RingHeader,
 }
@@ -68,22 +73,23 @@ fn ring_cache() -> &'static Mutex<HashMap<PathBuf, CachedRing>> {
 }
 
 fn open_or_get_cached_ring(ring_path: &Path) -> Option<(Arc<MmapGuard>, RingHeader)> {
-    let meta = std::fs::metadata(ring_path).ok()?;
-    let file_len = usize::try_from(meta.len()).ok()?;
-    if file_len < HEADER_SIZE {
+    let path_meta = std::fs::metadata(ring_path).ok()?;
+    let path_len = usize::try_from(path_meta.len()).ok()?;
+    if path_len < HEADER_SIZE {
         return None;
     }
     #[cfg(unix)]
-    let (dev, ino) = (meta.dev(), meta.ino());
+    let (path_dev, path_ino) = (path_meta.dev(), path_meta.ino());
     #[cfg(not(unix))]
-    let (dev, ino) = (0u64, 0u64);
+    let (path_dev, path_ino) = (0u64, 0u64);
 
-    if let Ok(guard) = ring_cache().lock()
-        && let Some(entry) = guard.get(ring_path)
-        && entry.dev == dev
-        && entry.ino == ino
-        && entry.len == file_len
+    if let Ok(mut guard) = ring_cache().lock()
+        && let Some(entry) = guard.get_mut(ring_path)
+        && entry.dev == path_dev
+        && entry.ino == path_ino
+        && entry.len == path_len
     {
+        entry.last_access = CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
         return Some((Arc::clone(&entry.map), entry.hdr));
     }
 
@@ -91,16 +97,44 @@ fn open_or_get_cached_ring(ring_path: &Path) -> Option<(Arc<MmapGuard>, RingHead
         Ok(f) => (f, true),
         Err(_) => (File::open(ring_path).ok()?, false),
     };
+    // Use fd-based `file.metadata()` right before `mmap` to avoid path-based TOCTOU SIGBUS.
+    let fd_meta = file.metadata().ok()?;
+    let file_len = usize::try_from(fd_meta.len()).ok()?;
+    if file_len < HEADER_SIZE {
+        return None;
+    }
+    #[cfg(unix)]
+    let (dev, ino) = (fd_meta.dev(), fd_meta.ino());
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+
     let map = Arc::new(MmapGuard::map(&file, file_len, writable)?);
     let hdr = validate_header(map.base(), file_len)?;
 
     if let Ok(mut guard) = ring_cache().lock() {
+        if !guard.contains_key(ring_path) && guard.len() >= MAX_CACHED_RINGS {
+            // First evict rings whose backing files have been removed.
+            guard.retain(|p, _| p.exists());
+            // If still at capacity, evict the least-recently-used entries.
+            while guard.len() >= MAX_CACHED_RINGS {
+                if let Some(lru_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_access)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&lru_key);
+                } else {
+                    break;
+                }
+            }
+        }
         guard.insert(
             ring_path.to_path_buf(),
             CachedRing {
                 dev,
                 ino,
                 len: file_len,
+                last_access: CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed),
                 map: Arc::clone(&map),
                 hdr,
             },
@@ -597,7 +631,6 @@ fn snapshot_latest_slot(base: *const u8, hdr: &RingHeader) -> Option<CapturedFra
     // SAFETY: Offset 40 is 8-byte aligned and within the 4096-byte header.
     let latest_atomic = unsafe { &*(base.add(OFF_LATEST).cast::<AtomicU64>()) };
 
-    let mut row_scratch: Vec<u8> = Vec::new();
     let mut rgb: Vec<u8> = Vec::new();
 
     for _attempt in 0..MAX_SNAPSHOT_RETRIES {
@@ -612,7 +645,7 @@ fn snapshot_latest_slot(base: *const u8, hdr: &RingHeader) -> Option<CapturedFra
         let slot_seq = unsafe { &*(base.add(slot_hdr_off).cast::<AtomicU64>()) };
         let seq_before = slot_seq.load(Ordering::Acquire);
         if seq_before == 0 {
-            return None;
+            continue;
         }
 
         // Slot header fields: seq (+0), time_ns (+8), width (+16), height (+20), stride (+24), age_us (+28)
@@ -623,45 +656,64 @@ fn snapshot_latest_slot(base: *const u8, hdr: &RingHeader) -> Option<CapturedFra
         let _age_us = read_u32_volatile(base, slot_hdr_off + 28);
 
         if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
-            return None;
+            continue;
         }
-        let row_bytes = (width as usize).checked_mul(4)?;
+        let Some(row_bytes) = (width as usize).checked_mul(4) else {
+            continue;
+        };
         let stride_bytes = stride as usize;
         if stride_bytes < row_bytes {
-            return None;
+            continue;
         }
-        let needed_bytes = (height as usize).checked_mul(stride_bytes)?;
+        let Some(needed_bytes) = (height as usize).checked_mul(stride_bytes) else {
+            continue;
+        };
         if needed_bytes > hdr.slot_bytes {
-            return None;
+            continue;
         }
 
-        let data_off = HEADER_SIZE.checked_add(slot_idx.checked_mul(hdr.slot_bytes)?)?;
-        let rgb_len = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(3)?;
+        let Some(data_off) = slot_idx
+            .checked_mul(hdr.slot_bytes)
+            .and_then(|off| HEADER_SIZE.checked_add(off))
+        else {
+            continue;
+        };
+        let Some(rgb_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(3))
+        else {
+            continue;
+        };
+        let Some(rgb_row_bytes) = (width as usize).checked_mul(3) else {
+            continue;
+        };
 
-        let rgb_row_bytes = (width as usize).checked_mul(3)?;
-        row_scratch.resize(row_bytes, 0);
         rgb.resize(rgb_len, 0);
 
         for y in 0..(height as usize) {
             let src_off = data_off + y * stride_bytes;
             // SAFETY: Bounds verified by `4096 + nslots * slot_bytes <= file_len`
-            // and `height * stride_bytes <= slot_bytes`. Destination does not overlap SHM.
-            unsafe {
-                ptr::copy_nonoverlapping(base.add(src_off), row_scratch.as_mut_ptr(), row_bytes);
-            }
+            // and `height * stride_bytes <= slot_bytes`. Volatile reads avoid Rust data-race UB
+            // on live cross-process SHM.
+            let src_ptr = unsafe { base.add(src_off) };
             let dst_row = &mut rgb[y * rgb_row_bytes..(y + 1) * rgb_row_bytes];
-            for (dst, src) in dst_row
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(row_scratch.as_chunks::<4>().0.iter())
-            {
-                // Convert BGRA/BGRX -> RGB (fixed-size array chunks for LLVM auto-vectorization)
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
+            if (src_ptr as usize).is_multiple_of(4) {
+                let src_u32 = src_ptr.cast::<u32>();
+                for (x, dst) in dst_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let px = unsafe { ptr::read_volatile(src_u32.add(x)) }.to_ne_bytes();
+                    dst[0] = px[2];
+                    dst[1] = px[1];
+                    dst[2] = px[0];
+                }
+            } else {
+                for (x, dst) in dst_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let off = x * 4;
+                    unsafe {
+                        dst[0] = ptr::read_volatile(src_ptr.add(off + 2));
+                        dst[1] = ptr::read_volatile(src_ptr.add(off + 1));
+                        dst[2] = ptr::read_volatile(src_ptr.add(off));
+                    }
+                }
             }
         }
 
@@ -689,25 +741,31 @@ struct BodyFingerprint {
 fn read_latest_slot_meta(base: *const u8, hdr: &RingHeader) -> Option<SlotMeta> {
     // SAFETY: Offset 40 is 8-byte aligned and within the 4096-byte header.
     let latest_atomic = unsafe { &*(base.add(OFF_LATEST).cast::<AtomicU64>()) };
-    let latest_raw = latest_atomic.load(Ordering::Acquire);
-    if latest_raw == u64::MAX {
-        return None;
+    for _ in 0..MAX_SNAPSHOT_RETRIES {
+        let latest_raw = latest_atomic.load(Ordering::Acquire);
+        if latest_raw == u64::MAX {
+            return None;
+        }
+        let slot_idx = (latest_raw as usize) % (hdr.nslots as usize);
+        let slot_hdr_off = OFF_SLOTS_BASE + slot_idx * SLOT_HDR_SIZE;
+        // SAFETY: `slot_idx < 4`, so `slot_hdr_off + 32 <= 192 < 4096`.
+        let slot_seq = unsafe { &*(base.add(slot_hdr_off).cast::<AtomicU64>()) };
+        let seq_before = slot_seq.load(Ordering::Acquire);
+        if seq_before == 0 {
+            continue;
+        }
+        let time_ns = read_u64_volatile(base, slot_hdr_off + 8);
+        let age_us = read_u32_volatile(base, slot_hdr_off + 28);
+        fence(Ordering::Acquire);
+        if slot_seq.load(Ordering::Acquire) == seq_before {
+            return Some(SlotMeta {
+                seq: seq_before,
+                time_ns,
+                age_us,
+            });
+        }
     }
-    let slot_idx = (latest_raw as usize) % (hdr.nslots as usize);
-    let slot_hdr_off = OFF_SLOTS_BASE + slot_idx * SLOT_HDR_SIZE;
-    // SAFETY: `slot_idx < 4`, so `slot_hdr_off + 32 <= 192 < 4096`.
-    let slot_seq = unsafe { &*(base.add(slot_hdr_off).cast::<AtomicU64>()) };
-    let seq = slot_seq.load(Ordering::Acquire);
-    if seq == 0 {
-        return None;
-    }
-    let time_ns = read_u64_volatile(base, slot_hdr_off + 8);
-    let age_us = read_u32_volatile(base, slot_hdr_off + 28);
-    Some(SlotMeta {
-        seq,
-        time_ns,
-        age_us,
-    })
+    None
 }
 
 /// Sample a 32x64 grayscale fingerprint directly from the BGRA SHM slot (below the 6% status bar)
@@ -729,23 +787,30 @@ fn snapshot_body_luma_fingerprint(base: *const u8, hdr: &RingHeader) -> Option<B
         let slot_seq = unsafe { &*(base.add(slot_hdr_off).cast::<AtomicU64>()) };
         let seq_before = slot_seq.load(Ordering::Acquire);
         if seq_before == 0 {
-            return None;
+            continue;
         }
 
         let width = read_u32_volatile(base, slot_hdr_off + 16) as usize;
         let height = read_u32_volatile(base, slot_hdr_off + 20) as usize;
         let stride = read_u32_volatile(base, slot_hdr_off + 24) as usize;
-        if width == 0
-            || height == 0
-            || width > MAX_DIMENSION as usize
-            || height > MAX_DIMENSION as usize
-            || stride < width.checked_mul(4)?
-            || height.checked_mul(stride)? > hdr.slot_bytes
-        {
-            return None;
+        let valid_dims = width > 0
+            && height > 0
+            && width <= MAX_DIMENSION as usize
+            && height <= MAX_DIMENSION as usize
+            && width.checked_mul(4).is_some_and(|rb| stride >= rb)
+            && height
+                .checked_mul(stride)
+                .is_some_and(|nb| nb <= hdr.slot_bytes);
+        if !valid_dims {
+            continue;
         }
 
-        let data_off = HEADER_SIZE.checked_add(slot_idx.checked_mul(hdr.slot_bytes)?)?;
+        let Some(data_off) = slot_idx
+            .checked_mul(hdr.slot_bytes)
+            .and_then(|off| HEADER_SIZE.checked_add(off))
+        else {
+            continue;
+        };
         let y_start = (height * 6) / 100;
         let body_h = height.saturating_sub(y_start).max(1);
         let mut luma = Vec::with_capacity(SAMPLE_W * SAMPLE_H);
@@ -785,12 +850,35 @@ fn write_rgb_png(out_path: &Path, width: u32, height: u32, rgb: &[u8]) -> Option
     {
         std::fs::create_dir_all(parent).ok()?;
     }
-    let file = File::create(out_path).ok()?;
-    let writer = BufWriter::new(file);
-    let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
-    encoder
-        .write_image(rgb, width, height, ExtendedColorType::Rgb8)
-        .ok()
+    let file_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("frame.png");
+    let seq = TMP_PNG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = match out_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    let write_res = (|| -> Option<()> {
+        let file = File::create(&tmp_path).ok()?;
+        let writer = BufWriter::new(file);
+        let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
+        encoder
+            .write_image(rgb, width, height, ExtendedColorType::Rgb8)
+            .ok()?;
+        Some(())
+    })();
+    if write_res.is_none() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    if std::fs::rename(&tmp_path, out_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -1102,5 +1190,23 @@ mod tests {
         assert!(locate_ring_file("foo\\bar").is_none());
         assert!(locate_ring_file("phone\0evil").is_none());
         assert!(locate_ring_file("phone\nevil").is_none());
+    }
+
+    #[test]
+    fn write_rgb_png_atomically_replaces_without_leaving_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("iosmux-simfb-atomic-png-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("frame.png");
+        let rgb = vec![255u8, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30];
+        assert!(write_rgb_png(&out, 2, 2, &rgb).is_some());
+        assert_eq!(image::image_dimensions(&out).unwrap(), (2, 2));
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1, "no sibling temp file should remain");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

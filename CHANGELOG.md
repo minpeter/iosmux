@@ -2,6 +2,20 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.12.0] — 2026-12-24
+
+### Highlights — Parallel Agent Concurrency Isolation, Streamable HTTP MCP & `x86Sim v0.19.1` Catch-Up
+
+- **Parallel Agent Concurrency Isolation, Remote Mac Locks & Ephemeral Simulator Clones (#5)**:
+  - **Authoritative Local & Remote Mac Host Locks**: Made `HostPhaseManager` fail-closed with bounded timeouts, holder metadata, `iosmux lock status|break`, and cross-process slot locking. Added SSH-backed remote macOS locking (`remote_lock`) with monotonic renewal deadlines, canonical host keys, remote-clock TTL reaping, and heartbeats so multiple Linux clients coordinate cleanly against shared Mac build hosts. Added a dedicated `Upload` lock phase for TestFlight `altool`, first-class `iosmux archive` under Phase A, fenced USB lease enforcement (`renew_fenced`) in `ship`, `rsync --delete` inside the build lock with per-session build caches, and full Phase B + lease wiring across `xctest`, `exec`, and `dev`.
+  - **Crash- & Stall-Proof Leases with Fencing**: Recorded structured `pid`, `host`, `proc_start_ticks`, and monotonic `fencing_token` per lease; rejected Linux zombies and PID reuse via `/proc/<pid>/stat`; added progress-gated `LeaseHeartbeatGuard` renewal + atomic `release_if_fencing_matches`; and separated natural idle expiry from forced-release tombstones.
+  - **Lease-Aware Routing, FIFO Wait Queuing & Ephemeral `simctl clone` Pools**: Made `TaskRouter` skip devices leased by other owners with caller affinity, added file-backed FIFO queuing (`--wait-secs`) with dead-waiter cleanup, and added APFS Copy-on-Write `xcrun simctl clone` ephemeral simulator pools (`iosmux ephemeral`, `iosmux dev --ephemeral-host`, MCP `iosmux_pool`) with workstation-scoped orphan GC.
+  - **Isolated MCP Sessions & Streamable HTTP Transport (`iosmux mcp --http`)**: Split MCP server state into per-session `SessionRegistry` entries with generation-scoped owners, graceful drain + atomic recording sealing, centralized auto-lease + per-device serialization across all 49 tools, strict session-ID conflict rejection, and a fail-closed Streamable HTTP MCP transport with Bearer auth, `Mcp-Session-Id`, `Origin`/`Host` validation, connection caps, and automatic lease release on `DELETE /mcp` or idle eviction.
+- **`x86Sim v0.19.0` / `v0.19.1` Catch-Up & Version-Aware `#843` JIT/AOT Guard (#6)**:
+  - **Auto-Gated Live JIT/AOT Caching (`iosmux-core::x86sim_version`, `iosmux-driver-x86sim`, `simbox`, `infra/cf-do-fleet/node-agent`)**: Changed `disable_shared_jitcache_autosave` to `Option<bool>` (`None` default probes `x86sim --version` with caching): keeps the fail-safe `#843` guard active on `< 0.19.1`, prereleases, or unknown versions, and automatically re-enables live JIT/AOT caching on `>= 0.19.1` where upstream `#844` + `dynarmic#19` + `#851` shipped. Explicit `true`/`false` overrides and env vars always win.
+  - **Raw Launcher Version Injection (`#812`)**: Injects `X86SIM_APP` and `X86SIM_VERSION` when invoking the extracted raw launcher directly so `--version` reports clean semver.
+  - **CF Containers Burst Runtime & Upstream Patch Tracking**: Updated burst container defaults and tuning docs for `x86Sim v0.19.1` (`#775` lavapipe fallback, `#850` fuller first AOT image, `#825` 400 MB/s per-phone I/O cap), archived the merged PID-ns patches, and linked upstream jetsam follow-ups (`x86sim/x86sim#859`, `x86sim/x86sim#862`) while keeping stale mark GC active on `<= v0.19.1`.
+
 ## [0.11.0] — 2026-12-23
 
 ### Highlights — Pre-Merge `x86sim#843` JIT Cache Safety Guard, CF Containers Burst Runtime & 200× Fleet Performance

@@ -1,7 +1,7 @@
 {
   // Hybrid Cloudflare Durable Objects Fleet Coordinator for iOS x86sim + Containers Burst.
   // MIT License. Strictly local-only by default — do NOT commit account_id or secrets.
-  "$schema": "node_modules/wrangler/config-schema.json",
+  "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "iosmux-cf-do-fleet",
   "main": "src/worker-entry.ts",
   "compatibility_date": "2026-04-01",

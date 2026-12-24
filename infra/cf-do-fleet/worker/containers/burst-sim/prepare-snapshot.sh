@@ -34,6 +34,21 @@ find_latest_app_dir() {
   return 1
 }
 
+terminate_sim_daemons() {
+  local signaled=0
+  for proc_name in darlingserver mtlvk simfb metalhostd; do
+    if pkill -u 10001 -TERM -x "${proc_name}" 2>/dev/null; then
+      signaled=1
+    fi
+  done
+  if [[ "${signaled}" == "1" ]]; then
+    sleep 1
+    for proc_name in darlingserver mtlvk simfb metalhostd; do
+      pkill -u 10001 -KILL -x "${proc_name}" 2>/dev/null || true
+    done
+  fi
+}
+
 if [[ "${STOP_SIMULATORS}" == "1" ]]; then
   APP_DIR="$(find_latest_app_dir || true)"
   X86SIM_EXE=""
@@ -72,23 +87,21 @@ if [[ "${STOP_SIMULATORS}" == "1" ]]; then
     }
 
     # Stop every discovered device cleanly first so all RAM/vCPUs are free before optional AOT compilation.
+    stopped_any=0
     for dev_dir in "${X86SIM_ROOT_DIR}"/var/device-a64-*; do
       if [[ -d "${dev_dir}" ]]; then
         dev_name="$(basename "${dev_dir}")"
         dev_name="${dev_name#device-a64-}"
         run_as_iosmux "${X86SIM_EXE}" stop "${dev_name}" 2>/dev/null || true
+        stopped_any=1
       fi
     done
-    sleep 1
+    if [[ "${stopped_any}" == "1" ]]; then
+      sleep 1
+    fi
 
     # Terminate lingering simulator helper daemons without touching node-agent (PID 1 / node).
-    for proc_name in darlingserver mtlvk simfb metalhostd; do
-      pkill -u 10001 -TERM -x "${proc_name}" 2>/dev/null || true
-    done
-    sleep 1
-    for proc_name in darlingserver mtlvk simfb metalhostd; do
-      pkill -u 10001 -KILL -x "${proc_name}" 2>/dev/null || true
-    done
+    terminate_sim_daemons
 
     # Optional Stage-2 native CPU AOT pre-translation (e.g. AMD EPYC 9684X AVX-512)
     # bounded by `--budget <MB>` while SquashFS runtime is still mounted.
@@ -101,13 +114,7 @@ if [[ "${STOP_SIMULATORS}" == "1" ]]; then
       run_as_iosmux "${X86SIM_EXE}" aot update --budget "${AOT_UPDATE_BUDGET_MB}" --workers "${AOT_WORKERS}" 2>&1 || true
     fi
   else
-    for proc_name in darlingserver mtlvk simfb metalhostd; do
-      pkill -u 10001 -TERM -x "${proc_name}" 2>/dev/null || true
-    done
-    sleep 1
-    for proc_name in darlingserver mtlvk simfb metalhostd; do
-      pkill -u 10001 -KILL -x "${proc_name}" 2>/dev/null || true
-    done
+    terminate_sim_daemons
   fi
 fi
 

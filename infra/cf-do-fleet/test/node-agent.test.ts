@@ -7,13 +7,12 @@
 // - Semver-ordered raw launcher resolution (`0.18.0` > `0.12.9` > `0.9.0`)
 // - Per-slot `darlingserver` PSS+SwapPss attribution, startup discovery (`device list --json`),
 //   background idle-slot rotation, `rotate` failure recovery & `withSlotLock` serialization
-// - Symlink-safe (`lstat`) Track 2 stale `x86sim-jetsam` mark pruner
-// - Hardened RFC 6455 WebSocket security: masked-only, bounded frame/OOM guard (`1009`),
-//   control-frame `<=125B` (`1002`), fragment reassembly, `%ZZ` crash-safety, and teardown on park
+// - Symlink-safe (`lstat`) stale `x86sim-jetsam` mark pruner
+// - Clean rejection (`426 Upgrade Required`) of stray WebSocket upgrades (no hanging socket)
+// - Screen geometry & fidelity scale alignment (`pointWidth`, `pointHeight`, `scale` + `X-Screen-*` headers)
 // - Heartbeat loop with timeout & clean shutdown + optional live read-only `x86sim limits --json`
 
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
 import {
   chmod,
   mkdir,
@@ -35,11 +34,13 @@ import {
   compareVersionNames,
   createNodeAgentServer,
   detectX86SimVersion,
+  FIDELITY_DEFAULT_SCALE,
   hasPidnsJitCacheTmpFix,
   inspectDarlingProcesses,
   parseEnvFloat,
   parseEnvInt,
   parseX86SimVersion,
+  resolveFidelityScale,
   shouldDisableSharedJitCacheAutosave,
   parseProcMeminfo,
   pruneStaleJetsamMarks,
@@ -47,67 +48,7 @@ import {
   streamRequestToFile,
 } from "../node-agent/src/agent.ts";
 
-/** Build a masked client-to-server RFC 6455 frame with arbitrary FIN/opcode/payload. */
-function makeMaskedClientWsFrame(
-  payloadInput: string | Buffer,
-  options: { fin?: boolean; opcode?: number; masked?: boolean } = {},
-): Buffer {
-  const payload = Buffer.isBuffer(payloadInput)
-    ? payloadInput
-    : Buffer.from(payloadInput, "utf8");
-  const fin = options.fin ?? true;
-  const opcode = options.opcode ?? 0x01;
-  const masked = options.masked ?? true;
-
-  const b0 = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
-  const maskBit = masked ? 0x80 : 0x00;
-
-  let header: Buffer;
-  if (payload.length < 126) {
-    header = Buffer.from([b0, maskBit | payload.length]);
-  } else {
-    header = Buffer.allocUnsafe(4);
-    header[0] = b0;
-    header[1] = maskBit | 126;
-    header.writeUInt16BE(payload.length, 2);
-  }
-
-  if (!masked) {
-    return Buffer.concat([header, payload]);
-  }
-
-  const mask = randomBytes(4);
-  const body = Buffer.allocUnsafe(payload.length);
-  for (let i = 0; i < payload.length; i += 1) {
-    body[i] = payload[i] ^ mask[i & 3];
-  }
-  return Buffer.concat([header, mask, body]);
-}
-
-function parseServerWsFrames(buf: Buffer): Array<{ opcode: number; payload: Buffer }> {
-  const out: Array<{ opcode: number; payload: Buffer }> = [];
-  let cursor = buf;
-  while (cursor.length >= 2) {
-    const opcode = cursor[0] & 0x0f;
-    let len = cursor[1] & 0x7f;
-    let off = 2;
-    if (len === 126) {
-      if (cursor.length < 4) break;
-      len = cursor.readUInt16BE(2);
-      off = 4;
-    } else if (len === 127) {
-      if (cursor.length < 10) break;
-      len = Number(cursor.readBigUInt64BE(2));
-      off = 10;
-    }
-    if (cursor.length < off + len) break;
-    out.push({ opcode, payload: cursor.subarray(off, off + len) });
-    cursor = cursor.subarray(off + len);
-  }
-  return out;
-}
-
-describe("Bare-Metal Linux Node Agent — CLI alignment, resilience, symlink safety & RFC 6455 WS", () => {
+describe("Bare-Metal Linux Node Agent — CLI alignment, resilience, symlink safety & screen geometry", () => {
   it("serves authenticated /health, slot-scoped /slot/:id/status, and executes exact x86sim v0.18.0 commands", async () => {
     // Reject invalid CRLF nodeId on startup!
     assert.throws(() =>
@@ -544,10 +485,10 @@ exit 0
     }
   });
 
-  it("enforces RFC 6455 WS security (masked-only, fragmented reassembly, 1009 OOM cap, 1002 >125B ping, %ZZ crash guard & teardown on freeze)", async () => {
-    const token = "ws-secret-token";
+  it("cleanly rejects WebSocket upgrade requests with 426 Upgrade Required and closes socket immediately", async () => {
+    const token = "ws-reject-token";
     const agent = createNodeAgentServer({
-      nodeId: "bm-ws-test",
+      nodeId: "bm-ws-reject-test",
       host: "127.0.0.1",
       port: 0,
       authToken: token,
@@ -560,281 +501,56 @@ exit 0
     const addr = agent.server.address();
     assert.ok(addr && typeof addr === "object");
 
-    const openWs = (path: string, extraHeaders: string[] = []) =>
-      new Promise<{ sock: ReturnType<typeof connect>; head: string; rest: Buffer }>(
-        (resolve, reject) => {
-          const sock = connect(addr.port, "127.0.0.1", () => {
-            sock.write(
-              [
-                `GET ${path} HTTP/1.1`,
-                "Host: 127.0.0.1",
-                `Authorization: Bearer ${token}`,
-                "Upgrade: websocket",
-                "Connection: Upgrade",
-                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-                "Sec-WebSocket-Version: 13",
-                ...extraHeaders,
-                "",
-                "",
-              ].join("\r\n"),
-            );
-          });
-          let buf = Buffer.alloc(0);
-          const onData = (chunk: Buffer) => {
-            buf = Buffer.concat([buf, chunk]);
-            const sep = buf.indexOf("\r\n\r\n");
-            if (sep !== -1) {
-              sock.on("error", () => {});
-              const head = buf.subarray(0, sep).toString("utf8");
-              const rest = buf.subarray(sep + 4);
-              resolve({ sock, head, rest });
-            }
-          };
-          sock.on("data", onData);
-          sock.on("error", reject);
-        },
-      );
-
-    try {
-      // 1. Malformed percent-encoding `/ws/slot/%ZZ` MUST return 400 and NEVER crash server!
-      const badPct = await openWs("/ws/slot/%ZZ");
-      assert.ok(badPct.head.startsWith("HTTP/1.1 400 Bad Request"));
-      badPct.sock.destroy();
-
-      // 2. Wrong Sec-WebSocket-Version returns 426 Upgrade Required.
-      const wrongVer = await new Promise<string>((resolve, reject) => {
+    const sendRawUpgrade = (method: string, path: string) =>
+      new Promise<{ response: string; closedCleanly: boolean }>((resolve, reject) => {
         const sock = connect(addr.port, "127.0.0.1", () => {
           sock.write(
             [
-              "GET /ws/slot/sim-ws-01 HTTP/1.1",
-              "Host: 127.0.0.1",
+              `${method} ${path} HTTP/1.1`,
+              `Host: 127.0.0.1:${addr.port}`,
               `Authorization: Bearer ${token}`,
               "Upgrade: websocket",
               "Connection: Upgrade",
               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-              "Sec-WebSocket-Version: 8",
+              "Sec-WebSocket-Version: 13",
               "",
               "",
             ].join("\r\n"),
           );
         });
         let raw = "";
-        sock.on("data", (c) => (raw += c.toString("utf8")));
-        sock.on("end", () => resolve(raw));
+        let settled = false;
+        const finish = (closedCleanly: boolean) => {
+          if (settled) return;
+          settled = true;
+          resolve({ response: raw, closedCleanly });
+        };
+        sock.setTimeout(2000, () => {
+          sock.destroy();
+          reject(new Error(`WebSocket upgrade socket hung on ${method} ${path}`));
+        });
+        sock.on("data", (c) => {
+          raw += c.toString("utf8");
+        });
+        sock.on("end", () => finish(true));
+        sock.on("close", () => finish(true));
         sock.on("error", reject);
       });
-      assert.ok(wrongVer.startsWith("HTTP/1.1 426 Upgrade Required"));
 
-      // 3. Unmasked client frame -> closed with 1002!
-      const unmaskedTest = await new Promise<number>((resolve, reject) => {
-        const sock = connect(addr.port, "127.0.0.1", () => {
-          sock.write(
-            [
-              "GET /ws/slot/sim-ws-01 HTTP/1.1",
-              "Host: 127.0.0.1",
-              `Authorization: Bearer ${token}`,
-              "Upgrade: websocket",
-              "Connection: Upgrade",
-              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-              "Sec-WebSocket-Version: 13",
-              "",
-              "",
-            ].join("\r\n"),
-          );
-        });
-        let upgraded = false;
-        let buf = Buffer.alloc(0);
-        sock.on("data", (chunk) => {
-          buf = Buffer.concat([buf, chunk]);
-          if (!upgraded) {
-            const sep = buf.indexOf("\r\n\r\n");
-            if (sep === -1) return;
-            upgraded = true;
-            buf = buf.subarray(sep + 4);
-            sock.write(makeMaskedClientWsFrame("hello", { masked: false }));
-          }
-          for (const f of parseServerWsFrames(buf)) {
-            if (f.opcode === 0x08 && f.payload.length >= 2) {
-              sock.destroy();
-              resolve(f.payload.readUInt16BE(0));
-            }
-          }
-        });
-        sock.on("error", reject);
-      });
-      assert.equal(unmaskedTest, 1002);
-
-      // 4. 10 GiB 64-bit length header -> immediately closed with 1009 (no OOM)!
-      const oomTest = await new Promise<number>((resolve, reject) => {
-        const sock = connect(addr.port, "127.0.0.1", () => {
-          sock.write(
-            [
-              "GET /ws/slot/sim-ws-01 HTTP/1.1",
-              "Host: 127.0.0.1",
-              `Authorization: Bearer ${token}`,
-              "Upgrade: websocket",
-              "Connection: Upgrade",
-              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-              "Sec-WebSocket-Version: 13",
-              "",
-              "",
-            ].join("\r\n"),
-          );
-        });
-        let upgraded = false;
-        let buf = Buffer.alloc(0);
-        sock.on("data", (chunk) => {
-          buf = Buffer.concat([buf, chunk]);
-          if (!upgraded) {
-            const sep = buf.indexOf("\r\n\r\n");
-            if (sep === -1) return;
-            upgraded = true;
-            buf = buf.subarray(sep + 4);
-            // Send 10-byte masked header claiming 10 GiB payload!
-            const evilHeader = Buffer.alloc(14);
-            evilHeader[0] = 0x81;
-            evilHeader[1] = 0x80 | 127;
-            evilHeader.writeBigUInt64BE(10_000_000_000n, 2);
-            sock.write(evilHeader);
-          }
-          for (const f of parseServerWsFrames(buf)) {
-            if (f.opcode === 0x08 && f.payload.length >= 2) {
-              sock.destroy();
-              resolve(f.payload.readUInt16BE(0));
-            }
-          }
-        });
-        sock.on("error", reject);
-      });
-      assert.equal(oomTest, 1009);
-
-      // 5. Ping > 125B -> closed with 1002 (RFC 6455 §5.5)!
-      const bigPingTest = await new Promise<number>((resolve, reject) => {
-        const sock = connect(addr.port, "127.0.0.1", () => {
-          sock.write(
-            [
-              "GET /ws/slot/sim-ws-01 HTTP/1.1",
-              "Host: 127.0.0.1",
-              `Authorization: Bearer ${token}`,
-              "Upgrade: websocket",
-              "Connection: Upgrade",
-              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-              "Sec-WebSocket-Version: 13",
-              "",
-              "",
-            ].join("\r\n"),
-          );
-        });
-        let upgraded = false;
-        let buf = Buffer.alloc(0);
-        sock.on("data", (chunk) => {
-          buf = Buffer.concat([buf, chunk]);
-          if (!upgraded) {
-            const sep = buf.indexOf("\r\n\r\n");
-            if (sep === -1) return;
-            upgraded = true;
-            buf = buf.subarray(sep + 4);
-            sock.write(
-              makeMaskedClientWsFrame("p".repeat(130), { opcode: 0x09 }),
-            );
-          }
-          for (const f of parseServerWsFrames(buf)) {
-            if (f.opcode === 0x08 && f.payload.length >= 2) {
-              sock.destroy();
-              resolve(f.payload.readUInt16BE(0));
-            }
-          }
-        });
-        sock.on("error", reject);
-      });
-      assert.equal(bigPingTest, 1002);
-
-      // 6. Fragmented client text frames reassembled cleanly AND closed with 1001 when slot freezes!
-      const fragAndTeardown = await new Promise<{
-        ackOp: string;
-        closeCode: number;
-      }>((resolve, reject) => {
-        const sock = connect(addr.port, "127.0.0.1", () => {
-          sock.write(
-            [
-              "GET /ws/slot/sim-ws-01 HTTP/1.1",
-              "Host: 127.0.0.1",
-              `Authorization: Bearer ${token}`,
-              "Upgrade: websocket",
-              "Connection: Upgrade",
-              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-              "Sec-WebSocket-Version: 13",
-              "Sec-WebSocket-Protocol: iosmux.v1",
-              "",
-              "",
-            ].join("\r\n"),
-          );
-        });
-        let upgraded = false;
-        let sentFrag = false;
-        let freezeTriggered = false;
-        let ackOp = "";
-        let buf = Buffer.alloc(0);
-        sock.on("data", (chunk) => {
-          buf = Buffer.concat([buf, chunk]);
-          if (!upgraded) {
-            const sep = buf.indexOf("\r\n\r\n");
-            if (sep === -1) return;
-            const head = buf.subarray(0, sep).toString("utf8");
-            assert.ok(head.includes("Sec-WebSocket-Protocol: iosmux.v1"));
-            upgraded = true;
-            buf = buf.subarray(sep + 4);
-          }
-
-          const frames = parseServerWsFrames(buf);
-          let consumedBytes = 0;
-          for (const f of frames) {
-            consumedBytes +=
-              (f.payload.length < 126 ? 2 : 4) + f.payload.length;
-            if (f.opcode === 0x01) {
-              const msg = JSON.parse(f.payload.toString("utf8")) as {
-                type: string;
-                echo?: { op?: string };
-              };
-              if (msg.type === "connected" && !sentFrag) {
-                sentFrag = true;
-                // Send fragmented JSON across two frames (`FIN=0` text + `FIN=1` continuation)!
-                sock.write(
-                  makeMaskedClientWsFrame('{"op":"frag-', {
-                    fin: false,
-                    opcode: 0x01,
-                  }),
-                );
-                sock.write(
-                  makeMaskedClientWsFrame('ok"}', {
-                    fin: true,
-                    opcode: 0x00,
-                  }),
-                );
-              } else if (msg.type === "ack" && !freezeTriggered) {
-                ackOp = msg.echo?.op ?? "";
-                freezeTriggered = true;
-                // Trigger freeze -> server MUST close this slot's WS with 1001!
-                void fetch(`${agent.getAddressUrl()}/slots/sim-ws-01/freeze`, {
-                  method: "POST",
-                  headers: { authorization: `Bearer ${token}` },
-                });
-              }
-            } else if (f.opcode === 0x08 && f.payload.length >= 2) {
-              const closeCode = f.payload.readUInt16BE(0);
-              sock.destroy();
-              resolve({ ackOp, closeCode });
-              return;
-            }
-          }
-          if (consumedBytes > 0) {
-            buf = buf.subarray(consumedBytes);
-          }
-        });
-        sock.on("error", reject);
-      });
-      assert.equal(fragAndTeardown.ackOp, "frag-ok");
-      assert.equal(fragAndTeardown.closeCode, 1001);
+    try {
+      for (const [method, path] of [
+        ["GET", "/ws/slot/sim-ws-01"],
+        ["POST", "/ws/slot/sim-ws-01"],
+        ["GET", "/ws/slot/%ZZ"],
+      ] as const) {
+        const { response, closedCleanly } = await sendRawUpgrade(method, path);
+        assert.equal(closedCleanly, true);
+        assert.ok(
+          response.startsWith("HTTP/1.1 426 Upgrade Required"),
+          `Expected 426 Upgrade Required for ${method} ${path}, got: ${response.slice(0, 80)}`,
+        );
+        assert.ok(response.includes("WebSocket upgrades are not supported"));
+      }
     } finally {
       await agent.close();
     }
@@ -956,7 +672,7 @@ Cached:          1000000 kB
     }
   });
 
-  it("decouples idle rotation from heartbeats, cleans up failed boot (no phantom frozen slot), enforces fenceToken on parks, honors X86SIM_ROOT & rejects non-GET WS upgrade", async () => {
+  it("decouples idle rotation from heartbeats, cleans up failed boot (no phantom frozen slot), enforces fenceToken on parks & honors X86SIM_ROOT", async () => {
     const tmpRoot = await mkdtemp(join(tmpdir(), "iosmux-agent-r3-"));
     try {
       // LOW #5: resolveRawX86SimBinary honors envX86SimRoot before xdgDataHome!
@@ -1120,35 +836,7 @@ exit 0
         });
         assert.equal(staleThaw.status, 409);
 
-        // LOW #3: Non-GET WebSocket upgrade is rejected with 405 Method Not Allowed!
-        const addr = agent.server.address();
-        assert.ok(addr && typeof addr === "object");
-        const postUpgradeResp = await new Promise<string>((resolve, reject) => {
-          const sock = connect(addr.port, "127.0.0.1", () => {
-            sock.write(
-              `POST /ws/slot/fenced-slot HTTP/1.1\r\n` +
-                `Host: 127.0.0.1:${addr.port}\r\n` +
-                `Authorization: Bearer ${token}\r\n` +
-                `Upgrade: websocket\r\n` +
-                `Connection: Upgrade\r\n` +
-                `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n` +
-                `Sec-WebSocket-Version: 13\r\n\r\n`,
-            );
-          });
-          let buf = "";
-          sock.on("data", (chunk) => {
-            buf += chunk.toString("utf8");
-          });
-          sock.on("end", () => resolve(buf));
-          sock.on("close", () => resolve(buf));
-          sock.on("error", reject);
-        });
-        assert.ok(
-          postUpgradeResp.startsWith("HTTP/1.1 405"),
-          `Expected 405 for POST WS upgrade, got: ${postUpgradeResp.slice(0, 80)}`,
-        );
-
-        // HIGH #4: Heartbeat loop continues firing while a 550ms idle rotation runs in background,
+        // Heartbeat loop continues firing while a 550ms idle rotation runs in background,
         //          and announces `state: "rotating"` across multiple ticks before rotation finishes!
         agent.startHeartbeatLoop("https://coord.test");
         const hbWaitDeadline = Date.now() + 4000;
@@ -1421,47 +1109,8 @@ exit 0
         );
         assert.equal(okHttpStatus.status, 200);
 
-        const staleWsResp = await new Promise<string>((resolve, reject) => {
-          const sock = connect(addr.port, "127.0.0.1", () => {
-            sock.write(
-              `GET /ws/slot/fenced-slot HTTP/1.1\r\n` +
-                `Host: 127.0.0.1:${addr.port}\r\n` +
-                `Authorization: Bearer ${token}\r\n` +
-                `X-Fleet-Lease-Id: L-tenant-1\r\n` +
-                `X-Fleet-Fence-Token: 14\r\n` +
-                `Upgrade: websocket\r\n` +
-                `Connection: Upgrade\r\n` +
-                `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n` +
-                `Sec-WebSocket-Version: 13\r\n\r\n`,
-            );
-          });
-          let buf = "";
-          sock.on("data", (chunk) => {
-            buf += chunk.toString("utf8");
-          });
-          sock.on("end", () => resolve(buf));
-          sock.on("close", () => resolve(buf));
-          sock.on("error", reject);
-        });
-        assert.ok(
-          staleWsResp.startsWith("HTTP/1.1 409"),
-          `Expected 409 for cross-tenant stale WS upgrade, got: ${staleWsResp.slice(0, 80)}`,
-        );
-
-        // Round 7 MEDIUM #1: Delayed WS upgrade for active Tenant 2 arriving WHILE `freeze`
-        // is awaiting slow `x86sim pause` MUST be rejected with 409 Conflict (closing the TOCTOU window)!
-        await writeFile(
-          mockBin,
-          `#!/bin/sh
-echo "$@" >> "${logFile}"
-if [ "$1" = "pause" ] && [ "$2" = "fenced-slot" ]; then
-  sleep 0.25
-fi
-exit 0
-`,
-        );
-        await chmod(mockBin, 0o755);
-        const slowFreezePromise = fetch(
+        // Freeze completes cleanly for active Tenant 2 lease.
+        const freezeT2 = await fetch(
           `${baseUrl}/slots/fenced-slot/freeze`,
           {
             method: "POST",
@@ -1472,34 +1121,7 @@ exit 0
             body: JSON.stringify({ leaseId: "L-tenant-2", fenceToken: 15 }),
           },
         );
-        await new Promise((r) => setTimeout(r, 40));
-        const midFreezeWsResp = await new Promise<string>((resolve, reject) => {
-          const sock = connect(addr.port, "127.0.0.1", () => {
-            sock.write(
-              `GET /ws/slot/fenced-slot HTTP/1.1\r\n` +
-                `Host: 127.0.0.1:${addr.port}\r\n` +
-                `Authorization: Bearer ${token}\r\n` +
-                `X-Fleet-Lease-Id: L-tenant-2\r\n` +
-                `X-Fleet-Fence-Token: 15\r\n` +
-                `Upgrade: websocket\r\n` +
-                `Connection: Upgrade\r\n` +
-                `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n` +
-                `Sec-WebSocket-Version: 13\r\n\r\n`,
-            );
-          });
-          let buf = "";
-          sock.on("data", (chunk) => {
-            buf += chunk.toString("utf8");
-          });
-          sock.on("end", () => resolve(buf));
-          sock.on("close", () => resolve(buf));
-          sock.on("error", reject);
-        });
-        assert.ok(
-          midFreezeWsResp.startsWith("HTTP/1.1 409"),
-          `Expected 409 for mid-freeze TOCTOU WS upgrade, got: ${midFreezeWsResp.slice(0, 80)}`,
-        );
-        assert.equal((await slowFreezePromise).status, 200);
+        assert.equal(freezeT2.status, 200);
 
         // HIGH #1: `sendHeartbeatOnce` enforces `redirect: "manual"`.
         let observedHbRedirect: string | undefined;
@@ -1962,6 +1584,19 @@ exit 0
         assert.equal(shotResp.status, 200);
         assert.equal(shotResp.headers.get("content-type"), "image/png");
         assert.equal(shotResp.headers.get("x-iosmux-capture-source"), "simfb-shm");
+        // Verify screen geometry headers derived from 64x64 frame at default burst/high scale
+        const expectedScale = resolveFidelityScale("high");
+        const expectedPtW = Math.round((width / expectedScale) * 100) / 100;
+        const expectedPtH = Math.round((height / expectedScale) * 100) / 100;
+        assert.equal(shotResp.headers.get("x-screen-scale"), String(expectedScale));
+        assert.equal(
+          shotResp.headers.get("x-screen-point-width"),
+          String(expectedPtW),
+        );
+        assert.equal(
+          shotResp.headers.get("x-screen-point-height"),
+          String(expectedPtH),
+        );
         const pngBuf = Buffer.from(await shotResp.arrayBuffer());
         assert.equal(pngBuf.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
         // Verify IHDR width & height (big-endian u32 at offsets 16 and 20)
@@ -2252,6 +1887,125 @@ printf '{"autosave":"%s","aot_live":"%s"}\\n' "\${X86SIM_A64_JITCACHE_AUTOSAVE:-
         }),
         { autosave: "unset", aot_live: "unset" },
       );
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reports screen geometry & fidelity scale (fast->2, high->3) in /slot/:id/status and X-Screen-* screenshot headers", async () => {
+    assert.deepEqual(FIDELITY_DEFAULT_SCALE, { fast: 2, high: 3 });
+    assert.equal(resolveFidelityScale("fast"), 2);
+    assert.equal(resolveFidelityScale("high"), 3);
+
+    const tmpRoot = await mkdtemp(join(tmpdir(), "iosmux-screen-geom-"));
+    try {
+      const simfbDir = join(tmpRoot, "shm");
+      const emptyProcDir = join(tmpRoot, "proc");
+      await mkdir(simfbDir, { recursive: true });
+      await mkdir(emptyProcDir, { recursive: true });
+
+      // Synthesize a 120x240 SIMFB v3 ring file for a `fast` slot -> 60x120 @ 2x
+      // and a 120x240 SIMFB v3 ring file for a `high` slot -> 40x80 @ 3x.
+      const writeRing = async (slotId: string, w: number, h: number) => {
+        const stride = w * 4;
+        const slotBytes = h * stride;
+        const buf = Buffer.alloc(4096 + slotBytes, 0);
+        buf.write("SFBR", 0, 4, "ascii");
+        buf.writeUInt32LE(3, 4);
+        buf.writeUInt32LE(1, 8);
+        buf.writeUInt32LE(slotBytes, 12);
+        buf.writeBigUInt64LE(0n, 40);
+        buf.writeBigUInt64LE(1n, 64);
+        buf.writeBigUInt64LE(1000n, 72);
+        buf.writeUInt32LE(w, 64 + 16);
+        buf.writeUInt32LE(h, 64 + 20);
+        buf.writeUInt32LE(stride, 64 + 24);
+        await writeFile(join(simfbDir, `x86sim-a64-${slotId}-simfb.ring`), buf);
+      };
+
+      await writeRing("fast-slot", 120, 240);
+      await writeRing("high-slot", 120, 240);
+
+      const token = "geom-token";
+      const agent = createNodeAgentServer({
+        nodeId: "bm-geom-test",
+        host: "127.0.0.1",
+        port: 0,
+        authToken: token,
+        dryRun: false,
+        procDir: emptyProcDir,
+        simfbDirs: [simfbDir],
+        initialSlots: [
+          { slotId: "fast-slot", state: "active", fidelity: "fast" },
+          { slotId: "high-slot", state: "active", fidelity: "high" },
+        ],
+      });
+      await new Promise<void>((r) => agent.server.listen(0, "127.0.0.1", r));
+      const baseUrl = agent.getAddressUrl();
+      const auth = { authorization: `Bearer ${token}` };
+
+      try {
+        // Initial /slot/:id/status exposes default point geometry & fidelity scale
+        const fastStatus0 = (await (
+          await fetch(`${baseUrl}/slot/fast-slot/status`, { headers: auth })
+        ).json()) as {
+          pointWidth: number;
+          pointHeight: number;
+          scale: number;
+          slot: { pointWidth: number; pointHeight: number; scale: number; fidelity: string };
+        };
+        assert.equal(fastStatus0.scale, 2);
+        assert.equal(fastStatus0.pointWidth, 393);
+        assert.equal(fastStatus0.pointHeight, 852);
+        assert.equal(fastStatus0.slot.scale, 2);
+        assert.equal(fastStatus0.slot.fidelity, "fast");
+
+        const highStatus0 = (await (
+          await fetch(`${baseUrl}/slot/high-slot/status`, { headers: auth })
+        ).json()) as {
+          pointWidth: number;
+          pointHeight: number;
+          scale: number;
+          slot: { scale: number; fidelity: string };
+        };
+        assert.equal(highStatus0.scale, 3);
+        assert.equal(highStatus0.slot.scale, 3);
+        assert.equal(highStatus0.slot.fidelity, "high");
+
+        // Screenshot returns exact X-Screen-* headers matching captured frame / fidelity
+        const fastShot = await fetch(`${baseUrl}/slot/fast-slot/screenshot`, {
+          headers: auth,
+        });
+        assert.equal(fastShot.status, 200);
+        assert.equal(fastShot.headers.get("x-screen-point-width"), "60");
+        assert.equal(fastShot.headers.get("x-screen-point-height"), "120");
+        assert.equal(fastShot.headers.get("x-screen-scale"), "2");
+
+        const highShot = await fetch(`${baseUrl}/slot/high-slot/screenshot`, {
+          headers: auth,
+        });
+        assert.equal(highShot.status, 200);
+        assert.equal(highShot.headers.get("x-screen-point-width"), "40");
+        assert.equal(highShot.headers.get("x-screen-point-height"), "80");
+        assert.equal(highShot.headers.get("x-screen-scale"), "3");
+
+        // Subsequent /slot/:id/status reflects updated captured point geometry
+        const fastStatus1 = (await (
+          await fetch(`${baseUrl}/slot/fast-slot/status`, { headers: auth })
+        ).json()) as { pointWidth: number; pointHeight: number; scale: number };
+        assert.equal(fastStatus1.pointWidth, 60);
+        assert.equal(fastStatus1.pointHeight, 120);
+        assert.equal(fastStatus1.scale, 2);
+
+        const highStatus1 = (await (
+          await fetch(`${baseUrl}/slot/high-slot/status`, { headers: auth })
+        ).json()) as { pointWidth: number; pointHeight: number; scale: number };
+        assert.equal(highStatus1.pointWidth, 40);
+        assert.equal(highStatus1.pointHeight, 80);
+        assert.equal(highStatus1.scale, 3);
+      } finally {
+        await agent.close();
+      }
     } finally {
       await rm(tmpRoot, { recursive: true, force: true });
     }

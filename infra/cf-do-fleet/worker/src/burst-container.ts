@@ -707,10 +707,7 @@ export class BurstSimulatorContainer {
     let attempts = 0;
     let lastError = "Container port did not respond";
 
-    while (
-      (attempts === 0 && this.now() < deadlineMs) ||
-      this.now() < deadlineMs
-    ) {
+    while (this.now() < deadlineMs) {
       if (this.ctx.container && !this.ctx.container.running) {
         return {
           ready: false,

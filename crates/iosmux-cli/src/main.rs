@@ -16,24 +16,24 @@ use iosmux_core::{
     BuildPermit, CrawlPermit, DEFAULT_MIN_FREE_RAM_PCT, DevLoopMode, DevLoopReport, DeviceConfig,
     DeviceKind, DeviceOrientation, DiffMask, DynamicTypeSize, HardwareAction, HealthReport,
     HealthStatus, HostConfig, HostPhaseManager, HostTransport, IosDriver, IosmuxConfig,
-    IosmuxError, KeyAction, LeaseManager, LocationSpec, PrivacyAction, ProxyMockRule,
-    ProxyStartSpec, RemoteHostLock, ResignOptions, RgbFrame, RouteRequest, ScrollDir,
-    ServiceBackend, ServiceStartSpec, ShipDestination, ShipLockPhase, ShipOptions, ShrinkOptions,
-    StatusBarSpec, TapTarget, TaskRouter, VisualDiffOptions, apply_ecosystem_installs,
-    build_peek_command, build_prefire_command, build_serve_sim_command, build_simless_command,
-    build_tapflow_command, build_webkit_proxy_command, build_xcode_mcp_preview_command,
-    build_xctest_command, classify_dev_target, compare_rgb_frames, downscale_rgb,
-    evaluate_memory_gate, export_maestro_yaml, import_maestro_yaml, inspect_artifact_for_lanes,
-    list_managed_services, list_proxy_sidecars, load_flow_file, load_mock_rules_file,
-    pack_app_to_ipa, parse_xctest_counts, plan_ecosystem_installs, plan_xctest_shards,
-    preview_tier_info, probe_ecosystem_multi_host, probe_http_get_text, probe_managed_service,
-    read_local_linux_memory, read_managed_service_logs, render_flow_toml, render_som_overlay,
-    resign_artifact, resolve_config_path, resolve_remote_build_options, run_archive_pipeline,
-    run_argent, run_command_vec, run_dev_build_stage_with_options, run_ship_pipeline, run_xtool,
-    shrink_flow_on_driver, simbox_diff, simbox_doctor, simbox_exec, simbox_fork, simbox_setup,
-    simbox_snap, simbox_start, simbox_status, simbox_stop, simbox_verify, spawn_background_command,
-    start_managed_service, start_proxy_sidecar, stop_managed_service, stop_proxy_sidecar,
-    unpack_ipa_to_app,
+    IosmuxError, KeyAction, LeaseManager, LocationSpec, PreflightSeverity, PreflightStatus,
+    PrivacyAction, ProxyMockRule, ProxyStartSpec, RemoteHostLock, ResignOptions, RgbFrame,
+    RouteRequest, ScrollDir, ServiceBackend, ServiceStartSpec, ShipDestination, ShipLockPhase,
+    ShipOptions, ShrinkOptions, StatusBarSpec, TapTarget, TaskRouter, VisualDiffOptions,
+    apply_ecosystem_installs, build_peek_command, build_prefire_command, build_serve_sim_command,
+    build_simless_command, build_tapflow_command, build_webkit_proxy_command,
+    build_xcode_mcp_preview_command, build_xctest_command, classify_dev_target, compare_rgb_frames,
+    downscale_rgb, evaluate_memory_gate, export_maestro_yaml, import_maestro_yaml,
+    inspect_artifact_for_lanes, list_managed_services, list_proxy_sidecars, load_flow_file,
+    load_mock_rules_file, pack_app_to_ipa, parse_xctest_counts, plan_ecosystem_installs,
+    plan_xctest_shards, preview_tier_info, probe_ecosystem_multi_host, probe_host_preflight,
+    probe_http_get_text, probe_managed_service, read_local_linux_memory, read_managed_service_logs,
+    render_flow_toml, render_som_overlay, resign_artifact, resolve_config_path,
+    resolve_remote_build_options, run_archive_pipeline, run_argent, run_command_vec,
+    run_dev_build_stage_with_options, run_ship_pipeline, run_xtool, shrink_flow_on_driver,
+    simbox_diff, simbox_doctor, simbox_exec, simbox_fork, simbox_setup, simbox_snap, simbox_start,
+    simbox_status, simbox_stop, simbox_verify, spawn_background_command, start_managed_service,
+    start_proxy_sidecar, stop_managed_service, stop_proxy_sidecar, unpack_ipa_to_app,
 };
 use iosmux_driver_fleet::FleetDriver;
 use iosmux_driver_sim::{
@@ -515,6 +515,14 @@ struct DoctorArgs {
     #[arg(long)]
     all: bool,
 
+    /// Run fast local host, kernel, runtime-drift, and toolchain preflight checks only (skips live SSH/USB device probes)
+    #[arg(long)]
+    preflight: bool,
+
+    /// Exit non-zero if any required host/toolchain requirement fails or an enabled device is unavailable
+    #[arg(long)]
+    strict: bool,
+
     /// Inspect missing ecosystem tools and generate an OS-aware install plan (dry-run by default)
     #[arg(long)]
     fix: bool,
@@ -523,7 +531,7 @@ struct DoctorArgs {
     #[arg(long)]
     apply: bool,
 
-    /// Optional comma-separated tool IDs/binaries to restrict `--fix` to (e.g. `simbox,go-ios`)
+    /// Optional comma-separated tool IDs/binaries to restrict `--fix` to (e.g. `zsign,simbox,go-ios`)
     #[arg(long, value_delimiter = ',')]
     tools: Vec<String>,
 
@@ -3858,84 +3866,102 @@ async fn main() -> Result<()> {
         Commands::Doctor(args) => {
             let DoctorArgs {
                 all,
+                preflight: preflight_only,
+                strict,
                 fix,
                 apply,
                 tools,
                 diagnose_logs,
             } = *args;
-            let drivers = build_drivers(&cfg, all)?;
-            let reports = run_doctor_reports(&drivers).await?;
-            let mut host_names: Vec<&String> = cfg.hosts.keys().collect();
-            host_names.sort();
-            let host_locks: Vec<_> = host_names
-                .into_iter()
-                .map(|h| {
-                    let inspection = phase_mgr.inspect_host_locks(h).ok();
-                    let phase_state = inspection
-                        .as_ref()
-                        .map(|i| i.phase_state.clone())
-                        .unwrap_or_else(|| phase_mgr.probe_host_lock_local(h).state.to_string());
-                    let cold_boot_state = inspection
-                        .as_ref()
-                        .map(|i| i.cold_boot_state.clone())
-                        .unwrap_or_else(|| {
-                            HostPhaseManager::probe_cold_boot_lock(h).state.to_string()
-                        });
-                    let upload_state = inspection
-                        .as_ref()
-                        .map(|i| i.upload_state.clone())
-                        .unwrap_or_else(|| phase_mgr.probe_upload_lock_local(h).state.to_string());
-                    let active_crawl_slots = inspection
-                        .as_ref()
-                        .map(|i| i.active_crawl_slots.clone())
-                        .unwrap_or_default();
-                    let max_sims = cfg
-                        .hosts
-                        .get(h)
-                        .map(|hc| hc.max_concurrent_sims)
-                        .unwrap_or(2);
-                    json!({
-                        "host": h,
-                        "lock_state": phase_state,
-                        "upload_lock": upload_state,
-                        "cold_boot_lock": cold_boot_state,
-                        "active_crawl_slots": active_crawl_slots,
-                        "max_concurrent_sims": max_sims,
-                        "remote_lock": cfg.hosts.get(h).is_some_and(HostConfig::uses_remote_lock),
-                        "locks": inspection.map(|i| i.locks).unwrap_or_default(),
-                    })
-                })
-                .collect();
+            let cfg_for_preflight = cfg.clone();
+            let preflight_task =
+                tokio::task::spawn_blocking(move || probe_host_preflight(&cfg_for_preflight, all));
             let local_memory = read_local_linux_memory();
 
-            let daemon_diagnoses = if diagnose_logs {
-                let mut diags = Vec::new();
-                for dev in &cfg.devices {
-                    if dev.driver != "sim" || (!all && !dev.enabled) {
-                        continue;
-                    }
-                    let host = dev
-                        .host
-                        .as_deref()
-                        .and_then(|h| cfg.hosts.get(h))
-                        .cloned()
-                        .unwrap_or_default();
-                    let sim_drv = SimDriver::new(dev.clone(), host);
-                    match sim_drv.diagnose_disabled_daemons(120).await {
-                        Ok(d) => diags.push(json!({
-                            "device_id": dev.id,
-                            "diagnosis": d,
-                        })),
-                        Err(e) => diags.push(json!({
-                            "device_id": dev.id,
-                            "error": e.to_string(),
-                        })),
-                    }
-                }
-                Some(diags)
+            let (reports, host_locks, daemon_diagnoses) = if preflight_only {
+                (Vec::new(), Vec::new(), None)
             } else {
-                None
+                let drivers = build_drivers(&cfg, all)?;
+                let reports = run_doctor_reports(&drivers).await?;
+                let mut host_names: Vec<&String> = cfg.hosts.keys().collect();
+                host_names.sort();
+                let host_locks: Vec<_> = host_names
+                    .into_iter()
+                    .map(|h| {
+                        let inspection = phase_mgr.inspect_host_locks(h).ok();
+                        let phase_state = inspection
+                            .as_ref()
+                            .map(|i| i.phase_state.clone())
+                            .unwrap_or_else(|| {
+                                phase_mgr.probe_host_lock_local(h).state.to_string()
+                            });
+                        let cold_boot_state = inspection
+                            .as_ref()
+                            .map(|i| i.cold_boot_state.clone())
+                            .unwrap_or_else(|| {
+                                HostPhaseManager::probe_cold_boot_lock(h).state.to_string()
+                            });
+                        let upload_state = inspection
+                            .as_ref()
+                            .map(|i| i.upload_state.clone())
+                            .unwrap_or_else(|| {
+                                phase_mgr.probe_upload_lock_local(h).state.to_string()
+                            });
+                        let active_crawl_slots = inspection
+                            .as_ref()
+                            .map(|i| i.active_crawl_slots.clone())
+                            .unwrap_or_default();
+                        let max_sims = cfg
+                            .hosts
+                            .get(h)
+                            .map(|hc| hc.max_concurrent_sims)
+                            .unwrap_or(2);
+                        json!({
+                            "host": h,
+                            "lock_state": phase_state,
+                            "upload_lock": upload_state,
+                            "cold_boot_lock": cold_boot_state,
+                            "active_crawl_slots": active_crawl_slots,
+                            "max_concurrent_sims": max_sims,
+                            "remote_lock": cfg.hosts.get(h).is_some_and(HostConfig::uses_remote_lock),
+                            "locks": inspection.map(|i| i.locks).unwrap_or_default(),
+                        })
+                    })
+                    .collect();
+
+                let daemon_diagnoses = if diagnose_logs {
+                    let mut diags = Vec::new();
+                    for dev in &cfg.devices {
+                        if dev.driver != "sim" || (!all && !dev.enabled) {
+                            continue;
+                        }
+                        let host = dev
+                            .host
+                            .as_deref()
+                            .and_then(|h| cfg.hosts.get(h))
+                            .cloned()
+                            .unwrap_or_default();
+                        let sim_drv = SimDriver::new(dev.clone(), host);
+                        match sim_drv.diagnose_disabled_daemons(120).await {
+                            Ok(d) => diags.push(json!({
+                                "device_id": dev.id,
+                                "diagnosis": d,
+                            })),
+                            Err(e) => diags.push(json!({
+                                "device_id": dev.id,
+                                "error": e.to_string(),
+                            })),
+                        }
+                    }
+                    Some(diags)
+                } else {
+                    None
+                };
+
+                (reports, host_locks, daemon_diagnoses)
             };
+
+            let preflight_report = preflight_task.await.context("host preflight task failed")?;
 
             let (fix_plan, fix_results) = if fix {
                 let eco = probe_ecosystem_multi_host(&cfg.hosts).await;
@@ -3956,6 +3982,7 @@ async fn main() -> Result<()> {
                     serde_json::to_string_pretty(&json!({
                         "config": cfg_path,
                         "local_memory": local_memory,
+                        "preflight": preflight_report,
                         "host_locks": host_locks,
                         "reports": reports,
                         "daemon_diagnoses": daemon_diagnoses,
@@ -3975,24 +4002,66 @@ async fn main() -> Result<()> {
                         mem.total_mb()
                     );
                 }
-                println!("{:<18} {:<14} {:<13} SUMMARY", "DEVICE", "KIND", "STATUS");
-                println!("{}", "-".repeat(84));
-                for r in &reports {
-                    let badge = match r.status {
-                        HealthStatus::Ready => "READY",
-                        HealthStatus::Parked => "PARKED",
-                        HealthStatus::Degraded => "DEGRADED",
-                        HealthStatus::Unavailable => "UNAVAILABLE",
+                if !preflight_only {
+                    println!("{:<18} {:<14} {:<13} SUMMARY", "DEVICE", "KIND", "STATUS");
+                    println!("{}", "-".repeat(84));
+                    for r in &reports {
+                        let badge = match r.status {
+                            HealthStatus::Ready => "READY",
+                            HealthStatus::Parked => "PARKED",
+                            HealthStatus::Degraded => "DEGRADED",
+                            HealthStatus::Unavailable => "UNAVAILABLE",
+                        };
+                        println!(
+                            "{:<18} {:<14} {:<13} {}",
+                            r.device_id,
+                            format!("{:?}", r.kind),
+                            badge,
+                            r.summary
+                        );
+                        for detail in &r.details {
+                            println!("  └─ {detail}");
+                        }
+                    }
+                }
+                println!(
+                    "{}Host & Toolchain Requirements ({} ok, {} warn, {} missing):",
+                    if preflight_only { "" } else { "\n" },
+                    preflight_report.ok_count,
+                    preflight_report.warn_count,
+                    preflight_report.missing_count,
+                );
+                for chk in &preflight_report.checks {
+                    let badge = match chk.status {
+                        PreflightStatus::Ok => "OK     ",
+                        PreflightStatus::Warn => "WARN   ",
+                        PreflightStatus::Missing => "MISSING",
                     };
-                    println!(
-                        "{:<18} {:<14} {:<13} {}",
-                        r.device_id,
-                        format!("{:?}", r.kind),
-                        badge,
-                        r.summary
-                    );
-                    for detail in &r.details {
-                        println!("  └─ {detail}");
+                    let sev_tag = if chk.status == PreflightStatus::Ok {
+                        String::new()
+                    } else {
+                        let label = match chk.severity {
+                            PreflightSeverity::Required => "required",
+                            PreflightSeverity::Recommended => "recommended",
+                            PreflightSeverity::Optional => "optional",
+                        };
+                        format!(" [{label}]")
+                    };
+                    println!("  [{badge}] {:<27} {}{sev_tag}", chk.id, chk.current);
+                    if let Some(ref impact) = chk.impact {
+                        println!("            impact: {impact}");
+                    }
+                    if let Some(ref fix_cmd) = chk.remediation {
+                        println!("            fix   : {fix_cmd}");
+                    }
+                }
+                if !fix {
+                    let fixable = preflight_report.missing_fixable_tool_ids();
+                    if !fixable.is_empty() {
+                        println!(
+                            "  Hint: auto-install missing tool(s) with `iosmux doctor --fix --tools {} --apply` (omit `--apply` for dry-run)",
+                            fixable.join(",")
+                        );
                     }
                 }
                 if !host_locks.is_empty() {
@@ -4085,6 +4154,26 @@ async fn main() -> Result<()> {
                             ex.summary
                         );
                     }
+                }
+            }
+
+            if strict {
+                let unavailable_devices: Vec<&str> = reports
+                    .iter()
+                    .filter(|r| r.status == HealthStatus::Unavailable)
+                    .map(|r| r.device_id.as_str())
+                    .collect();
+                if preflight_report.has_required_failures() || !unavailable_devices.is_empty() {
+                    bail!(
+                        "doctor --strict failed: {} required preflight failure(s), {} unavailable device(s){}",
+                        preflight_report.required_failures,
+                        unavailable_devices.len(),
+                        if unavailable_devices.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", unavailable_devices.join(", "))
+                        }
+                    );
                 }
             }
         }

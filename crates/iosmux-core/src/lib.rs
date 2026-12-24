@@ -14,6 +14,7 @@ pub mod launch;
 pub mod lease;
 pub mod maestro;
 pub mod phase_lock;
+pub mod preflight;
 pub mod proxy;
 pub mod remote_lock;
 pub mod report;
@@ -83,6 +84,13 @@ pub use phase_lock::{
     BuildPermit, ColdBootPermit, CrawlPermit, HostLockFileStatus, HostLockInspection,
     HostLockProbe, HostPhaseGuard, HostPhaseManager, LockHolderInfo, StaleLockCleanupReport,
     UploadPermit, break_stale_locks, default_lock_dir, inspect_host_locks, probe_host_locks,
+};
+pub use preflight::{
+    HostPreflightProbe, HostPreflightReport, LinuxSwapSummary, MIN_RECOMMENDED_INOTIFY_INSTANCES,
+    MIN_RECOMMENDED_INOTIFY_WATCHES, PreflightCategory, PreflightCheck, PreflightSeverity,
+    PreflightStatus, RunningX86SimProcess, TARGET_INOTIFY_INSTANCES, collect_local_preflight_probe,
+    evaluate_host_preflight, extract_x86sim_version_from_argv0, parse_linux_swaps,
+    parse_x86sim_proc_cmdline, probe_host_preflight, scan_running_x86sim_processes,
 };
 pub use proxy::{
     ProxyMockRule, ProxySession, ProxyStartSpec, generate_mitm_addon_py, list_proxy_sidecars,

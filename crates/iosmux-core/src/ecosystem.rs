@@ -237,8 +237,8 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "MIT",
             &["linux", "macos"],
             "Cross-platform Mach-O & .ipa code signing with p12 + mobileprovision",
-            "Build from https://github.com/zhlynn/zsign",
-            "iosmux artifact resign",
+            "Official release tarball from https://github.com/zhlynn/zsign/releases (or `iosmux doctor --fix --tools zsign --apply`)",
+            "iosmux artifact resign / iosmux ship",
         ),
         // 3. Live Preview, Streaming & WebKit CDP
         tool(
@@ -1330,6 +1330,40 @@ pub fn plan_ecosystem_installs(
             ("peek", true, _, "local") => Some(
                 "curl -fsSL https://raw.githubusercontent.com/kimikr/peek/main/scripts/install.sh | sh".to_string(),
             ),
+            ("zsign", true, _, "local") => Some(
+                "set -eu; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
+ver=$(curl -fsSL https://api.github.com/repos/zhlynn/zsign/releases/latest | sed -n 's/.*\"tag_name\": *\"\\([^\"]*\\)\".*/\\1/p' | head -n1); \
+test -n \"$ver\"; \
+case \"$(uname -m)\" in x86_64) asset=\"zsign-linux-musl-static.tar.gz\";; aarch64|arm64) asset=\"zsign-linux-aarch64.tar.gz\";; *) echo \"unsupported arch: $(uname -m)\" >&2; exit 1;; esac; \
+base=\"https://github.com/zhlynn/zsign/releases/download/$ver\"; \
+curl -fsSL \"$base/$asset\" -o \"$tmp/$asset\"; \
+curl -fsSL \"$base/SHA256SUMS.txt\" -o \"$tmp/SHA256SUMS.txt\"; \
+line=$(grep -F \"  $asset\" \"$tmp/SHA256SUMS.txt\" || grep -F \" $asset\" \"$tmp/SHA256SUMS.txt\"); \
+test -n \"$line\"; \
+(cd \"$tmp\" && printf '%s\\n' \"$line\" | sha256sum -c -); \
+tar -xzf \"$tmp/$asset\" -C \"$tmp\"; \
+bin=$(find \"$tmp\" -maxdepth 2 -type f \\( -name 'zsign' -o -name 'zsign-musl' \\) | head -n1); \
+test -n \"$bin\"; \
+mkdir -p \"$HOME/.local/bin\"; \
+install -m 0755 \"$bin\" \"$HOME/.local/bin/zsign\"".to_string(),
+            ),
+            ("zsign", _, true, "local") => Some(
+                "set -eu; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
+ver=$(curl -fsSL https://api.github.com/repos/zhlynn/zsign/releases/latest | sed -n 's/.*\"tag_name\": *\"\\([^\"]*\\)\".*/\\1/p' | head -n1); \
+test -n \"$ver\"; \
+asset=\"zsign-macos-arm64.tar.gz\"; \
+base=\"https://github.com/zhlynn/zsign/releases/download/$ver\"; \
+curl -fsSL \"$base/$asset\" -o \"$tmp/$asset\"; \
+curl -fsSL \"$base/SHA256SUMS.txt\" -o \"$tmp/SHA256SUMS.txt\"; \
+line=$(grep -F \"  $asset\" \"$tmp/SHA256SUMS.txt\" || grep -F \" $asset\" \"$tmp/SHA256SUMS.txt\"); \
+test -n \"$line\"; \
+(cd \"$tmp\" && printf '%s\\n' \"$line\" | shasum -a 256 -c -); \
+tar -xzf \"$tmp/$asset\" -C \"$tmp\"; \
+bin=$(find \"$tmp\" -maxdepth 2 -type f -name 'zsign' | head -n1); \
+test -n \"$bin\"; \
+mkdir -p \"$HOME/.local/bin\"; \
+install -m 0755 \"$bin\" \"$HOME/.local/bin/zsign\"".to_string(),
+            ),
             ("simslim", _, _, host) if host != "local" || is_macos => {
                 Some("brew install MobAI-App/tap/simslim".to_string())
             }
@@ -1567,6 +1601,29 @@ mod tests {
         assert_eq!(
             rust_plan[0].command.as_deref(),
             Some("cargo install agent-iphone")
+        );
+
+        let zsign_linux = plan_ecosystem_installs(&report, "linux", &["zsign".into()]);
+        assert_eq!(zsign_linux.len(), 1);
+        assert_eq!(zsign_linux[0].host, "local");
+        assert!(zsign_linux[0].auto_installable);
+        assert!(
+            zsign_linux[0]
+                .command
+                .as_deref()
+                .unwrap()
+                .contains("SHA256SUMS.txt")
+        );
+
+        let zsign_macos = plan_ecosystem_installs(&report, "macos", &["zsign".into()]);
+        assert_eq!(zsign_macos.len(), 1);
+        assert!(zsign_macos[0].auto_installable);
+        assert!(
+            zsign_macos[0]
+                .command
+                .as_deref()
+                .unwrap()
+                .contains("zsign-macos-arm64.tar.gz")
         );
     }
 

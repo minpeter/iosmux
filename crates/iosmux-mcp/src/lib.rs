@@ -1791,7 +1791,12 @@ impl McpServer {
                         Ok(ToolOutput::json_val(&json!({ "devices": list })))
                     }
                     "doctor" => {
+                        let cfg_clone = self.config.clone();
+                        let preflight_task = tokio::task::spawn_blocking(move || {
+                            iosmux_core::probe_host_preflight(&cfg_clone, false)
+                        });
                         let reports = self.run_doctor().await;
+                        let preflight = preflight_task.await.ok();
                         let vals: Vec<Value> = reports
                             .into_iter()
                             .map(|r| match r {
@@ -1799,7 +1804,10 @@ impl McpServer {
                                 Err(err) => json!({ "error": err }),
                             })
                             .collect();
-                        Ok(ToolOutput::json_val(&json!({ "reports": vals })))
+                        Ok(ToolOutput::json_val(&json!({
+                            "reports": vals,
+                            "preflight": preflight,
+                        })))
                     }
                     "ecosystem" => {
                         let rep = iosmux_core::probe_ecosystem_multi_host(&self.config.hosts).await;
@@ -1855,7 +1863,12 @@ impl McpServer {
                 }
             }
             "iosmux_doctor" => {
+                let cfg_clone = self.config.clone();
+                let preflight_task = tokio::task::spawn_blocking(move || {
+                    iosmux_core::probe_host_preflight(&cfg_clone, false)
+                });
                 let reports = self.run_doctor().await;
+                let preflight = preflight_task.await.ok();
                 let vals: Vec<Value> = reports
                     .into_iter()
                     .map(|r| match r {
@@ -1891,6 +1904,7 @@ impl McpServer {
                     "reports": vals,
                     "host_locks": host_locks,
                     "local_memory": local_memory,
+                    "preflight": preflight,
                 })))
             }
             "iosmux_host_status" => {

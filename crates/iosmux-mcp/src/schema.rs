@@ -457,7 +457,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_doctor",
-            "description": "Run live concurrent health probes across all configured iOS drivers (`sim`, `x86sim`, `vphone`, `usb`) with zero args. Do not use to list static inventory (`iosmux_devices`) or VM power (`iosmux_host_status`). Returns JSON `{reports: [...]}`; executes live SSH/socket checks.",
+            "description": "Run live concurrent health probes across all configured iOS drivers (`sim`, `x86sim`, `vphone`, `usb`) plus local host/kernel/toolchain preflight checks (`inotify`, `udmabuf`, `zram`, `x86sim` version drift, `zsign`, `xtool`, etc.) with zero args. Do not use to list static inventory (`iosmux_devices`) or VM power (`iosmux_host_status`). Returns JSON `{reports, host_locks, local_memory, preflight}`; executes live SSH/socket checks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},

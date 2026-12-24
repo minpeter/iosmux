@@ -367,10 +367,7 @@ async function readJsonBodyLimited(
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    if (typeof timer === "object" && timer !== null && "unref" in timer) {
-      (timer as { unref?: () => void }).unref?.();
-    }
+    setTimeout(resolve, ms);
   });
 }
 

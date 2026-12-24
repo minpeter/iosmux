@@ -325,22 +325,17 @@ pub fn compute_process_age_secs(
     Some((system_uptime_secs - start_secs) as u64)
 }
 
+#[cfg(target_os = "linux")]
 fn read_linux_system_uptime_secs() -> Option<f64> {
     let raw = std::fs::read_to_string("/proc/uptime").ok()?;
     raw.split_whitespace().next()?.parse::<f64>().ok()
 }
 
+#[cfg(target_os = "linux")]
 fn linux_clk_tck() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `sysconf(_SC_CLK_TCK)` is a thread-safe POSIX query returning ticks per second.
-        let val = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if val > 0 { val as u64 } else { 100 }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        100
-    }
+    // SAFETY: `sysconf(_SC_CLK_TCK)` is a thread-safe POSIX query returning ticks per second.
+    let val = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if val > 0 { val as u64 } else { 100 }
 }
 
 fn format_compact_duration(secs: u64) -> String {

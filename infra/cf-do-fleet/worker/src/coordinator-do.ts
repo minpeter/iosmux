@@ -686,10 +686,6 @@ export class FleetCoordinatorDO {
               ),
             );
           }, timeoutMs);
-          const maybeUnref = (timer as unknown as { unref?: () => void }).unref;
-          if (typeof maybeUnref === "function") {
-            maybeUnref.call(timer);
-          }
         });
         const res = await Promise.race([stubPromise, timeoutPromise]);
         if (!res.ok) {

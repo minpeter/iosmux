@@ -61,7 +61,7 @@ jobs:
           set -euo pipefail
           while IFS= read -r -d '' sh_file; do
             bash -n "$sh_file"
-          done < <(find infra scripts -type f -name '*.sh' -print0 2>/dev/null)
+          done < <(find infra -type f -name '*.sh' -print0)
           while IFS= read -r -d '' py_file; do
             python3 -m py_compile "$py_file"
-          done < <(find infra scripts -type f -name '*.py' -print0 2>/dev/null)
+          done < <(find infra -type f -name '*.py' -print0)

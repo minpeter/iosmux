@@ -276,18 +276,9 @@ pub fn is_transient_error(err: &IosmuxError) -> bool {
         ),
         IosmuxError::CommandFailed { stderr, .. } => {
             let s = stderr.to_ascii_lowercase();
-            s.contains("timed out")
-                || s.contains("timeout")
-                || s.contains("connection reset")
-                || s.contains("connection refused")
-                || s.contains("connection closed")
-                || s.contains("broken pipe")
-                || s.contains("temporarily unavailable")
+            crate::shell::is_transient_ssh_stderr(stderr)
                 || s.contains("springboard")
                 || s.contains("backboardd")
-                || s.contains("kex_exchange_identification")
-                || s.contains("control socket")
-                || s.contains("unexpected eof")
         }
         IosmuxError::Unsupported { .. }
         | IosmuxError::Config(_)
@@ -941,5 +932,13 @@ mod tests {
                 "retryable"
             ))));
         }
+        assert!(is_transient_error(&IosmuxError::CommandFailed {
+            cmd: "ssh macbox".into(),
+            stderr: "Connection timed out during banner exchange".into(),
+        }));
+        assert!(is_transient_error(&IosmuxError::CommandFailed {
+            cmd: "ssh macbox".into(),
+            stderr: "mux_client_request_session: read from master failed: Broken pipe".into(),
+        }));
     }
 }

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,10 +13,11 @@ use iosmux_core::{
     IosDriver, IosmuxError, KeyAction, LaunchOptions, LocationSpec, MACOS_DYLD_CACHE_PROBE_SHELL,
     MACOS_MEMORY_PROBE_SHELL, PrivacyAction, RecoverResult, Result, RgbFrame, ScrollDir,
     SettleResult, SimBackend, SimslimMode, StatusBarSpec, TapTarget, diagnose_disabled_daemon_logs,
-    evaluate_memory_gate, parse_macos_memory_probe, scrub_secret_in_error,
+    evaluate_memory_gate, is_ssh_mux_error_stderr, parse_macos_memory_probe,
+    reset_ssh_control_master, scrub_secret_in_error, validate_ssh_host,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
@@ -30,8 +31,8 @@ pub(crate) use commands::clamp_host_shell_timeout_secs;
 pub(crate) use commands::unique_nanos;
 pub use commands::{
     DEFAULT_BUILD_SHELL_TIMEOUT_SECS, DEFAULT_HOST_SHELL_TIMEOUT_SECS,
-    DEFAULT_XCTEST_SHELL_TIMEOUT_SECS, parse_sim_json_tolerant, run_host_shell_with,
-    run_host_shell_with_timeout_secs, shutdown_all_simulators,
+    DEFAULT_PREPARE_SHELL_TIMEOUT_SECS, DEFAULT_XCTEST_SHELL_TIMEOUT_SECS, parse_sim_json_tolerant,
+    run_host_shell_with, run_host_shell_with_timeout_secs, shutdown_all_simulators,
 };
 pub use ephemeral::{
     EphemeralCheckoutSpec, EphemeralGcReport, EphemeralSimPool, EphemeralSimRecord,
@@ -56,6 +57,16 @@ use commands::{
 const MIN_CMD_TIMEOUT_SECS: u64 = 15;
 const WAIT_STILL_POLL_MS: u64 = 300;
 const WAIT_STILL_REQUIRED_STABLE_POLLS: usize = 2;
+const REMOTE_PATH_PREFIX: &str =
+    "export PATH=\"$HOME/.local/bin:$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; ";
+const MAX_AXE_SERVE_STDERR_BYTES: usize = 4096;
+
+fn read_stderr_tail(buf: &StdMutex<String>) -> String {
+    buf.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim()
+        .to_string()
+}
 
 pub struct SimDriver {
     cfg: DeviceConfig,
@@ -84,8 +95,10 @@ impl SimDriver {
                 return b;
             }
         }
-        let probe = "for b in axe sim-use agent-device baguette; do command -v \"$b\" >/dev/null 2>&1 && echo \"$b\" && break; done";
-        let detected = match self.run_host_shell(probe).await {
+        let probe = format!(
+            "{REMOTE_PATH_PREFIX}for b in axe sim-use agent-device baguette; do command -v \"$b\" >/dev/null 2>&1 && echo \"$b\" && break; done"
+        );
+        let detected = match self.run_host_shell(&probe).await {
             Ok(out) => parse_auto_backend_probe(&out).unwrap_or(SimBackend::AgentDevice),
             Err(_) => SimBackend::AgentDevice,
         };
@@ -108,20 +121,29 @@ impl SimDriver {
 
     async fn spawn_axe_serve(&self, udid: &str) -> Result<AxeServeChild> {
         let timeout = self.cmd_timeout();
-        let mut cmd = match self.host.transport {
-            HostTransport::Local => {
-                let mut c = Command::new("axe");
-                c.args(["serve", "--udid", udid]);
-                c
-            }
+        let ssh_target = match self.host.transport {
+            HostTransport::Local => None,
             HostTransport::Ssh => {
-                let target = self
+                let raw = self
                     .host
                     .ssh_target
                     .as_deref()
                     .ok_or_else(|| IosmuxError::Config("ssh host missing ssh_target".into()))?;
+                Some(validate_ssh_host(raw)?.to_string())
+            }
+        };
+        let mut cmd = match ssh_target.as_deref() {
+            None => {
+                let mut c = Command::new("axe");
+                c.args(["serve", "--udid", udid]);
+                c
+            }
+            Some(target) => {
                 let control_dir = ensure_ssh_control_dir();
-                let remote_cmd = format!("axe serve --udid {}", shell_escape(udid));
+                let remote_cmd = format!(
+                    "{REMOTE_PATH_PREFIX}axe serve --udid {}",
+                    shell_escape(udid)
+                );
                 let ssh_args = build_ssh_args(&control_dir, target, &remote_cmd);
                 let mut c = Command::new("ssh");
                 c.args(&ssh_args);
@@ -130,7 +152,7 @@ impl SimDriver {
         };
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = cmd
             .spawn()
@@ -149,6 +171,30 @@ impl SimDriver {
                 cmd: "axe serve".into(),
                 stderr: "failed to capture stdout pipe".into(),
             })?;
+        let stderr_tail = Arc::new(StdMutex::new(String::new()));
+        if let Some(mut stderr_pipe) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = stderr_pipe.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&chunk[..n]);
+                    let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.push_str(&text);
+                    if guard.len() > MAX_AXE_SERVE_STDERR_BYTES {
+                        let drop_to = guard.len() - MAX_AXE_SERVE_STDERR_BYTES;
+                        let cut = guard
+                            .char_indices()
+                            .find(|(idx, _)| *idx >= drop_to)
+                            .map(|(idx, _)| idx)
+                            .unwrap_or(guard.len());
+                        guard.drain(..cut);
+                    }
+                }
+            });
+        }
         let mut reader = BufReader::new(stdout);
         let mut ready_line = String::new();
         let n = tokio::time::timeout(timeout, reader.read_line(&mut ready_line))
@@ -159,9 +205,22 @@ impl SimDriver {
             })?
             .map_err(IosmuxError::Io)?;
         if n == 0 {
+            let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let captured = read_stderr_tail(&stderr_tail);
+            if let Some(target) = ssh_target.as_deref()
+                && is_ssh_mux_error_stderr(&captured)
+            {
+                reset_ssh_control_master(target).await;
+            }
+            let detail = if captured.is_empty() {
+                "axe serve exited before printing ready line".to_string()
+            } else {
+                format!("axe serve exited before printing ready line: {captured}")
+            };
             return Err(IosmuxError::CommandFailed {
                 cmd: "axe serve".into(),
-                stderr: "axe serve exited before printing ready line".into(),
+                stderr: detail,
             });
         }
         let _ = parse_axe_serve_envelope(&ready_line, "axe serve (ready)")?;
@@ -169,6 +228,7 @@ impl SimDriver {
             _child: child,
             stdin,
             stdout: reader,
+            stderr_tail,
         })
     }
 
@@ -203,11 +263,25 @@ impl SimDriver {
                 }
                 Ok(Ok(_)) => {
                     // EOF from axe serve -> drop and reconnect once
+                    let captured = guard
+                        .as_ref()
+                        .map(|p| read_stderr_tail(&p.stderr_tail))
+                        .unwrap_or_default();
                     *guard = None;
+                    if let Some(target) = self.host.ssh_target.as_deref()
+                        && is_ssh_mux_error_stderr(&captured)
+                    {
+                        reset_ssh_control_master(target).await;
+                    }
                     if attempt == 1 {
+                        let stderr = if captured.is_empty() {
+                            "axe serve closed stdout unexpectedly".to_string()
+                        } else {
+                            format!("axe serve closed stdout unexpectedly: {captured}")
+                        };
                         return Err(IosmuxError::CommandFailed {
                             cmd: display_cmd.to_string(),
-                            stderr: "axe serve closed stdout unexpectedly".into(),
+                            stderr,
                         });
                     }
                 }
@@ -419,9 +493,9 @@ impl SimDriver {
     ) -> Result<String> {
         let viewport = self.default_point_size();
 
-        // AXe does not understand iosmux's synthesized `@eN` refs; resolve `@eN` to
+        // AXe and sim-use do not understand iosmux's synthesized `@eN` refs; resolve `@eN` to
         // point coordinates (or real AXLabel if frameless) via AX snapshot before dispatch.
-        if backend == SimBackend::Axe {
+        if matches!(backend, SimBackend::Axe | SimBackend::SimUse) {
             match op {
                 UiOp::PressRef(ref_id) if is_synthesized_ref(ref_id) => {
                     let snap = Box::pin(self.snapshot_ax()).await?;
@@ -450,7 +524,7 @@ impl SimDriver {
                     return Err(IosmuxError::CommandFailed {
                         cmd: format!("{}:press_ref", self.cfg.id),
                         stderr: format!(
-                            "AXe cannot press synthesized ref `{ref_id}` without frame coordinates or label"
+                            "{backend:?} cannot press synthesized ref `{ref_id}` without frame coordinates or label"
                         ),
                     });
                 }
@@ -488,14 +562,16 @@ impl SimDriver {
                     return Err(IosmuxError::CommandFailed {
                         cmd: format!("{}:long_press_ref", self.cfg.id),
                         stderr: format!(
-                            "AXe cannot long-press synthesized ref `{ref_id}` without frame coordinates or label"
+                            "{backend:?} cannot long-press synthesized ref `{ref_id}` without frame coordinates or label"
                         ),
                     });
                 }
                 _ => {}
             }
 
-            if let Some(cmd_line) = build_axe_serve_line(op, viewport.0, viewport.1) {
+            if backend == SimBackend::Axe
+                && let Some(cmd_line) = build_axe_serve_line(op, viewport.0, viewport.1)
+            {
                 let display_cmd = if secret.is_some() {
                     "axe serve: type [REDACTED]".to_string()
                 } else {
@@ -540,9 +616,9 @@ impl SimDriver {
             .collect::<Vec<_>>()
             .join(" ");
         let script = if escaped_args.is_empty() {
-            shell_escape(&bin)
+            format!("{REMOTE_PATH_PREFIX}{}", shell_escape(&bin))
         } else {
-            format!("{} {escaped_args}", shell_escape(&bin))
+            format!("{REMOTE_PATH_PREFIX}{} {escaped_args}", shell_escape(&bin))
         };
         self.run_host_shell_redacted(&script, &display_cmd, secret)
             .await
@@ -834,7 +910,7 @@ impl IosDriver for SimDriver {
         };
 
         let probe = format!(
-            "xcrun simctl list devices | grep -F {u} || true; echo '---IOSMUX_SEP---'; \
+            "{REMOTE_PATH_PREFIX}xcrun simctl list devices | grep -F {u} || true; echo '---IOSMUX_SEP---'; \
              (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; \
              df -h / | tail -n 1; echo '---IOSMUX_SEP---'; \
              {mem_probe}; echo '---IOSMUX_SEP---'; \
@@ -918,11 +994,8 @@ impl IosDriver for SimDriver {
                 // simulators get fast offline `disabled.plist` slimming without a double reboot.
                 // If `simslim` is absent or the runtime lacks persistent overrides, boot normally
                 // and fall back to in-place `--no-reboot` slimming.
-                SimslimMode::Auto => format!(
-                    "(command -v simslim >/dev/null 2>&1 && simslim auto {u}{except_flag} 2>/dev/null) || {{ xcrun simctl boot {u} 2>/dev/null || true; xcrun simctl bootstatus {u} -b; {simslim_cmd}; }}; \
-                     xcrun simctl boot {u} 2>/dev/null || true; \
-                     xcrun simctl bootstatus {u} -b",
-                    except_flag = {
+                SimslimMode::Auto => {
+                    let except_flag = {
                         let csv = self
                             .host
                             .simslim_except
@@ -936,8 +1009,26 @@ impl IosDriver for SimDriver {
                         } else {
                             format!(" --except {}", shell_escape(&csv))
                         }
+                    };
+                    if already_booted {
+                        // If the simulator is already booted in `simslim auto` mode, avoid forcing
+                        // an expensive ~60-90s shutdown + cold reboot on every `prepare()` call.
+                        format!(
+                            "(command -v simslim >/dev/null 2>&1 && simslim status --json {u} 2>/dev/null | grep -q '\"auto\"[[:space:]]*:[[:space:]]*true') || \
+                             (command -v simslim >/dev/null 2>&1 && simslim auto {u}{except_flag} 2>/dev/null) || \
+                             {{ xcrun simctl boot {u} 2>/dev/null || true; xcrun simctl bootstatus {u} -b; {simslim_cmd}; }}; \
+                             xcrun simctl boot {u} 2>/dev/null || true; \
+                             xcrun simctl bootstatus {u} -b"
+                        )
+                    } else {
+                        format!(
+                            "(command -v simslim >/dev/null 2>&1 && simslim auto {u}{except_flag} 2>/dev/null) || \
+                             {{ xcrun simctl boot {u} 2>/dev/null || true; xcrun simctl bootstatus {u} -b; {simslim_cmd}; }}; \
+                             xcrun simctl boot {u} 2>/dev/null || true; \
+                             xcrun simctl bootstatus {u} -b"
+                        )
                     }
-                ),
+                }
                 SimslimMode::Manual | SimslimMode::Off => format!(
                     "xcrun simctl boot {u} 2>/dev/null || true; \
                      xcrun simctl bootstatus {u} -b; \
@@ -945,12 +1036,17 @@ impl IosDriver for SimDriver {
                 ),
             };
             let script = format!(
-                "{boot_and_slim}; \
+                "{REMOTE_PATH_PREFIX}{boot_and_slim}; \
                  defaults write com.apple.iphonesimulator UIAnimationDragCoefficient -float {drag}; \
                  xcrun simctl status_bar {u} override --time 9:41 --dataNetwork 5g --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
                 drag = self.host.animation_drag_coefficient,
             );
-            if let Err(err) = self.run_host_shell(&script).await {
+            let prepare_timeout = self
+                .cmd_timeout()
+                .max(Duration::from_secs(DEFAULT_PREPARE_SHELL_TIMEOUT_SECS));
+            if let Err(err) =
+                run_host_shell_with_timeout(&self.host, &script, prepare_timeout, None).await
+            {
                 return Err(self.enrich_simslim_error(err, 120).await);
             }
             Ok(())
@@ -1197,7 +1293,10 @@ impl IosDriver for SimDriver {
                 if node.activation_point.is_some() || node.frame.w > 0.0 || node.frame.h > 0.0 {
                     let (x, y) = node.tap_point();
                     self.tap(x, y).await
-                } else if self.resolve_backend().await == SimBackend::Axe {
+                } else if matches!(
+                    self.resolve_backend().await,
+                    SimBackend::Axe | SimBackend::SimUse
+                ) {
                     if !node.label.is_empty() && !is_synthesized_ref(&node.label) {
                         self.run_ui_op(UiOp::PressRef(&node.label), None).await?;
                         Ok(())
@@ -1205,7 +1304,7 @@ impl IosDriver for SimDriver {
                         Err(IosmuxError::CommandFailed {
                             cmd: format!("{}:tap_target", self.cfg.id),
                             stderr: format!(
-                                "AXe cannot tap ref `{ref_id}` without frame coordinates or label"
+                                "backend cannot tap ref `{ref_id}` without frame coordinates or label"
                             ),
                         })
                     }
@@ -1401,7 +1500,10 @@ impl IosDriver for SimDriver {
 
     async fn long_press(&self, target: &TapTarget, duration_ms: u64) -> Result<()> {
         let backend = self.resolve_backend().await;
-        if !matches!(backend, SimBackend::AgentDevice | SimBackend::Axe) {
+        if !matches!(
+            backend,
+            SimBackend::AgentDevice | SimBackend::Axe | SimBackend::SimUse
+        ) {
             return Err(IosmuxError::Unsupported {
                 driver: self.cfg.id.clone(),
                 op: "long_press".into(),
@@ -1449,7 +1551,7 @@ impl IosDriver for SimDriver {
                         None,
                     )
                     .await?;
-                } else if backend == SimBackend::Axe {
+                } else if matches!(backend, SimBackend::Axe | SimBackend::SimUse) {
                     if !node.label.is_empty() && !is_synthesized_ref(&node.label) {
                         self.run_ui_op(
                             UiOp::LongPressRef {
@@ -1463,7 +1565,7 @@ impl IosDriver for SimDriver {
                         return Err(IosmuxError::CommandFailed {
                             cmd: format!("{}:long_press", self.cfg.id),
                             stderr: format!(
-                                "AXe cannot long-press ref `{ref_id}` without frame coordinates or label"
+                                "{backend:?} cannot long-press ref `{ref_id}` without frame coordinates or label"
                             ),
                         });
                     }

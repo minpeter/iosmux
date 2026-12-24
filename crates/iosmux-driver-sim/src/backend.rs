@@ -1,8 +1,11 @@
 //! Simulator UI automation backend probing, command builders, and AXe/agent-device helpers.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex as StdMutex};
 
-use iosmux_core::{HostTransport, IosmuxError, KeyAction, Result, SimBackend};
+use iosmux_core::{
+    HostTransport, IosmuxError, KeyAction, Result, SimBackend, is_transient_ssh_stderr,
+};
 use serde_json::Value;
 use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -39,6 +42,7 @@ pub(crate) struct AxeServeChild {
     pub(crate) _child: Child,
     pub(crate) stdin: ChildStdin,
     pub(crate) stdout: BufReader<ChildStdout>,
+    pub(crate) stderr_tail: Arc<StdMutex<String>>,
 }
 
 pub(crate) fn is_prebound_wrapper(cmd: &str, transport: HostTransport) -> bool {
@@ -120,7 +124,7 @@ pub(crate) fn build_backend_command(
             (cmd.to_string(), !is_prebound_wrapper(cmd, transport))
         }
         SimBackend::Baguette => ("baguette".to_string(), true),
-        SimBackend::SimUse => ("sim-use".to_string(), true),
+        SimBackend::SimUse => ("sim-use".to_string(), false),
         SimBackend::Axe => ("axe".to_string(), false),
     };
 
@@ -190,7 +194,7 @@ pub(crate) fn build_backend_command(
                 args.push((*mode).to_string());
             }
         },
-        SimBackend::Baguette | SimBackend::SimUse => match op {
+        SimBackend::Baguette => match op {
             UiOp::Open(bundle_id) => {
                 args.push("open".into());
                 args.push((*bundle_id).to_string());
@@ -248,6 +252,153 @@ pub(crate) fn build_backend_command(
                 args.push((*mode).to_string());
             }
         },
+        SimBackend::SimUse => {
+            // `sim-use` uses Swift ArgumentParser: subcommand first, `--device <UDID>` after.
+            match op {
+                UiOp::Open(bundle_id) => {
+                    // `SimDriver::open()` dispatches to `xcrun simctl launch` when `udid` is set.
+                    args.push("launch".into());
+                    args.push((*bundle_id).to_string());
+                }
+                UiOp::Snapshot => {
+                    args.push("describe-ui".into());
+                    args.push("--no-raw".into());
+                    args.push("--json".into());
+                }
+                UiOp::Screenshot(path) => {
+                    args.push("screenshot".into());
+                    args.push("--output".into());
+                    args.push((*path).to_string());
+                }
+                UiOp::Tap { x, y } => {
+                    args.push("tap".into());
+                    args.push("-x".into());
+                    args.push(x.clone());
+                    args.push("-y".into());
+                    args.push(y.clone());
+                }
+                UiOp::PressRef(ref_id) => {
+                    args.push("tap".into());
+                    args.push("--label".into());
+                    args.push((*ref_id).to_string());
+                }
+                UiOp::LongPressPoint { x, y, duration_ms } => {
+                    args.push("long-press".into());
+                    args.push("-x".into());
+                    args.push(x.clone());
+                    args.push("-y".into());
+                    args.push(y.clone());
+                    let secs = ((*duration_ms).max(100) as f64) / 1000.0;
+                    args.push("--duration".into());
+                    args.push(format!("{secs:.2}"));
+                }
+                UiOp::LongPressRef {
+                    ref_id,
+                    duration_ms,
+                } => {
+                    args.push("long-press".into());
+                    args.push("--label".into());
+                    args.push((*ref_id).to_string());
+                    let secs = ((*duration_ms).max(100) as f64) / 1000.0;
+                    args.push("--duration".into());
+                    args.push(format!("{secs:.2}"));
+                }
+                UiOp::Scroll { dir, distance } => {
+                    let (sx, sy, ex, ey) =
+                        axe_scroll_swipe_coords(dir, distance, viewport.0, viewport.1);
+                    args.push("swipe".into());
+                    args.push("--start-x".into());
+                    args.push(format!("{sx:.1}"));
+                    args.push("--start-y".into());
+                    args.push(format!("{sy:.1}"));
+                    args.push("--end-x".into());
+                    args.push(format!("{ex:.1}"));
+                    args.push("--end-y".into());
+                    args.push(format!("{ey:.1}"));
+                    args.push("--duration".into());
+                    args.push("0.25".into());
+                }
+                UiOp::TypeText(text) => {
+                    args.push("type".into());
+                    args.push((*text).to_string());
+                }
+                UiOp::PressKey(key) => match key {
+                    KeyAction::Home => {
+                        args.push("button".into());
+                        args.push("home".into());
+                    }
+                    KeyAction::Back => {
+                        args.push("button".into());
+                        args.push("back".into());
+                    }
+                    KeyAction::Enter => {
+                        args.push("ios".into());
+                        args.push("key".into());
+                        args.push("40".into());
+                    }
+                    KeyAction::Escape => {
+                        args.push("ios".into());
+                        args.push("key".into());
+                        args.push("41".into());
+                    }
+                    KeyAction::Delete => {
+                        args.push("ios".into());
+                        args.push("key".into());
+                        args.push("42".into());
+                    }
+                    KeyAction::Tab => {
+                        args.push("ios".into());
+                        args.push("key".into());
+                        args.push("43".into());
+                    }
+                    KeyAction::Named(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                        "home" | "lock" | "back" | "recents" | "apple-pay" | "side-button"
+                        | "siri" => {
+                            args.push("button".into());
+                            args.push(raw.trim().to_ascii_lowercase());
+                        }
+                        "enter" | "return" => {
+                            args.push("ios".into());
+                            args.push("key".into());
+                            args.push("40".into());
+                        }
+                        "escape" | "esc" => {
+                            args.push("ios".into());
+                            args.push("key".into());
+                            args.push("41".into());
+                        }
+                        "delete" | "backspace" => {
+                            args.push("ios".into());
+                            args.push("key".into());
+                            args.push("42".into());
+                        }
+                        "tab" => {
+                            args.push("ios".into());
+                            args.push("key".into());
+                            args.push("43".into());
+                        }
+                        "space" => {
+                            args.push("ios".into());
+                            args.push("key".into());
+                            args.push("44".into());
+                        }
+                        _ => {
+                            args.push("ios".into());
+                            args.push("key".into());
+                            args.push(raw.trim().to_string());
+                        }
+                    },
+                },
+                UiOp::SetAppearance(mode) => {
+                    args.push("appearance".into());
+                    args.push((*mode).to_string());
+                }
+            }
+            if let Some(u) = udid_clean {
+                args.push("--device".into());
+                args.push(u.to_string());
+            }
+        }
         SimBackend::Auto | SimBackend::Axe => {
             // AXe v2.3+ takes subcommand first and `--udid <U>` after subcommand.
             match op {
@@ -521,10 +672,23 @@ pub(crate) fn is_missing_backend_error(err: &IosmuxError) -> bool {
     match err {
         IosmuxError::CommandFailed { stderr, .. } => {
             let lower = stderr.to_ascii_lowercase();
+            // Never misclassify a shutdown simulator or SSH transport failure as a missing backend.
+            if is_transient_ssh_stderr(stderr)
+                || lower.contains("not booted")
+                || lower.contains("current state: shutdown")
+                || lower.contains("is shutdown")
+                || lower.contains("no route to host")
+                || lower.contains("host key verification")
+                || lower.contains("permission denied")
+            {
+                return false;
+            }
             lower.contains("command not found")
                 || lower.contains("not found")
                 || lower.contains("no such file or directory")
                 || lower.contains("failed to spawn")
+                || lower.contains("unknown command")
+                || lower.contains("unrecognized command")
                 || lower.contains("exited before printing ready line")
         }
         _ => false,
@@ -601,7 +765,7 @@ mod tests {
             ]
         );
 
-        // SimUse backend dispatches to `sim-use` with --udid
+        // SimUse backend places subcommand first and `--device <UDID>` after (ArgumentParser CLI)
         let (bin, args) = build_backend_command(
             SimBackend::SimUse,
             None,
@@ -614,10 +778,118 @@ mod tests {
         assert_eq!(
             args,
             vec![
-                "--udid",
-                "11111111-2222-3333-4444-555555555555",
+                "ios",
                 "key",
-                "escape"
+                "41",
+                "--device",
+                "11111111-2222-3333-4444-555555555555"
+            ]
+        );
+
+        let (bin, snap_args) = build_backend_command(
+            SimBackend::SimUse,
+            None,
+            udid,
+            HostTransport::Ssh,
+            (402.0, 874.0),
+            &UiOp::Snapshot,
+        );
+        assert_eq!(bin, "sim-use");
+        assert_eq!(
+            snap_args,
+            vec![
+                "describe-ui",
+                "--no-raw",
+                "--json",
+                "--device",
+                "11111111-2222-3333-4444-555555555555"
+            ]
+        );
+
+        let (_, simuse_scroll) = build_backend_command(
+            SimBackend::SimUse,
+            None,
+            udid,
+            HostTransport::Ssh,
+            (1032.0, 1376.0),
+            &UiOp::Scroll {
+                dir: "down",
+                distance: "0.55".into(),
+            },
+        );
+        assert_eq!(simuse_scroll[0], "swipe");
+        assert!(simuse_scroll.contains(&"516.0".to_string()));
+        assert_eq!(
+            &simuse_scroll[simuse_scroll.len() - 2..],
+            &["--device", "11111111-2222-3333-4444-555555555555"]
+        );
+
+        let (_, simuse_tap) = build_backend_command(
+            SimBackend::SimUse,
+            None,
+            udid,
+            HostTransport::Ssh,
+            (402.0, 874.0),
+            &UiOp::Tap {
+                x: "120.0".into(),
+                y: "240.0".into(),
+            },
+        );
+        assert_eq!(
+            simuse_tap,
+            vec![
+                "tap",
+                "-x",
+                "120.0",
+                "-y",
+                "240.0",
+                "--device",
+                "11111111-2222-3333-4444-555555555555"
+            ]
+        );
+
+        let (_, simuse_lp) = build_backend_command(
+            SimBackend::SimUse,
+            None,
+            udid,
+            HostTransport::Ssh,
+            (402.0, 874.0),
+            &UiOp::LongPressPoint {
+                x: "80.0".into(),
+                y: "160.0".into(),
+                duration_ms: 800,
+            },
+        );
+        assert_eq!(
+            simuse_lp,
+            vec![
+                "long-press",
+                "-x",
+                "80.0",
+                "-y",
+                "160.0",
+                "--duration",
+                "0.80",
+                "--device",
+                "11111111-2222-3333-4444-555555555555"
+            ]
+        );
+
+        let (_, simuse_home) = build_backend_command(
+            SimBackend::SimUse,
+            None,
+            udid,
+            HostTransport::Local,
+            (402.0, 874.0),
+            &UiOp::PressKey(&KeyAction::Home),
+        );
+        assert_eq!(
+            simuse_home,
+            vec![
+                "button",
+                "home",
+                "--device",
+                "11111111-2222-3333-4444-555555555555"
             ]
         );
 
@@ -725,6 +997,14 @@ mod tests {
         assert!(!is_missing_backend_error(&IosmuxError::CommandFailed {
             cmd: "axe".into(),
             stderr: "invalid coordinate".into(),
+        }));
+        assert!(!is_missing_backend_error(&IosmuxError::CommandFailed {
+            cmd: "axe serve".into(),
+            stderr: "axe serve exited before printing ready line: Cannot run accessibility commands against UDID as it is not booted".into(),
+        }));
+        assert!(!is_missing_backend_error(&IosmuxError::CommandFailed {
+            cmd: "axe serve".into(),
+            stderr: "axe serve exited before printing ready line: Connection timed out during banner exchange".into(),
         }));
     }
 

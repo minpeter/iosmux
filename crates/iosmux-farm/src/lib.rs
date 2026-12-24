@@ -71,15 +71,13 @@ async fn run_maybe_ssh(
             remote.push(' ');
             remote.push_str(&shell_escape(a));
         }
-        let ssh_args = vec![
-            "-o".to_string(),
-            "BatchMode=yes".to_string(),
-            "-o".to_string(),
-            "ConnectTimeout=8".to_string(),
-            "--".to_string(),
-            host.to_string(),
-            remote,
-        ];
+        let control_dir = iosmux_core::ensure_ssh_control_dir();
+        let ssh_args = iosmux_core::build_ssh_multiplex_args(
+            &control_dir,
+            host,
+            &remote,
+            iosmux_core::DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        );
         let mut res = run_local("ssh", &ssh_args, timeout).await?;
         res.tool = format!("ssh:{host}:{bin}");
         res.action = args.join(" ");

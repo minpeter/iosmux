@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::Utc;
 use iosmux_core::{
-    HostConfig, HostProviderKind, HostTransport, IosmuxError, Result, shell_escape,
-    validate_ssh_host,
+    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, HostConfig, HostProviderKind, HostTransport, IosmuxError,
+    Result, build_ssh_multiplex_args, ensure_ssh_control_dir, shell_escape, validate_ssh_host,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -138,15 +138,13 @@ async fn run_provider_shell(
 ) -> Result<Output> {
     if let Some(raw_target) = provider_ssh.filter(|s| !s.trim().is_empty()) {
         let target = validate_ssh_host(raw_target)?;
-        let args = vec![
-            "-o".to_string(),
-            "BatchMode=yes".to_string(),
-            "-o".to_string(),
-            "ConnectTimeout=8".to_string(),
-            "--".to_string(),
-            target.to_string(),
-            script.to_string(),
-        ];
+        let control_dir = ensure_ssh_control_dir();
+        let args = build_ssh_multiplex_args(
+            &control_dir,
+            target,
+            script,
+            DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        );
         run_cmd("ssh", &args, timeout).await
     } else {
         let args = vec!["-c".to_string(), script.to_string()];
@@ -155,15 +153,11 @@ async fn run_provider_shell(
 }
 
 async fn probe_ssh(ssh_target: &str) -> bool {
-    let args = vec![
-        "-o".to_string(),
-        "BatchMode=yes".to_string(),
-        "-o".to_string(),
-        "ConnectTimeout=4".to_string(),
-        "--".to_string(),
-        ssh_target.to_string(),
-        "true".to_string(),
-    ];
+    let Ok(target) = validate_ssh_host(ssh_target) else {
+        return false;
+    };
+    let control_dir = ensure_ssh_control_dir();
+    let args = build_ssh_multiplex_args(&control_dir, target, "true", 5);
     matches!(
         run_cmd("ssh", &args, PROBE_TIMEOUT).await,
         Ok(out) if out.status.success()

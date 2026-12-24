@@ -1402,16 +1402,16 @@ pub async fn run_archive_pipeline(opts: &ArchiveOptions) -> Result<ArchiveReport
         let ssh = opts.ssh_target.clone();
         async move {
             let cmd = if let Some(target_ssh) = ssh {
-                vec![
-                    "ssh".into(),
-                    "-o".into(),
-                    "BatchMode=yes".into(),
-                    "-o".into(),
-                    "ConnectTimeout=10".into(),
-                    "--".into(),
-                    target_ssh,
-                    script,
-                ]
+                let valid = crate::shell::validate_ssh_host(&target_ssh)?;
+                let control_dir = crate::shell::ensure_ssh_control_dir();
+                let mut v = vec!["ssh".into()];
+                v.extend(crate::shell::build_ssh_multiplex_args(
+                    &control_dir,
+                    valid,
+                    &script,
+                    crate::shell::DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+                ));
+                v
             } else {
                 vec!["/bin/sh".into(), "-lc".into(), script]
             };

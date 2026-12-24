@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iosmux_core::{
-    A11ySettings, BiometricAction, BiometricKind, DaemonLogDiagnosis, DeviceConfig,
-    DyldCacheStatus, HealthStatus, HostConfig, HostTransport, InstalledApp, IosmuxError,
-    LaunchOptions, LocationSpec, PrivacyAction, Result, SimslimMode, StatusBarSpec,
-    analyze_dyld_shared_cache_probe, evaluate_memory_gate, parse_macos_memory_probe, shell_escape,
+    A11ySettings, BiometricAction, BiometricKind, DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+    DaemonLogDiagnosis, DeviceConfig, DyldCacheStatus, HealthStatus, HostConfig, HostTransport,
+    InstalledApp, IosmuxError, LaunchOptions, LocationSpec, PrivacyAction, Result, SimslimMode,
+    StatusBarSpec, analyze_dyld_shared_cache_probe, build_ssh_multiplex_args,
+    ensure_ssh_control_dir as core_ensure_ssh_control_dir, evaluate_memory_gate,
+    is_ssh_mux_error_stderr, parse_macos_memory_probe, reset_ssh_control_master, shell_escape,
     validate_ssh_host,
 };
 use serde_json::{Value, json};
@@ -16,6 +18,7 @@ use serde_json::{Value, json};
 use crate::ax::json_value_to_string;
 
 pub const DEFAULT_HOST_SHELL_TIMEOUT_SECS: u64 = 90;
+pub const DEFAULT_PREPARE_SHELL_TIMEOUT_SECS: u64 = 240;
 pub const DEFAULT_BUILD_SHELL_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_XCTEST_SHELL_TIMEOUT_SECS: u64 = 900;
 
@@ -66,7 +69,13 @@ pub(crate) async fn run_host_shell_with_timeout(
             let target = validate_ssh_host(raw_target)?;
             let control_dir = ensure_ssh_control_dir();
             let args = build_ssh_args(&control_dir, target, script);
-            run_command_with_timeout("ssh", &args, display_cmd, timeout).await
+            let res = run_command_with_timeout("ssh", &args, display_cmd, timeout).await;
+            if let Err(IosmuxError::CommandFailed { ref stderr, .. }) = res
+                && is_ssh_mux_error_stderr(stderr)
+            {
+                reset_ssh_control_master(target).await;
+            }
+            res
         }
     }
 }
@@ -141,65 +150,22 @@ pub(crate) fn unique_nanos() -> u128 {
     nanos.saturating_add(u128::from(TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)))
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_ssh_control_dir(xdg_runtime_dir: Option<&str>) -> PathBuf {
-    match xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(base) => PathBuf::from(base).join("iosmux"),
-        None => PathBuf::from("/tmp/iosmux"),
-    }
-}
-
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
+    iosmux_core::resolve_ssh_control_dir(xdg_runtime_dir)
 }
 
 pub(crate) fn ensure_ssh_control_dir() -> PathBuf {
-    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
-    let dir = resolve_ssh_control_dir(xdg.as_deref());
-    if create_private_dir(&dir).is_ok() {
-        dir
-    } else {
-        let fallback = PathBuf::from("/tmp/iosmux");
-        let _ = create_private_dir(&fallback);
-        fallback
-    }
-}
-
-pub(crate) fn build_ssh_base_args(control_dir: &Path, target: &str) -> Vec<String> {
-    let control_path = control_dir.join("ssh-%C");
-    vec![
-        "-o".into(),
-        "ControlMaster=auto".into(),
-        "-o".into(),
-        format!("ControlPath={}", control_path.display()),
-        "-o".into(),
-        "ControlPersist=120s".into(),
-        "-o".into(),
-        "ServerAliveInterval=15".into(),
-        "-o".into(),
-        "BatchMode=yes".into(),
-        "-o".into(),
-        "ConnectTimeout=6".into(),
-        target.to_string(),
-    ]
+    core_ensure_ssh_control_dir()
 }
 
 pub(crate) fn build_ssh_args(control_dir: &Path, target: &str, script: &str) -> Vec<String> {
-    let mut args = build_ssh_base_args(control_dir, target);
-    args.push(script.to_string());
-    args
+    build_ssh_multiplex_args(
+        control_dir,
+        target,
+        script,
+        DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+    )
 }
 
 pub(crate) fn build_simslim_cmd(udid: &str, mode: SimslimMode, except: &[String]) -> String {
@@ -900,9 +866,12 @@ mod tests {
                 "-o",
                 "ServerAliveInterval=15",
                 "-o",
+                "ServerAliveCountMax=3",
+                "-o",
                 "BatchMode=yes",
                 "-o",
-                "ConnectTimeout=6",
+                "ConnectTimeout=15",
+                "--",
                 "macbox",
                 "xcrun simctl list",
             ]

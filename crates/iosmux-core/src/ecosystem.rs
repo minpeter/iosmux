@@ -591,20 +591,18 @@ pub async fn probe_ecosystem_multi_host(hosts: &HashMap<String, HostConfig>) -> 
 
     let mut handles = Vec::new();
     for (host_id, target) in ssh_hosts {
+        let Ok(valid_target) = crate::shell::validate_ssh_host(&target).map(str::to_string) else {
+            continue;
+        };
         let script = probe_script.clone();
         handles.push(tokio::spawn(async move {
+            let control_dir = crate::shell::ensure_ssh_control_dir();
+            let ssh_args =
+                crate::shell::build_ssh_multiplex_args(&control_dir, &valid_target, &script, 5);
             let out = tokio::time::timeout(
                 Duration::from_secs(8),
                 Command::new("ssh")
-                    .args([
-                        "-o",
-                        "BatchMode=yes",
-                        "-o",
-                        "ConnectTimeout=5",
-                        "--",
-                        &target,
-                        &script,
-                    ])
+                    .args(&ssh_args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .stdin(Stdio::null())
@@ -948,17 +946,16 @@ pub async fn run_command_vec(
     let (prog, rest) = cmd
         .split_first()
         .ok_or_else(|| IosmuxError::Config("cannot execute empty command vector".into()))?;
-    if let Some(host) = ssh_host.filter(|s| !s.trim().is_empty()) {
+    if let Some(raw_host) = ssh_host.filter(|s| !s.trim().is_empty()) {
+        let host = crate::shell::validate_ssh_host(raw_host)?;
         let remote_cmd = build_remote_shell_cmdline(cmd, cwd);
-        let ssh_args = vec![
-            "-o".to_string(),
-            "BatchMode=yes".to_string(),
-            "-o".to_string(),
-            "ConnectTimeout=10".to_string(),
-            "--".to_string(),
-            host.to_string(),
-            remote_cmd,
-        ];
+        let control_dir = crate::shell::ensure_ssh_control_dir();
+        let ssh_args = crate::shell::build_ssh_multiplex_args(
+            &control_dir,
+            host,
+            &remote_cmd,
+            crate::shell::DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        );
         run_external("ssh", &ssh_args, None, timeout_secs).await
     } else {
         run_external(prog, rest, cwd, timeout_secs).await

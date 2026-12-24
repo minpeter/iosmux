@@ -64,19 +64,13 @@ pub async fn cmd_init(out: &Path, force: bool, json_mode: bool) -> Result<()> {
     ];
     let mut discovered = Vec::new();
 
-    // 1. Probe macbox SSH host (2s fast check)
+    // 1. Probe macbox SSH host (fast check over shared ControlMaster)
+    let init_control_dir = iosmux_core::ensure_ssh_control_dir();
+    let macbox_probe_args =
+        iosmux_core::build_ssh_multiplex_args(&init_control_dir, "macbox", "echo ok", 2);
     let macbox_ok = tokio::time::timeout(
         Duration::from_secs(3),
-        Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=2",
-                "macbox",
-                "echo ok",
-            ])
-            .output(),
+        Command::new("ssh").args(&macbox_probe_args).output(),
     )
     .await
     .ok()
@@ -132,18 +126,15 @@ animation_drag_coefficient = 0.01
         });
 
         // Auto-discover available iPhone & iPad simulators on macbox
+        let sim_list_args = iosmux_core::build_ssh_multiplex_args(
+            &init_control_dir,
+            "macbox",
+            "xcrun simctl list devices available -j",
+            3,
+        );
         if let Ok(Ok(sim_out)) = tokio::time::timeout(
             Duration::from_secs(6),
-            Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=3",
-                    "macbox",
-                    "xcrun simctl list devices available -j",
-                ])
-                .output(),
+            Command::new("ssh").args(&sim_list_args).output(),
         )
         .await
             && sim_out.status.success()

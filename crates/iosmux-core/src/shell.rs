@@ -1,6 +1,163 @@
-//! Shared POSIX shell escaping, SSH host validation, and secret-scrubbing utilities.
+//! Shared POSIX shell escaping, SSH host validation, SSH ControlMaster multiplexing,
+//! and secret-scrubbing utilities.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::process::Command;
 
 use crate::error::{IosmuxError, Result};
+
+/// Default SSH `ConnectTimeout` in seconds for multiplexed host RPCs.
+pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 15;
+
+/// Default SSH `ControlPersist` lifetime for shared ControlMaster sockets.
+pub const DEFAULT_SSH_CONTROL_PERSIST: &str = "120s";
+
+/// Resolve the local directory for SSH `ControlMaster` sockets (`$XDG_RUNTIME_DIR/iosmux`
+/// or `/tmp/iosmux` fallback).
+pub fn resolve_ssh_control_dir(xdg_runtime_dir: Option<&str>) -> PathBuf {
+    match xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(base) => PathBuf::from(base).join("iosmux"),
+        None => PathBuf::from("/tmp/iosmux"),
+    }
+}
+
+fn create_private_ssh_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Ensure the local private (`0700`) SSH ControlMaster socket directory exists.
+pub fn ensure_ssh_control_dir() -> PathBuf {
+    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+    let dir = resolve_ssh_control_dir(xdg.as_deref());
+    if create_private_ssh_dir(&dir).is_ok() {
+        dir
+    } else {
+        let fallback = PathBuf::from("/tmp/iosmux");
+        let _ = create_private_ssh_dir(&fallback);
+        fallback
+    }
+}
+
+/// Return the canonical OpenSSH `%C` `ControlPath` inside `control_dir`.
+pub fn ssh_control_path(control_dir: &Path) -> PathBuf {
+    control_dir.join("ssh-%C")
+}
+
+/// Build base OpenSSH CLI arguments enabling `ControlMaster=auto` multiplexing,
+/// keepalives, non-interactive `BatchMode=yes`, and `-- <target>` option-injection safety.
+pub fn build_ssh_multiplex_base_args(
+    control_dir: &Path,
+    target: &str,
+    connect_timeout_secs: u64,
+) -> Vec<String> {
+    let control_path = ssh_control_path(control_dir);
+    vec![
+        "-o".into(),
+        "ControlMaster=auto".into(),
+        "-o".into(),
+        format!("ControlPath={}", control_path.display()),
+        "-o".into(),
+        format!("ControlPersist={DEFAULT_SSH_CONTROL_PERSIST}"),
+        "-o".into(),
+        "ServerAliveInterval=15".into(),
+        "-o".into(),
+        "ServerAliveCountMax=3".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        format!("ConnectTimeout={}", connect_timeout_secs.max(1)),
+        "--".into(),
+        target.to_string(),
+    ]
+}
+
+/// Build OpenSSH CLI arguments for running `remote_cmd` over a shared ControlMaster socket.
+pub fn build_ssh_multiplex_args(
+    control_dir: &Path,
+    target: &str,
+    remote_cmd: &str,
+    connect_timeout_secs: u64,
+) -> Vec<String> {
+    let mut args = build_ssh_multiplex_base_args(control_dir, target, connect_timeout_secs);
+    args.push(remote_cmd.to_string());
+    args
+}
+
+/// Return `true` if `stderr` indicates a transient SSH transport or multiplexing failure
+/// (e.g. banner exchange timeout, kex reset, broken mux socket, connection reset/refused).
+pub fn is_transient_ssh_stderr(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    s.contains("banner exchange")
+        || s.contains("timed out")
+        || s.contains("timeout")
+        || s.contains("connection reset")
+        || s.contains("connection refused")
+        || s.contains("connection closed")
+        || s.contains("broken pipe")
+        || s.contains("kex_exchange_identification")
+        || s.contains("control socket")
+        || s.contains("mux_client")
+        || s.contains("muxserver")
+        || s.contains("shared connection")
+        || s.contains("unexpected eof")
+        || s.contains("temporarily unavailable")
+}
+
+/// Return `true` if `stderr` suggests a wedged or stale OpenSSH ControlMaster socket
+/// that should be exited before retrying.
+pub fn is_ssh_mux_error_stderr(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    s.contains("control socket")
+        || s.contains("mux_client")
+        || s.contains("muxserver")
+        || s.contains("shared connection")
+        || s.contains("broken pipe")
+        || s.contains("connection closed")
+        || s.contains("connection reset")
+}
+
+/// Best-effort teardown of a potentially stale SSH ControlMaster connection for `target`.
+pub async fn reset_ssh_control_master(target: &str) {
+    let Ok(valid_target) = validate_ssh_host(target) else {
+        return;
+    };
+    let control_dir = ensure_ssh_control_dir();
+    let control_path = ssh_control_path(&control_dir);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new("ssh")
+            .args([
+                "-O",
+                "exit",
+                "-o",
+                &format!("ControlPath={}", control_path.display()),
+                "--",
+                valid_target,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await;
+}
 
 /// POSIX-safe single-argument shell escaping.
 ///
@@ -99,5 +256,53 @@ mod tests {
         let msg = scrubbed.to_string();
         assert!(!msg.contains("superSecret!"));
         assert!(msg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn ssh_multiplex_args_and_transient_classification_work() {
+        let dir = resolve_ssh_control_dir(Some("/run/user/1000"));
+        assert_eq!(dir, PathBuf::from("/run/user/1000/iosmux"));
+        assert_eq!(resolve_ssh_control_dir(None), PathBuf::from("/tmp/iosmux"));
+        assert_eq!(
+            resolve_ssh_control_dir(Some("  ")),
+            PathBuf::from("/tmp/iosmux")
+        );
+
+        let args = build_ssh_multiplex_args(&dir, "macbox", "echo ok", 15);
+        assert_eq!(
+            args,
+            vec![
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                "ControlPath=/run/user/1000/iosmux/ssh-%C",
+                "-o",
+                "ControlPersist=120s",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=15",
+                "--",
+                "macbox",
+                "echo ok",
+            ]
+        );
+
+        assert!(is_transient_ssh_stderr(
+            "Connection timed out during banner exchange\nConnection to 127.0.0.1 port 2226 timed out"
+        ));
+        assert!(is_transient_ssh_stderr(
+            "mux_client_request_session: read from master failed: Broken pipe"
+        ));
+        assert!(is_ssh_mux_error_stderr(
+            "Control socket connect(/run/user/1000/iosmux/ssh-abc): Connection refused"
+        ));
+        assert!(!is_transient_ssh_stderr(
+            "Permission denied (publickey,keyboard-interactive)."
+        ));
     }
 }

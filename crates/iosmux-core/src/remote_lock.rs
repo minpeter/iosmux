@@ -396,6 +396,7 @@ pub struct SshRemoteLockTransport {
     pub ssh_target: Option<String>,
     pub remote_base_dir: String,
     pub command_timeout_secs: u64,
+    pub max_ssh_retries: usize,
 }
 
 impl SshRemoteLockTransport {
@@ -404,6 +405,7 @@ impl SshRemoteLockTransport {
             ssh_target: Some(ssh_target.into()),
             remote_base_dir: DEFAULT_REMOTE_LOCK_BASE_DIR.to_string(),
             command_timeout_secs: 30,
+            max_ssh_retries: 3,
         }
     }
 
@@ -412,6 +414,7 @@ impl SshRemoteLockTransport {
             ssh_target: None,
             remote_base_dir: base_dir.into(),
             command_timeout_secs: 30,
+            max_ssh_retries: 0,
         }
     }
 
@@ -422,6 +425,11 @@ impl SshRemoteLockTransport {
 
     pub fn with_command_timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.command_timeout_secs = timeout_secs.max(5);
+        self
+    }
+
+    pub fn with_max_ssh_retries(mut self, retries: usize) -> Self {
+        self.max_ssh_retries = retries;
         self
     }
 
@@ -437,31 +445,80 @@ impl SshRemoteLockTransport {
             safe_host,
             payload_json,
         ];
-        let out = run_command_vec(
-            &cmd,
-            None,
-            self.ssh_target.as_deref(),
-            self.command_timeout_secs,
-        )
-        .await?;
-        if !out.ok {
-            return Err(IosmuxError::CommandFailed {
-                cmd: format!(
-                    "remote_lock({op}) on {}",
-                    self.ssh_target.as_deref().unwrap_or("local")
-                ),
-                stderr: if out.stderr.trim().is_empty() {
-                    out.stdout.trim().to_string()
-                } else {
-                    out.stderr.trim().to_string()
-                },
-            });
+        let max_attempts = if self.ssh_target.is_some() {
+            self.max_ssh_retries.saturating_add(1)
+        } else {
+            1
+        };
+
+        for attempt in 0..max_attempts {
+            let can_retry = attempt + 1 < max_attempts;
+            match run_command_vec(
+                &cmd,
+                None,
+                self.ssh_target.as_deref(),
+                self.command_timeout_secs,
+            )
+            .await
+            {
+                Ok(out) if out.ok => {
+                    return parse_last_json_object(&out.stdout).ok_or_else(|| IosmuxError::Parse {
+                        context: format!("remote_lock({op})"),
+                        detail: format!("unexpected output: {}", out.stdout.trim()),
+                    });
+                }
+                Ok(out) => {
+                    let stderr_text = if out.stderr.trim().is_empty() {
+                        out.stdout.trim().to_string()
+                    } else {
+                        out.stderr.trim().to_string()
+                    };
+                    if can_retry && crate::shell::is_transient_ssh_stderr(&stderr_text) {
+                        if let Some(target) = self.ssh_target.as_deref()
+                            && crate::shell::is_ssh_mux_error_stderr(&stderr_text)
+                        {
+                            crate::shell::reset_ssh_control_master(target).await;
+                        }
+                        let backoff_ms = remote_lock_ssh_retry_delay_ms(attempt);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    return Err(IosmuxError::CommandFailed {
+                        cmd: format!(
+                            "remote_lock({op}) on {}",
+                            self.ssh_target.as_deref().unwrap_or("local")
+                        ),
+                        stderr: stderr_text,
+                    });
+                }
+                Err(err) => {
+                    let retryable_timeout = matches!(err, IosmuxError::Timeout { .. });
+                    if can_retry && retryable_timeout {
+                        if let Some(target) = self.ssh_target.as_deref() {
+                            crate::shell::reset_ssh_control_master(target).await;
+                        }
+                        let backoff_ms = remote_lock_ssh_retry_delay_ms(attempt);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
         }
-        parse_last_json_object(&out.stdout).ok_or_else(|| IosmuxError::Parse {
-            context: format!("remote_lock({op})"),
-            detail: format!("unexpected output: {}", out.stdout.trim()),
+        Err(IosmuxError::CommandFailed {
+            cmd: format!(
+                "remote_lock({op}) on {}",
+                self.ssh_target.as_deref().unwrap_or("local")
+            ),
+            stderr: "remote lock SSH RPC exhausted retries".into(),
         })
     }
+}
+
+fn remote_lock_ssh_retry_delay_ms(attempt: usize) -> u64 {
+    let exp = 200u64.saturating_mul(1u64 << attempt.min(3));
+    let jitter = u64::from(std::process::id() % 75);
+    (exp + jitter).min(2000)
 }
 
 fn parse_last_json_object(stdout: &str) -> Option<Value> {
@@ -1662,5 +1719,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn ssh_remote_lock_transport_defaults_and_retry_backoff_are_bounded() {
+        let ssh_t = SshRemoteLockTransport::new("macbox");
+        assert_eq!(ssh_t.max_ssh_retries, 3);
+        let local_t = SshRemoteLockTransport::local_with_base_dir("/tmp/test-locks");
+        assert_eq!(local_t.max_ssh_retries, 0);
+
+        let d0 = remote_lock_ssh_retry_delay_ms(0);
+        let d1 = remote_lock_ssh_retry_delay_ms(1);
+        let d2 = remote_lock_ssh_retry_delay_ms(2);
+        let d9 = remote_lock_ssh_retry_delay_ms(9);
+        assert!((200..=275).contains(&d0));
+        assert!((400..=475).contains(&d1));
+        assert!((800..=875).contains(&d2));
+        assert!(d9 <= 2000);
     }
 }

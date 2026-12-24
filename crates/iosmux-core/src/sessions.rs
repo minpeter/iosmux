@@ -552,18 +552,17 @@ pub async fn start_managed_service(
             escaped_cmd.join(" "),
             shell_escape(&remote_log)
         );
+        let control_dir = crate::shell::ensure_ssh_control_dir();
+        let ssh_args = crate::shell::build_ssh_multiplex_args(
+            &control_dir,
+            host,
+            &remote_script,
+            crate::shell::DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        );
         let out = tokio::time::timeout(
             Duration::from_secs(20),
             Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=10",
-                    "--",
-                    host,
-                    &remote_script,
-                ])
+                .args(&ssh_args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .stdin(Stdio::null())
@@ -744,18 +743,17 @@ pub async fn stop_managed_service(
             if svc.pid > 0
                 && let Ok(valid_host) = validate_ssh_host(host)
             {
+                let control_dir = crate::shell::ensure_ssh_control_dir();
+                let ssh_args = crate::shell::build_ssh_multiplex_args(
+                    &control_dir,
+                    valid_host,
+                    &format!("kill -TERM {} 2>/dev/null || true", svc.pid),
+                    5,
+                );
                 let _ = tokio::time::timeout(
                     Duration::from_secs(8),
                     Command::new("ssh")
-                        .args([
-                            "-o",
-                            "BatchMode=yes",
-                            "-o",
-                            "ConnectTimeout=5",
-                            "--",
-                            valid_host,
-                            &format!("kill -TERM {} 2>/dev/null || true", svc.pid),
-                        ])
+                        .args(&ssh_args)
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status(),
@@ -795,18 +793,17 @@ pub async fn read_managed_service_logs(
             .log_path
             .strip_prefix(&format!("{valid_host}:"))
             .unwrap_or(&svc.log_path);
+        let control_dir = crate::shell::ensure_ssh_control_dir();
+        let ssh_args = crate::shell::build_ssh_multiplex_args(
+            &control_dir,
+            valid_host,
+            &format!("tail -n {max_lines} {}", shell_escape(remote_path)),
+            5,
+        );
         let out = tokio::time::timeout(
             Duration::from_secs(10),
             Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=5",
-                    "--",
-                    valid_host,
-                    &format!("tail -n {max_lines} {}", shell_escape(remote_path)),
-                ])
+                .args(&ssh_args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .output(),

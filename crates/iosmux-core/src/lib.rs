@@ -122,7 +122,12 @@ pub use sessions::{
     default_service_registry_path, is_local_pid_alive, list_managed_services,
     probe_managed_service, read_managed_service_logs, start_managed_service, stop_managed_service,
 };
-pub use shell::{scrub_secret, scrub_secret_in_error, shell_escape, validate_ssh_host};
+pub use shell::{
+    DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_SSH_CONTROL_PERSIST, build_ssh_multiplex_args,
+    build_ssh_multiplex_base_args, ensure_ssh_control_dir, is_ssh_mux_error_stderr,
+    is_transient_ssh_stderr, reset_ssh_control_master, resolve_ssh_control_dir, scrub_secret,
+    scrub_secret_in_error, shell_escape, ssh_control_path, validate_ssh_host,
+};
 pub use ship::{
     ArchiveOptions, ArchiveReport, ShipDestination, ShipHostLockInfo, ShipLockPhase, ShipOptions,
     ShipReport, ShipStageResult, build_archive_command, build_export_archive_command,

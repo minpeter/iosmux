@@ -137,8 +137,10 @@ pub(crate) fn parse_sim_ax(
         .get("front_bundle_id")
         .or_else(|| val.get("bundleId"))
         .or_else(|| val.get("bundle_id"))
+        .or_else(|| val.get("appPackage"))
         .or_else(|| val.pointer("/data/bundleId"))
         .or_else(|| val.pointer("/data/bundle_id"))
+        .or_else(|| val.pointer("/data/appPackage"))
         .or_else(|| val.pointer("/app/bundleId"))
         .or_else(|| val.pointer("/data/app/bundleId"))
         .and_then(Value::as_str)
@@ -152,6 +154,12 @@ pub(crate) fn parse_sim_ax(
             .or_else(|| val.get("elements"))
             .or_else(|| val.pointer("/data/nodes"))
             .or_else(|| val.pointer("/data/elements"))
+            .or_else(|| {
+                val.pointer("/data/entries")
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            })
+            .or_else(|| val.pointer("/data/raw"))
+            .or_else(|| val.pointer("/data/entries"))
             .and_then(Value::as_array)
     };
 
@@ -195,6 +203,7 @@ fn collect_sim_ax_nodes(items: &[Value], nodes: &mut Vec<AxNode>) {
         let id = item
             .get("id")
             .or_else(|| item.get("identifier"))
+            .or_else(|| item.get("uniqueId"))
             .or_else(|| item.get("AXUniqueId"))
             .or_else(|| item.get("ref"))
             .and_then(Value::as_str)
@@ -221,13 +230,22 @@ fn collect_sim_ax_nodes(items: &[Value], nodes: &mut Vec<AxNode>) {
             .or_else(|| item.get("AXValue"))
             .and_then(json_value_to_string);
         let frame = parse_frame(item);
+        let disabled_in_states = item
+            .get("states")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s.as_str()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("disabled"))
+                })
+            });
         let clickable = item
             .get("clickable")
             .or_else(|| item.get("hittable"))
             .or_else(|| item.get("actionable"))
             .or_else(|| item.get("enabled"))
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(!disabled_in_states);
         let hidden_content_below = item
             .get("hiddenContentBelow")
             .or_else(|| item.get("hidden_content_below"))
@@ -253,9 +271,13 @@ fn collect_sim_ax_nodes(items: &[Value], nodes: &mut Vec<AxNode>) {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let is_container_noise = role.eq_ignore_ascii_case("Application")
-            && label.is_empty()
-            && item.get("children").is_some();
+        let has_children = item
+            .get("children")
+            .and_then(Value::as_array)
+            .is_some_and(|c| !c.is_empty());
+        let is_container_noise = label.is_empty()
+            && ((role.eq_ignore_ascii_case("Application") && item.get("children").is_some())
+                || (role == "unknown" && frame.w == 0.0 && frame.h == 0.0 && has_children));
         if !is_container_noise {
             nodes.push(AxNode {
                 id,
@@ -348,6 +370,84 @@ mod tests {
         assert_eq!(snap.nodes.len(), 1);
         assert_eq!(snap.nodes[0].id, "gen_btn");
         assert_eq!(snap.nodes[0].label, "General");
+    }
+
+    #[test]
+    fn parse_sim_ax_parses_sim_use_entries_and_raw_payloads() {
+        let sim_use_no_raw = r#"{
+            "data": {
+                "appLabel": "Settings",
+                "appPackage": "com.apple.Preferences",
+                "entries": [
+                    {
+                        "aliases": {"at": 1},
+                        "depth": 1,
+                        "frame": {"x": 16, "y": 120, "width": 133, "height": 41},
+                        "label": "Settings",
+                        "role": "Heading",
+                        "states": []
+                    },
+                    {
+                        "aliases": {"at": 2},
+                        "depth": 2,
+                        "frame": {"x": 16, "y": 293, "width": 370, "height": 52},
+                        "label": "General",
+                        "role": "Button",
+                        "states": [],
+                        "uniqueId": "com.apple.settings.general"
+                    },
+                    {
+                        "aliases": {"at": 3},
+                        "depth": 2,
+                        "frame": {"x": 16, "y": 350, "width": 370, "height": 52},
+                        "label": "Locked Option",
+                        "role": "Button",
+                        "states": ["disabled"]
+                    }
+                ],
+                "orientation": "portrait",
+                "platform": "ios"
+            }
+        }"#;
+        let snap = parse_sim_ax(sim_use_no_raw, AxSource::SimUse, 402.0, 874.0).unwrap();
+        assert_eq!(snap.source, AxSource::SimUse);
+        assert_eq!(
+            snap.front_bundle_id.as_deref(),
+            Some("com.apple.Preferences")
+        );
+        assert_eq!(snap.nodes.len(), 3);
+        assert_eq!(snap.nodes[1].id, "com.apple.settings.general");
+        assert_eq!(snap.nodes[1].label, "General");
+        assert!(snap.nodes[1].clickable);
+        assert!(!snap.nodes[2].clickable);
+
+        // Fallback to `/data/raw` when `entries` is empty
+        let sim_use_raw_only = r#"{
+            "data": {
+                "appPackage": "com.apple.MobileAddressBook",
+                "entries": [],
+                "raw": [{
+                    "AXLabel": null,
+                    "frame": {"x": 0, "y": 0, "width": 0, "height": 0},
+                    "children": [{
+                        "type": "StaticText",
+                        "AXLabel": "Contacts",
+                        "AXUniqueId": "contacts_hdr",
+                        "frame": {"x": 16, "y": 80, "width": 120, "height": 34},
+                        "enabled": true,
+                        "children": []
+                    }]
+                }]
+            }
+        }"#;
+        let raw_snap = parse_sim_ax(sim_use_raw_only, AxSource::SimUse, 402.0, 874.0).unwrap();
+        assert_eq!(
+            raw_snap.front_bundle_id.as_deref(),
+            Some("com.apple.MobileAddressBook")
+        );
+        assert_eq!(raw_snap.nodes.len(), 1);
+        assert_eq!(raw_snap.nodes[0].id, "contacts_hdr");
+        assert_eq!(raw_snap.nodes[0].label, "Contacts");
     }
 
     #[test]

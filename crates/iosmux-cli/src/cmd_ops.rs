@@ -3154,7 +3154,17 @@ pub async fn cmd_ui(
     port: u16,
     bearer_token_env: Option<String>,
     allow_insecure_remote: bool,
+    mut allowed_hosts: Vec<String>,
 ) -> Result<()> {
+    if let Ok(env_hosts) = std::env::var("IOSMUX_UI_ALLOWED_HOSTS") {
+        for h in env_hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            allowed_hosts.push(h.to_string());
+        }
+    }
     let bearer_token = match bearer_token_env.as_deref() {
         Some(env_name) => Some(resolve_bearer_token_from_env(env_name)?),
         None => None,
@@ -3168,6 +3178,7 @@ pub async fn cmd_ui(
         ui::UiServerOptions {
             allow_insecure_remote,
             bearer_token,
+            allowed_hosts,
         },
     )
     .await?;

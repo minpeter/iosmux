@@ -238,6 +238,9 @@ pub enum Commands {
         /// Explicitly allow unauthenticated non-loopback binds (e.g. `--bind 0.0.0.0`)
         #[arg(long)]
         allow_insecure_remote: bool,
+        /// Additional allowed `Host`/`Origin` hostnames when fronted by a reverse proxy on loopback (repeatable or comma-separated; also reads `IOSMUX_UI_ALLOWED_HOSTS`)
+        #[arg(long = "allowed-host", value_delimiter = ',')]
+        allowed_hosts: Vec<String>,
     },
 
     /// Shard and run `xcodebuild test-without-building` across simulator destinations

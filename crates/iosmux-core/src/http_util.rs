@@ -96,11 +96,42 @@ pub fn is_loopback_host(host_or_authority: &str) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Normalize reverse-proxy host allowlist entries into bare hostnames (stripping optional
+/// `http://`/`https://` prefixes, trailing slashes, whitespace, and `:port` suffixes).
+pub fn normalize_allowed_hosts(entries: &[String]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let without_scheme = trimmed
+                .strip_prefix("https://")
+                .or_else(|| trimmed.strip_prefix("http://"))
+                .unwrap_or(trimmed)
+                .trim_end_matches('/');
+            extract_authority_host(without_scheme).map(|h| h.to_ascii_lowercase())
+        })
+        .collect()
+}
+
 /// Validate an HTTP `Origin` header to block CSRF / cross-site browser attacks.
 ///
 /// - On loopback binds: requires `Origin` host to be a loopback address (`localhost`, `127.0.0.0/8`, `::1`).
 /// - On non-loopback binds: requires `Origin` host to match the request `Host` header.
 pub fn is_allowed_origin(origin: &str, host_header: Option<&str>, loopback_bind: bool) -> bool {
+    is_allowed_origin_with_allowlist(origin, host_header, loopback_bind, &[])
+}
+
+/// Validate an HTTP `Origin` header, also permitting explicitly allowlisted reverse-proxy
+/// hostnames (when matching the request `Host` header) on loopback binds.
+pub fn is_allowed_origin_with_allowlist(
+    origin: &str,
+    host_header: Option<&str>,
+    loopback_bind: bool,
+    allowed_hosts: &[String],
+) -> bool {
     let trimmed = origin.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
         return false;
@@ -114,18 +145,31 @@ pub fn is_allowed_origin(origin: &str, host_header: Option<&str>, loopback_bind:
     let Some(origin_host) = extract_authority_host(authority) else {
         return false;
     };
+    let req_host = host_header.map(str::trim).and_then(extract_authority_host);
     if loopback_bind {
-        is_loopback_host(origin_host)
-    } else {
-        let Some(req_host) = host_header.map(str::trim).and_then(extract_authority_host) else {
-            return false;
-        };
-        origin_host.eq_ignore_ascii_case(req_host)
+        if is_loopback_host(origin_host) {
+            return true;
+        }
+        return allowed_hosts
+            .iter()
+            .any(|allowed| origin_host.eq_ignore_ascii_case(allowed))
+            && req_host.is_some_and(|rh| origin_host.eq_ignore_ascii_case(rh));
     }
+    req_host.is_some_and(|rh| origin_host.eq_ignore_ascii_case(rh))
 }
 
 /// Validate the HTTP `Host` header on loopback binds to mitigate DNS rebinding attacks.
 pub fn is_allowed_host_header(host_header: &str, loopback_bind: bool) -> bool {
+    is_allowed_host_header_with_allowlist(host_header, loopback_bind, &[])
+}
+
+/// Validate the HTTP `Host` header on loopback binds, also permitting explicitly allowlisted
+/// reverse-proxy hostnames.
+pub fn is_allowed_host_header_with_allowlist(
+    host_header: &str,
+    loopback_bind: bool,
+    allowed_hosts: &[String],
+) -> bool {
     if !loopback_bind {
         return true;
     }
@@ -134,6 +178,9 @@ pub fn is_allowed_host_header(host_header: &str, loopback_bind: bool) -> bool {
         return false;
     };
     is_loopback_host(host)
+        || allowed_hosts
+            .iter()
+            .any(|allowed| host.eq_ignore_ascii_case(allowed))
 }
 
 /// Percent-decode a URL path or query component (`%XX` hex escapes -> UTF-8 lossy).
@@ -223,6 +270,41 @@ mod tests {
         assert!(is_allowed_host_header("127.0.0.1:7799", true));
         assert!(!is_allowed_host_header("rebind.attacker.test:7799", true));
         assert!(is_allowed_host_header("studio.internal:7799", false));
+
+        let allowed = normalize_allowed_hosts(&[
+            "https://iosmux.minpeter.internal:443/".into(),
+            "  studio.local  ".into(),
+            "".into(),
+        ]);
+        assert_eq!(allowed, vec!["iosmux.minpeter.internal", "studio.local"]);
+        assert!(is_allowed_host_header_with_allowlist(
+            "iosmux.minpeter.internal",
+            true,
+            &allowed
+        ));
+        assert!(!is_allowed_host_header_with_allowlist(
+            "other.minpeter.internal",
+            true,
+            &allowed
+        ));
+        assert!(is_allowed_origin_with_allowlist(
+            "https://iosmux.minpeter.internal",
+            Some("iosmux.minpeter.internal"),
+            true,
+            &allowed
+        ));
+        assert!(!is_allowed_origin_with_allowlist(
+            "https://iosmux.minpeter.internal",
+            Some("127.0.0.1:7777"),
+            true,
+            &allowed
+        ));
+        assert!(!is_allowed_origin_with_allowlist(
+            "https://evil.example",
+            Some("iosmux.minpeter.internal"),
+            true,
+            &allowed
+        ));
     }
 
     #[test]

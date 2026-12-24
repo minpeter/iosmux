@@ -20,7 +20,8 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 pub use iosmux_core::http_util::is_loopback_host;
 use iosmux_core::http_util::{
-    check_bearer_auth, is_allowed_host_header, is_allowed_origin, percent_decode,
+    check_bearer_auth, is_allowed_host_header_with_allowlist, is_allowed_origin_with_allowlist,
+    normalize_allowed_hosts, percent_decode,
 };
 use iosmux_core::{
     DeviceKind, EcosystemReport, HealthReport, HostConfig, HostPhaseManager, HostTransport,
@@ -42,6 +43,7 @@ const REQUEST_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct UiServerOptions {
     pub allow_insecure_remote: bool,
     pub bearer_token: Option<String>,
+    pub allowed_hosts: Vec<String>,
 }
 
 pub struct UiServerState {
@@ -50,6 +52,7 @@ pub struct UiServerState {
     pub phase_manager: HostPhaseManager,
     pub loopback_bind: bool,
     pub bearer_token: Option<String>,
+    pub allowed_hosts: Vec<String>,
     pub ecosystem_cache: Mutex<Option<(Instant, EcosystemReport)>>,
     pub health_cache: Mutex<Option<(Instant, Vec<HealthReport>)>>,
     pub point_dims_cache: Mutex<HashMap<String, (f32, f32)>>,
@@ -334,7 +337,7 @@ async fn read_full_http_request(
 
 fn check_request_security(state: &UiServerState, req: &ParsedHttpRequest) -> Option<Vec<u8>> {
     if let Some(host) = req.headers.get("host")
-        && !is_allowed_host_header(host, state.loopback_bind)
+        && !is_allowed_host_header_with_allowlist(host, state.loopback_bind, &state.allowed_hosts)
     {
         return Some(json_response(
             403,
@@ -343,10 +346,11 @@ fn check_request_security(state: &UiServerState, req: &ParsedHttpRequest) -> Opt
         ));
     }
     if let Some(origin) = req.headers.get("origin")
-        && !is_allowed_origin(
+        && !is_allowed_origin_with_allowlist(
             origin,
             req.headers.get("host").map(String::as_str),
             state.loopback_bind,
+            &state.allowed_hosts,
         )
     {
         return Some(json_response(
@@ -442,6 +446,15 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
         ("GET", "/") | ("GET", "/index.html") => {
             build_http_response(200, "OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes())
         }
+        ("GET", "/healthz") | ("GET", "/health") => json_response(
+            200,
+            "OK",
+            &json!({
+                "status": "ok",
+                "service": "iosmux-ui",
+                "version": env!("CARGO_PKG_VERSION"),
+            }),
+        ),
         ("GET", "/api/overview") => {
             let force = req.query.get("refresh").map(|v| v == "1").unwrap_or(false);
             let with_eco = req.query.get("ecosystem").map(|v| v == "1").unwrap_or(true);
@@ -821,6 +834,7 @@ pub async fn serve_mission_control_ui(
         phase_manager,
         loopback_bind,
         bearer_token: opts.bearer_token,
+        allowed_hosts: normalize_allowed_hosts(&opts.allowed_hosts),
         ecosystem_cache: Mutex::new(None),
         health_cache: Mutex::new(None),
         point_dims_cache: Mutex::new(HashMap::new()),
@@ -1980,6 +1994,7 @@ mod tests {
             drivers: vec![],
             loopback_bind: true,
             bearer_token: None,
+            allowed_hosts: vec![],
             ecosystem_cache: Mutex::new(None),
             health_cache: Mutex::new(None),
             point_dims_cache: Mutex::new(HashMap::new()),
@@ -2013,6 +2028,46 @@ mod tests {
         )
         .unwrap();
         assert!(check_request_security(&state, &ok_req).is_none());
+    }
+
+    #[tokio::test]
+    async fn allows_reverse_proxy_allowlisted_host_origin_and_healthz() {
+        let cfg = IosmuxConfig::default();
+        let state = Arc::new(UiServerState {
+            phase_manager: HostPhaseManager::from_config(&cfg),
+            config: cfg,
+            drivers: vec![],
+            loopback_bind: true,
+            bearer_token: None,
+            allowed_hosts: normalize_allowed_hosts(&[
+                "https://iosmux.minpeter.internal:443/".into()
+            ]),
+            ecosystem_cache: Mutex::new(None),
+            health_cache: Mutex::new(None),
+            point_dims_cache: Mutex::new(HashMap::new()),
+        });
+
+        let proxied_get =
+            parse_http_request(b"GET /healthz HTTP/1.1\r\nHost: iosmux.minpeter.internal\r\n\r\n")
+                .unwrap();
+        let resp =
+            String::from_utf8(handle_request(Arc::clone(&state), proxied_get).await).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains(r#""status":"ok""#));
+
+        let proxied_post = parse_http_request(
+            b"POST /api/leases/release HTTP/1.1\r\nHost: iosmux.minpeter.internal\r\nOrigin: https://iosmux.minpeter.internal\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        assert!(check_request_security(&state, &proxied_post).is_none());
+
+        let cross_origin_post = parse_http_request(
+            b"POST /api/leases/release HTTP/1.1\r\nHost: iosmux.minpeter.internal\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        let resp_err =
+            String::from_utf8(check_request_security(&state, &cross_origin_post).unwrap()).unwrap();
+        assert!(resp_err.starts_with("HTTP/1.1 403 Forbidden"));
     }
 
     #[test]

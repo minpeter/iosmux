@@ -207,7 +207,18 @@ async fn main() -> Result<()> {
             port,
             bearer_token_env,
             allow_insecure_remote,
-        } => cmd_ops::cmd_ui(cfg, bind, port, bearer_token_env, allow_insecure_remote).await,
+            allowed_hosts,
+        } => {
+            cmd_ops::cmd_ui(
+                cfg,
+                bind,
+                port,
+                bearer_token_env,
+                allow_insecure_remote,
+                allowed_hosts,
+            )
+            .await
+        }
         Commands::Mcp(args) => cmd_ops::cmd_mcp(cfg, args).await,
         Commands::Serve { device_id } => cmd_ops::cmd_serve(&cfg, device_id).await,
     }

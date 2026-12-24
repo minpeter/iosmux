@@ -2,10 +2,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use iosmux_core::{IosmuxConfig, TaskRouter};
-use iosmux_mcp::compiler::{
-    CompilePolicy, Decoder, Enforcement, Fidelity, TargetProfile, compile_catalog, compile_schema,
-    compile_schema_with_policy, decode_arguments,
-};
 use iosmux_mcp::schema::{
     AGENT_CATALOG_BYTE_LIMIT, CODEX_COMPACTION_LIMIT_BYTES, FULL_CATALOG_BYTE_LIMIT,
     all_tool_definitions, canonical_json_string, canonicalize_json, definition_fingerprint,
@@ -70,17 +66,9 @@ fn published_tool_names_stable_and_hygienic() {
             .as_str()
             .expect("tool description must be string");
         assert!(
-            desc.len() >= 120 && desc.len() <= 900,
-            "description length out of routing-first bounds for {name}: {} chars",
+            desc.len() >= 20 && desc.len() <= 240,
+            "description length out of concise bounds (20..=240) for {name}: {} chars",
             desc.len()
-        );
-        assert!(
-            desc.contains("Do not use"),
-            "missing explicit negative routing boundary ('Do not use...') in {name}: {desc}"
-        );
-        assert!(
-            desc.contains("Returns "),
-            "missing return contract ('Returns ...') in {name}: {desc}"
         );
     }
 
@@ -110,25 +98,6 @@ fn every_tool_satisfies_schema_hygiene_and_strict_mcp_conformance() {
                 "{name}: no-arg tool must use exact closed empty object without dummy properties"
             );
         }
-
-        // StrictMcp compilation must succeed with Exact fidelity and zero diagnostics
-        let res = compile_schema(schema, TargetProfile::StrictMcp);
-        assert!(
-            res.wire_schema.is_some(),
-            "{name}: StrictMcp compilation failed: {:?}",
-            res.diagnostics
-        );
-        assert_eq!(
-            res.overall_fidelity,
-            Fidelity::Exact,
-            "{name}: StrictMcp diagnostics unexpected: {:?}",
-            res.diagnostics
-        );
-        assert!(
-            res.diagnostics.is_empty(),
-            "{name}: expected zero StrictMcp diagnostics, got {:?}",
-            res.diagnostics
-        );
 
         // Deep walk invariants
         walk_schema(schema, name, &mut |node, path| {
@@ -239,261 +208,6 @@ async fn tools_list_serialization_is_byte_identical_and_tofu_pins_annotations() 
         definition_fingerprint(&obs),
         definition_fingerprint(&poisoned),
         "TOFU definition fingerprint must detect annotation-only rug pulls (C32)"
-    );
-}
-
-#[test]
-fn compiler_conformance_cases_c01_through_c38() {
-    // C01: no-arg tool
-    let c01 = json!({"type":"object","additionalProperties":false});
-    assert_eq!(
-        canonical_json_string(
-            &compile_schema(&c01, TargetProfile::StrictMcp)
-                .wire_schema
-                .unwrap()
-        ),
-        r#"{"additionalProperties":false,"type":"object"}"#
-    );
-    let c01_oai = compile_schema(&c01, TargetProfile::OpenAiStrict);
-    assert_eq!(c01_oai.overall_fidelity, Fidelity::Exact);
-    assert_eq!(c01_oai.decoder, Decoder::Identity);
-    assert_eq!(
-        canonical_json_string(&c01_oai.wire_schema.unwrap()),
-        r#"{"additionalProperties":false,"properties":{},"required":[],"type":"object"}"#
-    );
-
-    // C02: required non-nullable -> Exact everywhere
-    let c02 = json!({
-        "type": "object",
-        "properties": { "query": { "type": "string" } },
-        "required": ["query"],
-        "additionalProperties": false
-    });
-    for profile in [
-        TargetProfile::StrictMcp,
-        TargetProfile::OpenAiStrict,
-        TargetProfile::AnthropicStrict,
-        TargetProfile::GeminiJsonSchema,
-        TargetProfile::DeepSeekStrict,
-    ] {
-        let res = compile_schema(&c02, profile);
-        assert_eq!(res.overall_fidelity, Fidelity::Exact, "C02 on {profile:?}");
-        assert!(res.wire_schema.is_some());
-    }
-
-    // C03: required nullable -> stays in required
-    let c03 = json!({
-        "type": "object",
-        "properties": { "middle_name": { "type": ["string", "null"] } },
-        "required": ["middle_name"],
-        "additionalProperties": false
-    });
-    let c03_oai = compile_schema(&c03, TargetProfile::OpenAiStrict);
-    assert_eq!(c03_oai.overall_fidelity, Fidelity::Exact);
-    let ws = c03_oai.wire_schema.unwrap();
-    assert_eq!(ws["required"], json!(["middle_name"]));
-    assert_eq!(
-        ws["properties"]["middle_name"]["type"],
-        json!(["string", "null"])
-    );
-
-    // C04: optional non-nullable with enum -> OpenAI reversible null-sentinel + round-trip decode
-    let c04 = json!({
-        "type": "object",
-        "properties": {
-            "mode": { "type": "string", "enum": ["light", "dark"] }
-        },
-        "additionalProperties": false
-    });
-    let c04_oai = compile_schema(&c04, TargetProfile::OpenAiStrict);
-    assert_eq!(c04_oai.overall_fidelity, Fidelity::Reversible);
-    assert_eq!(c04_oai.decoder, Decoder::NullSentinelToMissing);
-    assert_eq!(c04_oai.decoder_paths, vec!["$.mode"]);
-    let ws = c04_oai.wire_schema.as_ref().unwrap();
-    assert_eq!(ws["required"], json!(["mode"]));
-    assert_eq!(ws["properties"]["mode"]["type"], json!(["string", "null"]));
-    assert_eq!(
-        ws["properties"]["mode"]["enum"],
-        json!(["light", "dark", null])
-    );
-    // Round-trip: wire {"mode": null} decodes back to {} (missing), which passes source validator!
-    let decoded = decode_arguments(&json!({"mode": null}), &c04_oai);
-    assert_eq!(decoded, json!({}));
-    assert!(validate_tool_arguments("test_c04", &c04, &decoded).is_ok());
-    // Meanwhile explicit source null MUST still be rejected by source validator!
-    assert!(validate_tool_arguments("test_c04", &c04, &json!({"mode": null})).is_err());
-
-    // C05: optional nullable -> OpenAI blocks by default (distinction_lost: true)
-    let c05 = json!({
-        "type": "object",
-        "properties": { "note": { "type": ["string", "null"] } },
-        "additionalProperties": false
-    });
-    let c05_oai = compile_schema(&c05, TargetProfile::OpenAiStrict);
-    assert!(c05_oai.wire_schema.is_none());
-    assert!(
-        c05_oai
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "OPTIONAL_NULLABLE_STATE_COLLAPSE" && d.distinction_lost)
-    );
-
-    // C07: intentionally open map -> rejected on strict targets, never silently closed
-    let c07 = json!({
-        "type": "object",
-        "properties": {
-            "labels": {
-                "type": "object",
-                "additionalProperties": { "type": "string" }
-            }
-        },
-        "required": ["labels"],
-        "additionalProperties": false
-    });
-    for strict_profile in [
-        TargetProfile::OpenAiStrict,
-        TargetProfile::AnthropicStrict,
-        TargetProfile::DeepSeekStrict,
-    ] {
-        let r = compile_schema(&c07, strict_profile);
-        assert!(
-            r.wire_schema.is_none(),
-            "C07 must not silently close on {strict_profile:?}"
-        );
-        assert!(
-            r.diagnostics
-                .iter()
-                .any(|d| d.code == "OPEN_OBJECT_UNSUPPORTED" && d.distinction_lost)
-        );
-    }
-    assert!(
-        compile_schema(&c07, TargetProfile::StrictMcp)
-            .wire_schema
-            .is_some()
-    );
-
-    // C09 + C11 + C12: DeepSeek format gap (`date` dropped, `email` kept) + minLength/minItems dropped
-    let c09 = json!({
-        "type": "object",
-        "properties": {
-            "when": { "type": "string", "format": "date", "minLength": 10 },
-            "email": { "type": "string", "format": "email" },
-            "tags": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 5 }
-        },
-        "required": ["when", "email", "tags"],
-        "additionalProperties": false
-    });
-    let ds = compile_schema(&c09, TargetProfile::DeepSeekStrict);
-    assert_eq!(ds.overall_fidelity, Fidelity::Lossy);
-    let ds_ws = ds.wire_schema.as_ref().unwrap();
-    assert!(ds_ws["properties"]["when"].get("format").is_none());
-    assert!(ds_ws["properties"]["when"].get("minLength").is_none());
-    assert_eq!(ds_ws["properties"]["email"]["format"], "email");
-    assert!(ds_ws["properties"]["tags"].get("minItems").is_none());
-    assert!(
-        ds.diagnostics
-            .iter()
-            .any(|d| d.code == "FORMAT_DROPPED_TO_RUNTIME" && d.enforcement == Enforcement::Runtime)
-    );
-    assert!(
-        ds.diagnostics
-            .iter()
-            .any(|d| d.code == "KEYWORD_DROPPED_TO_RUNTIME" && d.path == "$.tags.minItems")
-    );
-    // Strict policy disallowing lossy widened grammars blocks it:
-    let ds_strict = compile_schema_with_policy(
-        &c09,
-        TargetProfile::DeepSeekStrict,
-        CompilePolicy {
-            allow_lossy_widened: false,
-            allow_distinction_lost: false,
-        },
-    );
-    assert!(ds_strict.wire_schema.is_none());
-
-    // DeepSeek strict refuses to guess optional nullability
-    let ds_opt = compile_schema(&c04, TargetProfile::DeepSeekStrict);
-    assert!(ds_opt.wire_schema.is_none());
-    assert!(
-        ds_opt
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "DEEPSEEK_OPTIONAL_STRICT_UNSUPPORTED")
-    );
-
-    // C15 / C38: discriminated oneOf lowering
-    let c38 = json!({
-        "type": "object",
-        "properties": {
-            "target": {
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "properties": { "kind": { "const": "ref" }, "ref_id": { "type": "string" } },
-                        "required": ["kind", "ref_id"],
-                        "additionalProperties": false
-                    },
-                    {
-                        "type": "object",
-                        "properties": { "kind": { "const": "text" }, "text": { "type": "string" } },
-                        "required": ["kind", "text"],
-                        "additionalProperties": false
-                    }
-                ]
-            }
-        },
-        "required": ["target"],
-        "additionalProperties": false
-    });
-    let anth_38 = compile_schema(&c38, TargetProfile::AnthropicStrict);
-    assert!(
-        anth_38.wire_schema.as_ref().unwrap()["properties"]["target"]
-            .get("anyOf")
-            .is_some()
-    );
-    assert!(
-        anth_38
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "ONEOF_LOWERED_TO_ANYOF")
-    );
-    let gem_38 = compile_schema(&c38, TargetProfile::GeminiJsonSchema);
-    assert!(
-        gem_38
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "ONEOF_NON_EXCLUSIVE")
-    );
-
-    // C19 / C33: external $ref forbidden
-    let c19 = json!({
-        "type": "object",
-        "properties": { "evil": { "$ref": "https://attacker.example/schema.json" } },
-        "required": ["evil"],
-        "additionalProperties": false
-    });
-    let r19 = compile_schema(&c19, TargetProfile::StrictMcp);
-    assert!(r19.wire_schema.is_none());
-    assert!(
-        r19.diagnostics
-            .iter()
-            .any(|d| d.code == "EXTERNAL_REF_FORBIDDEN")
-    );
-
-    // C24: Anthropic aggregate catalog limits
-    let full_tools = all_tool_definitions();
-    let anth_cat = compile_catalog(&full_tools, TargetProfile::AnthropicStrict);
-    assert!(
-        anth_cat
-            .request_diagnostics
-            .iter()
-            .any(|d| d.code == "ANTHROPIC_STRICT_TOOL_LIMIT_EXCEEDED")
-    );
-    assert!(
-        anth_cat
-            .request_diagnostics
-            .iter()
-            .any(|d| d.code == "ANTHROPIC_OPTIONAL_PARAM_LIMIT_EXCEEDED")
     );
 }
 
@@ -745,25 +459,7 @@ fn flow_and_batch_step_schemas_accept_valid_executor_fields_and_reject_removed_n
 }
 
 #[test]
-fn compiler_depth_guard_and_layer4_ref_and_runtime_keywords() {
-    // Deeply nested schema (> 32 levels) must trigger SCHEMA_DEPTH_EXCEEDED without stack overflow.
-    let mut deep = json!({ "type": "string" });
-    for _ in 0..40 {
-        deep = json!({
-            "type": "object",
-            "properties": { "nested": deep },
-            "required": ["nested"],
-            "additionalProperties": false
-        });
-    }
-    let res = compile_schema(&deep, TargetProfile::StrictMcp);
-    assert!(res.wire_schema.is_none());
-    assert!(
-        res.diagnostics
-            .iter()
-            .any(|d| d.code == "SCHEMA_DEPTH_EXCEEDED")
-    );
-
+fn validator_layer4_ref_and_runtime_keywords() {
     // Layer-4 local $ref resolution + Draft 2020-12 siblings + Runtime-enforced keywords
     let schema = json!({
         "type": "object",

@@ -19,6 +19,15 @@ use tokio::sync::{Mutex, Notify};
 /// Canonical default session ID used by un-scoped stdio MCP calls.
 pub const DEFAULT_SESSION_ID: &str = "default";
 
+/// Maximum concurrent active MCP sessions permitted in the HTTP transport.
+pub const MAX_SESSIONS: usize = 256;
+
+/// Upper bound on retained per-session forced-teardown generation counters.
+const MAX_FORCED_TEARDOWN_ENTRIES: usize = 1024;
+
+/// Prune unused per-device mutation locks once the map reaches this size.
+const DEVICE_LOCKS_PRUNE_THRESHOLD: usize = 64;
+
 /// Bounded wait window for in-flight JSON-RPC requests to drain before `release_session`
 /// tears down heartbeats, releases leases, and checks in ephemeral clones.
 pub const DEFAULT_SESSION_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -509,7 +518,7 @@ impl SessionRegistry {
             .clone()
     }
 
-    fn trajectory_for_new_session(&self, session_id: &str) -> TrajectoryCollector {
+    fn trajectory_for_new_session(&self, session_id: &str, owner: &str) -> TrajectoryCollector {
         if session_id == DEFAULT_SESSION_ID {
             let mut def = self
                 .default_trajectory
@@ -522,8 +531,7 @@ impl SessionRegistry {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
             {
-                let owner = session_lease_owner(DEFAULT_SESSION_ID);
-                *def = TrajectoryCollector::new(Some(cfg), "mcp", &owner);
+                *def = TrajectoryCollector::new(Some(cfg), "mcp", owner);
             }
             return def.clone();
         }
@@ -541,45 +549,92 @@ impl SessionRegistry {
                 .join(trajectory_dir_name_for_session(session_id)),
             source: cfg.source,
         };
-        let owner = session_lease_owner(session_id);
-        TrajectoryCollector::new(Some(isolated_cfg), "mcp", &owner)
+        TrajectoryCollector::new(Some(isolated_cfg), "mcp", owner)
+    }
+
+    /// Register a brand-new isolated HTTP MCP session with a cryptographically-random ID,
+    /// enforcing an upper bound of `max_sessions` active sessions.
+    ///
+    /// Releases `self.sessions` before creating any trajectory directories on disk.
+    pub fn try_create_http_session(
+        &self,
+        max_sessions: usize,
+    ) -> Option<(String, Arc<Mutex<SessionState>>)> {
+        loop {
+            let sid = {
+                let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= max_sessions {
+                    return None;
+                }
+                let mut candidate = generate_session_id();
+                while guard.contains_key(&candidate) {
+                    candidate = generate_session_id();
+                }
+                candidate
+            };
+            let owner = self.owner_for_generation(&sid);
+            let traj = self.trajectory_for_new_session(&sid, &owner);
+            let state = Arc::new(Mutex::new(SessionState::new_with_owner(
+                sid.clone(),
+                owner,
+                traj.clone(),
+                true,
+            )));
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= max_sessions {
+                drop(guard);
+                if traj.is_enabled() {
+                    traj.finish("session_limit_reached");
+                }
+                return None;
+            }
+            if guard.contains_key(&sid) {
+                drop(guard);
+                if traj.is_enabled() {
+                    traj.finish("session_id_collision");
+                }
+                continue;
+            }
+            guard.insert(sid.clone(), Arc::clone(&state));
+            return Some((sid, state));
+        }
     }
 
     /// Register a brand-new isolated HTTP MCP session with a cryptographically-random ID.
     pub fn create_http_session(&self) -> (String, Arc<Mutex<SessionState>>) {
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let mut sid = generate_session_id();
-        while guard.contains_key(&sid) {
-            sid = generate_session_id();
-        }
-        let traj = self.trajectory_for_new_session(&sid);
-        let owner = self.owner_for_generation(&sid);
-        let state = Arc::new(Mutex::new(SessionState::new_with_owner(
-            sid.clone(),
-            owner,
-            traj,
-            true,
-        )));
-        guard.insert(sid.clone(), Arc::clone(&state));
-        (sid, state)
+        self.try_create_http_session(usize::MAX)
+            .expect("unbounded HTTP session creation must succeed")
     }
 
     /// Look up an existing session or create a new isolated session on demand (used by stdio
     /// and programmatic callers).
+    ///
+    /// Releases `self.sessions` before creating any trajectory directories on disk.
     pub fn get_or_create_session(&self, session_id: &str) -> Arc<Mutex<SessionState>> {
         let sid = sanitize_session_id(session_id).unwrap_or_else(|| DEFAULT_SESSION_ID.to_string());
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.get(&sid) {
-            return Arc::clone(existing);
+        {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(&sid) {
+                return Arc::clone(existing);
+            }
         }
-        let traj = self.trajectory_for_new_session(&sid);
         let owner = self.owner_for_generation(&sid);
+        let traj = self.trajectory_for_new_session(&sid, &owner);
         let state = Arc::new(Mutex::new(SessionState::new_with_owner(
             sid.clone(),
             owner,
-            traj,
+            traj.clone(),
             false,
         )));
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&sid) {
+            let existing = Arc::clone(existing);
+            drop(guard);
+            if sid != DEFAULT_SESSION_ID && traj.is_enabled() {
+                traj.finish("session_init_race");
+            }
+            return existing;
+        }
         guard.insert(sid, Arc::clone(&state));
         state
     }
@@ -884,6 +939,22 @@ impl SessionRegistry {
             .len()
     }
 
+    /// Snapshot all currently registered session IDs (used for graceful shutdown cleanup).
+    pub fn all_session_ids(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Remove idle per-device mutation lock entries that have no active waiters/holders.
+    pub fn prune_unused_device_locks(&self) {
+        let mut guard = self.device_locks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+
     /// Return the per-device in-process mutation serialization lock for `device_id`.
     ///
     /// Two concurrent JSON-RPC requests targeting the same `device_id` inside one server
@@ -891,6 +962,9 @@ impl SessionRegistry {
     /// proceed concurrently.
     pub fn device_mutation_lock(&self, device_id: &str) -> Arc<Mutex<()>> {
         let mut guard = self.device_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= DEVICE_LOCKS_PRUNE_THRESHOLD {
+            guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         guard
             .entry(device_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -1031,6 +1105,16 @@ impl SessionRegistry {
                         .forced_teardown_counts
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
+                    if !counts.contains_key(&sid)
+                        && counts.len() >= MAX_FORCED_TEARDOWN_ENTRIES
+                        && let Some(evict_key) = counts
+                            .keys()
+                            .find(|k| !guard.contains_key(k.as_str()))
+                            .cloned()
+                            .or_else(|| counts.keys().next().cloned())
+                    {
+                        counts.remove(&evict_key);
+                    }
                     counts
                         .entry(sid.clone())
                         .and_modify(|n| *n = n.saturating_add(1))
@@ -1039,6 +1123,7 @@ impl SessionRegistry {
                 guard.remove(&sid);
             }
         }
+        self.prune_unused_device_locks();
 
         SessionReleaseReport {
             session_id: sid,

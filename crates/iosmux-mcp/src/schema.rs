@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -148,30 +151,59 @@ pub fn evaluate_catalog_budget(tools: &[Value], catalog_byte_limit: usize) -> Ca
     }
 }
 
+struct CachedToolCatalog {
+    tools: Vec<Value>,
+    index: HashMap<String, usize>,
+}
+
+static CACHED_TOOL_CATALOG: OnceLock<CachedToolCatalog> = OnceLock::new();
+
+fn cached_catalog() -> &'static CachedToolCatalog {
+    CACHED_TOOL_CATALOG.get_or_init(|| {
+        let raw = tool_schemas();
+        let mut items = raw.as_array().cloned().unwrap_or_default();
+        let mut index = HashMap::with_capacity(items.len());
+        for (i, item) in items.iter_mut().enumerate() {
+            if let Some(obj) = item.as_object_mut()
+                && !obj.contains_key("annotations")
+                && let Some(name) = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            {
+                obj.insert("annotations".into(), tool_annotations_for(&name));
+            }
+            *item = canonicalize_json(item);
+            if let Some(name) = item.get("name").and_then(Value::as_str) {
+                index.insert(name.to_string(), i);
+            }
+        }
+        CachedToolCatalog {
+            tools: items,
+            index,
+        }
+    })
+}
+
+/// Borrow the cached slice of all 49 canonicalized tool definitions without cloning.
+pub fn all_tool_definitions_slice() -> &'static [Value] {
+    &cached_catalog().tools
+}
+
+/// Look up a cached canonical tool definition by exact published name in O(1).
+pub fn tool_schema_ref(name: &str) -> Option<&'static Value> {
+    let cat = cached_catalog();
+    cat.index.get(name).and_then(|&idx| cat.tools.get(idx))
+}
+
 /// Look up a single canonical tool definition (including annotations) by exact published name.
 pub fn tool_schema_by_name(name: &str) -> Option<Value> {
-    all_tool_definitions()
-        .into_iter()
-        .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+    tool_schema_ref(name).cloned()
 }
 
 /// Return all 49 canonicalized tool definitions with behavior annotations attached.
 pub fn all_tool_definitions() -> Vec<Value> {
-    let raw = tool_schemas();
-    let mut items = raw.as_array().cloned().unwrap_or_default();
-    for item in &mut items {
-        if let Some(obj) = item.as_object_mut()
-            && !obj.contains_key("annotations")
-            && let Some(name) = obj
-                .get("name")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        {
-            obj.insert("annotations".into(), tool_annotations_for(&name));
-        }
-        *item = canonicalize_json(item);
-    }
-    items
+    cached_catalog().tools.clone()
 }
 
 /// Semantic source schemas for all 49 published `iosmux_*` MCP tools.
@@ -181,15 +213,15 @@ pub fn all_tool_definitions() -> Vec<Value> {
 /// - Explicit `additionalProperties: false` on closed objects; explicit value schemas on open maps.
 /// - Honest `required` (omitting `device_id` on session-defaulted tools and defaulted `action` fields).
 /// - Single schema-valued `items` on every array; no bare boolean schemas; no unresolved `$ref`.
-/// - 5-part routing-first descriptions (what, when to use, when NOT to use + alternative, returns, caveats).
+/// - Concise 1-sentence descriptions with clear action/parameter scope.
 pub fn tool_schemas() -> Value {
     let tap_target_obj = json!({
         "type": "object",
         "properties": {
-            "ref_id": { "type": "string", "minLength": 1, "description": "Element ref from iosmux_observe, e.g. @e6." },
-            "text": { "type": "string", "minLength": 1, "description": "Visible label text to match." },
-            "x": { "type": "number", "minimum": 0, "description": "Horizontal point coordinate." },
-            "y": { "type": "number", "minimum": 0, "description": "Vertical point coordinate." }
+            "ref_id": { "type": "string", "minLength": 1, "description": "Element ref (e.g. @e6)." },
+            "text": { "type": "string", "minLength": 1, "description": "Visible label text." },
+            "x": { "type": "number", "minimum": 0 },
+            "y": { "type": "number", "minimum": 0 }
         },
         "additionalProperties": false
     });
@@ -204,8 +236,7 @@ pub fn tool_schemas() -> Value {
                     "wait_still", "wait_for", "assert", "appearance", "sleep",
                     "long_press", "rotate", "hardware", "content_size",
                     "location", "privacy", "biometric", "clipboard_set"
-                ],
-                "description": "Step operation name."
+                ]
             },
             "bundle_id": { "type": "string", "minLength": 1 },
             "ref_id": { "type": "string", "minLength": 1 },
@@ -260,7 +291,7 @@ pub fn tool_schemas() -> Value {
     let flow_step_schema = json!({
         "type": "object",
         "properties": {
-            "op": { "type": "string", "minLength": 1, "description": "Flow step operation (e.g. open, tap, type, assert, wait_for)." },
+            "op": { "type": "string", "minLength": 1, "description": "Flow op (e.g. open, tap, type, assert, wait_for)." },
             "name": { "type": "string" },
             "retries": { "type": "integer", "minimum": 0, "maximum": 20 },
             "retry_delay_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
@@ -308,15 +339,14 @@ pub fn tool_schemas() -> Value {
     canonicalize_json(&json!([
         {
             "name": "iosmux_devices",
-            "description": "List Apple targets (`devices`), run health checks (`doctor`), rank devices (`route`), or probe tools (`ecosystem`). Do not use to boot VMs (`iosmux_host_lifecycle`) or manage leases (`iosmux_session`/`iosmux_lease`). Returns JSON devices, reports, or routing info; `route` requires `target`.",
+            "description": "List Apple devices, run driver health checks (`doctor`), rank targets (`route`), or probe tools (`ecosystem`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["devices", "list", "doctor", "route", "ecosystem"],
-                        "default": "devices",
-                        "description": "Operation: devices/list, doctor, route, or ecosystem."
+                        "default": "devices"
                     },
                     "target": {
                         "type": "string",
@@ -325,8 +355,7 @@ pub fn tool_schemas() -> Value {
                     },
                     "form_factors": {
                         "type": "array",
-                        "items": { "type": "string", "minLength": 1 },
-                        "description": "Form factors for route, e.g. [\"iphone\"]."
+                        "items": { "type": "string", "minLength": 1 }
                     },
                     "driver_override": {
                         "type": "array",
@@ -344,7 +373,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_dev",
-            "description": "Build, route, lease, install, launch, and capture initial AX + screenshot for an Apple app target. Do not use for single UI actions on a running app (`iosmux_tap`/`iosmux_observe`/`iosmux_batch`). Returns JSON summary + optional JPEG; updates session defaults in `mode=\"run\"`.",
+            "description": "Build, route, lease, install, launch, and capture initial AX and screenshot for an Apple app target.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -354,8 +383,7 @@ pub fn tool_schemas() -> Value {
                     },
                     "device_id": {
                         "type": "string",
-                        "minLength": 1,
-                        "description": "Explicit device ID from iosmux_devices; omit to auto-route via TaskRouter."
+                        "minLength": 1
                     },
                     "form_factors": {
                         "type": "array",
@@ -364,8 +392,7 @@ pub fn tool_schemas() -> Value {
                     "mode": {
                         "type": "string",
                         "enum": ["run", "preview", "plan"],
-                        "default": "run",
-                        "description": "Execution mode: `run` full deploy+observe, `preview` SwiftUI preview build, `plan` dry-run."
+                        "default": "run"
                     },
                     "build_host": {
                         "type": "string",
@@ -397,11 +424,11 @@ pub fn tool_schemas() -> Value {
                                 "enum": ["serve-sim", "tapflow", "peek", "webkit", "x86sim-hub"]
                             }
                         ],
-                        "description": "Set true or a backend name to also launch a managed live preview service."
+                        "description": "Launch a managed preview service (true or backend name)."
                     },
                     "start_preview": {
                         "type": "boolean",
-                        "description": "In mode=preview, also spawn a managed `peek dev` background service."
+                        "description": "Also spawn a managed `peek dev` service in preview mode."
                     },
                     "include_image": {
                         "type": "boolean",
@@ -432,7 +459,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_service",
-            "description": "Manage background preview services (`serve-sim`, `tapflow`, `peek`, `webkit`, `x86sim-hub`) with auto SSH `-L` tunnels. Do not use for dry-run plans (`iosmux_preview`) or UI inspection (`iosmux_observe`). Returns JSON service records/logs; `start` needs `backend`.",
+            "description": "Start, list, stop, probe, or tail logs for managed preview services (`serve-sim`, `tapflow`, `peek`, `webkit`, `x86sim-hub`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -457,7 +484,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_doctor",
-            "description": "Run live concurrent health probes across all configured iOS drivers (`sim`, `x86sim`, `vphone`, `usb`) plus local host/kernel/toolchain preflight checks (`inotify`, `udmabuf`, `zram`, `x86sim` version drift, `zsign`, `xtool`, etc.) with zero args. Do not use to list static inventory (`iosmux_devices`) or VM power (`iosmux_host_status`). Returns JSON `{reports, host_locks, local_memory, preflight}`; executes live SSH/socket checks.",
+            "description": "Run live concurrent health probes across all configured iOS drivers and local host/toolchain preflight checks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -466,7 +493,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_host_status",
-            "description": "Probe live VM/container state and SSH readiness for configured `[hosts.*]` providers. Do not use to start/park/stop hosts (`iosmux_host_lifecycle`) or check simulator drivers (`iosmux_doctor`). Returns JSON `{hosts: [...]}` with power state and SSH reachability.",
+            "description": "Probe live VM/container power state and SSH readiness for configured `[hosts.*]` providers.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -480,7 +507,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_host_lifecycle",
-            "description": "Start, park, stop, snapshot, rollback, or clone a configured host VM via `HostProvider`. Do not use for read-only checks (`iosmux_host_status`) or x86sim snapshots (`iosmux_saved`). Returns JSON lifecycle outcome; destructive (`stop`/`rollback`/`clone` mutate VMs).",
+            "description": "Start, park, stop, snapshot, rollback, clone, or inspect locks on a configured host VM.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -515,7 +542,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_lease",
-            "description": "Manage cross-driver TTL device leases (`list`, `acquire`, `renew`, `release`, `prune`) to avoid concurrent collisions. Do not use to set session defaults (`iosmux_session`). Returns JSON lease records with expiry TTL (default 900s); `renew`/`release` need `target` or `device_id`.",
+            "description": "Manage cross-driver TTL device leases (`list`, `acquire`, `renew`, `release`, `prune`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -569,7 +596,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_artifact",
-            "description": "Inspect Mach-O slices for `.app`/`.ipa`, pack/unpack bundles, or run signing/shipping pipelines. Do not use to build/launch from source (`iosmux_dev`/`iosmux_exec`). Returns JSON report, output path, or ship plan; `ship` is dry-run unless `execute=true`.",
+            "description": "Inspect `.app`/`.ipa` Mach-O slices, pack/unpack bundles, or plan/execute signing, archive, and ship pipelines.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -592,7 +619,7 @@ pub fn tool_schemas() -> Value {
                         "default": "local"
                     },
                     "p12_path": { "type": "string", "minLength": 1 },
-                    "p12_password_env": { "type": "string", "minLength": 1, "description": "Environment variable name holding the .p12 password (never pass raw secrets)." },
+                    "p12_password_env": { "type": "string", "minLength": 1, "description": "Env var name holding the .p12 password." },
                     "profile_path": { "type": "string", "minLength": 1 },
                     "bundle_id": { "type": "string", "minLength": 1 },
                     "codesign_identity": { "type": "string", "minLength": 1 },
@@ -611,7 +638,7 @@ pub fn tool_schemas() -> Value {
                     "export_path": { "type": "string", "minLength": 1 },
                     "api_key": { "type": "string", "minLength": 1 },
                     "api_issuer": { "type": "string", "minLength": 1 },
-                    "execute": { "type": "boolean", "default": false, "description": "Execute ship or archive pipeline instead of dry-run planning." }
+                    "execute": { "type": "boolean", "default": false, "description": "Execute ship/archive instead of dry-run." }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -619,7 +646,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_farm",
-            "description": "Bridge self-hosted physical USB farm tools (`usbip`, `uhubctl`, `pymobiledevice3`, `devicectl`, WDA, `go-ios`, `maestro-runner`). Do not use for standard UI automation (`iosmux_observe`/`iosmux_tap`) or inventory (`iosmux_devices`). Returns JSON command output; `maestro_runner` needs `flow_path`.",
+            "description": "Invoke physical USB farm tools (`usbip`, `uhubctl`, `pymobiledevice3`, `devicectl`, WDA, `go-ios`, `maestro-runner`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -644,7 +671,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_proxy",
-            "description": "Start, stop, or inspect per-lane `mitmdump` HTTP proxy sidecars for mocking and traffic capture. Do not use for zero-proxy URLSession hooks (`iosmux_network`). Returns JSON proxy lane status; `start`/`stop` require `lane` and spawn background `mitmdump`.",
+            "description": "Start, stop, or inspect per-lane `mitmdump` HTTP proxy sidecars for mocking and traffic capture.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -682,7 +709,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_maestro",
-            "description": "Convert Maestro YAML flows to iosmux Flow TOML (`import`) or export iosmux Flow to Maestro YAML (`export`). Do not use to run flows on a device (`iosmux_flow`/`iosmux_farm`). Returns JSON converted flow + TOML/YAML; `import` needs `yaml`, `export` needs `flow_path`.",
+            "description": "Convert Maestro YAML flows to iosmux Flow TOML (`import`) or export iosmux flows to Maestro YAML (`export`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -700,7 +727,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_simbox",
-            "description": "Invoke the `simbox` deterministic world bridge (`status`, `doctor`, `setup`, `start`, `stop`, `snap`, `fork`, `verify`, `diff`, `raw`). Do not use for x86sim snapshots (`iosmux_saved`) or UI actions (`iosmux_observe`/`iosmux_tap`). Returns JSON `simbox` output; requires `simbox` on host.",
+            "description": "Run `simbox` deterministic world commands (`status`, `doctor`, `setup`, `start`, `stop`, `snap`, `fork`, `verify`, `diff`, `raw`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -729,7 +756,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_ecosystem",
-            "description": "Probe 28+ Apple/iOS open-source ecosystem tools (`xtool`, `peek`, `simless`, `simslim`, `simbox`, `go-ios`, `lume`, etc.) across hosts with zero args. Do not use for simulator health (`iosmux_doctor`) or device listing (`iosmux_devices`). Returns JSON binary/version inventory per host.",
+            "description": "Probe installed Apple/iOS ecosystem CLI tools (`xtool`, `peek`, `simless`, `simbox`, `go-ios`, `lume`, etc.) across hosts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -738,11 +765,11 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_xtool",
-            "description": "Run the Linux-native SwiftPM iOS builder/deployer (`xtool`) without macOS. Do not use for full build+install+observe loops (`iosmux_dev`) or macOS Xcode builds (`iosmux_build`). Returns JSON exit code, stdout, and stderr (300s timeout).",
+            "description": "Run the Linux-native SwiftPM iOS builder/deployer (`xtool`) subcommands without macOS.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "minLength": 1, "default": "status", "description": "Subcommand: `status` (--version), `raw` (pass args verbatim), or an xtool subcommand like `dev` or `build`." },
+                    "action": { "type": "string", "minLength": 1, "default": "status", "description": "`status`, `raw`, or an xtool subcommand." },
                     "cwd": { "type": "string", "minLength": 1 },
                     "args": { "type": "array", "items": { "type": "string" } }
                 },
@@ -751,17 +778,16 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_preview",
-            "description": "Plan, run, or spawn 3-tier SwiftUI/simulator preview or WebKit CDP bridges (`simless`, `xcode-mcp`, `prefire`, `peek`, `serve-sim`, `tapflow`, `x86sim-hub`, `webkit`). Do not use for managed tunnels/logs (`iosmux_service`). Returns JSON plan with `tier` or process info; plan-only unless `run=true` or `background=true`.",
+            "description": "Plan, run, or spawn SwiftUI/simulator preview or WebKit CDP bridge commands (`simless`, `xcode-mcp`, `prefire`, `peek`, `serve-sim`, `tapflow`, `x86sim-hub`, `webkit`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "backend": {
                         "type": "string",
                         "enum": ["x86sim-hub", "peek", "simless", "xcode-mcp", "prefire", "serve-sim", "tapflow", "webkit"],
-                        "default": "x86sim-hub",
-                        "description": "Preview or CDP bridge backend across Tier 0/1/2."
+                        "default": "x86sim-hub"
                     },
-                    "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 7380 },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65435, "default": 7380 },
                     "udid": { "type": "string", "minLength": 1 },
                     "dir": { "type": "string", "minLength": 1 },
                     "peek_action": { "type": "string", "minLength": 1, "default": "dev" },
@@ -785,7 +811,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_argent",
-            "description": "Invoke `@swmansion/argent` CLI (`doctor`, `tools`, `run`, `e2e`, `server`) out-of-process. Do not use for native iosmux UI actions or flows (`iosmux_flow`/`iosmux_batch`). Returns JSON exit code, stdout, and stderr (defaults to `[\"doctor\"]`, 120s timeout).",
+            "description": "Run `@swmansion/argent` CLI commands (`doctor`, `tools`, `run`, `e2e`, `server`) out-of-process.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -797,11 +823,11 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_runtime",
-            "description": "List Apple simulator runtimes (`ios`, `watchos`, `xros`, `tvos`), fetch a build, or pair Watch+iPhone via `x86sim`. Do not use for warm pools (`iosmux_pool`) or snapshots (`iosmux_saved`). Returns JSON runtime/pair output; `fetch` needs `build`, `pair` needs `watch`+`phone`.",
+            "description": "List Apple simulator runtimes, fetch a build, or pair Watch and iPhone via `x86sim`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "fetch", "pair"], "default": "list", "description": "Runtime operation." },
+                    "action": { "type": "string", "enum": ["list", "fetch", "pair"], "default": "list" },
                     "platform": { "type": "string", "enum": ["all", "ios", "watchos", "xros", "tvos"], "default": "all" },
                     "build": { "type": "string", "minLength": 1 },
                     "watch": { "type": "string", "minLength": 1 },
@@ -812,11 +838,11 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_route",
-            "description": "Rank and select the best configured iOS driver(s) for an `.ipa`, `.app`, source path, or bundle ID. Do not use to build/launch (`iosmux_dev`) or list devices unranked (`iosmux_devices`). Returns JSON selected `device_id`s, scores, and rejection reasons.",
+            "description": "Rank and select the best configured iOS driver(s) for an `.ipa`, `.app`, project path, or bundle ID.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "minLength": 1, "description": "App target: .ipa path, .app path, project dir, git URL, or bundle ID." },
+                    "target": { "type": "string", "minLength": 1, "description": "App target path, git URL, or bundle ID." },
                     "form_factors": { "type": "array", "items": { "type": "string", "minLength": 1 } },
                     "driver_override": { "type": "array", "items": { "type": "string", "minLength": 1 } },
                     "require_native_ax": { "type": "boolean" },
@@ -828,14 +854,14 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_observe",
-            "description": "Capture compact/diff AX tree (`@eN` refs, rev, occlusion, redacted secrets) + optional JPEG screenshot. Do not use to wait for text (`iosmux_wait_for`) or run pass/fail checks (`iosmux_assert`). Returns fenced `<untrusted source=\"ax\">` text (or JSON) + optional JPEG; short-circuits unchanged revs unless `force_full=true`.",
+            "description": "Capture the device AX tree (`@eN` refs, rev, occlusion) and an optional annotated JPEG screenshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device_id": { "type": "string", "minLength": 1 },
                     "format": { "type": "string", "enum": ["compact", "diff", "json"], "default": "compact" },
                     "diff": { "type": "boolean", "default": false },
-                    "force_full": { "type": "boolean", "default": false, "description": "Bypass unchanged-screen short-circuit and force a fresh snapshot/image." },
+                    "force_full": { "type": "boolean", "default": false, "description": "Bypass unchanged-screen short-circuit." },
                     "interactive_only": { "type": "boolean", "default": false },
                     "max_nodes": { "type": "integer", "minimum": 1, "maximum": 2000 },
                     "include_image": { "type": "boolean", "default": false },
@@ -847,30 +873,30 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_tap",
-            "description": "Tap a UI element by `@eN` `ref_id`, visible `text`, or `(x, y)` coordinates, with optional settle/AX diff. Do not use for long-press/drag/pinch/sliders (`iosmux_gesture`) or multi-step runs (`iosmux_batch`). Returns JSON `{ok, device_id, target}` or AX diff; requires `ref_id`, `text`, or `x`+`y`.",
+            "description": "Tap a UI element by `@eN` `ref_id`, visible `text`, or `(x, y)` coordinates, with optional settle and AX diff.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device_id": { "type": "string", "minLength": 1 },
-                    "ref_id": { "type": "string", "minLength": 1, "description": "Element ref from iosmux_observe, e.g. @e6." },
-                    "text": { "type": "string", "minLength": 1, "description": "Visible label text or role:label query to tap." },
+                    "ref_id": { "type": "string", "minLength": 1, "description": "Element ref (e.g. @e6)." },
+                    "text": { "type": "string", "minLength": 1, "description": "Visible label or role:label query." },
                     "x": { "type": "number", "minimum": 0 },
                     "y": { "type": "number", "minimum": 0 },
                     "settle": { "type": "boolean", "default": false },
-                    "return_diff": { "type": "boolean", "default": false, "description": "Return a compact AX diff instead of JSON acknowledgement." }
+                    "return_diff": { "type": "boolean", "default": false, "description": "Return compact AX diff after tapping." }
                 },
                 "additionalProperties": false
             }
         },
         {
             "name": "iosmux_type",
-            "description": "Type text into the focused iOS input field with optional redaction (`secret=true`). Do not use to fill multiple named fields (`iosmux_gesture` `fill_form`) or send nav keys (`iosmux_key`). Returns JSON `{ok, device_id, chars, secret}`; set `secret=true` for passwords/tokens.",
+            "description": "Type text into the focused iOS input field, redacting from logs when `secret=true`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device_id": { "type": "string", "minLength": 1 },
-                    "text": { "type": "string", "description": "Text string to type into the focused field." },
-                    "secret": { "type": "boolean", "default": false, "description": "Redact text from logs, recordings, and telemetry." }
+                    "text": { "type": "string" },
+                    "secret": { "type": "boolean", "default": false, "description": "Redact text from logs and recordings." }
                 },
                 "required": ["text"],
                 "additionalProperties": false
@@ -878,7 +904,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_key",
-            "description": "Send a single navigation/keyboard key (`home`, `back`, `enter`, `escape`, `delete`, `tab`) to the device. Do not use to type strings (`iosmux_type`) or trigger hardware events (`iosmux_gesture` `hardware`). Returns JSON `{ok, device_id, key}`; mutates state and auto-leases.",
+            "description": "Send a single navigation or keyboard key (`home`, `back`, `enter`, `escape`, `delete`, `tab`) to the device.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -891,7 +917,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_scroll",
-            "description": "Scroll the viewport `up`, `down`, `left`, or `right` by viewport fraction `ratio` (0.05..1.0, default 0.55). Do not use for drag-and-drop or pinch zoom (`iosmux_gesture`). Returns JSON `{ok, device_id, direction, ratio}`; mutates viewport and auto-leases.",
+            "description": "Scroll the viewport `up`, `down`, `left`, or `right` by viewport fraction `ratio` (default 0.55).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -905,7 +931,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_open_url",
-            "description": "Open an HTTP/HTTPS URL or custom app deep link on the target iOS device. Do not use to launch by bundle ID (`iosmux_exec` `open` or `iosmux_system` `launch_app`). Returns JSON `{ok, device_id, url}`; mutates foreground app state and auto-leases.",
+            "description": "Open an HTTP/HTTPS URL or custom app deep link on the target iOS device.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -918,7 +944,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_wait_still",
-            "description": "Wait until on-screen UI animations settle via frame diffing or driver settle checks. Do not use to wait for specific text/screen (`iosmux_wait_for`). Returns JSON `{moved, settled, elapsed_ms, detail}`; continuous animations may wait until `timeout_secs` (default 10s).",
+            "description": "Wait until on-screen UI animations settle via frame diffing or driver settle checks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -930,14 +956,14 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_wait_for",
-            "description": "Poll the AX tree until `text` or `screen_id` appears (or disappears with `gone=true`). Do not use for instant checks (`iosmux_assert`) or animation settle (`iosmux_wait_still`). Returns JSON `{matched, gone, device_id, elapsed_ms, rev, screen_identity, matched_node}`; needs `text` or `screen_id`.",
+            "description": "Poll the AX tree until `text` or `screen_id` appears (or disappears when `gone=true`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device_id": { "type": "string", "minLength": 1 },
-                    "text": { "type": "string", "minLength": 1, "description": "Case-insensitive substring to match in any AX node label or value." },
-                    "screen_id": { "type": "string", "minLength": 1, "description": "Case-insensitive substring to match in screen_identity." },
-                    "gone": { "type": "boolean", "default": false, "description": "Wait for the condition to disappear instead of appear." },
+                    "text": { "type": "string", "minLength": 1, "description": "Substring to match in AX label or value." },
+                    "screen_id": { "type": "string", "minLength": 1, "description": "Substring to match in screen_identity." },
+                    "gone": { "type": "boolean", "default": false, "description": "Wait for condition to disappear." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120, "default": 15 },
                     "poll_ms": { "type": "integer", "minimum": 50, "maximum": 5000, "default": 300 }
                 },
@@ -946,7 +972,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_assert",
-            "description": "Run immediate deterministic AX assertions (`contains`, `not_contains`, `not_occluded`, `screen_id`). Do not use to poll until true (`iosmux_wait_for`) or diff pixels (`iosmux_visual_diff`). Returns JSON `{passed, device_id, rev, screen_identity, node_count, failures}`; `isError=true` on failure when `strict=true`.",
+            "description": "Run immediate deterministic AX assertions (`contains`, `not_contains`, `not_occluded`, `screen_id`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -954,15 +980,15 @@ pub fn tool_schemas() -> Value {
                     "contains": { "type": "array", "items": { "type": "string", "minLength": 1 } },
                     "not_contains": { "type": "array", "items": { "type": "string", "minLength": 1 } },
                     "not_occluded": { "type": "array", "items": { "type": "string", "minLength": 1 } },
-                    "screen_id": { "type": "string", "minLength": 1, "description": "Expected substring in screen_identity." },
-                    "strict": { "type": "boolean", "default": true, "description": "Return isError=true if any assertion fails." }
+                    "screen_id": { "type": "string", "minLength": 1 },
+                    "strict": { "type": "boolean", "default": true }
                 },
                 "additionalProperties": false
             }
         },
         {
             "name": "iosmux_batch",
-            "description": "Run an ordered sequence of UI steps (`open`, `tap`, `type`, `scroll`, `wait_for`, `assert`, etc.) in one turn with optional final AX/JPEG. Do not use for reusable TOML/JUnit flows or shrinking (`iosmux_flow`). Returns JSON per-step logs + optional `final_observe`; stops on first error unless `continue_on_error=true`.",
+            "description": "Execute an ordered sequence of UI steps in one turn with an optional final AX/JPEG observation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -984,16 +1010,16 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_pool",
-            "description": "Manage warm `x86sim` simulator pools (`status`, `up`, `take`, `release`, `down`, `ksm`). Do not use for cross-driver leases (`iosmux_lease`) or saved snapshots (`iosmux_saved`). Returns `x86sim pool` output; `release` needs `phone`, `down` with `delete=true` destroys data.",
+            "description": "Manage warm `x86sim` pools (`status`, `up`, `take`, `release`, `down`, `ksm`) and macOS `ephemeral_*` CoW clones.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "up", "take", "release", "down", "ksm", "ephemeral_checkout", "ephemeral_checkin", "ephemeral_list", "ephemeral_gc"], "description": "Pool management action." },
+                    "action": { "type": "string", "enum": ["status", "up", "take", "release", "down", "ksm", "ephemeral_checkout", "ephemeral_checkin", "ephemeral_list", "ephemeral_gc"] },
                     "pool": { "type": "string", "minLength": 1, "default": "default" },
                     "count": { "type": "integer", "minimum": 1, "maximum": 64, "default": 2 },
                     "preset": { "type": "string", "minLength": 1, "default": "fast" },
                     "freeze": { "type": "string", "minLength": 1, "default": "auto" },
-                    "ttl": { "type": "integer", "minimum": 10, "maximum": 86400, "default": 900 },
+                    "ttl": { "type": "integer", "minimum": 10, "maximum": 86400, "default": 1800 },
                     "reset": { "type": "string", "minLength": 1, "default": "auto" },
                     "needs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
                     "phone": { "type": "string", "minLength": 1 },
@@ -1015,7 +1041,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_build",
-            "description": "Run a Phase-A lock-guarded shell build on a host (injecting `IOSMUX_BUILD_JOBS`, optionally stopping simulators). Do not use for turnkey dev loops (`iosmux_dev`) or Linux SwiftPM (`iosmux_xtool`). Returns JSON `{ok, host, build_jobs, output}`; stops simulators when `enforce_two_phase=true`.",
+            "description": "Run a Phase-A lock-guarded shell build on a host with `IOSMUX_BUILD_JOBS` concurrency control.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1031,7 +1057,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_logs",
-            "description": "Fetch recent device console/syslog lines, optionally filtered by `bundle_id`. Do not use for crash reports (`iosmux_system` `crashes`) or HTTP traffic (`iosmux_network` `log`). Returns fenced `<untrusted source=\"syslog\">` text (default 80 lines, read-only).",
+            "description": "Fetch recent device console/syslog lines, optionally filtered by `bundle_id`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1044,7 +1070,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_recover",
-            "description": "Recover a wedged SpringBoard, `backboardd`, or device bridge tunnel without full VM reboot. Do not use to power-cycle a host VM (`iosmux_host_lifecycle`) or kill one app (`iosmux_exec` `terminate`). Returns JSON recovery status; interrupts foreground UI.",
+            "description": "Recover a wedged SpringBoard, `backboardd`, or device bridge tunnel without rebooting the host VM.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1055,7 +1081,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_qa",
-            "description": "Run parallel visual QA on a capture manifest JSON (popups, blank screens, duplicates, missing icons). Do not use to diff two PNGs (`iosmux_visual_diff`) or audit live AX (`iosmux_audit`). Returns JSON accepted/rejected report; dry-run unless `fix=true`.",
+            "description": "Run parallel visual QA checks on a capture manifest JSON (popups, blanks, duplicates, missing icons).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1069,7 +1095,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_exec",
-            "description": "Low-level driver escape hatch (`prepare`, `install`, `open`, `terminate`, `screenshot`, `appearance`, `alert`, `clipboard_*`, `ax_action`, `park`, `stop`). Do not use for standard observe/tap/type/scroll (`iosmux_observe`/`iosmux_tap`/`iosmux_type`/`iosmux_scroll`). Returns JSON status or JPEG; risky alerts need `confirm_risky=true`.",
+            "description": "Run low-level driver actions (`prepare`, `install`, `open`, `terminate`, `screenshot`, `appearance`, `alert`, `clipboard_*`, `ax_action`, `park`, `stop`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1084,12 +1110,12 @@ pub fn tool_schemas() -> Value {
                             "alert", "ax_action", "park", "stop"
                         ]
                     },
-                    "target": { "type": "string", "minLength": 1, "description": "App path for install." },
+                    "target": { "type": "string", "minLength": 1 },
                     "bundle_id": { "type": "string", "minLength": 1 },
                     "format": { "type": "string", "enum": ["compact", "diff", "json"] },
-                    "ref_id": { "type": "string", "minLength": 1, "description": "Element ref (@eN)." },
-                    "text": { "type": "string", "description": "Label or input text." },
-                    "secret": { "type": "boolean", "default": false, "description": "Redact typed text." },
+                    "ref_id": { "type": "string", "minLength": 1 },
+                    "text": { "type": "string" },
+                    "secret": { "type": "boolean", "default": false },
                     "key": { "type": "string", "minLength": 1 },
                     "url": { "type": "string", "minLength": 1 },
                     "x": { "type": "number", "minimum": 0 },
@@ -1114,7 +1140,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_gesture",
-            "description": "Run touch gestures (`long_press`, `drag`, `pinch`), `set_value`, `fill_form`, `rotate`, or `hardware` buttons. Do not use for simple taps (`iosmux_tap`), focused typing (`iosmux_type`), or scrolling (`iosmux_scroll`). Returns JSON `{ok, device_id, action, ...}`; companion fields depend on `action`.",
+            "description": "Perform touch gestures (`long_press`, `drag`, `pinch`), `set_value`, `fill_form`, `rotate`, or `hardware` buttons.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1123,16 +1149,16 @@ pub fn tool_schemas() -> Value {
                         "type": "string",
                         "enum": ["long_press", "drag", "pinch", "set_value", "fill_form", "rotate", "hardware"]
                     },
-                    "ref_id": { "type": "string", "minLength": 1, "description": "Element ref for long_press or set_value." },
-                    "text": { "type": "string", "minLength": 1, "description": "Visible text target for long_press or set_value." },
+                    "ref_id": { "type": "string", "minLength": 1 },
+                    "text": { "type": "string", "minLength": 1 },
                     "x": { "type": "number", "minimum": 0 },
                     "y": { "type": "number", "minimum": 0 },
                     "from": tap_target_obj,
                     "to": {
                         "type": "object",
                         "properties": {
-                            "ref_id": { "type": "string", "minLength": 1, "description": "Drag destination element ref." },
-                            "text": { "type": "string", "minLength": 1, "description": "Drag destination visible text." },
+                            "ref_id": { "type": "string", "minLength": 1 },
+                            "text": { "type": "string", "minLength": 1 },
                             "x": { "type": "number", "minimum": 0 },
                             "y": { "type": "number", "minimum": 0 }
                         },
@@ -1165,7 +1191,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_env",
-            "description": "Set deterministic iOS environment options (appearance, Dynamic Type, a11y toggles, locale/timezone, status bar, GPS, TCC privacy, `keychain_reset`). Do not use for network/thermal throttling (`iosmux_condition`) or UserDefaults (`iosmux_defaults`). Returns JSON `{ok, device_id, applied}`; `keychain_reset` wipes credentials.",
+            "description": "Configure device appearance, Dynamic Type, a11y toggles, locale/timezone, status bar, GPS, TCC privacy, or keychain reset.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1235,14 +1261,14 @@ pub fn tool_schemas() -> Value {
                             "additionalProperties": false
                         }
                     },
-                    "keychain_reset": { "type": "boolean", "default": false, "description": "Reset simulator keychain when true." }
+                    "keychain_reset": { "type": "boolean", "default": false }
                 },
                 "additionalProperties": false
             }
         },
         {
             "name": "iosmux_system",
-            "description": "Run OS/app lifecycle controls (biometrics, APNs push, clipboard, media, file push/pull, uninstall, apps, `launch_app`, crashes, `record_video`). Do not use for appearance/locale (`iosmux_env`), syslog (`iosmux_logs`), or taps (`iosmux_tap`). Returns JSON `{ok, device_id, ...}`; `uninstall`/`file_push` are destructive.",
+            "description": "Control OS and app lifecycle (biometrics, APNs push, clipboard, media, file transfer, uninstall, apps, launch, crashes, video).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1262,7 +1288,7 @@ pub fn tool_schemas() -> Value {
                         "type": "object",
                         "additionalProperties": {}
                     },
-                    "text": { "type": "string", "description": "Clipboard text for action=clipboard_set." },
+                    "text": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string", "minLength": 1 } },
                     "local_path": { "type": "string", "minLength": 1 },
                     "remote_path": { "type": "string" },
@@ -1284,7 +1310,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_network",
-            "description": "Capture in-app URLSession HTTP traffic and manage deterministic mocks without a proxy. Do not use for mitmproxy lanes (`iosmux_proxy`) or 3G/offline profiles (`iosmux_condition`). Returns JSON traffic logs or mock rules; `capture` needs `bundle_id`+`enable`, `mock_add` needs `url`.",
+            "description": "Capture in-app URLSession HTTP traffic and manage zero-proxy mock rules (`capture`, `log`, `clear`, `mock_*`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1311,7 +1337,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_sensors",
-            "description": "Inject virtual sensor inputs (camera/QR, CoreMotion, NFC, BLE, BGTask, audio record, haptics). Do not use for GPS (`iosmux_env`) or hardware buttons (`iosmux_gesture`). Returns JSON sensor state or recording metadata (primarily `x86sim`).",
+            "description": "Inject virtual sensor inputs (`camera`, `motion`, `nfc`, `bluetooth`, `bg_task`, `audio_record`, `haptics`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1341,19 +1367,19 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_audit",
-            "description": "Run a live iOS accessibility audit (44x44pt touch targets, VoiceOver labels, duplicates, occlusion, optional Dynamic Type). Do not use for custom assertions (`iosmux_assert`) or manifest QA (`iosmux_qa`). Returns JSON `{passed, errors, warnings, ...}`; `dynamic_type=true` toggles font sizes.",
+            "description": "Run a live iOS accessibility audit (touch targets, VoiceOver labels, duplicates, occlusion, optional Dynamic Type).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device_id": { "type": "string", "minLength": 1 },
-                    "dynamic_type": { "type": "boolean", "default": false, "description": "Also test Dynamic Type scaling regressions." }
+                    "dynamic_type": { "type": "boolean", "default": false }
                 },
                 "additionalProperties": false
             }
         },
         {
             "name": "iosmux_perf",
-            "description": "Profile real-time display-ring frame delivery (FPS, p50/p90/p99 frame gaps, jank >33ms). Do not use for cold launch timing (`iosmux_launch_bench`) or health (`iosmux_doctor`). Returns JSON perf metrics; read-only, blocks for `duration_secs` (default 3.0s).",
+            "description": "Profile real-time display frame delivery (FPS, p50/p90/p99 frame gaps, and >33ms jank).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1365,7 +1391,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_visual_diff",
-            "description": "Compare a baseline PNG against a PNG file or live frame (auto-masking status bar) with optional magenta diff JPEG. Do not use for manifest QA (`iosmux_qa`) or AX checks (`iosmux_assert`). Returns JSON diff stats + optional JPEG; omits `current_path` to capture live.",
+            "description": "Compare a baseline PNG against a PNG file or live device frame with optional diff overlay JPEG.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1377,7 +1403,7 @@ pub fn tool_schemas() -> Value {
                     "mask_status_bar": { "type": "boolean", "default": true },
                     "masks": {
                         "type": "array",
-                        "description": "Exclusion rectangles as \"x,y,w,h\" strings or {x,y,w,h} objects.",
+                        "description": "Exclusion rects as \"x,y,w,h\" or {x,y,w,h}.",
                         "items": {
                             "anyOf": [
                                 { "type": "string", "minLength": 7 },
@@ -1396,7 +1422,7 @@ pub fn tool_schemas() -> Value {
                         }
                     },
                     "diff_out_path": { "type": "string", "minLength": 1 },
-                    "resize_to_baseline": { "type": "boolean", "default": false, "description": "Resize candidate image to match baseline dimensions." },
+                    "resize_to_baseline": { "type": "boolean", "default": false },
                     "include_image": { "type": "boolean", "default": true },
                     "max_dim": { "type": "integer", "minimum": 64, "maximum": 2160, "default": 720 }
                 },
@@ -1406,7 +1432,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_saved",
-            "description": "Manage `x86sim` reflink snapshots (`list`, `save`, `restore`, `delete`) and device pruning (`device_list`, `device_prune`). Do not use for host VM snapshots (`iosmux_host_lifecycle`) or simbox worlds (`iosmux_simbox`). Returns JSON snapshot/device output; `device_prune` defaults to `dry_run=true`.",
+            "description": "Manage `x86sim` reflink snapshots (`list`, `save`, `restore`, `delete`) and device pruning (`device_list`, `device_prune`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1426,7 +1452,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_crawl",
-            "description": "Autonomously explore an iOS app with AX+dHash deduplication, alert dismissal, and HIG/WCAG/blank audits. Do not use for scripted E2E flows (`iosmux_flow`) or single-screen audits (`iosmux_audit`). Returns JSON `{report, mermaid, html_path}`; mutates app up to `max_steps`.",
+            "description": "Autonomously explore an iOS app with AX+dHash deduplication, alert dismissal, and HIG/WCAG/blank audits.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1435,7 +1461,7 @@ pub fn tool_schemas() -> Value {
                     "out_dir": { "type": "string", "minLength": 1 },
                     "max_steps": { "type": "integer", "minimum": 1, "maximum": 500, "default": 15 },
                     "max_screens": { "type": "integer", "minimum": 1, "maximum": 200, "default": 10 },
-                    "allow_destructive": { "type": "boolean", "default": false, "description": "Allow tapping buttons labeled delete/remove/sign out." }
+                    "allow_destructive": { "type": "boolean", "default": false }
                 },
                 "required": ["bundle_id"],
                 "additionalProperties": false
@@ -1443,7 +1469,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_flow",
-            "description": "Run a declarative UI flow from `flow_path` (TOML/JSON) or inline `flow` with vars, JUnit export, or `shrink=true` ddmin minimization. Do not use for ad-hoc batches (`iosmux_batch`) or Maestro conversion (`iosmux_maestro`). Returns JSON flow/shrink report; requires `flow_path` or `flow`.",
+            "description": "Run a declarative UI flow (`flow_path` or inline `flow`) with vars, JUnit export, or `shrink=true` ddmin minimization.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1473,7 +1499,7 @@ pub fn tool_schemas() -> Value {
                     },
                     "artifacts_dir": { "type": "string", "minLength": 1 },
                     "junit_path": { "type": "string", "minLength": 1 },
-                    "shrink": { "type": "boolean", "default": false, "description": "Run ddmin delta-debugging to produce a minimal failing reproducer." },
+                    "shrink": { "type": "boolean", "default": false, "description": "Minimize failing flow via ddmin." },
                     "keep_prefix": { "type": "integer", "minimum": 0, "maximum": 100, "default": 1 },
                     "max_attempts": { "type": "integer", "minimum": 1, "maximum": 500, "default": 40 },
                     "reset_bundle_id": { "type": "string", "minLength": 1 },
@@ -1484,7 +1510,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_session",
-            "description": "Read, set, or clear session defaults (`device_id`, `bundle_id`) and manage TTL leases (`lease_list`, `lease_acquire`, `lease_release`). Do not use to discover devices (`iosmux_devices`) or renew/prune leases (`iosmux_lease`). Returns JSON `{ok, device_id, bundle_id}` or lease info.",
+            "description": "Read, set, or clear session defaults (`device_id`, `bundle_id`) and manage session-scoped TTL leases.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1497,7 +1523,7 @@ pub fn tool_schemas() -> Value {
                     "record_path": { "type": "string", "minLength": 1 },
                     "device_id": { "type": "string", "minLength": 1 },
                     "bundle_id": { "type": "string", "minLength": 1 },
-                    "target": { "type": "string", "minLength": 1, "description": "Device ID or lease ID for lease_release." },
+                    "target": { "type": "string", "minLength": 1 },
                     "driver": { "type": "string", "enum": ["sim", "x86sim", "fleet", "vphone", "usb"] },
                     "kind": { "type": "string", "minLength": 1 },
                     "owner": { "type": "string", "minLength": 1 },
@@ -1511,13 +1537,13 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_defaults",
-            "description": "Read, write, or delete keys in an app's sandbox `UserDefaults` plist. Do not use for system settings (`iosmux_env`) or file transfers (`iosmux_system`). Returns JSON `{ok, device_id, bundle_id, defaults|action}`; requires `bundle_id` (or session default), `write` needs `key`+`value`.",
+            "description": "Read, write, or delete keys in an app's sandbox `UserDefaults` plist.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device_id": { "type": "string", "minLength": 1 },
                     "bundle_id": { "type": "string", "minLength": 1 },
-                    "action": { "type": "string", "enum": ["read", "write", "delete"], "default": "read", "description": "UserDefaults operation." },
+                    "action": { "type": "string", "enum": ["read", "write", "delete"], "default": "read" },
                     "key": { "type": "string", "minLength": 1 },
                     "value": { "type": "string" },
                     "value_type": { "type": "string", "enum": ["string", "int", "float", "bool"] }
@@ -1527,7 +1553,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_condition",
-            "description": "Apply or reset device network, thermal, or low-power conditions (`network_3g`, `network_loss100`, `thermal_*`, `low_power_*`, `reset`). Do not use to mock HTTP (`iosmux_network`/`iosmux_proxy`) or set locale/GPS (`iosmux_env`). Returns JSON `{ok, device_id, condition}`; persists until `reset`.",
+            "description": "Apply or reset simulated network, thermal, or low-power device conditions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1547,7 +1573,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_launch_bench",
-            "description": "Benchmark zero-SDK cold app launch TTID and TTFD across `runs` iterations (1..20, default 3). Do not use for FPS/jank (`iosmux_perf`) or single launch (`iosmux_exec` `open`). Returns JSON latency distribution (`min`, `p50`, `p95`, `max`); restarts app `runs` times.",
+            "description": "Benchmark zero-SDK cold app launch TTID and TTFD latency across repeated runs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1566,21 +1592,22 @@ pub fn tool_schemas() -> Value {
 /// `openWorldHint`) attached to every advertised tool schema.
 pub fn tool_annotations_for(name: &str) -> Value {
     let (read_only, destructive, idempotent, open_world) = match name {
-        // Strictly read-only inspection / observation / assertions / profiling
+        // Strictly read-only inspection / observation / assertions / profiling / conversion
         "iosmux_devices" | "iosmux_doctor" | "iosmux_host_status" | "iosmux_ecosystem"
         | "iosmux_route" | "iosmux_observe" | "iosmux_wait_still" | "iosmux_wait_for"
-        | "iosmux_assert" | "iosmux_logs" | "iosmux_audit" | "iosmux_perf"
-        | "iosmux_visual_diff" => (true, false, true, false),
+        | "iosmux_assert" | "iosmux_logs" | "iosmux_perf" | "iosmux_visual_diff"
+        | "iosmux_maestro" => (true, false, true, false),
         // Potentially destructive or irreversible host/device/file mutations
         "iosmux_host_lifecycle"
         | "iosmux_system"
         | "iosmux_saved"
         | "iosmux_qa"
-        | "iosmux_defaults" => (false, true, false, false),
+        | "iosmux_defaults"
+        | "iosmux_pool" => (false, true, false, false),
+        // Idempotent environment setter with optional destructive keychain_reset
+        "iosmux_env" => (false, true, true, false),
         // Idempotent environment/session state setters
-        "iosmux_session" | "iosmux_env" | "iosmux_condition" | "iosmux_lease" => {
-            (false, false, true, false)
-        }
+        "iosmux_session" | "iosmux_condition" | "iosmux_lease" => (false, false, true, false),
         // Network/external-world tools
         "iosmux_proxy" | "iosmux_preview" | "iosmux_service" | "iosmux_xtool" | "iosmux_farm" => {
             (false, false, false, true)

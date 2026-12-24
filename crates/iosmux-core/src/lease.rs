@@ -303,6 +303,7 @@ impl LeaseHeartbeatGuard {
                 }
             }))
         } else {
+            stopped.store(true, Ordering::Release);
             None
         };
 
@@ -399,6 +400,13 @@ impl LeaseManager {
         &self,
         f: impl FnOnce(&mut LeaseStore, DateTime<Utc>, &mut bool) -> Result<T>,
     ) -> Result<T> {
+        self.with_exclusive_store_and_pruned(|store, now, dirty, _| f(store, now, dirty))
+    }
+
+    fn with_exclusive_store_and_pruned<T>(
+        &self,
+        f: impl FnOnce(&mut LeaseStore, DateTime<Utc>, &mut bool, usize) -> Result<T>,
+    ) -> Result<T> {
         if let Some(parent) = self.state_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -419,9 +427,10 @@ impl LeaseManager {
             // Always auto-prune expired and dead-PID leases before mutating or reading.
             let before = store.leases.len();
             store.leases.retain(|l| !l.is_stale(now));
-            let pruned = store.leases.len() != before;
+            let removed = before.saturating_sub(store.leases.len());
+            let pruned = removed > 0;
             let mut dirty = pruned;
-            let out = f(&mut store, now, &mut dirty);
+            let out = f(&mut store, now, &mut dirty, removed);
             if out.is_ok() && dirty {
                 self.write_store_unlocked(&store)?;
             } else if out.is_err() && pruned {
@@ -643,32 +652,7 @@ impl LeaseManager {
 
     /// Remove expired and dead-PID leases and return how many were pruned.
     pub fn prune(&self) -> Result<usize> {
-        if let Some(parent) = self.state_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&self.lock_path)?;
-        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(IosmuxError::Io(std::io::Error::last_os_error()));
-        }
-        let res = (|| {
-            let now = Utc::now();
-            let mut store = self.read_store_unlocked()?;
-            let before = store.leases.len();
-            store.leases.retain(|l| !l.is_stale(now));
-            let removed = before.saturating_sub(store.leases.len());
-            if removed > 0 {
-                self.write_store_unlocked(&store)?;
-            }
-            Ok(removed)
-        })();
-        let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
-        res
+        self.with_exclusive_store_and_pruned(|_, _, _, removed| Ok(removed))
     }
 
     /// Check whether automatic lease guarding is enabled (`IOSMUX_AUTO_LEASE` != `0`/`false`/`off`).
@@ -896,8 +880,13 @@ impl LeaseManager {
             .filter(|d| driver_filter.is_none_or(|f| d.driver.eq_ignore_ascii_case(f)))
             .filter(|d| {
                 kind_filter.is_none_or(|k| {
-                    let ks = format!("{:?}", d.kind).to_ascii_lowercase();
-                    ks.contains(&k.to_ascii_lowercase())
+                    let want = k.trim().to_ascii_lowercase();
+                    let debug_name = format!("{:?}", d.kind).to_ascii_lowercase();
+                    let serde_name = serde_json::to_value(d.kind)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_ascii_lowercase))
+                        .unwrap_or_default();
+                    debug_name.contains(&want) || serde_name.contains(&want)
                 })
             })
             .collect();
@@ -1522,7 +1511,7 @@ fn generate_lease_id(device_id: &str, now: DateTime<Utc>, fencing_token: u64) ->
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    format!("lease-{h:012x}")[..18].to_string()
+    format!("lease-{:012x}", h & 0x0000_ffff_ffff_ffff)
 }
 
 #[cfg(test)]
@@ -2403,6 +2392,48 @@ mod tests {
         assert_eq!(released.fencing_token, gen2.fencing_token);
         assert!(mgr.list().unwrap().is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acquire_matching_accepts_snake_case_and_debug_kind_filters() {
+        let (dir, mgr) = temp_mgr("kind-filter");
+        let devices: Vec<DeviceConfig> = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "sim-1",
+                "driver": "sim",
+                "kind": "iphone_sim",
+                "enabled": true
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "usb-1",
+                "driver": "usb",
+                "kind": "physical_iphone",
+                "enabled": true
+            }))
+            .unwrap(),
+        ];
+
+        let sim = mgr
+            .acquire_matching(&devices, None, Some("iphone_sim"), "a1", 60, None)
+            .unwrap();
+        assert_eq!(sim.device_id, "sim-1");
+        assert_eq!(sim.lease_id.len(), 18);
+
+        let usb = mgr
+            .acquire_matching(&devices, None, Some("PhysicalIphone"), "a2", 60, None)
+            .unwrap();
+        assert_eq!(usb.device_id, "usb-1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heartbeat_guard_outside_tokio_runtime_reports_stopped() {
+        let (dir, mgr) = temp_mgr("hb-no-rt");
+        let guard = LeaseHeartbeatGuard::start(mgr, "sim-no-rt".into(), "owner".into(), 1, 30, 10);
+        assert!(guard.is_stopped());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

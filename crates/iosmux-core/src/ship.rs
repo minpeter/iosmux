@@ -809,9 +809,13 @@ pub async fn run_ship_pipeline_with_lease_manager(
             );
         }
 
-        // Stage 2: Pack `.app` -> `.ipa` if needed
+        // Stage 2: Pack `.app` -> `.ipa` if needed.
+        // When Apple `codesign` is requested on a `.app`, keep the `.app` unpacked so Stage 3
+        // signs the `.app` bundle FIRST and then packs the signed `.app` into the output `.ipa`.
         let mut current_ipa = opts.input.clone();
-        if initial_report.format == "app" {
+        let defer_pack_for_codesign =
+            initial_report.format == "app" && opts.codesign_identity.is_some();
+        if initial_report.format == "app" && !defer_pack_for_codesign {
             let out_ipa = opts.output_ipa.clone().unwrap_or_else(|| {
                 let stem = opts
                     .input
@@ -1090,77 +1094,91 @@ pub async fn run_ship_pipeline_with_lease_manager(
                         None
                     };
 
-                    let upload_fut = async {
-                        // If uploading through a remote SSH Mac host, first rsync the .ipa to a sanitized isolated path in /tmp on the Mac.
-                        let upload_cmd = if let Some(ref ssh) = *ssh_host {
-                            let raw_fname = current_ipa
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("App.ipa");
-                            let safe_fname = sanitize_remote_filename(raw_fname, "App.ipa");
-                            let safe_client = sanitize_lock_segment(&local_hostname());
-                            let remote_ipa = format!(
-                                "/tmp/iosmux-ship-{safe_client}-{}-{safe_fname}",
-                                std::process::id()
-                            );
-                            let sync = vec![
-                                "rsync".into(),
-                                "-az".into(),
-                                current_ipa.display().to_string(),
-                                format!("{ssh}:{remote_ipa}"),
-                            ];
-                            let s_out = run_command_vec(&sync, None, None, 180).await?;
-                            if !s_out.ok {
-                                return Err(IosmuxError::CommandFailed {
-                                    cmd: "rsync .ipa to macOS host".into(),
-                                    stderr: s_out.stderr,
-                                });
-                            }
-                            build_testflight_upload_command(
-                                Path::new(&remote_ipa),
-                                api_key_id.as_deref(),
-                                api_issuer.as_deref(),
-                            )
-                        } else {
-                            cmd
-                        };
-                        let out =
-                            run_command_vec(&upload_cmd, None, ssh_host.as_deref(), 600).await?;
-                        Ok(ShipStageResult {
-                            stage: "distribute_testflight".into(),
-                            ok: out.ok,
-                            executed: true,
-                            command: Some(upload_cmd.join(" ")),
-                            detail: if out.ok {
-                                format!(
-                                    "uploaded to App Store Connect / TestFlight ({}ms)",
-                                    out.elapsed_ms
+                    let mut remote_ipa_to_clean: Option<String> = None;
+                    let upload_res: Result<ShipStageResult> = {
+                        let remote_ipa_slot = &mut remote_ipa_to_clean;
+                        let upload_fut = async {
+                            // If uploading through a remote SSH Mac host, first rsync the .ipa to a sanitized isolated path in /tmp on the Mac.
+                            let upload_cmd = if let Some(ref ssh) = *ssh_host {
+                                let raw_fname = current_ipa
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("App.ipa");
+                                let safe_fname = sanitize_remote_filename(raw_fname, "App.ipa");
+                                let safe_client = sanitize_lock_segment(&local_hostname());
+                                let remote_ipa = format!(
+                                    "/tmp/iosmux-ship-{safe_client}-{}-{safe_fname}",
+                                    std::process::id()
+                                );
+                                let sync = vec![
+                                    "rsync".into(),
+                                    "-az".into(),
+                                    "--".into(),
+                                    current_ipa.display().to_string(),
+                                    format!("{ssh}:{remote_ipa}"),
+                                ];
+                                let s_out = run_command_vec(&sync, None, None, 180).await?;
+                                if !s_out.ok {
+                                    return Err(IosmuxError::CommandFailed {
+                                        cmd: "rsync .ipa to macOS host".into(),
+                                        stderr: s_out.stderr,
+                                    });
+                                }
+                                *remote_ipa_slot = Some(remote_ipa.clone());
+                                build_testflight_upload_command(
+                                    Path::new(&remote_ipa),
+                                    api_key_id.as_deref(),
+                                    api_issuer.as_deref(),
                                 )
                             } else {
-                                format!("altool upload failed: {}", out.stderr.trim())
-                            },
-                        })
-                    };
-
-                    let upload_res: Result<ShipStageResult> = tokio::select! {
-                        biased;
-                        _ = wait_optional_remote_lock_lost(None, auto_upload_permit.as_ref()) => {
-                            Err(IosmuxError::PhaseViolation {
-                                host: tf_host.clone(),
-                                detail: "remote upload lock was lost during TestFlight upload".into(),
+                                cmd
+                            };
+                            let out = run_command_vec(&upload_cmd, None, ssh_host.as_deref(), 600)
+                                .await?;
+                            Ok(ShipStageResult {
+                                stage: "distribute_testflight".into(),
+                                ok: out.ok,
+                                executed: true,
+                                command: Some(upload_cmd.join(" ")),
+                                detail: if out.ok {
+                                    format!(
+                                        "uploaded to App Store Connect / TestFlight ({}ms)",
+                                        out.elapsed_ms
+                                    )
+                                } else {
+                                    format!("altool upload failed: {}", out.stderr.trim())
+                                },
                             })
-                        }
-                        res = upload_fut => {
-                            if any_remote_lock_lost(None, auto_upload_permit.as_ref()) {
+                        };
+
+                        tokio::select! {
+                            biased;
+                            _ = wait_optional_remote_lock_lost(None, auto_upload_permit.as_ref()) => {
                                 Err(IosmuxError::PhaseViolation {
                                     host: tf_host.clone(),
                                     detail: "remote upload lock was lost during TestFlight upload".into(),
                                 })
-                            } else {
-                                res
+                            }
+                            res = upload_fut => {
+                                if any_remote_lock_lost(None, auto_upload_permit.as_ref()) {
+                                    Err(IosmuxError::PhaseViolation {
+                                        host: tf_host.clone(),
+                                        detail: "remote upload lock was lost during TestFlight upload".into(),
+                                    })
+                                } else {
+                                    res
+                                }
                             }
                         }
                     };
+
+                    if let (Some(ssh), Some(rem_ipa)) =
+                        (ssh_host.as_deref(), remote_ipa_to_clean.as_deref())
+                    {
+                        let rm_cmd =
+                            vec!["rm".into(), "-f".into(), "--".into(), rem_ipa.to_string()];
+                        let _ = run_command_vec(&rm_cmd, None, Some(ssh), 30).await;
+                    }
 
                     if let Some(permit) = auto_upload_permit {
                         let _ = permit.release().await;
@@ -1390,6 +1408,7 @@ pub async fn run_archive_pipeline(opts: &ArchiveOptions) -> Result<ArchiveReport
                     "BatchMode=yes".into(),
                     "-o".into(),
                     "ConnectTimeout=10".into(),
+                    "--".into(),
                     target_ssh,
                     script,
                 ]
@@ -1556,6 +1575,7 @@ pub async fn run_archive_pipeline(opts: &ArchiveOptions) -> Result<ArchiveReport
                 let sync_plist = vec![
                     "rsync".into(),
                     "-az".into(),
+                    "--".into(),
                     plist.display().to_string(),
                     format!("{ssh}:{remote_plist}"),
                 ];
@@ -1599,6 +1619,7 @@ pub async fn run_archive_pipeline(opts: &ArchiveOptions) -> Result<ArchiveReport
                         "rsync".into(),
                         "-az".into(),
                         "--delete".into(),
+                        "--".into(),
                         format!("{ssh}:{remote_export}/"),
                         format!("{}/", local_exp_dir.display()),
                     ];
@@ -1625,6 +1646,7 @@ pub async fn run_archive_pipeline(opts: &ArchiveOptions) -> Result<ArchiveReport
                 "rsync".into(),
                 "-az".into(),
                 "--delete".into(),
+                "--".into(),
                 format!("{ssh}:{remote_archive}/"),
                 format!("{}/", opts.archive_path.display()),
             ];

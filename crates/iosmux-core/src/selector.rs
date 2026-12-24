@@ -77,6 +77,39 @@ pub enum Selector {
     },
 }
 
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if the `(` at `open_paren_idx` matches the closing `)` at `s.len() - 1`.
+fn paren_closes_at_end(s: &str, open_paren_idx: usize) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.get(open_paren_idx) != Some(&b'(') {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate().skip(open_paren_idx) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return idx == bytes.len() - 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn try_parse_spatial(s: &str) -> Option<Selector> {
     if !s.ends_with(')') {
         return None;
@@ -89,9 +122,10 @@ fn try_parse_spatial(s: &str) -> Option<Selector> {
         ("inside(", SpatialRelation::Inside),
     ];
     let lower = s.to_ascii_lowercase();
+
+    // Case 1: bare `right_of(Anchor)` where the opening `(` closes at the very end of `s`.
     for (kw, relation) in ops {
-        // Case 1: bare `right_of(Anchor)`
-        if lower.starts_with(kw) {
+        if lower.starts_with(kw) && paren_closes_at_end(&lower, kw.len() - 1) {
             let inner = s[kw.len()..s.len() - 1].trim();
             if !inner.is_empty() {
                 return Some(Selector::Spatial {
@@ -101,23 +135,39 @@ fn try_parse_spatial(s: &str) -> Option<Selector> {
                 });
             }
         }
-        // Case 2: `<target>:right_of(Anchor)`
-        let colon_kw = format!(":{kw}");
-        if let Some(pos) = lower.find(&colon_kw) {
-            let lhs = s[..pos].trim();
-            let inner = s[pos + colon_kw.len()..s.len() - 1].trim();
-            if !lhs.is_empty() && !inner.is_empty() {
-                let target_sel = if KNOWN_ROLE_PREFIXES.contains(&normalize_role(lhs).as_str()) {
-                    Selector::Role(normalize_role(lhs))
-                } else {
-                    Selector::parse(lhs)
-                };
-                return Some(Selector::Spatial {
-                    target: Box::new(target_sel),
-                    relation,
-                    anchor: Box::new(Selector::parse(inner)),
-                });
+    }
+
+    // Case 2: `<target>:<op>(<anchor>)` — scan only at parenthesis depth 0 so nested
+    // spatial expressions like `button:below(label:right_of(Header))` split at the outer op.
+    let bytes = lower.as_bytes();
+    let mut depth = 0usize;
+    for (pos, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 => {
+                let after_colon = &lower[pos + 1..];
+                for (kw, relation) in ops {
+                    if after_colon.starts_with(kw) && paren_closes_at_end(&lower, pos + kw.len()) {
+                        let lhs = s[..pos].trim();
+                        let inner = s[pos + 1 + kw.len()..s.len() - 1].trim();
+                        if !lhs.is_empty() && !inner.is_empty() {
+                            let target_sel =
+                                if KNOWN_ROLE_PREFIXES.contains(&normalize_role(lhs).as_str()) {
+                                    Selector::Role(normalize_role(lhs))
+                                } else {
+                                    Selector::parse(lhs)
+                                };
+                            return Some(Selector::Spatial {
+                                target: Box::new(target_sel),
+                                relation,
+                                anchor: Box::new(Selector::parse(inner)),
+                            });
+                        }
+                    }
+                }
             }
+            _ => {}
         }
     }
     None
@@ -135,7 +185,7 @@ impl Selector {
         if s.starts_with('@') && s.len() > 1 {
             return Self::Ref(s.to_string());
         }
-        if let Some(rest) = s.strip_prefix("id:").or_else(|| s.strip_prefix("ID:")) {
+        if let Some(rest) = strip_prefix_ci(s, "id:") {
             return Self::Id(rest.trim().to_string());
         }
         if let Some(rest) = s.strip_prefix('#')
@@ -143,14 +193,16 @@ impl Selector {
         {
             return Self::Id(rest.trim().to_string());
         }
-        if let Some(rest) = s.strip_prefix("role:").or_else(|| s.strip_prefix("ROLE:")) {
+        if let Some(rest) = strip_prefix_ci(s, "role:") {
             return Self::Role(rest.trim().to_ascii_lowercase());
         }
-        if let Some(rest) = s
-            .strip_prefix("text~=")
-            .or_else(|| s.strip_prefix("TEXT~="))
-        {
+        if let Some(rest) = strip_prefix_ci(s, "text~=") {
             return Self::TextGlob(rest.trim().to_string());
+        }
+        if let Some(rest) = strip_prefix_ci(s, "label:")
+            && !rest.trim().is_empty()
+        {
+            return Self::Text(rest.trim().to_string());
         }
         if let Some((prefix, rest)) = s.split_once(':') {
             let role_norm = normalize_role(prefix);
@@ -1030,5 +1082,61 @@ mod tests {
         assert_eq!(node_at_point(&snap, 50.0, 810.0).unwrap().id, "cancel_btn");
         assert_eq!(node_at_point(&snap, 180.0, 810.0).unwrap().id, "toolbar");
         assert!(node_at_point(&snap, 5.0, 5.0).is_none());
+    }
+
+    #[test]
+    fn parses_nested_spatial_selectors_and_mixed_case_prefixes() {
+        let nested = Selector::parse("button:below(label:right_of(Header))");
+        assert_eq!(
+            nested,
+            Selector::Spatial {
+                target: Box::new(Selector::Role("button".into())),
+                relation: SpatialRelation::Below,
+                anchor: Box::new(Selector::Spatial {
+                    target: Box::new(Selector::Text("label".into())),
+                    relation: SpatialRelation::RightOf,
+                    anchor: Box::new(Selector::Text("Header".into())),
+                }),
+            }
+        );
+
+        let chained = Selector::parse("switch:right_of(Wi-Fi):below(Settings)");
+        assert_eq!(
+            chained,
+            Selector::Spatial {
+                target: Box::new(Selector::Spatial {
+                    target: Box::new(Selector::Role("switch".into())),
+                    relation: SpatialRelation::RightOf,
+                    anchor: Box::new(Selector::Text("Wi-Fi".into())),
+                }),
+                relation: SpatialRelation::Below,
+                anchor: Box::new(Selector::Text("Settings".into())),
+            }
+        );
+
+        // Mixed-case prefixes
+        assert_eq!(
+            Selector::parse("Id:wifi_toggle"),
+            Selector::Id("wifi_toggle".into())
+        );
+        assert_eq!(
+            Selector::parse("Role:Switch"),
+            Selector::Role("switch".into())
+        );
+        assert_eq!(
+            Selector::parse("Text~=Gen*al"),
+            Selector::TextGlob("Gen*al".into())
+        );
+        assert_eq!(
+            Selector::parse("Text:Settings"),
+            Selector::RoleAndLabel {
+                role: "text".into(),
+                label: "Settings".into(),
+            }
+        );
+        assert_eq!(
+            Selector::parse("Label:Continue"),
+            Selector::Text("Continue".into())
+        );
     }
 }

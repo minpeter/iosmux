@@ -112,12 +112,13 @@ impl TaskRouter {
                             "vision" | "visionos" | "xros" => kind.is_vision(),
                             "tv" | "tvos" => kind.is_tv(),
                             "duo" | "foldable" => kind.is_duo(),
-                            "iphone" | "ios" => {
-                                !kind.is_ipad()
-                                    && !kind.is_watch()
-                                    && !kind.is_vision()
-                                    && !kind.is_tv()
-                            }
+                            "iphone" | "ios" => matches!(
+                                kind,
+                                DeviceKind::IphoneSim
+                                    | DeviceKind::X86Sim
+                                    | DeviceKind::Vphone
+                                    | DeviceKind::PhysicalIphone
+                            ),
                             _ => true,
                         });
                 if !ff_match {
@@ -637,5 +638,56 @@ mod tests {
             .route_with_health_and_leases(&req, &health, &own_lease, Some("agent-me"))
             .unwrap();
         assert_eq!(dec.selected[0].device_id, "sim-b");
+    }
+
+    #[test]
+    fn iphone_form_factor_excludes_catalyst_and_duo_devices() {
+        let caps = DriverCapabilities {
+            supports_source_build: true,
+            supports_simulator_app: true,
+            supports_arm64_ipa: true,
+            native_ax_tree: true,
+            ..Default::default()
+        };
+        let router = TaskRouter::new(vec![
+            Arc::new(DummyDriver {
+                id: "iphone-sim".into(),
+                kind: DeviceKind::IphoneSim,
+                caps: caps.clone(),
+            }),
+            Arc::new(DummyDriver {
+                id: "catalyst".into(),
+                kind: DeviceKind::MacCatalystIpa,
+                caps: caps.clone(),
+            }),
+            Arc::new(DummyDriver {
+                id: "duo-sim".into(),
+                kind: DeviceKind::DuoSim,
+                caps: caps.clone(),
+            }),
+            Arc::new(DummyDriver {
+                id: "x86-duo".into(),
+                kind: DeviceKind::X86SimDuo,
+                caps,
+            }),
+        ]);
+
+        let dec = router
+            .route(&RouteRequest {
+                artifact: Some(AppArtifact::BundleId {
+                    id: "com.apple.Preferences".into(),
+                }),
+                form_factors: vec!["iphone".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let selected_ids: Vec<&str> = dec.selected.iter().map(|c| c.device_id.as_str()).collect();
+        assert_eq!(selected_ids, vec!["iphone-sim"]);
+        for excluded in ["catalyst", "duo-sim", "x86-duo"] {
+            assert!(
+                dec.rejected.iter().any(|(id, _)| id == excluded),
+                "expected `{excluded}` to be rejected for `iphone` form factor"
+            );
+        }
     }
 }

@@ -30,6 +30,78 @@ pub struct TelemetrySnapshot {
     pub alerts: Vec<String>,
 }
 
+fn parse_http_status_code(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\''));
+    if trimmed.len() == 3 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let code = trimmed.parse::<u16>().ok()?;
+        if (100..=599).contains(&code) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn is_http_method(raw: &str) -> bool {
+    matches!(
+        raw.trim_matches('"'),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "CONNECT" | "TRACE"
+    )
+}
+
+fn extract_raw_line_http_status(line: &str) -> Option<u16> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+
+    // 1. Explicit key-value status fields: `status=503`, `status: 404`, `status_code=500`, `statusCode: 401`
+    for (i, &tok) in tokens.iter().enumerate() {
+        if let Some((k, v)) = tok.split_once('=') {
+            let key = k.trim_matches(|c: char| matches!(c, '(' | '[' | '{' | '"' | '\''));
+            if (key.eq_ignore_ascii_case("status")
+                || key.eq_ignore_ascii_case("status_code")
+                || key.eq_ignore_ascii_case("statuscode")
+                || key.eq_ignore_ascii_case("http_status"))
+                && let Some(code) = parse_http_status_code(v)
+            {
+                return Some(code);
+            }
+        }
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '(' | '[' | '{' | '"' | '\''));
+        if let Some(key) = cleaned.strip_suffix(':')
+            && (key.eq_ignore_ascii_case("status")
+                || key.eq_ignore_ascii_case("status_code")
+                || key.eq_ignore_ascii_case("statuscode")
+                || key.eq_ignore_ascii_case("http_status"))
+            && let Some(next) = tokens.get(i + 1)
+            && let Some(code) = parse_http_status_code(next)
+        {
+            return Some(code);
+        }
+    }
+
+    // 2. Explicit HTTP protocol prefix: `HTTP/1.1 500`, `"GET /x HTTP/1.1" 502`
+    for (i, &tok) in tokens.iter().enumerate() {
+        let cleaned = tok.trim_matches('"');
+        if cleaned.len() >= 5
+            && cleaned[..5].eq_ignore_ascii_case("http/")
+            && let Some(next) = tokens.get(i + 1)
+            && let Some(code) = parse_http_status_code(next)
+        {
+            return Some(code);
+        }
+    }
+
+    // 3. Access-log style `<METHOD> <path/url> <status> ...` (e.g. `GET /health 200 12ms`)
+    for (i, &tok) in tokens.iter().enumerate() {
+        if is_http_method(tok)
+            && let Some(status_tok) = tokens.get(i + 2)
+            && let Some(code) = parse_http_status_code(status_tok)
+        {
+            return Some(code);
+        }
+    }
+
+    None
+}
+
 /// Count HTTP 4xx / 5xx error entries inside a `network_ctl(Log)` JSON or raw text payload.
 pub fn extract_http_error_count(val: &Value) -> usize {
     let mut errs = 0usize;
@@ -53,14 +125,10 @@ pub fn extract_http_error_count(val: &Value) -> usize {
     }
     if let Some(raw) = val.get("raw").and_then(Value::as_str) {
         for line in raw.lines() {
-            for tok in line.split_whitespace() {
-                if tok.len() == 3
-                    && let Ok(code) = tok.parse::<u16>()
-                    && (400..=599).contains(&code)
-                {
-                    errs += 1;
-                    break;
-                }
+            if let Some(code) = extract_raw_line_http_status(line)
+                && (400..=599).contains(&code)
+            {
+                errs += 1;
             }
         }
     }
@@ -188,5 +256,19 @@ mod tests {
             "raw": "GET /health 200 12ms\nPOST /login 401 35ms\nGET /feed 503 120ms\n"
         });
         assert_eq!(extract_http_error_count(&raw), 2);
+
+        // Numbers like 450 ms or 512 bytes after a 200 OK must NOT be miscounted as 4xx/5xx.
+        let false_positives = json!({
+            "raw": concat!(
+                "GET /health 200 450 ms 512 bytes\n",
+                "HTTP/1.1 200 OK 512 bytes 450ms\n",
+                "request completed status=200 bytes=512 latency=450\n",
+                "metrics: 500 bytes in 450 ms\n",
+                "HTTP/1.1 500 Internal Server Error\n",
+                "request failed status=503 duration=450ms\n",
+                "api error status: 404\n"
+            )
+        });
+        assert_eq!(extract_http_error_count(&false_positives), 3);
     }
 }

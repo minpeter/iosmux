@@ -12,6 +12,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -23,6 +25,7 @@ use crate::ecosystem::{
     probe_http_get_text,
 };
 use crate::error::{IosmuxError, Result};
+use crate::shell::{shell_escape, validate_ssh_host};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -145,6 +148,57 @@ pub fn default_service_registry_path() -> PathBuf {
     std::env::temp_dir().join("iosmux-services.json")
 }
 
+static SVC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn registry_lock_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+struct RegistryLockGuard {
+    #[cfg(unix)]
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for RegistryLockGuard {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `self.file` is a valid open file descriptor held for the lifetime of this guard.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn lock_registry(path: &Path) -> Result<RegistryLockGuard> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let lock_path = registry_lock_path(path);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        // SAFETY: `file` is a valid open file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(IosmuxError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(RegistryLockGuard { file })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(RegistryLockGuard {})
+    }
+}
+
 fn load_registry(path: &Path) -> ServiceRegistryFile {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return ServiceRegistryFile::default();
@@ -156,43 +210,78 @@ fn save_registry(path: &Path, reg: &ServiceRegistryFile) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let seq = SVC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{nanos}.{seq}", std::process::id()));
     let data = serde_json::to_string_pretty(reg)?;
     std::fs::write(&tmp, data)?;
+    let _ = std::fs::File::open(&tmp).and_then(|f| f.sync_all());
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn validate_service_id(id: &str) -> Result<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return Err(IosmuxError::Config(format!(
+            "invalid managed service id `{id}` (must be non-empty and must not contain `/`, `\\`, or `..`)"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_managed_service_alive(svc: &ManagedService) -> bool {
+    if svc.ssh_host.is_some() {
+        svc.tunnel_pid
+            .map(is_local_pid_alive)
+            .unwrap_or(svc.pid > 0)
+    } else {
+        is_local_pid_alive(svc.pid)
+    }
 }
 
 /// Resolve the local host's name for scoping local PID liveness checks.
 /// Checks `HOSTNAME`, then `/etc/hostname`, then `libc::gethostname`, falling back to `"localhost"`.
 pub fn local_hostname() -> String {
-    if let Ok(h) = std::env::var("HOSTNAME") {
-        let trimmed = h.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    #[cfg(unix)]
-    {
-        let mut buf = [0u8; 256];
-        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
-        if rc == 0 {
-            buf[buf.len() - 1] = 0;
-            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            let s = String::from_utf8_lossy(&buf[..end]);
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
+    static CACHED: OnceLock<String> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if let Ok(h) = std::env::var("HOSTNAME") {
+                let trimmed = h.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
             }
-        }
-    }
-    "localhost".to_string()
+            if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+            #[cfg(unix)]
+            {
+                let mut buf = [0u8; 256];
+                let rc = unsafe {
+                    libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len())
+                };
+                if rc == 0 {
+                    buf[buf.len() - 1] = 0;
+                    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    let s = String::from_utf8_lossy(&buf[..end]);
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+            "localhost".to_string()
+        })
+        .clone()
 }
 
 /// Parse Linux `/proc/<pid>/stat` content into `(state, starttime_ticks)`.
@@ -347,23 +436,14 @@ fn terminate_local_pid(pid: u32) {
     }
     #[cfg(unix)]
     {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-fn shell_escape(s: &str) -> String {
-    if !s.is_empty()
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':' | b'=' | b',')
-        })
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
+        if let Ok(pid_t) = libc::pid_t::try_from(pid)
+            && pid_t > 0
+        {
+            // SAFETY: positive `pid_t` targets a single local process with SIGTERM.
+            unsafe {
+                libc::kill(pid_t, libc::SIGTERM);
+            }
+        }
     }
 }
 
@@ -436,20 +516,22 @@ pub async fn start_managed_service(
         .map(Path::to_path_buf)
         .unwrap_or_else(default_service_registry_path);
     let (cmd, local_port, remote_port, url) = build_service_command_and_url(spec);
-    let service_id = spec
-        .id
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{}-{local_port}", spec.backend.as_str()));
+    let service_id = match spec.id.as_deref() {
+        Some(raw) => validate_service_id(raw)?,
+        None => format!("{}-{local_port}", spec.backend.as_str()),
+    };
+    let validated_ssh_host = match spec.ssh_host.as_deref() {
+        Some(raw) => Some(validate_ssh_host(raw)?.to_string()),
+        None => None,
+    };
 
-    let mut reg = load_registry(&reg_path);
-    // Replace stale entry with same ID cleanly.
-    if let Some(existing) = reg.services.get(&service_id) {
-        let alive = match existing.ssh_host.as_deref() {
-            Some(_) => existing.tunnel_pid.map(is_local_pid_alive).unwrap_or(false),
-            None => is_local_pid_alive(existing.pid),
-        };
-        if alive {
+    {
+        let _lock = lock_registry(&reg_path)?;
+        let reg = load_registry(&reg_path);
+        // Replace stale entry with same ID cleanly.
+        if let Some(existing) = reg.services.get(&service_id)
+            && is_managed_service_alive(existing)
+        {
             return Err(IosmuxError::Config(format!(
                 "managed service `{service_id}` is already running (pid={}); stop it first or choose another --port/--id",
                 existing.pid
@@ -457,9 +539,7 @@ pub async fn start_managed_service(
         }
     }
 
-    let (pid, tunnel_pid, log_path_str) = if let Some(host) =
-        spec.ssh_host.as_deref().filter(|s| !s.trim().is_empty())
-    {
+    let (pid, tunnel_pid, log_path_str) = if let Some(host) = validated_ssh_host.as_deref() {
         let remote_log = spec
             .log_path
             .as_ref()
@@ -480,6 +560,7 @@ pub async fn start_managed_service(
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=10",
+                    "--",
                     host,
                     &remote_script,
                 ])
@@ -531,6 +612,7 @@ pub async fn start_managed_service(
                     "ServerAliveInterval=30",
                     "-L",
                     &forward,
+                    "--",
                     host,
                 ])
                 .stdin(Stdio::null())
@@ -582,13 +664,15 @@ pub async fn start_managed_service(
         local_port: Some(local_port),
         remote_port: Some(remote_port),
         url,
-        ssh_host: spec.ssh_host.clone(),
+        ssh_host: validated_ssh_host,
         log_path: log_path_str,
         command: cmd,
         started_at: Utc::now().to_rfc3339(),
         alive: true,
     };
 
+    let _lock = lock_registry(&reg_path)?;
+    let mut reg = load_registry(&reg_path);
     reg.services.insert(service_id, svc.clone());
     save_registry(&reg_path, &reg)?;
     Ok(svc)
@@ -602,19 +686,14 @@ pub fn list_managed_services(
     let reg_path = registry_path
         .map(Path::to_path_buf)
         .unwrap_or_else(default_service_registry_path);
+    let _lock = lock_registry(&reg_path)?;
     let mut reg = load_registry(&reg_path);
     let mut dirty = false;
     let mut out = Vec::new();
     let keys: Vec<String> = reg.services.keys().cloned().collect();
     for k in keys {
         if let Some(svc) = reg.services.get_mut(&k) {
-            let alive = if svc.ssh_host.is_some() {
-                svc.tunnel_pid
-                    .map(is_local_pid_alive)
-                    .unwrap_or(svc.pid > 0)
-            } else {
-                is_local_pid_alive(svc.pid)
-            };
+            let alive = is_managed_service_alive(svc);
             svc.alive = alive;
             if prune_dead && !alive {
                 reg.services.remove(&k);
@@ -638,17 +717,22 @@ pub async fn stop_managed_service(
     let reg_path = registry_path
         .map(Path::to_path_buf)
         .unwrap_or_else(default_service_registry_path);
-    let mut reg = load_registry(&reg_path);
-    let targets: Vec<ManagedService> = if id_or_all.eq_ignore_ascii_case("all") {
-        let all = reg.services.values().cloned().collect();
-        reg.services.clear();
-        all
-    } else if let Some(svc) = reg.services.remove(id_or_all) {
-        vec![svc]
-    } else {
-        return Err(IosmuxError::Config(format!(
-            "managed service `{id_or_all}` not found"
-        )));
+    let targets: Vec<ManagedService> = {
+        let _lock = lock_registry(&reg_path)?;
+        let mut reg = load_registry(&reg_path);
+        let removed = if id_or_all.eq_ignore_ascii_case("all") {
+            let all = reg.services.values().cloned().collect();
+            reg.services.clear();
+            all
+        } else if let Some(svc) = reg.services.remove(id_or_all) {
+            vec![svc]
+        } else {
+            return Err(IosmuxError::Config(format!(
+                "managed service `{id_or_all}` not found"
+            )));
+        };
+        save_registry(&reg_path, &reg)?;
+        removed
     };
 
     let mut stopped = Vec::new();
@@ -657,7 +741,9 @@ pub async fn stop_managed_service(
             terminate_local_pid(tpid);
         }
         if let Some(host) = svc.ssh_host.as_deref() {
-            if svc.pid > 0 {
+            if svc.pid > 0
+                && let Ok(valid_host) = validate_ssh_host(host)
+            {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(8),
                     Command::new("ssh")
@@ -666,7 +752,8 @@ pub async fn stop_managed_service(
                             "BatchMode=yes",
                             "-o",
                             "ConnectTimeout=5",
-                            host,
+                            "--",
+                            valid_host,
                             &format!("kill -TERM {} 2>/dev/null || true", svc.pid),
                         ])
                         .stdout(Stdio::null())
@@ -681,7 +768,6 @@ pub async fn stop_managed_service(
         stopped.push(svc.id);
     }
 
-    save_registry(&reg_path, &reg)?;
     Ok(stopped)
 }
 
@@ -694,16 +780,20 @@ pub async fn read_managed_service_logs(
     let reg_path = registry_path
         .map(Path::to_path_buf)
         .unwrap_or_else(default_service_registry_path);
-    let reg = load_registry(&reg_path);
-    let svc = reg
-        .services
-        .get(id)
-        .ok_or_else(|| IosmuxError::Config(format!("managed service `{id}` not found")))?;
+    let svc = {
+        let _lock = lock_registry(&reg_path)?;
+        let reg = load_registry(&reg_path);
+        reg.services
+            .get(id)
+            .cloned()
+            .ok_or_else(|| IosmuxError::Config(format!("managed service `{id}` not found")))?
+    };
     let max_lines = lines.clamp(1, 500);
     if let Some(host) = svc.ssh_host.as_deref() {
+        let valid_host = validate_ssh_host(host)?;
         let remote_path = svc
             .log_path
-            .strip_prefix(&format!("{host}:"))
+            .strip_prefix(&format!("{valid_host}:"))
             .unwrap_or(&svc.log_path);
         let out = tokio::time::timeout(
             Duration::from_secs(10),
@@ -713,7 +803,8 @@ pub async fn read_managed_service_logs(
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=5",
-                    host,
+                    "--",
+                    valid_host,
                     &format!("tail -n {max_lines} {}", shell_escape(remote_path)),
                 ])
                 .stdout(Stdio::piped())
@@ -722,7 +813,7 @@ pub async fn read_managed_service_logs(
         )
         .await
         .map_err(|_| IosmuxError::Timeout {
-            cmd: format!("ssh {host} tail {remote_path}"),
+            cmd: format!("ssh {valid_host} tail {remote_path}"),
             timeout_secs: 10,
         })?
         .map_err(|e| IosmuxError::spawn_failed("ssh", e))?;
@@ -744,11 +835,14 @@ pub async fn probe_managed_service(
     let reg_path = registry_path
         .map(Path::to_path_buf)
         .unwrap_or_else(default_service_registry_path);
-    let reg = load_registry(&reg_path);
-    let svc = reg
-        .services
-        .get(id)
-        .ok_or_else(|| IosmuxError::Config(format!("managed service `{id}` not found")))?;
+    let svc = {
+        let _lock = lock_registry(&reg_path)?;
+        let reg = load_registry(&reg_path);
+        reg.services
+            .get(id)
+            .cloned()
+            .ok_or_else(|| IosmuxError::Config(format!("managed service `{id}` not found")))?
+    };
     let port = svc
         .local_port
         .ok_or_else(|| IosmuxError::Config(format!("service `{id}` has no local port")))?;
@@ -940,5 +1034,101 @@ mod tests {
         // Always reap child cleanly.
         let _ = child.wait();
         assert!(became_zombie, "child should have entered zombie state");
+    }
+
+    #[tokio::test]
+    async fn validates_service_id_ssh_host_and_remote_no_tunnel_liveness() {
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-svc-val-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let reg_path = dir.join("services.json");
+
+        // Reject unsafe service IDs (path traversal / separators / empty).
+        for bad_id in ["", "   ", "../evil", "a/b", "a\\b"] {
+            let spec = ServiceStartSpec {
+                backend: ServiceBackend::ServeSim,
+                id: Some(bad_id.into()),
+                port: Some(13201),
+                remote_port: None,
+                udid: None,
+                project_dir: None,
+                ssh_host: None,
+                extra_args: vec![],
+                log_path: None,
+                no_tunnel: false,
+            };
+            assert!(
+                start_managed_service(Some(&reg_path), &spec).await.is_err(),
+                "expected bad service id `{bad_id}` to fail"
+            );
+        }
+
+        // Reject option-like or empty ssh_host.
+        for bad_host in ["", "  ", "-oProxyCommand=evil"] {
+            let spec = ServiceStartSpec {
+                backend: ServiceBackend::ServeSim,
+                id: Some("safe-id".into()),
+                port: Some(13202),
+                remote_port: None,
+                udid: None,
+                project_dir: None,
+                ssh_host: Some(bad_host.into()),
+                extra_args: vec![],
+                log_path: None,
+                no_tunnel: false,
+            };
+            assert!(
+                start_managed_service(Some(&reg_path), &spec).await.is_err(),
+                "expected bad ssh_host `{bad_host}` to fail"
+            );
+        }
+
+        // Remote no_tunnel service with pid > 0 is consistently considered alive by both
+        // `list_managed_services` and `start_managed_service`.
+        let reg = ServiceRegistryFile {
+            services: BTreeMap::from([(
+                "remote-notunnel".to_string(),
+                ManagedService {
+                    id: "remote-notunnel".into(),
+                    backend: ServiceBackend::ServeSim,
+                    pid: 4242,
+                    tunnel_pid: None,
+                    local_port: Some(13203),
+                    remote_port: Some(3200),
+                    url: Some("http://127.0.0.1:13203".into()),
+                    ssh_host: Some("macbox".into()),
+                    log_path: "macbox:/tmp/iosmux-svc-remote-notunnel.log".into(),
+                    command: vec!["serve-sim".into()],
+                    started_at: Utc::now().to_rfc3339(),
+                    alive: true,
+                },
+            )]),
+        };
+        save_registry(&reg_path, &reg).unwrap();
+        let listed = list_managed_services(Some(&reg_path), false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].alive);
+
+        let dup_spec = ServiceStartSpec {
+            backend: ServiceBackend::ServeSim,
+            id: Some("remote-notunnel".into()),
+            port: Some(13203),
+            remote_port: Some(3200),
+            udid: None,
+            project_dir: None,
+            ssh_host: Some("macbox".into()),
+            extra_args: vec![],
+            log_path: None,
+            no_tunnel: true,
+        };
+        let err = start_managed_service(Some(&reg_path), &dup_spec)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already running"), "err={err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

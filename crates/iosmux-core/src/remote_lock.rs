@@ -19,7 +19,6 @@
 //! release on `Drop`).
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -166,39 +165,8 @@ pub fn sanitize_lock_segment(raw: &str) -> String {
     }
 }
 
-/// Best-effort local hostname detection (`HOSTNAME` -> `/etc/hostname` -> `libc::gethostname`).
-pub fn local_hostname() -> String {
-    if let Ok(env_h) = std::env::var("HOSTNAME") {
-        let trimmed = env_h.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Ok(file_h) = std::fs::read_to_string("/etc/hostname") {
-        let trimmed = file_h.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    #[cfg(unix)]
-    {
-        let mut buf = [0 as libc::c_char; 256];
-        // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes; we guarantee NUL termination below.
-        let rc = unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len() - 1) };
-        if rc == 0 {
-            buf[buf.len() - 1] = 0;
-            // SAFETY: `buf` is NUL-terminated.
-            let name = unsafe { CStr::from_ptr(buf.as_ptr()) }
-                .to_string_lossy()
-                .trim()
-                .to_string();
-            if !name.is_empty() {
-                return name;
-            }
-        }
-    }
-    "localhost".to_string()
-}
+/// Best-effort local hostname detection (shared with `crate::sessions::local_hostname`).
+pub use crate::sessions::local_hostname;
 
 fn generate_lock_id(client_host: &str, phase: RemoteLockPhase) -> String {
     let seq = LOCK_ID_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -238,18 +206,20 @@ def format_lease(item):
     }
 
 def read_state():
-    if not os.path.exists(state_path):
-        return []
     try:
         with open(state_path, "r", encoding="utf-8") as fh:
             raw = fh.read().strip()
-        if not raw:
-            return []
-        data = json.loads(raw)
-        leases = data.get("leases", [])
-        return leases if isinstance(leases, list) else []
-    except Exception:
+    except FileNotFoundError:
         return []
+    if not raw:
+        return []
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("corrupt remote lock state: expected JSON object")
+    leases = data.get("leases", [])
+    if not isinstance(leases, list):
+        raise ValueError("corrupt remote lock state: leases must be a list")
+    return leases
 
 def write_state(leases):
     tmp_path = "%s.tmp.%d" % (state_path, os.getpid())
@@ -1658,6 +1628,39 @@ mod tests {
         }
 
         build.release().await.unwrap();
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn python_coordinator_fails_closed_on_corrupt_state_json() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "iosmux-remote-py-corrupt-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let lock_dir = base_dir.join("macbox-corrupt");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        let state_path = lock_dir.join("state.json");
+        std::fs::write(&state_path, "{corrupt json").unwrap();
+
+        let transport = Arc::new(SshRemoteLockTransport::local_with_base_dir(
+            base_dir.display().to_string(),
+        ));
+        let lock =
+            RemoteHostLock::with_transport("macbox-corrupt", transport).with_client_host("host-a");
+
+        // Must fail closed rather than silently returning [] and wiping state.json.
+        assert!(lock.inspect().await.is_err());
+        assert!(
+            lock.try_acquire(RemoteLockPhase::Build, 2, "archive")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&state_path).unwrap(),
+            "{corrupt json"
+        );
+
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

@@ -9,6 +9,7 @@ pub mod driver;
 pub mod ecosystem;
 pub mod error;
 pub mod flow;
+pub mod http_util;
 pub mod inspect;
 pub mod launch;
 pub mod lease;
@@ -22,6 +23,7 @@ pub mod resilience;
 pub mod router;
 pub mod selector;
 pub mod sessions;
+pub mod shell;
 pub mod ship;
 pub mod shrink;
 pub mod sim_guard;
@@ -83,7 +85,7 @@ pub use maestro::{export_maestro_yaml, import_maestro_yaml};
 pub use phase_lock::{
     BuildPermit, ColdBootPermit, CrawlPermit, HostLockFileStatus, HostLockInspection,
     HostLockProbe, HostPhaseGuard, HostPhaseManager, LockHolderInfo, StaleLockCleanupReport,
-    UploadPermit, break_stale_locks, default_lock_dir, inspect_host_locks, probe_host_locks,
+    UploadPermit, break_stale_locks, default_lock_dir, inspect_host_locks,
 };
 pub use preflight::{
     HostPreflightProbe, HostPreflightReport, HostRemediationAction, LinuxSwapSummary,
@@ -107,7 +109,7 @@ pub use remote_lock::{
 };
 pub use report::{
     escape_html, inline_jpeg_data_uri, render_crawl_html, render_flow_trace_html,
-    render_matrix_html,
+    render_matrix_html, render_multi_flow_html, render_report_auto,
 };
 pub use resilience::{ResilienceConfig, ResilienceMetrics, ResilientDriver, is_transient_error};
 pub use router::TaskRouter;
@@ -120,6 +122,7 @@ pub use sessions::{
     default_service_registry_path, is_local_pid_alive, list_managed_services,
     probe_managed_service, read_managed_service_logs, start_managed_service, stop_managed_service,
 };
+pub use shell::{scrub_secret, scrub_secret_in_error, shell_escape, validate_ssh_host};
 pub use ship::{
     ArchiveOptions, ArchiveReport, ShipDestination, ShipHostLockInfo, ShipLockPhase, ShipOptions,
     ShipReport, ShipStageResult, build_archive_command, build_export_archive_command,

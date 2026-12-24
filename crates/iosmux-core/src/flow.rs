@@ -22,24 +22,39 @@ use crate::types::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowSpec {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
     pub steps: Vec<FlowStep>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_default_retry_delay_ms(v: &u64) -> bool {
+    *v == 0 || *v == default_retry_delay_ms()
 }
 
 /// One step in a declarative iOS test flow.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FlowStep {
     pub op: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub retries: usize,
-    #[serde(default = "default_retry_delay_ms")]
+    #[serde(
+        default = "default_retry_delay_ms",
+        skip_serializing_if = "is_default_retry_delay_ms"
+    )]
     pub retry_delay_ms: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub continue_on_error: bool,
     // Control-flow & scoping fields (Round 21)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,65 +68,66 @@ pub struct FlowStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include: Option<String>,
     // Action-specific fields (flat for ergonomic TOML authoring)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub secret: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ratio: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub gone: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contains: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_contains: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lat: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lon: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub clear: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_errors: Option<usize>,
-    #[serde(default)]
-    pub fields: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub submit: bool,
-    #[serde(default)]
+    // Table fields MUST stay after scalar fields for TOML serialization.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
 }
 
@@ -1191,100 +1207,43 @@ pub fn compile_session_to_flow(name: &str, actions: &[RecordedAction]) -> FlowSp
     }
 }
 
-/// Serialize a `FlowSpec` to clean TOML (stripping default/empty fields for readability).
+fn strip_json_nulls(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            for v in map.values_mut() {
+                strip_json_nulls(v);
+            }
+        }
+        Value::Array(arr) => {
+            arr.retain(|v| !v.is_null());
+            for v in arr.iter_mut() {
+                strip_json_nulls(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Serialize a `FlowSpec` to clean, valid TOML via `toml::to_string_pretty` so every
+/// populated `FlowStep` field and TOML escape sequence round-trips losslessly.
 pub fn render_flow_toml(spec: &FlowSpec) -> Result<String> {
-    let mut out = String::new();
-    out.push_str(&format!("name = {:?}\n", spec.name));
-    if let Some(ref bid) = spec.bundle_id {
-        out.push_str(&format!("bundle_id = {:?}\n", bid));
-    }
-    if !spec.vars.is_empty() {
-        out.push_str("\n[vars]\n");
-        for (k, v) in &spec.vars {
-            out.push_str(&format!("{k} = {:?}\n", v));
+    let out = match toml::to_string_pretty(spec) {
+        Ok(s) => s,
+        Err(primary_err) => {
+            // TOML has no `null`; retry after stripping JSON nulls inside any `payload`.
+            let mut sanitized = spec.clone();
+            for step in &mut sanitized.steps {
+                if let Some(ref mut payload) = step.payload {
+                    strip_json_nulls(payload);
+                }
+            }
+            toml::to_string_pretty(&sanitized).map_err(|e| IosmuxError::Parse {
+                context: "compiled flow TOML serialization".into(),
+                detail: format!("{primary_err} (fallback: {e})"),
+            })?
         }
-    }
-    for s in &spec.steps {
-        out.push_str("\n[[steps]]\n");
-        out.push_str(&format!("op = {:?}\n", s.op));
-        if let Some(ref v) = s.name {
-            out.push_str(&format!("name = {:?}\n", v));
-        }
-        if let Some(ref v) = s.bundle_id {
-            out.push_str(&format!("bundle_id = {:?}\n", v));
-        }
-        if let Some(ref v) = s.text {
-            out.push_str(&format!("text = {:?}\n", v));
-        }
-        if let Some(ref v) = s.ref_id {
-            out.push_str(&format!("ref_id = {:?}\n", v));
-        }
-        if let (Some(x), Some(y)) = (s.x, s.y) {
-            out.push_str(&format!("x = {x:.1}\ny = {y:.1}\n"));
-        }
-        if s.secret {
-            out.push_str("secret = true\n");
-        }
-        if let Some(ref v) = s.key {
-            out.push_str(&format!("key = {:?}\n", v));
-        }
-        if let Some(ref v) = s.direction {
-            out.push_str(&format!("direction = {:?}\n", v));
-        }
-        if let Some(v) = s.ratio {
-            out.push_str(&format!("ratio = {v:.2}\n"));
-        }
-        if let Some(ref v) = s.url {
-            out.push_str(&format!("url = {:?}\n", v));
-        }
-        if let Some(v) = s.timeout_secs {
-            out.push_str(&format!("timeout_secs = {v}\n"));
-        }
-        if s.gone {
-            out.push_str("gone = true\n");
-        }
-        if !s.contains.is_empty() {
-            let arr: Vec<String> = s.contains.iter().map(|c| format!("{c:?}")).collect();
-            out.push_str(&format!("contains = [{}]\n", arr.join(", ")));
-        }
-        if !s.not_contains.is_empty() {
-            let arr: Vec<String> = s.not_contains.iter().map(|c| format!("{c:?}")).collect();
-            out.push_str(&format!("not_contains = [{}]\n", arr.join(", ")));
-        }
-        if let Some(ref v) = s.mode {
-            out.push_str(&format!("mode = {:?}\n", v));
-        }
-        if let Some(ref v) = s.size {
-            out.push_str(&format!("size = {:?}\n", v));
-        }
-        if let Some(ref v) = s.inside {
-            out.push_str(&format!("inside = {:?}\n", v));
-        }
-        if let Some(ref v) = s.if_visible {
-            out.push_str(&format!("if_visible = {:?}\n", v));
-        }
-        if let Some(v) = s.repeat {
-            out.push_str(&format!("repeat = {v}\n"));
-        }
-        if let Some(ref v) = s.until_visible {
-            out.push_str(&format!("until_visible = {:?}\n", v));
-        }
-        if let Some(ref v) = s.action {
-            out.push_str(&format!("action = {:?}\n", v));
-        }
-        if let Some(ref v) = s.service {
-            out.push_str(&format!("service = {:?}\n", v));
-        }
-        if let (Some(lat), Some(lon)) = (s.lat, s.lon) {
-            out.push_str(&format!("lat = {lat}\nlon = {lon}\n"));
-        }
-        if s.clear {
-            out.push_str("clear = true\n");
-        }
-        if let Some(v) = s.max_errors {
-            out.push_str(&format!("max_errors = {v}\n"));
-        }
-    }
+    };
     // Validate round-trip parse before returning
     let _: FlowSpec = toml::from_str(&out).map_err(|e| IosmuxError::Parse {
         context: "compiled flow TOML self-check".into(),
@@ -1464,6 +1423,55 @@ contains = ["About"]
         assert!(toml_text.contains("button:General"));
         let reparsed: FlowSpec = toml::from_str(&toml_text).unwrap();
         assert_eq!(reparsed.steps.len(), 4);
+    }
+
+    #[test]
+    fn render_flow_toml_preserves_all_step_fields_and_toml_escapes() {
+        let mut fields = BTreeMap::new();
+        fields.insert("Email".into(), "a\"b\\c\nd".into());
+        let spec = FlowSpec {
+            name: "full-roundtrip".into(),
+            bundle_id: Some("com.example.App".into()),
+            vars: BTreeMap::from([("my-var.1".into(), "val'quote".into())]),
+            steps: vec![FlowStep {
+                op: "fill".into(),
+                retries: 3,
+                retry_delay_ms: 900,
+                continue_on_error: true,
+                duration_ms: Some(1200),
+                orientation: Some("landscape_left".into()),
+                hardware: Some("volume_up".into()),
+                kind: Some("face".into()),
+                out_path: Some("shots/out.png".into()),
+                include: Some("sub.toml".into()),
+                submit: true,
+                fields,
+                payload: Some(serde_json::json!({"aps": {"alert": "hi", "extra": null}})),
+                ..FlowStep::default()
+            }],
+        };
+        let toml_text = render_flow_toml(&spec).unwrap();
+        let parsed: FlowSpec = toml::from_str(&toml_text).unwrap();
+        assert_eq!(parsed.steps.len(), 1);
+        let st = &parsed.steps[0];
+        assert_eq!(st.retries, 3);
+        assert_eq!(st.retry_delay_ms, 900);
+        assert!(st.continue_on_error);
+        assert_eq!(st.duration_ms, Some(1200));
+        assert_eq!(st.orientation.as_deref(), Some("landscape_left"));
+        assert_eq!(st.hardware.as_deref(), Some("volume_up"));
+        assert_eq!(st.kind.as_deref(), Some("face"));
+        assert_eq!(st.out_path.as_deref(), Some("shots/out.png"));
+        assert_eq!(st.include.as_deref(), Some("sub.toml"));
+        assert!(st.submit);
+        assert_eq!(
+            st.fields.get("Email").map(String::as_str),
+            Some("a\"b\\c\nd")
+        );
+        assert_eq!(
+            st.payload.as_ref().and_then(|p| p["aps"]["alert"].as_str()),
+            Some("hi")
+        );
     }
 
     #[test]

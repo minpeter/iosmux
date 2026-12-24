@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::base64;
 use crate::crawler::CrawlReport;
+use crate::error::{IosmuxError, Result};
 use crate::flow::FlowRunReport;
 use crate::som::downscale_rgb;
 
@@ -320,7 +321,13 @@ pub fn render_matrix_html(matrix: &Value) -> String {
         } else {
             "FAIL"
         },
-        if dm_pass { "ok" } else { "err" },
+        if dm_checks.is_empty() {
+            ""
+        } else if dm_pass {
+            "ok"
+        } else {
+            "err"
+        },
     );
     kpi(
         &mut html,
@@ -597,7 +604,10 @@ pub fn render_flow_trace_html(report: &FlowRunReport) -> String {
 
     let steps_json = serde_json::to_string(&step_payloads)
         .unwrap_or_else(|_| "[]".into())
-        .replace("</", "<\\/");
+        .replace("</", "<\\/")
+        .replace("<!--", "<\\!--")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     html.push_str(&format!(
         r#"<script>
 const STEPS = {steps_json};
@@ -609,6 +619,13 @@ const detailEl = document.getElementById('stage-detail');
 const toggleBtn = document.getElementById('btn-toggle');
 const playBtn = document.getElementById('btn-play');
 function esc(s){{return String(s??'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c]));}}
+function selectStep(i){{
+  if(!STEPS.length) return;
+  const clamped = Math.max(0, Math.min(STEPS.length-1, i));
+  const s = STEPS[clamped];
+  showBefore = Boolean(s.tap_pct && s.before_uri);
+  render(clamped);
+}}
 function render(i){{
   if(!STEPS.length) return;
   cur = Math.max(0, Math.min(STEPS.length-1, i));
@@ -634,21 +651,165 @@ function render(i){{
   if(s.error) info += '<div style="color:var(--err);margin-top:6px">Error: '+esc(s.error)+'</div>';
   detailEl.innerHTML = info;
 }}
-rows.forEach((r,idx)=>r.addEventListener('click',()=>{{showBefore=false;render(idx);}}));
-document.getElementById('btn-prev').addEventListener('click',()=>{{showBefore=false;render(cur-1);}});
-document.getElementById('btn-next').addEventListener('click',()=>{{showBefore=false;render(cur+1);}});
+rows.forEach((r,idx)=>r.addEventListener('click',()=>selectStep(idx)));
+document.getElementById('btn-prev').addEventListener('click',()=>selectStep(cur-1));
+document.getElementById('btn-next').addEventListener('click',()=>selectStep(cur+1));
 toggleBtn.addEventListener('click',()=>{{showBefore=!showBefore;render(cur);}});
 playBtn.addEventListener('click',()=>{{
   if(timer){{clearInterval(timer);timer=null;playBtn.textContent='▶ Replay';return;}}
   playBtn.textContent='⏸ Pause';
   let idx = cur >= STEPS.length-1 ? 0 : cur;
-  render(idx);
-  timer = setInterval(()=>{{if(cur>=STEPS.length-1){{clearInterval(timer);timer=null;playBtn.textContent='▶ Replay';return;}} render(cur+1);}}, 900);
+  selectStep(idx);
+  timer = setInterval(()=>{{if(cur>=STEPS.length-1){{clearInterval(timer);timer=null;playBtn.textContent='▶ Replay';return;}} selectStep(cur+1);}}, 900);
 }});
-document.addEventListener('keydown',e=>{{if(e.key==='ArrowLeft')render(cur-1);if(e.key==='ArrowRight')render(cur+1);}});
-render(0);
+document.addEventListener('keydown',e=>{{if(e.key==='ArrowLeft')selectStep(cur-1);if(e.key==='ArrowRight')selectStep(cur+1);}});
+selectStep(0);
 </script></body></html>"#
     ));
+    html
+}
+
+/// Auto-detect report JSON kind (`flow`, `flow-multi`, `crawl`, or `matrix`) and render a
+/// self-contained HTML dashboard. Returns an explicit error for unrecognized JSON structures
+/// instead of silently emitting an empty matrix dashboard.
+pub fn render_report_auto(val: &Value) -> Result<(String, &'static str)> {
+    if val.get("flow_name").is_some() && val.get("steps").and_then(Value::as_array).is_some() {
+        let trace: FlowRunReport = serde_json::from_value(val.clone())?;
+        return Ok((render_flow_trace_html(&trace), "flow"));
+    }
+    if let Some(reports_arr) = val.get("reports").and_then(Value::as_array) {
+        if reports_arr.is_empty() {
+            return Err(IosmuxError::Parse {
+                context: "report".into(),
+                detail: "multi-device flow report contains an empty `reports` array".into(),
+            });
+        }
+        let reports: Vec<FlowRunReport> =
+            serde_json::from_value(Value::Array(reports_arr.clone()))?;
+        if reports.len() == 1 {
+            return Ok((render_flow_trace_html(&reports[0]), "flow"));
+        }
+        return Ok((render_multi_flow_html(&reports), "flow-multi"));
+    }
+    if val.get("screens").and_then(Value::as_array).is_some()
+        && val.get("transitions").and_then(Value::as_array).is_some()
+    {
+        let crawl: CrawlReport = serde_json::from_value(val.clone())?;
+        return Ok((render_crawl_html(&crawl), "crawl"));
+    }
+    if val.get("cells").and_then(Value::as_array).is_some() {
+        return Ok((render_matrix_html(val), "matrix"));
+    }
+    Err(IosmuxError::Parse {
+        context: "report".into(),
+        detail: "unrecognized report JSON: expected a FlowRunReport (`flow_name` + `steps`), \
+         multi-device `iosmux run --json` output (`reports`), CrawlReport (`screens` + `transitions`), \
+         or MatrixReport (`cells`)"
+            .into(),
+    })
+}
+
+/// Render a self-contained HTML summary dashboard for multi-device `iosmux run --json` reports.
+pub fn render_multi_flow_html(reports: &[FlowRunReport]) -> String {
+    let flow_name = reports
+        .first()
+        .map(|r| r.flow_name.as_str())
+        .unwrap_or("flow");
+    let total_devices = reports.len();
+    let passed_devices = reports.iter().filter(|r| r.passed).count();
+    let failed_devices = total_devices.saturating_sub(passed_devices);
+    let total_elapsed_ms: u64 = reports.iter().map(|r| r.elapsed_ms).sum();
+
+    let mut html = String::with_capacity(24 * 1024);
+    html.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">");
+    html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+    html.push_str(&format!(
+        "<title>iosmux Multi-Device Flow Report — {}</title><style>{REPORT_CSS}</style></head><body>",
+        escape_html(flow_name)
+    ));
+    html.push_str(&format!(
+        "<h1>iosmux Multi-Device Flow Report — {}</h1><div class=\"meta\">Devices: <b>{}</b> · Passed: <b>{}</b> · Failed: <b>{}</b> · Combined Time: {:.1}s</div>",
+        escape_html(flow_name),
+        total_devices,
+        passed_devices,
+        failed_devices,
+        total_elapsed_ms as f64 / 1000.0
+    ));
+    html.push_str("<div class=\"kpi-grid\">");
+    kpi(&mut html, "Devices", &total_devices.to_string(), "");
+    kpi(
+        &mut html,
+        "Passed",
+        &passed_devices.to_string(),
+        if passed_devices == total_devices {
+            "ok"
+        } else {
+            "warn"
+        },
+    );
+    kpi(
+        &mut html,
+        "Failed",
+        &failed_devices.to_string(),
+        if failed_devices == 0 { "ok" } else { "err" },
+    );
+    kpi(
+        &mut html,
+        "Combined Time",
+        &format!("{:.1}s", total_elapsed_ms as f64 / 1000.0),
+        "",
+    );
+    html.push_str("</div>");
+
+    html.push_str("<h2>Per-Device Results</h2><table><thead><tr><th>Device</th><th>Status</th><th>Steps</th><th>Elapsed</th><th>First Error</th></tr></thead><tbody>");
+    for rep in reports {
+        let badge = if rep.passed {
+            "<span class=\"badge ok\">PASS</span>"
+        } else {
+            "<span class=\"badge err\">FAIL</span>"
+        };
+        let first_err = rep
+            .steps
+            .iter()
+            .find_map(|s| s.error.as_deref())
+            .unwrap_or("—");
+        html.push_str(&format!(
+            "<tr><td><b>{}</b></td><td>{badge}</td><td>{}/{}</td><td>{:.2}s</td><td>{}</td></tr>",
+            escape_html(&rep.device_id),
+            rep.passed_steps,
+            rep.total_steps,
+            rep.elapsed_ms as f64 / 1000.0,
+            escape_html(first_err)
+        ));
+    }
+    html.push_str("</tbody></table>");
+
+    for rep in reports {
+        html.push_str(&format!(
+            "<h2>{} — Step Breakdown</h2><table><thead><tr><th>#</th><th>Step</th><th>Op</th><th>Status</th><th>Elapsed</th><th>Error</th></tr></thead><tbody>",
+            escape_html(&rep.device_id)
+        ));
+        for step in &rep.steps {
+            let badge = if step.skipped {
+                "<span class=\"badge warn\">SKIP</span>"
+            } else if step.passed {
+                "<span class=\"badge ok\">PASS</span>"
+            } else {
+                "<span class=\"badge err\">FAIL</span>"
+            };
+            html.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{badge}</td><td>{} ms</td><td>{}</td></tr>",
+                step.index,
+                escape_html(&step.name),
+                escape_html(&step.op),
+                step.elapsed_ms,
+                escape_html(step.error.as_deref().unwrap_or("—"))
+            ));
+        }
+        html.push_str("</tbody></table>");
+    }
+
+    html.push_str("</body></html>");
     html
 }
 
@@ -695,5 +856,118 @@ mod tests {
         assert!(!html.contains("<b>tiny</b>"));
         assert!(html.contains("&lt;b&gt;tiny&lt;/b&gt;"));
         assert!(html.contains("ADAPTED"));
+
+        // Empty dark_mode_checks should render neutral N/A (not bright red `err`)
+        let matrix_no_dm = json!({
+            "device_id": "x86sim-local",
+            "bundle_id": "com.example.app",
+            "elapsed_ms": 1000,
+            "cells": [],
+            "dark_mode_checks": []
+        });
+        let html_no_dm = render_matrix_html(&matrix_no_dm);
+        assert!(html_no_dm.contains("<div class=\"val \">N/A</div>"));
+        assert!(!html_no_dm.contains("<div class=\"val err\">N/A</div>"));
+    }
+
+    #[test]
+    fn flow_trace_html_escapes_script_hazards_and_defaults_before_view_for_taps() {
+        let rep = FlowRunReport {
+            flow_name: "trace".into(),
+            device_id: "sim-1".into(),
+            passed: false,
+            total_steps: 1,
+            passed_steps: 0,
+            failed_steps: 1,
+            elapsed_ms: 50,
+            point_width: 393.0,
+            point_height: 852.0,
+            steps: vec![crate::flow::FlowStepResult {
+                index: 1,
+                name: "<!--</script>\u{2028}\u{2029}".into(),
+                op: "tap".into(),
+                passed: false,
+                skipped: false,
+                attempts: 1,
+                elapsed_ms: 50,
+                error: Some("bad <!--</script>".into()),
+                failure_screenshot: None,
+                before_screenshot: None,
+                after_screenshot: None,
+                tap_point: Some((100.0, 200.0)),
+                screen_identity: None,
+            }],
+        };
+        let html = render_flow_trace_html(&rep);
+        assert!(!html.contains("<!--</script>"));
+        assert!(html.contains("<\\!--<\\/script>"));
+        assert!(html.contains("\\u2028\\u2029"));
+        assert!(html.contains("showBefore = Boolean(s.tap_pct && s.before_uri)"));
+    }
+
+    #[test]
+    fn render_report_auto_dispatches_all_kinds_and_rejects_unknown_json() {
+        let single_wrap = json!({
+            "devices": 1,
+            "reports": [{
+                "flow_name": "smoke",
+                "device_id": "sim-iphone",
+                "passed": true,
+                "total_steps": 1,
+                "passed_steps": 1,
+                "failed_steps": 0,
+                "elapsed_ms": 120,
+                "point_width": 393.0,
+                "point_height": 852.0,
+                "steps": [{
+                    "index": 1,
+                    "name": "open",
+                    "op": "open",
+                    "passed": true,
+                    "skipped": false,
+                    "attempts": 1,
+                    "elapsed_ms": 120
+                }]
+            }]
+        });
+        let (html, kind) = render_report_auto(&single_wrap).unwrap();
+        assert_eq!(kind, "flow");
+        assert!(html.contains("smoke"));
+        assert!(!html.contains("iosmux QA Matrix"));
+
+        let multi_wrap = json!({
+            "devices": 2,
+            "reports": [
+                single_wrap["reports"][0].clone(),
+                {
+                    "flow_name": "smoke",
+                    "device_id": "x86sim-local",
+                    "passed": false,
+                    "total_steps": 1,
+                    "passed_steps": 0,
+                    "failed_steps": 1,
+                    "elapsed_ms": 200,
+                    "point_width": 393.0,
+                    "point_height": 852.0,
+                    "steps": [{
+                        "index": 1,
+                        "name": "open",
+                        "op": "open",
+                        "passed": false,
+                        "skipped": false,
+                        "attempts": 1,
+                        "elapsed_ms": 200,
+                        "error": "<boom>"
+                    }]
+                }
+            ]
+        });
+        let (html_m, kind_m) = render_report_auto(&multi_wrap).unwrap();
+        assert_eq!(kind_m, "flow-multi");
+        assert!(html_m.contains("Multi-Device Flow Report"));
+        assert!(html_m.contains("&lt;boom&gt;"));
+
+        let err = render_report_auto(&json!({"hello": "world"})).unwrap_err();
+        assert!(err.to_string().contains("unrecognized report JSON"));
     }
 }

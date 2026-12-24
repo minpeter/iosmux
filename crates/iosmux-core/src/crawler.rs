@@ -17,8 +17,8 @@ use crate::error::Result;
 use crate::som::render_som_overlay;
 use crate::types::{AxNode, AxSnapshot, KeyAction, RgbFrame, TapTarget};
 use crate::vision::{
-    ContrastFinding, ScreenHealthHeuristic, analyze_screen_health, dhash64, estimate_ax_contrast,
-    format_dhash, hamming_distance,
+    ContrastFinding, ScreenHealthHeuristic, analyze_screen_health, estimate_ax_contrast,
+    hamming_distance,
 };
 
 /// Configuration for an autonomous exploratory app crawl.
@@ -327,7 +327,8 @@ pub async fn crawl_app(drv: &dyn IosDriver, opts: &CrawlOptions) -> Result<Crawl
            -> Result<(String, AxSnapshot, bool)> {
         let snap = drv.snapshot_ax().await?;
         let frame = capture_rgb_frame(drv, &tmp_png).await?;
-        let hash = dhash64(frame.width, frame.height, &frame.rgb, true);
+        let health = analyze_screen_health(frame.width, frame.height, &frame.rgb);
+        let hash = u64::from_str_radix(&health.dhash_hex, 16).unwrap_or(0);
 
         // Match against existing discovered screens (exact identity + close perceptual hash).
         for (sid, ident, prev_hash) in screen_hashes.iter() {
@@ -357,7 +358,6 @@ pub async fn crawl_app(drv: &dyn IosDriver, opts: &CrawlOptions) -> Result<Crawl
         };
 
         let audit = audit_ax_snapshot(&snap);
-        let health = analyze_screen_health(frame.width, frame.height, &frame.rgb);
         let contrast_findings = if opts.check_contrast {
             estimate_ax_contrast(frame.width, frame.height, &frame.rgb, &snap, 4.5)
         } else {
@@ -368,7 +368,7 @@ pub async fn crawl_app(drv: &dyn IosDriver, opts: &CrawlOptions) -> Result<Crawl
             screen_id: sid.clone(),
             screen_identity: snap.screen_identity.clone(),
             rev: snap.rev.clone(),
-            dhash_hex: format_dhash(hash),
+            dhash_hex: health.dhash_hex.clone(),
             front_bundle_id: snap.front_bundle_id.clone(),
             raw_png,
             som_png,

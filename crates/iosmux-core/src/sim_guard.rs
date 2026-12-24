@@ -445,14 +445,14 @@ const DAEMON_SIGNATURE_RULES: &[DaemonSignatureRule] = &[
     DaemonSignatureRule {
         service_group: "assets",
         x86sim_need: Some("assets"),
-        allow_simslim_except: true,
+        allow_simslim_except: false,
         patterns: &["com.apple.mobileassetd", "mobileassetd", "aserrordomain"],
         remediation: "Pass `--needs assets` on x86sim pool or keep asset daemons enabled for MobileAsset downloads.",
     },
     DaemonSignatureRule {
         service_group: "bgtask",
         x86sim_need: Some("bgtask"),
-        allow_simslim_except: true,
+        allow_simslim_except: false,
         patterns: &["bgtaskscheduler", "com.apple.dasd", "duetexpertd"],
         remediation: "Pass `--needs bgtask` on x86sim pool or keep background scheduler daemons enabled.",
     },
@@ -513,7 +513,11 @@ pub fn diagnose_disabled_daemon_logs(
             if let Some(&sig) = rule.patterns.iter().find(|p| lower.contains(**p)) {
                 matched_groups.insert(rule.service_group);
                 let evidence = if trimmed.len() > 220 {
-                    format!("{}...", &trimmed[..220])
+                    let mut end = 220;
+                    while end > 0 && !trimmed.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}...", &trimmed[..end])
                 } else {
                     trimmed.to_string()
                 };
@@ -673,6 +677,40 @@ Pages purgeable:                           9715.
         assert!(
             diag.recommended_x86sim_needs
                 .contains(&"widgets".to_string())
+        );
+    }
+
+    #[test]
+    fn diagnoses_multibyte_utf8_logs_without_panicking_and_scopes_assets_bgtask() {
+        let prefix = "Error: com.apple.storekitd failed: ";
+        let long_utf8 = format!("{prefix}{}", "한".repeat(100));
+        let logs = format!(
+            "{long_utf8}\nError: com.apple.mobileassetd unavailable\nError: bgtaskscheduler failed\n"
+        );
+        let diag = diagnose_disabled_daemon_logs(&logs, &[]);
+        assert_eq!(diag.findings.len(), 3);
+        assert!(diag.findings[0].evidence_line.ends_with("..."));
+        assert!(
+            diag.recommended_simslim_except
+                .contains(&"store".to_string())
+        );
+        assert!(
+            !diag
+                .recommended_simslim_except
+                .contains(&"assets".to_string())
+        );
+        assert!(
+            !diag
+                .recommended_simslim_except
+                .contains(&"bgtask".to_string())
+        );
+        assert!(
+            diag.recommended_x86sim_needs
+                .contains(&"assets".to_string())
+        );
+        assert!(
+            diag.recommended_x86sim_needs
+                .contains(&"bgtask".to_string())
         );
     }
 }

@@ -148,11 +148,48 @@ fn exec_action_label(action: &ExecAction) -> &'static str {
     }
 }
 
+async fn acquire_exec_lease(
+    lease_mgr: &LeaseManager,
+    device_id: &str,
+    owner: &str,
+    action_label: &str,
+    wait_lease: u64,
+) -> Result<(Option<String>, Option<iosmux_core::DeviceLease>)> {
+    let already_held = lease_mgr.list().ok().is_some_and(|leases| {
+        leases
+            .iter()
+            .any(|l| l.device_id == device_id && l.owner == owner)
+    });
+    let note = Some(format!("cli:exec:{action_label}"));
+    let acquired = if wait_lease > 0 && !already_held && LeaseManager::auto_lease_enabled() {
+        Some(
+            lease_mgr
+                .acquire_wait(
+                    device_id,
+                    owner,
+                    DEFAULT_AUTO_LEASE_TTL_SECS,
+                    note,
+                    wait_lease.min(3600),
+                )
+                .await?,
+        )
+    } else {
+        lease_mgr.ensure_auto_lease(device_id, owner, DEFAULT_AUTO_LEASE_TTL_SECS, note)?
+    };
+    let to_release = if !already_held && acquired.is_some() {
+        Some(owner.to_string())
+    } else {
+        None
+    };
+    Ok((to_release, acquired))
+}
+
 async fn exec_single_device(
     dev: &DeviceConfig,
     cfg: &IosmuxConfig,
     phase_mgr: &HostPhaseManager,
     action: &ExecAction,
+    wait_lease: u64,
     json_mode: bool,
 ) -> Result<Value> {
     let drv = build_driver(dev, cfg)?;
@@ -167,22 +204,22 @@ async fn exec_single_device(
     let lease_mgr = LeaseManager::default_store();
     let (transient_lease_owner, acquired_lease) = if !exec_action_is_read_only(action) {
         let owner = LeaseManager::default_owner("iosmux-cli");
-        let already_held = lease_mgr.list().ok().is_some_and(|leases| {
-            leases
-                .iter()
-                .any(|l| l.device_id == dev.id && l.owner == owner)
-        });
-        let acquired = lease_mgr.ensure_auto_lease(
-            &dev.id,
-            &owner,
-            DEFAULT_AUTO_LEASE_TTL_SECS,
-            Some(format!("cli:exec:{action_label}")),
-        )?;
-        let to_release = if !already_held && acquired.is_some() {
-            Some(owner)
-        } else {
-            None
-        };
+        let (to_release, acquired) =
+            acquire_exec_lease(&lease_mgr, &dev.id, &owner, action_label, wait_lease).await?;
+        if let Some(ref lease) = acquired
+            && let Err(err) = drv
+                .on_lease_acquired(
+                    &lease.owner,
+                    DEFAULT_AUTO_LEASE_TTL_SECS,
+                    &format!("cli:exec:{action_label}"),
+                )
+                .await
+        {
+            if let Some(ref transient_owner) = to_release {
+                let _ = lease_mgr.release(&dev.id, Some(transient_owner), false);
+            }
+            return Err(err.into());
+        }
         (to_release, acquired)
     } else {
         (None, None)
@@ -241,6 +278,7 @@ async fn exec_single_device(
         hb.stop();
     }
     if let Some(ref owner) = transient_lease_owner {
+        let _ = drv.on_lease_released(owner).await;
         let _ = lease_mgr.release(&dev.id, Some(owner), false);
     }
 
@@ -1302,15 +1340,25 @@ pub async fn cmd_route(
     Ok(())
 }
 
+pub struct ExecOptions {
+    pub ad_cmd: Option<String>,
+    pub wait_lease: u64,
+    pub json_mode: bool,
+}
+
 pub async fn cmd_exec(
     cfg: &IosmuxConfig,
     cfg_path: Option<&Path>,
     phase_mgr: &HostPhaseManager,
     device_id: String,
-    ad_cmd: Option<String>,
     action: ExecAction,
-    json_mode: bool,
+    opts: ExecOptions,
 ) -> Result<()> {
+    let ExecOptions {
+        ad_cmd,
+        wait_lease,
+        json_mode,
+    } = opts;
     let ids: Vec<String> = device_id
         .split(',')
         .map(|s| s.trim().to_string())
@@ -1344,7 +1392,8 @@ pub async fn cmd_exec(
     }
 
     if targets.len() == 1 {
-        let val = exec_single_device(&targets[0], cfg, phase_mgr, &action, json_mode).await?;
+        let val =
+            exec_single_device(&targets[0], cfg, phase_mgr, &action, wait_lease, json_mode).await?;
         if json_mode {
             println!("{}", serde_json::to_string_pretty(&val)?);
         } else {
@@ -1361,7 +1410,7 @@ pub async fn cmd_exec(
             let jm = json_mode;
             set.spawn(async move {
                 let id = dev.id.clone();
-                let res = exec_single_device(&dev, &c, &pm, &act, jm).await;
+                let res = exec_single_device(&dev, &c, &pm, &act, wait_lease, jm).await;
                 (idx, id, res)
             });
         }
@@ -2199,5 +2248,55 @@ mod tests {
             value: "v".into(),
             value_type: None,
         }));
+    }
+
+    #[tokio::test]
+    async fn acquire_exec_lease_waits_for_released_lease_when_wait_lease_nonzero() {
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-cli-wait-lease-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mgr = LeaseManager::at_dir(&dir);
+
+        // Another agent holds the lease initially.
+        let holder = mgr
+            .acquire("sim-test", "other-agent", 60, Some("busy".into()))
+            .unwrap();
+
+        // With wait_lease == 0, immediate acquisition fails with PhaseViolation.
+        let immediate_err = acquire_exec_lease(&mgr, "sim-test", "cli-waiter", "scroll", 0)
+            .await
+            .unwrap_err();
+        assert!(
+            immediate_err.to_string().contains("other-agent")
+                || immediate_err.to_string().contains("lease"),
+            "unexpected immediate error: {immediate_err}"
+        );
+
+        // Release holder's lease after 150ms while CLI waits up to 5s.
+        let mgr_rel = mgr.clone();
+        let rel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            mgr_rel
+                .release("sim-test", Some(&holder.owner), false)
+                .unwrap();
+        });
+
+        let (to_release, acquired) =
+            acquire_exec_lease(&mgr, "sim-test", "cli-waiter", "scroll", 5)
+                .await
+                .unwrap();
+        rel_task.await.unwrap();
+
+        assert_eq!(to_release.as_deref(), Some("cli-waiter"));
+        let lease = acquired.expect("expected acquired lease after FIFO wait");
+        assert_eq!(lease.owner, "cli-waiter");
+        assert!(lease.fencing_token > holder.fencing_token);
+
+        let _ = mgr.release("sim-test", Some("cli-waiter"), false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

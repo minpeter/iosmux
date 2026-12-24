@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iosmux_core::{
     AppArtifact, Appearance, AxSnapshot, HealthReport, IosDriver, IosmuxConfig, LeaseManager,
@@ -1501,4 +1501,116 @@ async fn sprint_d_protocol_security_schema_and_validator_regressions() {
     // shutdown releases all active sessions cleanly
     handle.shutdown().await.unwrap();
     assert_eq!(http_srv.active_session_count(), 0);
+}
+
+#[tokio::test]
+async fn idle_lease_reaper_releases_stdio_leases_without_destroying_session() {
+    let dir = std::env::temp_dir().join(format!(
+        "iosmux-mcp-idle-lease-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let lease_mgr = LeaseManager::at_dir(&dir);
+
+    let cfg: IosmuxConfig = serde_json::from_value(json!({
+        "devices": [
+            { "id": "sim-idle", "driver": "sim", "kind": "iphone_sim", "udid": "U-IDLE", "enabled": true }
+        ]
+    }))
+    .unwrap();
+    let router = Arc::new(TaskRouter::new(vec![Arc::new(StubDriver {
+        id: "sim-idle".into(),
+        kind: DeviceKind::IphoneSim,
+        caps: DriverCapabilities::default(),
+    })]));
+    let srv = McpServer::new(cfg, router)
+        .with_lease_manager(lease_mgr.clone())
+        .with_idle_lease_timeout(Some(Duration::from_millis(40)));
+
+    // Bind default stdio session device_id and acquire a device lease via mutating call.
+    let bind = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_session",
+                "arguments": { "action": "set", "device_id": "sim-idle", "bundle_id": "com.example.App" }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_ne!(bind["result"]["isError"], Value::Bool(true));
+
+    let tap1 = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_tap",
+                "arguments": { "device_id": "sim-idle", "x": 100.0, "y": 200.0 }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_ne!(tap1["result"]["isError"], Value::Bool(true));
+    let leases_before = lease_mgr.list().unwrap();
+    assert_eq!(leases_before.len(), 1);
+    let first_token = leases_before[0].fencing_token;
+
+    // Not idle yet -> nothing released.
+    let none_yet = srv.release_idle_leases(Duration::from_secs(60)).await;
+    assert!(none_yet.is_empty());
+    assert_eq!(lease_mgr.list().unwrap().len(), 1);
+
+    // Wait past idle threshold -> lease released, session stays alive with bound defaults!
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let released = srv.release_idle_leases(Duration::from_millis(25)).await;
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].session_id, "default");
+    assert_eq!(released[0].released_devices, vec!["sim-idle".to_string()]);
+    assert!(lease_mgr.list().unwrap().is_empty());
+    assert_eq!(srv.active_session_count(), 1);
+
+    // Bound session defaults (`device_id`, `bundle_id`) remain intact!
+    let get_sess = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_session",
+                "arguments": { "action": "get" }
+            }
+        }))
+        .await
+        .unwrap();
+    let sess_text = get_sess["result"]["content"][0]["text"].as_str().unwrap();
+    let sess_json: Value = serde_json::from_str(sess_text).unwrap();
+    assert_eq!(sess_json["device_id"], "sim-idle");
+    assert_eq!(sess_json["bundle_id"], "com.example.App");
+
+    // Subsequent mutating call smoothly re-acquires a fresh lease with incremented fencing token!
+    let tap2 = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_tap",
+                "arguments": { "x": 120.0, "y": 240.0 }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_ne!(tap2["result"]["isError"], Value::Bool(true));
+    let leases_after = lease_mgr.list().unwrap();
+    assert_eq!(leases_after.len(), 1);
+    assert!(leases_after[0].fencing_token > first_token);
+
+    srv.release_all_sessions().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -65,6 +65,84 @@ fn parse_activation_point(item: &Value) -> Option<(f32, f32)> {
     Some((x, y))
 }
 
+/// Resolve a well-known iOS Simulator system / Apple built-in app display name
+/// (as reported on the root `AXApplication` `AXLabel` by `axe describe-ui`) to its
+/// canonical `CFBundleIdentifier`.
+pub(crate) fn well_known_apple_bundle_id(app_label: &str) -> Option<&'static str> {
+    match app_label.trim().to_ascii_lowercase().as_str() {
+        "settings" | "preferences" => Some("com.apple.Preferences"),
+        "contacts" => Some("com.apple.MobileAddressBook"),
+        "calendar" => Some("com.apple.mobilecal"),
+        "reminders" => Some("com.apple.reminders"),
+        "photos" => Some("com.apple.mobileslideshow"),
+        "safari" => Some("com.apple.mobilesafari"),
+        "messages" => Some("com.apple.MobileSMS"),
+        "files" => Some("com.apple.DocumentsApp"),
+        "maps" => Some("com.apple.Maps"),
+        "notes" => Some("com.apple.mobilenotes"),
+        "springboard" | "home screen" => Some("com.apple.springboard"),
+        "shortcuts" => Some("com.apple.shortcuts"),
+        "health" => Some("com.apple.Health"),
+        "wallet" => Some("com.apple.Passbook"),
+        "app store" => Some("com.apple.AppStore"),
+        "clock" => Some("com.apple.mobiletimer"),
+        "news" => Some("com.apple.news"),
+        "mail" => Some("com.apple.mobilemail"),
+        "watch" => Some("com.apple.Bridge"),
+        "passwords" => Some("com.apple.Passwords"),
+        "fitness" => Some("com.apple.Fitness"),
+        "stocks" => Some("com.apple.stocks"),
+        "books" => Some("com.apple.iBooks"),
+        "music" => Some("com.apple.Music"),
+        "podcasts" => Some("com.apple.podcasts"),
+        "tv" => Some("com.apple.tv"),
+        "freeform" => Some("com.apple.freeform"),
+        "journal" => Some("com.apple.journal"),
+        "translate" => Some("com.apple.Translate"),
+        "voice memos" => Some("com.apple.VoiceMemos"),
+        "calculator" => Some("com.apple.calculator"),
+        "weather" => Some("com.apple.weather"),
+        "camera" => Some("com.apple.camera"),
+        "phone" => Some("com.apple.mobilephone"),
+        "facetime" => Some("com.apple.facetime"),
+        "find my" => Some("com.apple.findmy"),
+        "home" => Some("com.apple.Home"),
+        "tips" => Some("com.apple.tips"),
+        "compass" => Some("com.apple.compass"),
+        "measure" => Some("com.apple.measure"),
+        _ => None,
+    }
+}
+
+/// Extract the foreground application display label from a parsed simulator AX snapshot.
+///
+/// Inspects the root `AXApplication`/`Application` node's non-empty label, and detects
+/// SpringBoard Home Screen snapshots where `axe` emits a blank root label alongside
+/// `"Home screen icons"`.
+pub(crate) fn extract_root_app_label(snap: &AxSnapshot) -> Option<String> {
+    let mut saw_blank_app_root = false;
+    for node in &snap.nodes {
+        let is_app = node.role.eq_ignore_ascii_case("AXApplication")
+            || node.role.eq_ignore_ascii_case("Application");
+        if is_app {
+            let trimmed = node.label.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+            saw_blank_app_root = true;
+        }
+    }
+    if saw_blank_app_root
+        && snap.nodes.iter().any(|n| {
+            n.id.eq_ignore_ascii_case("Home screen icons")
+                || n.label.eq_ignore_ascii_case("Home screen icons")
+        })
+    {
+        return Some("SpringBoard".to_string());
+    }
+    None
+}
+
 pub(crate) fn parse_sim_ax(
     raw: &str,
     source: AxSource,
@@ -179,7 +257,7 @@ pub(crate) fn parse_sim_ax(
         collect_sim_ax_nodes(items, &mut nodes);
     }
 
-    Ok(AxSnapshot {
+    let mut snap = AxSnapshot {
         source,
         point_width: pw,
         point_height: ph,
@@ -187,8 +265,15 @@ pub(crate) fn parse_sim_ax(
         rev: String::new(),
         screen_identity: String::new(),
         nodes,
+    };
+    if snap.front_bundle_id.is_none()
+        && let Some(app_label) = extract_root_app_label(&snap)
+        && let Some(bundle_id) = well_known_apple_bundle_id(&app_label)
+    {
+        snap.front_bundle_id = Some(bundle_id.to_string());
     }
-    .finalize())
+
+    Ok(snap.finalize())
 }
 
 fn collect_sim_ax_nodes(items: &[Value], nodes: &mut Vec<AxNode>) {
@@ -541,5 +626,47 @@ mod tests {
         let empty = parse_sim_ax("   \n", AxSource::AgentDevice, 402.0, 874.0).unwrap();
         assert!(empty.nodes.is_empty());
         assert_eq!(empty.rev.len(), 16);
+    }
+
+    #[test]
+    fn parse_sim_ax_resolves_front_bundle_id_for_axe_system_apps_and_springboard() {
+        let settings_axe = r#"[{
+            "role": "AXApplication",
+            "type": "Application",
+            "AXLabel": "Settings",
+            "frame": {"x": 0, "y": 0, "width": 402, "height": 874},
+            "children": [{
+                "role": "AXHeading",
+                "AXLabel": "Settings",
+                "frame": {"x": 16, "y": 80, "width": 160, "height": 40},
+                "enabled": true
+            }, {
+                "role": "AXButton",
+                "AXLabel": "General",
+                "frame": {"x": 16, "y": 200, "width": 370, "height": 44},
+                "enabled": true
+            }]
+        }]"#;
+        let snap = parse_sim_ax(settings_axe, AxSource::Axe, 402.0, 874.0).unwrap();
+        assert_eq!(
+            snap.front_bundle_id.as_deref(),
+            Some("com.apple.Preferences")
+        );
+        assert_eq!(snap.screen_identity, "com.apple.Preferences|Settings");
+
+        let springboard_axe = r#"[{
+            "role": "AXApplication",
+            "type": "Application",
+            "AXLabel": " ",
+            "frame": {"x": 0, "y": 0, "width": 402, "height": 874},
+            "children": [{
+                "role": "AXGroup",
+                "AXUniqueId": "Home screen icons",
+                "frame": {"x": 0, "y": 80, "width": 402, "height": 600},
+                "enabled": true
+            }]
+        }]"#;
+        let sb = parse_sim_ax(springboard_axe, AxSource::Axe, 402.0, 874.0).unwrap();
+        assert_eq!(sb.front_bundle_id.as_deref(), Some("com.apple.springboard"));
     }
 }

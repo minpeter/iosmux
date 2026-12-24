@@ -78,6 +78,10 @@ pub enum Commands {
         #[arg(long)]
         ad_cmd: Option<String>,
 
+        /// Wait up to N seconds in the fair FIFO lease queue if the device is held by another agent (0 = fail immediately)
+        #[arg(long = "wait-lease", default_value_t = 0, global = true)]
+        wait_lease: u64,
+
         #[command(subcommand)]
         action: ExecAction,
     },

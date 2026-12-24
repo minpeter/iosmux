@@ -537,6 +537,22 @@ impl Drop for DeviceMutationGuard {
     }
 }
 
+/// Default idle timeout before long-lived MCP sessions (stdio or HTTP) automatically release
+/// held device leases while keeping the session itself alive (override via
+/// `IOSMUX_MCP_IDLE_LEASE_SECS`; `0` disables).
+pub const DEFAULT_IDLE_LEASE_TIMEOUT_SECS: u64 = 180;
+
+fn idle_lease_timeout_from_env() -> Option<Duration> {
+    match std::env::var("IOSMUX_MCP_IDLE_LEASE_SECS") {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(secs) => Some(Duration::from_secs(secs)),
+            Err(_) => Some(Duration::from_secs(DEFAULT_IDLE_LEASE_TIMEOUT_SECS)),
+        },
+        Err(_) => Some(Duration::from_secs(DEFAULT_IDLE_LEASE_TIMEOUT_SECS)),
+    }
+}
+
 #[derive(Clone)]
 
 pub struct McpServer {
@@ -553,6 +569,7 @@ pub struct McpServer {
     default_record_lock: Arc<Mutex<()>>,
     pub(crate) ephemeral_pool: EphemeralSimPool,
     session_drain_timeout: Duration,
+    pub(crate) idle_lease_timeout: Option<Duration>,
 }
 
 impl McpServer {
@@ -571,7 +588,15 @@ impl McpServer {
             default_record_lock: Arc::new(Mutex::new(())),
             ephemeral_pool: EphemeralSimPool::default_store(),
             session_drain_timeout: session::DEFAULT_SESSION_DRAIN_TIMEOUT,
+            idle_lease_timeout: idle_lease_timeout_from_env(),
         }
+    }
+
+    /// Override the automatic idle lease release timeout for long-lived stdio and HTTP sessions.
+    /// Pass `None` (or `Duration::ZERO`) to disable automatic idle lease release.
+    pub fn with_idle_lease_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.idle_lease_timeout = timeout.filter(|d| !d.is_zero());
+        self
     }
 
     /// Override the `LeaseManager` store (useful for hermetic tests and custom cache dirs).
@@ -637,13 +662,49 @@ impl McpServer {
             .await
     }
 
+    pub(crate) async fn notify_driver_lease_acquired(
+        &self,
+        device_id: &str,
+        owner: &str,
+        ttl_secs: u64,
+        reason: &str,
+    ) -> Result<(), String> {
+        if let Some(drv) = self.router.find(device_id) {
+            drv.on_lease_acquired(owner, ttl_secs, reason)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn notify_driver_lease_renewed(
+        &self,
+        device_id: &str,
+        owner: &str,
+        ttl_secs: u64,
+    ) -> Result<(), String> {
+        if let Some(drv) = self.router.find(device_id) {
+            drv.on_lease_renewed(owner, ttl_secs)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn notify_driver_lease_released(&self, device_id: &str, owner: &str) {
+        if let Some(drv) = self.router.find(device_id) {
+            let _ = drv.on_lease_released(owner).await;
+        }
+    }
+
     pub(crate) async fn release_session_internal(
         &self,
         session_id: &str,
         expected_residual_in_flight: usize,
         already_claimed_closing: bool,
     ) -> SessionReleaseReport {
-        self.sessions
+        let rep = self
+            .sessions
             .release_session_with_cleanup(
                 session_id,
                 expected_residual_in_flight,
@@ -653,7 +714,11 @@ impl McpServer {
                     self.cleanup_session_ephemeral_clones(owner, clones).await
                 },
             )
-            .await
+            .await;
+        for dev in &rep.released_devices {
+            self.notify_driver_lease_released(dev, &rep.owner).await;
+        }
+        rep
     }
 
     async fn cleanup_session_ephemeral_clones(
@@ -686,6 +751,22 @@ impl McpServer {
             reports.push(self.release_session_internal(&id, 0, true).await);
         }
         reports
+    }
+
+    /// Release device leases held by idle sessions (stdio or HTTP) whose `last_active_at` exceeds
+    /// `idle_timeout` and have zero in-flight requests, while keeping each session intact so
+    /// subsequent tool calls seamlessly re-acquire leases on demand.
+    pub async fn release_idle_leases(
+        &self,
+        idle_timeout: Duration,
+    ) -> Vec<session::IdleLeaseRelease> {
+        let releases = self.sessions.release_idle_leases(idle_timeout).await;
+        for rel in &releases {
+            for dev in &rel.released_devices {
+                self.notify_driver_lease_released(dev, &rel.owner).await;
+            }
+        }
+        releases
     }
 
     /// Select the tool disclosure profile (`McpProfile::Agent` = 15 core tools, `McpProfile::Full` = all tools).
@@ -735,7 +816,7 @@ impl McpServer {
             && LeaseManager::auto_lease_enabled()
             && self.config.devices.iter().any(|d| d.id == device_id);
 
-        let (device_lock, acquired_lease) = if lease_managed && wait_secs > 0 {
+        let (device_lock, acquired_lease, freshly_acquired) = if lease_managed && wait_secs > 0 {
             // Wait path: acquire/wait on FIFO lease queue BEFORE locking the in-process device
             // mutex so the current lease owner can continue running and release cleanly.
             let existing_token = {
@@ -866,7 +947,7 @@ impl McpServer {
             } else {
                 None
             };
-            (lock, verified)
+            (lock, verified, existing_token.is_none())
         } else {
             // Fast path (`wait_secs == 0` or unmanaged mock device): serialize per-device first,
             // then run immediate non-blocking atomic lease / fencing enforcement.
@@ -879,7 +960,7 @@ impl McpServer {
             if !Arc::ptr_eq(&active_arc, &session_arc) {
                 return Err(format!("session `{session_id}` is closed or expired"));
             }
-            let lease = if lease_managed {
+            let (lease, fresh) = if lease_managed {
                 let existing_token = {
                     let st = session_arc.lock().await;
                     if st.closing {
@@ -920,7 +1001,7 @@ impl McpServer {
                                 return Err(format!("session `{session_id}` is closed or expired"));
                             }
                         }
-                        opt
+                        (opt, existing_token.is_none())
                     }
                     Err(err) => {
                         if existing_token.is_some()
@@ -932,10 +1013,31 @@ impl McpServer {
                     }
                 }
             } else {
-                None
+                (None, false)
             };
-            (lock, lease)
+            (lock, lease, fresh)
         };
+
+        if let Some(ref lease) = acquired_lease
+            && let Err(err) = self
+                .notify_driver_lease_acquired(
+                    device_id,
+                    &lease.owner,
+                    DEFAULT_AUTO_LEASE_TTL_SECS,
+                    &format!("mcp:{op}"),
+                )
+                .await
+        {
+            if freshly_acquired {
+                let _ = self.lease_manager().release_if_fencing_matches(
+                    device_id,
+                    &lease.owner,
+                    lease.fencing_token,
+                );
+                session_arc.lock().await.clear_lease(device_id);
+            }
+            return Err(err);
+        }
 
         // Always start a progress-gated heartbeat guard whenever a device lease is held so
         // waiting >60s behind a Phase A host build or executing multi-step tools never lets
@@ -1281,6 +1383,23 @@ impl McpServer {
         let mut line = String::new();
         let mut inflight = JoinSet::new();
 
+        let idle_lease_reaper = self.idle_lease_timeout.map(|idle_timeout| {
+            let reaper_srv = self.clone();
+            let interval = if idle_timeout <= Duration::from_secs(2) {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs((idle_timeout.as_secs() / 4).clamp(1, 15))
+            };
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let _ = reaper_srv.release_idle_leases(idle_timeout).await;
+                }
+            })
+        });
+
         loop {
             line.clear();
             let n = reader.read_line(&mut line).await?;
@@ -1326,6 +1445,9 @@ impl McpServer {
             while inflight.try_join_next().is_some() {}
         }
 
+        if let Some(reaper) = idle_lease_reaper {
+            reaper.abort();
+        }
         while inflight.join_next().await.is_some() {}
         self.release_all_sessions().await;
         self.sessions.default_trajectory().finish("shutdown");

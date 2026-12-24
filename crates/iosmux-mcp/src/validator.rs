@@ -720,7 +720,20 @@ pub fn classify_runtime_error(tool_name: &str, raw: &str) -> ToolError {
         };
     }
 
+    if lower.contains("device_estopped") {
+        return ToolError {
+            code: ErrorCode::PreconditionFailed,
+            message: clean,
+            retryable: false,
+            retry_hint: "Clear the agent-iphone emergency stop from a local human operator terminal (`agent-iphone estop --clear`) before retrying.".into(),
+            details: None,
+        };
+    }
+
     if lower.contains("fencing")
+        || lower.contains("control_locked")
+        || lower.contains("control_busy")
+        || lower.contains("phase lock violation")
         || (lower.contains("lease")
             && (lower.contains("held by")
                 || lower.contains("leased by")

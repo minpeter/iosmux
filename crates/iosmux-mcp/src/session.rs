@@ -392,6 +392,14 @@ pub struct SessionReleaseReport {
     pub checked_in_ephemeral_clones: Vec<String>,
 }
 
+/// Summary of device leases released for an idle session without closing the session itself.
+#[derive(Debug, Clone, Serialize)]
+pub struct IdleLeaseRelease {
+    pub session_id: String,
+    pub owner: String,
+    pub released_devices: Vec<String>,
+}
+
 tokio::task_local! {
     static REQUEST_SESSION_BINDING: (String, Arc<Mutex<SessionState>>);
 }
@@ -1172,6 +1180,109 @@ impl SessionRegistry {
             }
         }
         expired_ids
+    }
+
+    /// Release device leases held by idle sessions (both stdio and HTTP) that have zero
+    /// in-flight requests and whose `last_active_at` exceeds `idle_timeout`, while keeping
+    /// each `SessionState` alive so subsequent tool calls smoothly re-acquire on demand.
+    pub(crate) async fn release_idle_leases(
+        &self,
+        idle_timeout: Duration,
+    ) -> Vec<IdleLeaseRelease> {
+        let snapshot: Vec<(String, Arc<Mutex<SessionState>>)> = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .map(|(id, st)| (id.clone(), Arc::clone(st)))
+                .collect()
+        };
+        if snapshot.is_empty() {
+            return Vec::new();
+        }
+
+        // Snapshot active leases once so explicit `lease_acquire` leases are caught alongside
+        // tracked auto-leases, and so we always have each lease's exact fencing token.
+        let active_leases = self.lease_manager.list().unwrap_or_default();
+        let mut results = Vec::new();
+
+        for (id, st_arc) in snapshot {
+            let release_plan = {
+                let Ok(mut st) = st_arc.try_lock() else {
+                    continue;
+                };
+                if st.closing
+                    || st.finalized
+                    || st.in_flight_requests > 0
+                    || st.last_active_at.elapsed() < idle_timeout
+                {
+                    continue;
+                }
+                let owner = st.lease_owner.clone();
+                let mut targets: HashMap<String, u64> = HashMap::new();
+                for (dev, tok) in &st.fencing_tokens {
+                    targets.insert(dev.clone(), *tok);
+                }
+                for lease in &active_leases {
+                    if lease.owner == owner {
+                        targets
+                            .entry(lease.device_id.clone())
+                            .or_insert(lease.fencing_token);
+                    }
+                }
+                if targets.is_empty() && st.leased_devices.is_empty() {
+                    continue;
+                }
+                let untracked_leased: Vec<String> = st
+                    .leased_devices
+                    .iter()
+                    .filter(|d| !targets.contains_key(*d))
+                    .cloned()
+                    .collect();
+                st.stop_all_heartbeats();
+                st.leased_devices.clear();
+                st.fencing_tokens.clear();
+                Some((owner, targets, untracked_leased))
+            };
+
+            let Some((owner, targets, untracked_leased)) = release_plan else {
+                continue;
+            };
+
+            let mut released_devices = Vec::new();
+            let mut sorted_targets: Vec<(String, u64)> = targets.into_iter().collect();
+            sorted_targets.sort_by(|a, b| a.0.cmp(&b.0));
+            for (dev, token) in sorted_targets {
+                if self
+                    .lease_manager
+                    .release_if_fencing_matches(&dev, &owner, token)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    released_devices.push(dev);
+                }
+            }
+            for dev in untracked_leased {
+                if self
+                    .lease_manager
+                    .release(&dev, Some(&owner), false)
+                    .is_ok()
+                {
+                    released_devices.push(dev);
+                }
+            }
+            released_devices.sort();
+            released_devices.dedup();
+            if !released_devices.is_empty() {
+                results.push(IdleLeaseRelease {
+                    session_id: id,
+                    owner,
+                    released_devices,
+                });
+            }
+        }
+
+        results
     }
 
     /// Evict all idle HTTP sessions whose `last_active_at` exceeds `idle_timeout` and have zero

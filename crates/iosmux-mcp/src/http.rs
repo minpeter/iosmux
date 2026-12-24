@@ -860,22 +860,33 @@ impl McpServer {
 
         let idle_timeout_secs = opts.session_idle_timeout_secs.max(1);
         let idle_timeout = Duration::from_secs(idle_timeout_secs);
-        let reaper_interval = if idle_timeout_secs <= 2 {
+        let lease_idle_timeout = self.idle_lease_timeout;
+        let session_reaper_interval = if idle_timeout_secs <= 2 {
             Duration::from_millis(250)
         } else {
             Duration::from_secs((idle_timeout_secs / 2).clamp(1, 30))
         };
+        let reaper_interval = match lease_idle_timeout {
+            Some(lt) if lt <= Duration::from_secs(2) => Duration::from_millis(250),
+            Some(lt) => {
+                session_reaper_interval.min(Duration::from_secs((lt.as_secs() / 4).clamp(1, 15)))
+            }
+            None => session_reaper_interval,
+        };
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
-        // Background idle-session reaper: evicts expired HTTP sessions and releases their leases
-        // and checked-out ephemeral clones.
+        // Background idle-session + idle-lease reaper: releases idle device leases while keeping
+        // live sessions intact, and evicts expired HTTP sessions when `idle_timeout` elapses.
         let reaper_srv = self.clone();
         let reaper_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(reaper_interval);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
+                if let Some(lt) = lease_idle_timeout {
+                    let _ = reaper_srv.release_idle_leases(lt).await;
+                }
                 let _ = reaper_srv.evict_idle_sessions(idle_timeout).await;
             }
         });

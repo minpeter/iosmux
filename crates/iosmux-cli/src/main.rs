@@ -98,6 +98,7 @@ async fn main() -> Result<()> {
         Commands::Exec {
             device_id,
             ad_cmd,
+            wait_lease,
             action,
         } => {
             cmd_device::cmd_exec(
@@ -105,9 +106,12 @@ async fn main() -> Result<()> {
                 cfg_path.as_deref(),
                 &phase_mgr,
                 device_id,
-                ad_cmd,
                 action,
-                json_mode,
+                cmd_device::ExecOptions {
+                    ad_cmd,
+                    wait_lease,
+                    json_mode,
+                },
             )
             .await
         }
@@ -372,5 +376,50 @@ mod tests {
         assert!(Cli::try_parse_from(["iosmux", "saved", "list"]).is_err());
         assert!(Cli::try_parse_from(["iosmux", "runtime", "list"]).is_err());
         assert!(Cli::try_parse_from(["iosmux", "pair", "w", "p"]).is_err());
+    }
+
+    #[test]
+    fn exec_wait_lease_parses_before_after_device_and_after_subcommand() {
+        for argv in [
+            [
+                "iosmux",
+                "exec",
+                "--wait-lease",
+                "30",
+                "sim-iphone",
+                "scroll",
+                "down",
+            ],
+            [
+                "iosmux",
+                "exec",
+                "sim-iphone",
+                "--wait-lease",
+                "30",
+                "scroll",
+                "down",
+            ],
+            [
+                "iosmux",
+                "exec",
+                "sim-iphone",
+                "scroll",
+                "down",
+                "--wait-lease",
+                "30",
+            ],
+        ] {
+            match Cli::try_parse_from(argv).unwrap().command {
+                Commands::Exec {
+                    device_id,
+                    wait_lease,
+                    ..
+                } => {
+                    assert_eq!(device_id, "sim-iphone");
+                    assert_eq!(wait_lease, 30);
+                }
+                other => panic!("unexpected command for {argv:?}: {other:?}"),
+            }
+        }
     }
 }

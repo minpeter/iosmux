@@ -226,6 +226,22 @@ impl McpServer {
                     }
                 }
                 .map_err(|e| e.to_string())?;
+                if let Err(err) = self
+                    .notify_driver_lease_acquired(
+                        &lease.device_id,
+                        &lease.owner,
+                        ttl_secs,
+                        lease.note.as_deref().unwrap_or("mcp:lease_acquire"),
+                    )
+                    .await
+                {
+                    let _ = mgr.release_if_fencing_matches(
+                        &lease.device_id,
+                        &lease.owner,
+                        lease.fencing_token,
+                    );
+                    return Err(err);
+                }
                 if lease.owner == default_owner {
                     self.sessions
                         .record_lease_if_active(
@@ -274,6 +290,8 @@ impl McpServer {
                 let released = mgr
                     .release(target, effective_owner, force)
                     .map_err(|e| e.to_string())?;
+                self.notify_driver_lease_released(&released.device_id, &released.owner)
+                    .await;
                 if released.owner == default_owner
                     && let Some(sess) = self.sessions.get_bound_session(&effective_sid)
                 {

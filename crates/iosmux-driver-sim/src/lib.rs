@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -39,7 +40,9 @@ pub use ephemeral::{
     EphemeralSimRegistry, HostSimctlRunner, SimctlRunner,
 };
 
-use ax::{default_point_size_for_kind, parse_sim_ax};
+use ax::{
+    default_point_size_for_kind, extract_root_app_label, parse_sim_ax, well_known_apple_bundle_id,
+};
 use backend::{
     AxeServeChild, UiOp, build_axe_serve_line, build_backend_command, clamp_scroll_ratio,
     is_missing_backend_error, is_prebound_wrapper, is_synthesized_ref, parse_auto_backend_probe,
@@ -57,9 +60,48 @@ use commands::{
 const MIN_CMD_TIMEOUT_SECS: u64 = 15;
 const WAIT_STILL_POLL_MS: u64 = 300;
 const WAIT_STILL_REQUIRED_STABLE_POLLS: usize = 2;
+const AX_TRANSIENT_RETRY_FIRST_MS: u64 = 250;
+const AX_TRANSIENT_RETRY_SECOND_MS: u64 = 350;
+const APP_LABEL_CACHE_TTL_SECS: u64 = 30;
 const REMOTE_PATH_PREFIX: &str =
     "export PATH=\"$HOME/.local/bin:$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; ";
 const MAX_AXE_SERVE_STDERR_BYTES: usize = 4096;
+
+#[derive(Default)]
+struct AppLabelCache {
+    fetched_at: Option<Instant>,
+    by_label_lower: HashMap<String, String>,
+}
+
+fn is_blank_transient_ax(snap: &AxSnapshot) -> bool {
+    snap.nodes.is_empty() || (snap.nodes.len() == 1 && snap.nodes[0].label.trim().is_empty())
+}
+
+fn lookup_cached_bundle_id(cache: &HashMap<String, String>, app_label: &str) -> Option<String> {
+    let key = app_label.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    cache.get(&key).cloned()
+}
+
+fn build_app_label_map(apps: &[InstalledApp]) -> HashMap<String, String> {
+    let mut map = HashMap::with_capacity(apps.len() * 2);
+    for app in apps {
+        let name_key = app.name.trim().to_ascii_lowercase();
+        if !name_key.is_empty() {
+            map.entry(name_key).or_insert_with(|| app.bundle_id.clone());
+        }
+        if let Some(suffix) = app.bundle_id.rsplit('.').next() {
+            let suffix_key = suffix.trim().to_ascii_lowercase();
+            if !suffix_key.is_empty() {
+                map.entry(suffix_key)
+                    .or_insert_with(|| app.bundle_id.clone());
+            }
+        }
+    }
+    map
+}
 
 fn read_stderr_tail(buf: &StdMutex<String>) -> String {
     buf.lock()
@@ -73,6 +115,8 @@ pub struct SimDriver {
     host: HostConfig,
     axe_serve: Arc<Mutex<Option<AxeServeChild>>>,
     resolved_backend: Arc<Mutex<Option<SimBackend>>>,
+    app_label_cache: Arc<Mutex<AppLabelCache>>,
+    last_opened_bundle: Arc<StdMutex<Option<String>>>,
 }
 
 impl SimDriver {
@@ -82,7 +126,79 @@ impl SimDriver {
             host,
             axe_serve: Arc::new(Mutex::new(None)),
             resolved_backend: Arc::new(Mutex::new(None)),
+            app_label_cache: Arc::new(Mutex::new(AppLabelCache::default())),
+            last_opened_bundle: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    fn record_opened_bundle(&self, bundle_id: &str) {
+        let trimmed = bundle_id.trim();
+        if !trimmed.is_empty() {
+            *self
+                .last_opened_bundle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(trimmed.to_string());
+        }
+    }
+
+    async fn snapshot_ax_once(&self) -> Result<AxSnapshot> {
+        let raw = self.run_ui_op(UiOp::Snapshot, None).await?;
+        let (dw, dh) = self.default_point_size();
+        parse_sim_ax(&raw, self.ax_source(), dw, dh)
+    }
+
+    async fn resolve_front_bundle_id(&self, mut snap: AxSnapshot) -> AxSnapshot {
+        if snap.front_bundle_id.is_some() {
+            return snap;
+        }
+        if let Some(app_label) = extract_root_app_label(&snap) {
+            if let Some(known) = well_known_apple_bundle_id(&app_label) {
+                snap.front_bundle_id = Some(known.to_string());
+                return snap.finalize();
+            }
+
+            // Try cached `simctl listapps` display-name -> CFBundleIdentifier mapping.
+            let (cached_hit, should_refresh) = {
+                let cache = self.app_label_cache.lock().await;
+                let hit = lookup_cached_bundle_id(&cache.by_label_lower, &app_label);
+                let stale = cache
+                    .fetched_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(APP_LABEL_CACHE_TTL_SECS));
+                let should_refresh = hit.is_none() && stale;
+                (hit, should_refresh)
+            };
+            if let Some(bundle_id) = cached_hit {
+                snap.front_bundle_id = Some(bundle_id);
+                return snap.finalize();
+            }
+            if should_refresh
+                && !self.is_local_prebound_wrapper()
+                && let Ok(apps) = self.list_apps().await
+            {
+                let map = build_app_label_map(&apps);
+                let resolved = lookup_cached_bundle_id(&map, &app_label);
+                let mut cache = self.app_label_cache.lock().await;
+                cache.by_label_lower = map;
+                cache.fetched_at = Some(Instant::now());
+                if let Some(bundle_id) = resolved {
+                    snap.front_bundle_id = Some(bundle_id);
+                    return snap.finalize();
+                }
+            }
+            return snap;
+        }
+
+        // Only fall back to `last_opened_bundle` when the AX root exposed no app label at all.
+        if let Some(bundle_id) = self
+            .last_opened_bundle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            snap.front_bundle_id = Some(bundle_id);
+            return snap.finalize();
+        }
+        snap
     }
 
     async fn resolve_backend(&self) -> SimBackend {
@@ -1090,7 +1206,10 @@ impl IosDriver for SimDriver {
                 .run_ui_op_with_backend(backend, &UiOp::Open(bundle_id), None)
                 .await
             {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.record_opened_bundle(bundle_id);
+                    return Ok(());
+                }
                 Err(err) => {
                     if !self.is_local_prebound_wrapper()
                         && is_missing_backend_error(&err)
@@ -1104,6 +1223,7 @@ impl IosDriver for SimDriver {
                         if let Err(simctl_err) = self.run_host_shell(&script).await {
                             return Err(self.enrich_simslim_error(simctl_err, 60).await);
                         }
+                        self.record_opened_bundle(bundle_id);
                         return Ok(());
                     }
                     return Err(self.enrich_simslim_error(err, 60).await);
@@ -1121,11 +1241,13 @@ impl IosDriver for SimDriver {
             if let Err(err) = self.run_host_shell(&script).await {
                 return Err(self.enrich_simslim_error(err, 60).await);
             }
+            self.record_opened_bundle(bundle_id);
             return Ok(());
         }
         if let Err(err) = self.run_ui_op(UiOp::Open(bundle_id), None).await {
             return Err(self.enrich_simslim_error(err, 60).await);
         }
+        self.record_opened_bundle(bundle_id);
         Ok(())
     }
 
@@ -1141,9 +1263,26 @@ impl IosDriver for SimDriver {
     }
 
     async fn snapshot_ax(&self) -> Result<AxSnapshot> {
-        let raw = self.run_ui_op(UiOp::Snapshot, None).await?;
-        let (dw, dh) = self.default_point_size();
-        parse_sim_ax(&raw, self.ax_source(), dw, dh)
+        let mut snap = self.snapshot_ax_once().await?;
+        if snap.nodes.len() <= 1 {
+            let delays: &[u64] = if is_blank_transient_ax(&snap) {
+                &[AX_TRANSIENT_RETRY_FIRST_MS, AX_TRANSIENT_RETRY_SECOND_MS]
+            } else {
+                &[AX_TRANSIENT_RETRY_FIRST_MS]
+            };
+            for &delay_ms in delays {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                if let Ok(retry) = self.snapshot_ax_once().await
+                    && retry.nodes.len() > snap.nodes.len()
+                {
+                    snap = retry;
+                    if snap.nodes.len() > 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(self.resolve_front_bundle_id(snap).await)
     }
 
     async fn screenshot(&self, out_path: &Path) -> Result<FrameMeta> {
@@ -2025,5 +2164,76 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_ax_retries_transient_single_node_and_resolves_custom_app_bundle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-sim-ax-retry-test-{}-{}",
+            std::process::id(),
+            unique_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let count_file = dir.join("count");
+        let fake_ad = dir.join("fake-agent-device");
+        let script = format!(
+            r#"#!/bin/sh
+c=0
+if [ -f "{cf}" ]; then c=$(cat "{cf}"); fi
+c=$((c + 1))
+echo "$c" > "{cf}"
+if [ "$c" -eq 1 ]; then
+  echo '[{{"role":null,"type":null,"AXLabel":null,"frame":{{"x":0,"y":0,"width":402,"height":874}}}}]'
+else
+  echo '[{{"role":"AXApplication","type":"Application","AXLabel":"NocturneApp","frame":{{"x":0,"y":0,"width":402,"height":874}},"children":[{{"role":"AXButton","AXLabel":"Continue","frame":{{"x":16,"y":200,"width":370,"height":44}},"enabled":true}}]}}]'
+fi
+"#,
+            cf = count_file.display()
+        );
+        std::fs::write(&fake_ad, script).unwrap();
+        std::fs::set_permissions(&fake_ad, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dcfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "sim-retry-test",
+            "driver": "sim",
+            "kind": "iphone_sim",
+            "udid": "UDID-RETRY",
+            "sim_backend": "agent-device",
+            "agent_device_cmd": fake_ad.to_string_lossy()
+        }))
+        .unwrap();
+        let drv = SimDriver::new(dcfg, HostConfig::default());
+
+        // Pre-seed app label cache to verify custom third-party app resolution without xcrun.
+        {
+            let mut cache = drv.app_label_cache.lock().await;
+            cache.by_label_lower = build_app_label_map(&[InstalledApp {
+                bundle_id: "com.example.NocturneApp".into(),
+                name: "NocturneApp".into(),
+                version: Some("1.0".into()),
+                app_type: "User".into(),
+                bundle_path: None,
+            }]);
+            cache.fetched_at = Some(Instant::now());
+        }
+
+        let snap = drv.snapshot_ax().await.unwrap();
+        assert_eq!(snap.nodes.len(), 2, "expected retry to recover full tree");
+        assert_eq!(
+            snap.front_bundle_id.as_deref(),
+            Some("com.example.NocturneApp")
+        );
+        assert_eq!(snap.screen_identity, "com.example.NocturneApp");
+        let calls: usize = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(calls, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -51,6 +51,22 @@ pub trait IosDriver: Send + Sync {
         self.park().await
     }
 
+    /// Lifecycle hook invoked after an `iosmux` device lease is acquired so drivers backed by an
+    /// external lock manager (e.g. `agent-iphone` `control_lock`) can coordinate exclusive control.
+    async fn on_lease_acquired(&self, _owner: &str, _ttl_secs: u64, _reason: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Lifecycle hook invoked when an active `iosmux` device lease is renewed.
+    async fn on_lease_renewed(&self, _owner: &str, _ttl_secs: u64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Lifecycle hook invoked when an `iosmux` device lease is released.
+    async fn on_lease_released(&self, _owner: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Semantic tap by `@eN` ref, visible label, or raw point.
     /// Default implementation resolves refs/labels via `snapshot_ax()` and checks occlusion.
     async fn tap_target(&self, target: &TapTarget) -> Result<()> {

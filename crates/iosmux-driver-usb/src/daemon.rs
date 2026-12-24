@@ -114,6 +114,121 @@ pub(crate) enum DaemonCallOutcome {
     Response(Result<Value>),
 }
 
+/// Map structured `agent-iphone` error codes (`CONTROL_LOCKED`, `CONTROL_BUSY`,
+/// `DEVICE_ESTOPPED`, etc.) into structured `IosmuxError` variants so CLI and MCP
+/// surface retryable conflict/precondition semantics instead of generic command failures.
+pub(crate) fn classify_agent_iphone_error(
+    device_id: &str,
+    cmd: &str,
+    code: Option<&str>,
+    msg: &str,
+    hint: Option<&str>,
+) -> IosmuxError {
+    let normalized_code = code
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase)
+        .or_else(|| {
+            if msg.contains("CONTROL_LOCKED") || msg.contains("Control is held by") {
+                Some("CONTROL_LOCKED".to_string())
+            } else if msg.contains("CONTROL_BUSY") {
+                Some("CONTROL_BUSY".to_string())
+            } else if msg.contains("DEVICE_ESTOPPED") {
+                Some("DEVICE_ESTOPPED".to_string())
+            } else {
+                None
+            }
+        });
+
+    let clean_msg = msg.trim();
+    let suffix = hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|h| format!(" ({h})"))
+        .unwrap_or_default();
+
+    match normalized_code.as_deref() {
+        Some("CONTROL_LOCKED" | "CONTROL_BUSY") => IosmuxError::PhaseViolation {
+            host: device_id.to_string(),
+            detail: format!(
+                "agent-iphone {} (external control_lock lease conflict): {}{}",
+                normalized_code.as_deref().unwrap_or("CONTROL_LOCKED"),
+                clean_msg,
+                suffix
+            ),
+        },
+        Some("DEVICE_ESTOPPED") => IosmuxError::PhaseViolation {
+            host: device_id.to_string(),
+            detail: format!(
+                "agent-iphone DEVICE_ESTOPPED (emergency stop active): {}{}",
+                clean_msg, suffix
+            ),
+        },
+        Some(other) => IosmuxError::CommandFailed {
+            cmd: cmd.to_string(),
+            stderr: format!("[{other}] {clean_msg}{suffix}"),
+        },
+        None => IosmuxError::CommandFailed {
+            cmd: cmd.to_string(),
+            stderr: format!("{clean_msg}{suffix}"),
+        },
+    }
+}
+
+/// Classify a failed `agent-iphone` CLI subprocess invocation, upgrading structured
+/// `CONTROL_LOCKED` / `CONTROL_BUSY` / `DEVICE_ESTOPPED` JSON or text errors into
+/// `IosmuxError::PhaseViolation`.
+pub(crate) fn classify_cli_error(
+    device_id: &str,
+    cmd: &str,
+    status: std::process::ExitStatus,
+    stdout: &str,
+    stderr: &str,
+) -> IosmuxError {
+    for candidate in [stdout.trim(), stderr.trim()] {
+        if candidate.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(candidate)
+        {
+            let code = val
+                .get("error")
+                .and_then(Value::as_str)
+                .or_else(|| val.pointer("/error/error").and_then(Value::as_str));
+            if let Some(code_str) = code
+                && matches!(
+                    code_str.trim().to_ascii_uppercase().as_str(),
+                    "CONTROL_LOCKED" | "CONTROL_BUSY" | "DEVICE_ESTOPPED"
+                )
+            {
+                let msg = val
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| val.pointer("/error/message").and_then(Value::as_str))
+                    .unwrap_or(candidate);
+                let hint = val
+                    .get("hint")
+                    .and_then(Value::as_str)
+                    .or_else(|| val.pointer("/error/hint").and_then(Value::as_str));
+                return classify_agent_iphone_error(device_id, cmd, Some(code_str), msg, hint);
+            }
+        }
+    }
+
+    let combined = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if combined.contains("CONTROL_LOCKED")
+        || combined.contains("CONTROL_BUSY")
+        || combined.contains("DEVICE_ESTOPPED")
+        || combined.contains("Control is held by")
+    {
+        return classify_agent_iphone_error(device_id, cmd, None, combined, None);
+    }
+
+    IosmuxError::command_failed_with_output(cmd, status, stdout, stderr)
+}
+
 /// Call a single JSON-RPC 2.0 method on an `agent-iphone daemon` Unix domain socket.
 /// Returns `DaemonCallOutcome::Unreachable` only when no daemon is listening (`NotFound`
 /// or `ConnectionRefused`), allowing safe fallback to the CLI subprocess.
@@ -191,15 +306,20 @@ pub(crate) async fn call_daemon_rpc(
                 }
             };
             if let Some(err_obj) = val.get("error").filter(|e| !e.is_null()) {
+                let code = err_obj.get("error").and_then(Value::as_str);
                 let msg = err_obj
                     .get("message")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| err_obj.to_string());
-                return DaemonCallOutcome::Response(Err(IosmuxError::CommandFailed {
-                    cmd: format!("agent-iphone daemon:{method}"),
-                    stderr: msg,
-                }));
+                let hint = err_obj.get("hint").and_then(Value::as_str);
+                return DaemonCallOutcome::Response(Err(classify_agent_iphone_error(
+                    "agent-iphone",
+                    &format!("agent-iphone daemon:{method}"),
+                    code,
+                    &msg,
+                    hint,
+                )));
             }
             let result = val.get("result").cloned().unwrap_or(Value::Null);
             DaemonCallOutcome::Response(Ok(result))

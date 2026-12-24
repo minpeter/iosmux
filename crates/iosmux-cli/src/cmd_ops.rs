@@ -1707,6 +1707,23 @@ pub async fn cmd_lease(cfg: &IosmuxConfig, action: LeaseAction, json_mode: bool)
                     pid,
                 )?
             };
+            if let Some(dev_cfg) = cfg.devices.iter().find(|d| d.id == lease.device_id)
+                && let Ok(drv) = build_driver(dev_cfg, cfg)
+                && let Err(err) = drv
+                    .on_lease_acquired(
+                        &lease.owner,
+                        ttl,
+                        lease.note.as_deref().unwrap_or("iosmux lease acquire"),
+                    )
+                    .await
+            {
+                let _ = mgr.release_if_fencing_matches(
+                    &lease.device_id,
+                    &lease.owner,
+                    lease.fencing_token,
+                );
+                return Err(err.into());
+            }
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&lease)?);
             } else {
@@ -1727,6 +1744,11 @@ pub async fn cmd_lease(cfg: &IosmuxConfig, action: LeaseAction, json_mode: bool)
         }
         LeaseAction::Renew { target, owner, ttl } => {
             let lease = mgr.renew(&target, owner.as_deref(), ttl)?;
+            if let Some(dev_cfg) = cfg.devices.iter().find(|d| d.id == lease.device_id)
+                && let Ok(drv) = build_driver(dev_cfg, cfg)
+            {
+                drv.on_lease_renewed(&lease.owner, ttl).await?;
+            }
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&lease)?);
             } else {
@@ -1742,6 +1764,11 @@ pub async fn cmd_lease(cfg: &IosmuxConfig, action: LeaseAction, json_mode: bool)
             force,
         } => {
             let lease = mgr.release(&target, owner.as_deref(), force)?;
+            if let Some(dev_cfg) = cfg.devices.iter().find(|d| d.id == lease.device_id)
+                && let Ok(drv) = build_driver(dev_cfg, cfg)
+            {
+                let _ = drv.on_lease_released(&lease.owner).await;
+            }
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&lease)?);
             } else {

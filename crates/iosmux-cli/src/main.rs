@@ -3963,17 +3963,22 @@ async fn main() -> Result<()> {
 
             let preflight_report = preflight_task.await.context("host preflight task failed")?;
 
-            let (fix_plan, fix_results) = if fix {
+            let (fix_plan, host_fix_plan, fix_results) = if fix {
                 let eco = probe_ecosystem_multi_host(&cfg.hosts).await;
                 let plan = plan_ecosystem_installs(&eco, std::env::consts::OS, &tools);
+                let host_plan = if tools.is_empty() {
+                    preflight_report.host_remediation_actions()
+                } else {
+                    Vec::new()
+                };
                 let results = if apply {
                     apply_ecosystem_installs(&plan, &cfg.hosts).await
                 } else {
                     Vec::new()
                 };
-                (Some(plan), Some(results))
+                (Some(plan), Some(host_plan), Some(results))
             } else {
-                (None, None)
+                (None, None, None)
             };
 
             if cli.json {
@@ -3987,6 +3992,7 @@ async fn main() -> Result<()> {
                         "reports": reports,
                         "daemon_diagnoses": daemon_diagnoses,
                         "fix_plan": fix_plan,
+                        "host_fix_plan": host_fix_plan,
                         "fix_results": fix_results,
                     }))?
                 );
@@ -4138,6 +4144,17 @@ async fn main() -> Result<()> {
                                 act.command.as_deref().unwrap_or(&act.install_hint)
                             );
                         }
+                    }
+                }
+                if let Some(ref host_plan) = host_fix_plan
+                    && !host_plan.is_empty()
+                {
+                    println!(
+                        "\nHost & Runtime Remediation Plan ({} manual action(s) — not auto-applied):",
+                        host_plan.len()
+                    );
+                    for act in host_plan {
+                        println!("  [MANUAL] {:<27} -> {}", act.check_id, act.remediation);
                     }
                 }
                 if let Some(ref execs) = fix_results

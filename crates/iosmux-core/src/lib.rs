@@ -86,11 +86,14 @@ pub use phase_lock::{
     UploadPermit, break_stale_locks, default_lock_dir, inspect_host_locks, probe_host_locks,
 };
 pub use preflight::{
-    HostPreflightProbe, HostPreflightReport, LinuxSwapSummary, MIN_RECOMMENDED_INOTIFY_INSTANCES,
-    MIN_RECOMMENDED_INOTIFY_WATCHES, PreflightCategory, PreflightCheck, PreflightSeverity,
-    PreflightStatus, RunningX86SimProcess, TARGET_INOTIFY_INSTANCES, collect_local_preflight_probe,
-    evaluate_host_preflight, extract_x86sim_version_from_argv0, parse_linux_swaps,
-    parse_x86sim_proc_cmdline, probe_host_preflight, scan_running_x86sim_processes,
+    HostPreflightProbe, HostPreflightReport, HostRemediationAction, LinuxSwapSummary,
+    MIN_RECOMMENDED_INOTIFY_INSTANCES, MIN_RECOMMENDED_INOTIFY_WATCHES, PreflightCategory,
+    PreflightCheck, PreflightSeverity, PreflightStatus, RunningX86SimProcess,
+    STUCK_X86SIM_BOOT_SECS, TARGET_INOTIFY_INSTANCES, X86SimScopeInspection,
+    collect_local_preflight_probe, compute_process_age_secs, evaluate_host_preflight,
+    extract_x86sim_version_from_argv0, parse_linux_swaps, parse_x86sim_proc_cmdline,
+    parse_x86sim_scope_pid, probe_host_preflight, scan_running_x86sim_processes,
+    scan_x86sim_systemd_scopes,
 };
 pub use proxy::{
     ProxyMockRule, ProxySession, ProxyStartSpec, generate_mitm_addon_py, list_proxy_sidecars,

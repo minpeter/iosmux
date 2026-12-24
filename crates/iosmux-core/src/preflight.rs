@@ -24,6 +24,10 @@ pub const TARGET_INOTIFY_INSTANCES: u64 = 8192;
 /// Recommended minimum Linux `fs.inotify.max_user_watches` for concurrent simulators & build watchers.
 pub const MIN_RECOMMENDED_INOTIFY_WATCHES: u64 = 65_536;
 
+/// Minimum elapsed age (seconds) before an `x86sim-<pid>.scope` with no guest boot process
+/// (`launchd_sim` / `SpringBoard` / `Carousel` / `PineBoard`) is classified as stuck starting.
+pub const STUCK_X86SIM_BOOT_SECS: u64 = 600;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreflightCategory {
@@ -84,6 +88,54 @@ pub struct LinuxSwapSummary {
     pub zram_devices: usize,
 }
 
+/// Snapshot of a Linux systemd user `x86sim-<pid>.scope` inside `x86sim.slice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct X86SimScopeInspection {
+    /// systemd scope unit name (e.g. `"x86sim-1247729.scope"`).
+    pub scope_name: String,
+    /// Numeric launcher PID encoded in the scope unit name.
+    pub scope_pid: u32,
+    /// Live process count reported in `cgroup.procs`.
+    pub proc_count: usize,
+    /// True if any process inside the scope is an `x86sim` launcher or `darling` host runtime.
+    pub has_runtime_proc: bool,
+    /// True if guest boot progressed to `launchd_sim` or the OS shell (`SpringBoard`/`Carousel`/`PineBoard`).
+    pub has_guest_boot_proc: bool,
+    /// Wall-clock age in seconds of the launcher process (populated when checking stuck-starting scopes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher_age_secs: Option<u64>,
+    /// Up to 4 distinct process `comm` names sampled from the scope for concise diagnostics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_comms: Vec<String>,
+}
+
+impl X86SimScopeInspection {
+    /// True when the scope still holds live stray process(es) (e.g. `sleep`) but no `x86sim`/`darling` runtime.
+    pub fn is_orphan(&self) -> bool {
+        self.proc_count > 0 && !self.has_runtime_proc
+    }
+
+    /// True when `x86sim`/`darling` runtime is alive for >= [`STUCK_X86SIM_BOOT_SECS`] without guest `launchd_sim`.
+    pub fn is_stuck_starting(&self) -> bool {
+        self.has_runtime_proc
+            && !self.has_guest_boot_proc
+            && self
+                .launcher_age_secs
+                .is_some_and(|age| age >= STUCK_X86SIM_BOOT_SECS)
+    }
+}
+
+/// Non-auto host/kernel/runtime remediation step surfaced alongside `iosmux doctor --fix`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRemediationAction {
+    pub check_id: String,
+    pub category: PreflightCategory,
+    pub severity: PreflightSeverity,
+    pub status: PreflightStatus,
+    pub summary: String,
+    pub remediation: String,
+}
+
 /// Pure data snapshot collected from the local host and fed into [`evaluate_host_preflight`].
 #[derive(Debug, Clone, Default)]
 pub struct HostPreflightProbe {
@@ -97,6 +149,7 @@ pub struct HostPreflightProbe {
     pub swaps: Option<LinuxSwapSummary>,
     pub x86sim_installed_version: Option<X86SimVersion>,
     pub running_x86sim_processes: Vec<RunningX86SimProcess>,
+    pub x86sim_scopes: Vec<X86SimScopeInspection>,
     pub binaries: BTreeMap<String, Option<String>>,
 }
 
@@ -129,6 +182,25 @@ impl HostPreflightReport {
             .iter()
             .filter(|c| c.status == PreflightStatus::Missing)
             .filter_map(|c| c.fix_tool_id.as_deref())
+            .collect()
+    }
+
+    /// Manual host, kernel, runtime, and non-ecosystem remediation actions for `iosmux doctor --fix`.
+    pub fn host_remediation_actions(&self) -> Vec<HostRemediationAction> {
+        self.checks
+            .iter()
+            .filter(|c| c.status != PreflightStatus::Ok)
+            .filter(|c| c.fix_tool_id.is_none())
+            .filter_map(|c| {
+                c.remediation.as_ref().map(|rem| HostRemediationAction {
+                    check_id: c.id.clone(),
+                    category: c.category,
+                    severity: c.severity,
+                    status: c.status,
+                    summary: c.current.clone(),
+                    remediation: rem.clone(),
+                })
+            })
             .collect()
     }
 }
@@ -220,6 +292,168 @@ pub fn scan_running_x86sim_processes() -> Vec<RunningX86SimProcess> {
     }
     found.sort_by_key(|p| p.pid);
     found
+}
+
+/// Extract numeric PID from a simulator scope name `x86sim-<pid>.scope`.
+/// Ignores shared infrastructure scopes such as `x86sim-mtlvk-*.scope` or `x86sim-serve-*.service`.
+pub fn parse_x86sim_scope_pid(scope_name: &str) -> Option<u32> {
+    let rest = scope_name.strip_prefix("x86sim-")?.strip_suffix(".scope")?;
+    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u32>().ok()
+}
+
+/// Compute elapsed wall-clock age in seconds for a Linux process from `/proc/<pid>/stat`,
+/// `/proc/uptime` seconds, and `CLK_TCK` ticks/sec.
+pub fn compute_process_age_secs(
+    proc_stat: &str,
+    system_uptime_secs: f64,
+    clk_tck: u64,
+) -> Option<u64> {
+    if clk_tck == 0 || !system_uptime_secs.is_finite() || system_uptime_secs < 0.0 {
+        return None;
+    }
+    // Field 2 `(comm)` can contain spaces or parentheses; fields after the LAST `')'` start at field 3 (state).
+    let (_, after_comm) = proc_stat.rsplit_once(')')?;
+    // Field 22 (`starttime`) is 0-indexed index 19 after field 2 (3 -> 0, ..., 22 -> 19).
+    let start_ticks = after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()?;
+    let start_secs = start_ticks as f64 / clk_tck as f64;
+    if start_secs > system_uptime_secs {
+        return Some(0);
+    }
+    Some((system_uptime_secs - start_secs) as u64)
+}
+
+fn read_linux_system_uptime_secs() -> Option<f64> {
+    let raw = std::fs::read_to_string("/proc/uptime").ok()?;
+    raw.split_whitespace().next()?.parse::<f64>().ok()
+}
+
+fn linux_clk_tck() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `sysconf(_SC_CLK_TCK)` is a thread-safe POSIX query returning ticks per second.
+        let val = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if val > 0 { val as u64 } else { 100 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        100
+    }
+}
+
+fn format_compact_duration(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Scan Linux systemd user cgroup v2 `x86sim.slice` for active `x86sim-<pid>.scope` units,
+/// capturing orphan (stray non-runtime process) and stuck-starting (no `launchd_sim`) scopes.
+pub fn scan_x86sim_systemd_scopes() -> Vec<X86SimScopeInspection> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `geteuid` is always safe and side-effect-free.
+        let uid = unsafe { libc::geteuid() };
+        let slice_dir =
+            format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/x86sim.slice");
+        let Ok(entries) = std::fs::read_dir(&slice_dir) else {
+            return Vec::new();
+        };
+
+        let mut uptime_cache: Option<Option<f64>> = None;
+        let clk_tck = linux_clk_tck();
+        let mut scopes = Vec::new();
+
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let Some(scope_name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(scope_pid) = parse_x86sim_scope_pid(&scope_name) else {
+                continue;
+            };
+            let procs_path = entry.path().join("cgroup.procs");
+            let Ok(procs_raw) = std::fs::read_to_string(&procs_path) else {
+                continue;
+            };
+            let pids: Vec<u32> = procs_raw
+                .lines()
+                .filter_map(|l| l.trim().parse::<u32>().ok())
+                .collect();
+            if pids.is_empty() {
+                continue;
+            }
+
+            let mut has_runtime_proc = false;
+            let mut has_guest_boot_proc = false;
+            let mut sample_comms: Vec<String> = Vec::new();
+            let mut boot_pid: Option<u32> = None;
+
+            for &pid in &pids {
+                let Ok(comm_raw) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
+                    continue;
+                };
+                let comm = comm_raw.trim();
+                if matches!(
+                    comm,
+                    "x86sim-boot" | "x86sim-ctl" | "x86sim" | "darling" | "darlingserver"
+                ) {
+                    has_runtime_proc = true;
+                    if comm == "x86sim-boot" && boot_pid.is_none() {
+                        boot_pid = Some(pid);
+                    }
+                }
+                if matches!(
+                    comm,
+                    "launchd_sim" | "SpringBoard" | "Carousel" | "PineBoard"
+                ) {
+                    has_guest_boot_proc = true;
+                }
+                if sample_comms.len() < 4 && !sample_comms.iter().any(|s| s == comm) {
+                    sample_comms.push(comm.to_string());
+                }
+            }
+
+            let launcher_age_secs = if has_runtime_proc && !has_guest_boot_proc {
+                let uptime = *uptime_cache.get_or_insert_with(read_linux_system_uptime_secs);
+                let target_pid = boot_pid.unwrap_or(scope_pid);
+                uptime.and_then(|up| {
+                    let stat = std::fs::read_to_string(format!("/proc/{target_pid}/stat")).ok()?;
+                    compute_process_age_secs(&stat, up, clk_tck)
+                })
+            } else {
+                None
+            };
+
+            scopes.push(X86SimScopeInspection {
+                scope_name,
+                scope_pid,
+                proc_count: pids.len(),
+                has_runtime_proc,
+                has_guest_boot_proc,
+                launcher_age_secs,
+                sample_comms,
+            });
+        }
+
+        scopes.sort_by_key(|s| s.scope_pid);
+        scopes
+    }
 }
 
 fn read_linux_sysctl_u64(path: &str) -> Option<u64> {
@@ -341,6 +575,11 @@ pub fn collect_local_preflight_probe(
         x86sim_installed_version,
         running_x86sim_processes: if is_linux {
             scan_running_x86sim_processes()
+        } else {
+            Vec::new()
+        },
+        x86sim_scopes: if is_linux {
+            scan_x86sim_systemd_scopes()
         } else {
             Vec::new()
         },
@@ -681,7 +920,7 @@ pub fn evaluate_host_preflight(
                                 "Older running x86sim serve/simulators keep pre-upgrade behavior until restarted (missing newer AOT/JIT fixes & perf)".into(),
                             ),
                             remediation: Some(
-                                "Restart stale x86sim serve (`x86sim serve stop && x86sim serve start`) and older simulators when current sessions are idle".into(),
+                                "Restart stale x86sim serve (`x86sim serve stop && x86sim serve --bg`) and older simulators (`x86sim restart <NAME>`) when current sessions are idle".into(),
                             ),
                             fix_tool_id: None,
                         });
@@ -700,6 +939,108 @@ pub fn evaluate_host_preflight(
                             fix_tool_id: None,
                         });
                     }
+                }
+            }
+        }
+
+        // Inspect Linux systemd user `x86sim.slice` scopes for orphan leftovers or stuck-starting sims.
+        if !probe.x86sim_scopes.is_empty() {
+            let orphans: Vec<&X86SimScopeInspection> = probe
+                .x86sim_scopes
+                .iter()
+                .filter(|s| s.is_orphan())
+                .collect();
+            let stuck: Vec<&X86SimScopeInspection> = probe
+                .x86sim_scopes
+                .iter()
+                .filter(|s| s.is_stuck_starting())
+                .collect();
+
+            if orphans.is_empty() && stuck.is_empty() {
+                checks.push(PreflightCheck {
+                    id: "runtime.x86sim_scopes".into(),
+                    category: PreflightCategory::Runtime,
+                    severity: PreflightSeverity::Recommended,
+                    status: PreflightStatus::Ok,
+                    current: format!(
+                        "{} active scope(s) healthy (0 orphan, 0 stuck)",
+                        probe.x86sim_scopes.len()
+                    ),
+                    requirement: "no orphan or stuck-starting x86sim scopes".into(),
+                    impact: None,
+                    remediation: None,
+                    fix_tool_id: None,
+                });
+            } else {
+                if !orphans.is_empty() {
+                    let desc: Vec<String> = orphans
+                        .iter()
+                        .map(|s| {
+                            let comms = if s.sample_comms.is_empty() {
+                                "unknown".to_string()
+                            } else {
+                                s.sample_comms.join(",")
+                            };
+                            format!("{} ({} proc: {comms})", s.scope_name, s.proc_count)
+                        })
+                        .collect();
+                    let stop_units: Vec<&str> =
+                        orphans.iter().map(|s| s.scope_name.as_str()).collect();
+                    checks.push(PreflightCheck {
+                        id: "runtime.x86sim_orphan_scopes".into(),
+                        category: PreflightCategory::Runtime,
+                        severity: PreflightSeverity::Recommended,
+                        status: PreflightStatus::Warn,
+                        current: format!(
+                            "{} orphan scope(s) with no x86sim/darling runtime: {}",
+                            orphans.len(),
+                            desc.join(", ")
+                        ),
+                        requirement: "no orphan x86sim-*.scope systemd units".into(),
+                        impact: Some(
+                            "Orphan scopes hold leftover processes and cgroup slices from dead simulators".into(),
+                        ),
+                        remediation: Some(format!(
+                            "systemctl --user stop {}",
+                            stop_units.join(" ")
+                        )),
+                        fix_tool_id: None,
+                    });
+                }
+                if !stuck.is_empty() {
+                    let desc: Vec<String> = stuck
+                        .iter()
+                        .map(|s| {
+                            let age = s
+                                .launcher_age_secs
+                                .map(format_compact_duration)
+                                .unwrap_or_else(|| "?".into());
+                            format!("{} (age {age}, {} procs)", s.scope_name, s.proc_count)
+                        })
+                        .collect();
+                    let stop_units: Vec<&str> =
+                        stuck.iter().map(|s| s.scope_name.as_str()).collect();
+                    checks.push(PreflightCheck {
+                        id: "runtime.x86sim_stuck_scopes".into(),
+                        category: PreflightCategory::Runtime,
+                        severity: PreflightSeverity::Recommended,
+                        status: PreflightStatus::Warn,
+                        current: format!(
+                            "{} scope(s) stuck starting >= {}m without launchd_sim: {}",
+                            stuck.len(),
+                            STUCK_X86SIM_BOOT_SECS / 60,
+                            desc.join(", ")
+                        ),
+                        requirement: "booted x86sim scopes reach launchd_sim promptly".into(),
+                        impact: Some(
+                            "Stuck simulators keep darlingserver/mldr processes, RAM, and inotify instances allocated without ever becoming usable".into(),
+                        ),
+                        remediation: Some(format!(
+                            "Stop stuck simulator(s) via `x86sim stop <NAME>` or `systemctl --user stop {}`",
+                            stop_units.join(" ")
+                        )),
+                        fix_tool_id: None,
+                    });
                 }
             }
         }
@@ -968,6 +1309,15 @@ mod tests {
                 role: "sim".into(),
                 version: "0.19.1".into(),
             }],
+            x86sim_scopes: vec![X86SimScopeInspection {
+                scope_name: "x86sim-1001.scope".into(),
+                scope_pid: 1001,
+                proc_count: 95,
+                has_runtime_proc: true,
+                has_guest_boot_proc: true,
+                launcher_age_secs: None,
+                sample_comms: vec!["x86sim-boot".into(), "launchd_sim".into()],
+            }],
             binaries: bins,
         }
     }
@@ -1137,5 +1487,111 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
         let rep = evaluate_host_preflight(&cfg, false, &probe);
         assert_eq!(rep.required_failures, 5);
         assert!(rep.has_required_failures());
+    }
+
+    #[test]
+    fn parses_x86sim_scope_names_and_proc_stat_age() {
+        assert_eq!(
+            parse_x86sim_scope_pid("x86sim-1247729.scope"),
+            Some(1247729)
+        );
+        assert_eq!(
+            parse_x86sim_scope_pid("x86sim-mtlvk-444447-782267.scope"),
+            None
+        );
+        assert_eq!(
+            parse_x86sim_scope_pid("x86sim-serve-90294c38.service"),
+            None
+        );
+        assert_eq!(parse_x86sim_scope_pid("x86sim-.scope"), None);
+
+        // Field 2 `(comm)` contains spaces + nested parens; field 22 (starttime) = 100_000 ticks (1000s at 100Hz).
+        let stat =
+            "3116494 (x86sim (boot)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 100000 0 0";
+        assert_eq!(compute_process_age_secs(stat, 2500.5, 100), Some(1500));
+        assert_eq!(compute_process_age_secs(stat, 500.0, 100), Some(0));
+    }
+
+    #[test]
+    fn flags_orphan_and_stuck_starting_x86sim_scopes_and_surfaces_host_fix_plan() {
+        let cfg = full_linux_config();
+        let mut probe = linux_probe_base();
+        probe.x86sim_scopes = vec![
+            X86SimScopeInspection {
+                scope_name: "x86sim-1247729.scope".into(),
+                scope_pid: 1247729,
+                proc_count: 1,
+                has_runtime_proc: false,
+                has_guest_boot_proc: false,
+                launcher_age_secs: None,
+                sample_comms: vec!["sleep".into()],
+            },
+            X86SimScopeInspection {
+                scope_name: "x86sim-3116494.scope".into(),
+                scope_pid: 3116494,
+                proc_count: 14,
+                has_runtime_proc: true,
+                has_guest_boot_proc: false,
+                launcher_age_secs: Some(241_980),
+                sample_comms: vec!["x86sim-boot".into(), "darlingserver".into(), "mldr".into()],
+            },
+            // Freshly booting simulator (30s old) must NOT be flagged as stuck.
+            X86SimScopeInspection {
+                scope_name: "x86sim-9999999.scope".into(),
+                scope_pid: 9999999,
+                proc_count: 10,
+                has_runtime_proc: true,
+                has_guest_boot_proc: false,
+                launcher_age_secs: Some(30),
+                sample_comms: vec!["x86sim-boot".into(), "darlingserver".into()],
+            },
+        ];
+
+        let rep = evaluate_host_preflight(&cfg, false, &probe);
+        assert_eq!(rep.warn_count, 2);
+
+        let orphan = rep
+            .checks
+            .iter()
+            .find(|c| c.id == "runtime.x86sim_orphan_scopes")
+            .expect("orphan scope warning");
+        assert_eq!(orphan.status, PreflightStatus::Warn);
+        assert!(orphan.current.contains("x86sim-1247729.scope"));
+        assert!(
+            orphan
+                .remediation
+                .as_deref()
+                .unwrap()
+                .contains("systemctl --user stop x86sim-1247729.scope")
+        );
+
+        let stuck = rep
+            .checks
+            .iter()
+            .find(|c| c.id == "runtime.x86sim_stuck_scopes")
+            .expect("stuck scope warning");
+        assert_eq!(stuck.status, PreflightStatus::Warn);
+        assert!(stuck.current.contains("x86sim-3116494.scope"));
+        assert!(!stuck.current.contains("x86sim-9999999.scope"));
+        assert!(
+            stuck
+                .remediation
+                .as_deref()
+                .unwrap()
+                .contains("systemctl --user stop x86sim-3116494.scope")
+        );
+
+        let host_fixes = rep.host_remediation_actions();
+        assert_eq!(host_fixes.len(), 2);
+        assert!(
+            host_fixes
+                .iter()
+                .any(|h| h.check_id == "runtime.x86sim_orphan_scopes")
+        );
+        assert!(
+            host_fixes
+                .iter()
+                .any(|h| h.check_id == "runtime.x86sim_stuck_scopes")
+        );
     }
 }

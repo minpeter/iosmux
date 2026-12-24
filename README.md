@@ -76,9 +76,11 @@ cp target/release/iosmux ~/.local/bin/iosmux
 # Auto-detect local x86sim, USB & Tailscale iOS devices, remote SSH Macs, and vphone -> iosmux.local.toml
 iosmux init
 
-# Check driver health & see OS-aware install suggestions for missing optional ecosystem tools
+# Check driver health plus host/kernel/runtime/toolchain preflight requirements
 iosmux doctor
-iosmux doctor --fix              # dry-run plan (add --apply to auto-install safe tools)
+iosmux doctor --preflight        # fast local host/kernel/toolchain check only (<0.5s, skips SSH/USB)
+iosmux doctor --strict           # non-zero exit if required preflight checks fail or a device is unavailable
+iosmux doctor --fix              # dry-run plan for missing tools & manual host remediations (--apply installs safe tools, incl. SHA-256 verified zsign)
 ```
 
 Config auto-discovery order: `--config` → `$IOSMUX_CONFIG` → `./iosmux.local.toml` → `./iosmux.toml` → `~/.config/iosmux/config.toml` → `./iosmux.example.toml`. Add `--json` to any subcommand for machine-readable output.
@@ -148,9 +150,11 @@ iosmux ui --port 7777
 <summary><strong>Device Control, Selectors &amp; Inspection</strong></summary>
 
 ```bash
-# Inventory, health, multi-host ecosystem discovery, and smart target routing
+# Inventory, health, host/toolchain preflight, multi-host ecosystem discovery, and smart target routing
 iosmux devices --all --json
 iosmux doctor
+iosmux doctor --preflight --strict
+iosmux doctor --fix --tools zsign --apply
 iosmux ecosystem
 iosmux route ./MyApp.ipa --live
 iosmux route com.example.app --form-factors watch

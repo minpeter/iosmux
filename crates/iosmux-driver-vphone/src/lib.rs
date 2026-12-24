@@ -9,7 +9,7 @@ use iosmux_core::{
     AppArtifact, Appearance, AxNode, AxSnapshot, AxSource, DeviceConfig, DeviceKind,
     DeviceOrientation, DriverCapabilities, EdgeSwipeKind, FrameMeta, HardwareAction, HealthReport,
     HealthStatus, InstalledApp, IosDriver, IosmuxError, KeyAction, LocationSpec, PrivacyAction,
-    RecoverResult, RectF32, Result, RgbFrame, ScrollDir, SettleResult, TapTarget,
+    RecoverResult, RectF32, Result, RgbFrame, ScrollDir, SettleResult, TapTarget, scrub_secret,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -134,6 +134,11 @@ impl QmpClient {
                 "EOF while reading QMP capabilities reply".into(),
             ));
         }
+        let caps_val: Value = serde_json::from_str(&line)
+            .map_err(|e| IosmuxError::Qmp(format!("invalid QMP capabilities reply JSON: {e}")))?;
+        if let Some(err) = caps_val.get("error") {
+            return Err(IosmuxError::Qmp(format!("qmp_capabilities failed: {err}")));
+        }
 
         // 3. Execute requested command
         let req = match arguments {
@@ -152,7 +157,7 @@ impl QmpClient {
 
         // Read until a non-event JSON response arrives
         tokio::time::timeout(timeout, async {
-            for _ in 0..8 {
+            for _ in 0..64 {
                 line.clear();
                 let n = reader
                     .read_line(&mut line)
@@ -257,11 +262,9 @@ impl VphoneDriver {
         let mut stdout = String::from_utf8_lossy(&out.stdout).to_string();
         if !out.status.success() {
             let mut stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            if let Some(sec) = secret
-                && !sec.is_empty()
-            {
-                stdout = stdout.replace(sec, "[REDACTED]");
-                stderr = stderr.replace(sec, "[REDACTED]");
+            if let Some(sec) = secret {
+                stdout = scrub_secret(&stdout, sec);
+                stderr = scrub_secret(&stderr, sec);
             }
             return Err(IosmuxError::command_failed_with_output(
                 cmd_label, out.status, &stdout, &stderr,
@@ -821,21 +824,24 @@ pub fn scroll_swipe_coords(dir: ScrollDir, distance_ratio: f32) -> (i32, i32, i3
                 (CY_V + half).round() as i32,
             )
         }
+        // Natural iOS scroll semantics (matching SimDriver):
+        // Scroll Left reveals content to the left -> finger swipes left-to-right (x1 < x2).
+        // Scroll Right reveals content to the right -> finger swipes right-to-left (x1 > x2).
         ScrollDir::Left => {
             let half = MAX_HALF_X * ratio;
             (
-                (CX + half).round() as i32,
-                CY_H as i32,
                 (CX - half).round() as i32,
+                CY_H as i32,
+                (CX + half).round() as i32,
                 CY_H as i32,
             )
         }
         ScrollDir::Right => {
             let half = MAX_HALF_X * ratio;
             (
-                (CX - half).round() as i32,
-                CY_H as i32,
                 (CX + half).round() as i32,
+                CY_H as i32,
+                (CX - half).round() as i32,
                 CY_H as i32,
             )
         }
@@ -1138,8 +1144,10 @@ impl IosDriver for VphoneDriver {
                     if !sql.is_empty() {
                         let _ = self
                             .run_vphone_cli(&[
-                                "exec",
-                                &format!("sqlite3 /var/mobile/Library/TCC/TCC.db \"{sql}\""),
+                                "shell",
+                                "sqlite3",
+                                "/private/var/mobile/Library/TCC/TCC.db",
+                                &sql,
                             ])
                             .await;
                     }
@@ -1169,12 +1177,32 @@ impl IosDriver for VphoneDriver {
     }
 
     async fn screenshot(&self, out_path: &Path) -> Result<FrameMeta> {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
+        }
         let p = out_path.to_string_lossy();
         self.run_vphone_cli(&["screenshot", &p]).await?;
         let bytes = tokio::fs::metadata(out_path)
             .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+            .map_err(|err| IosmuxError::CommandFailed {
+                cmd: format!("{}:screenshot", self.cfg.id),
+                stderr: format!(
+                    "screenshot output `{}` was not created: {err}",
+                    out_path.display()
+                ),
+            })?
+            .len();
+        if bytes == 0 {
+            return Err(IosmuxError::CommandFailed {
+                cmd: format!("{}:screenshot", self.cfg.id),
+                stderr: format!(
+                    "screenshot output `{}` is empty (0 bytes)",
+                    out_path.display()
+                ),
+            });
+        }
         let dim_path = out_path.to_path_buf();
         let (width, height) =
             tokio::task::spawn_blocking(move || image::image_dimensions(&dim_path))
@@ -1275,7 +1303,7 @@ impl IosDriver for VphoneDriver {
             Appearance::Light => "light",
             Appearance::Dark => "dark",
         };
-        let _ = self.run_vphone_cli(&["appearance", m]).await;
+        self.run_vphone_cli(&["appearance", m]).await?;
         Ok(())
     }
 
@@ -1299,7 +1327,7 @@ impl IosDriver for VphoneDriver {
     }
 
     async fn type_text(&self, text: &str, secret: bool) -> Result<()> {
-        self.run_vphone_cli_inner(&["type", text], secret.then_some(text))
+        self.run_vphone_cli_inner(&["type", "--", text], secret.then_some(text))
             .await?;
         Ok(())
     }
@@ -1509,7 +1537,8 @@ impl IosDriver for VphoneDriver {
                 "file_push requires non-empty local and remote paths".into(),
             ));
         }
-        self.run_vphone_cli(&["push", &local_s, remote_s]).await?;
+        self.run_vphone_cli(&["push", "--", &local_s, remote_s])
+            .await?;
         Ok(())
     }
 
@@ -1526,7 +1555,8 @@ impl IosDriver for VphoneDriver {
         {
             tokio::fs::create_dir_all(parent).await?;
         }
-        self.run_vphone_cli(&["pull", remote_s, &local_s]).await?;
+        self.run_vphone_cli(&["pull", "--", remote_s, &local_s])
+            .await?;
         Ok(())
     }
 
@@ -1574,7 +1604,7 @@ impl IosDriver for VphoneDriver {
     }
 
     async fn open_url(&self, url: &str) -> Result<()> {
-        self.run_vphone_cli(&["open-url", url]).await?;
+        self.run_vphone_cli(&["open-url", "--", url]).await?;
         Ok(())
     }
 
@@ -1659,7 +1689,8 @@ impl IosDriver for VphoneDriver {
     }
 
     async fn clipboard_set(&self, text: &str) -> Result<()> {
-        self.run_vphone_cli(&["clipboard", "set", text]).await?;
+        self.run_vphone_cli(&["clipboard", "set", "--", text])
+            .await?;
         Ok(())
     }
 
@@ -1834,11 +1865,11 @@ mod tests {
         );
         assert_eq!(
             scroll_swipe_coords(ScrollDir::Left, 1.0),
-            (360, 466, 88, 466)
+            (88, 466, 360, 466)
         );
         assert_eq!(
             scroll_swipe_coords(ScrollDir::Right, 1.0),
-            (88, 466, 360, 466)
+            (360, 466, 88, 466)
         );
 
         // 0.5 scales travel distance cleanly to half
@@ -2400,7 +2431,83 @@ exit 0
         assert!(log.contains("input swipe 6 466 336 466"));
         assert!(log.contains("input swipe 395 12 395 420"));
         assert!(log.contains("orientation landscape-left"));
-        assert!(log.contains("push /tmp/a.txt /var/mobile/a.txt"));
+        assert!(log.contains("push -- /tmp/a.txt /var/mobile/a.txt"));
+        assert!(log.contains("pull -- /var/mobile/b.txt "));
         assert!(log.contains("syslog --lines 25 --process com.example.App"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qmp_client_checks_capabilities_error_and_handles_burst_events() {
+        // 1. qmp_capabilities error must fail
+        let sock_err = temp_sock_path("caps-err");
+        let _ = std::fs::remove_file(&sock_err);
+        let listener_err = UnixListener::bind(&sock_err).unwrap();
+        let srv_err = tokio::spawn(async move {
+            let (stream, _) = listener_err.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            w.write_all(b"{\"QMP\":{\"version\":{}}}\r\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            w.write_all(b"{\"error\":{\"class\":\"CommandNotFound\",\"desc\":\"bad caps\"}}\r\n")
+                .await
+                .unwrap();
+        });
+        let client_err = QmpClient::new(sock_err.to_string_lossy().to_string());
+        let err = client_err.execute("query-status").await.unwrap_err();
+        assert!(err.to_string().contains("qmp_capabilities failed"));
+        srv_err.await.unwrap();
+        let _ = std::fs::remove_file(&sock_err);
+
+        // 2. Skip >8 async events (e.g. 12) before command response
+        let sock_ev = temp_sock_path("burst-ev");
+        let _ = std::fs::remove_file(&sock_ev);
+        let listener_ev = UnixListener::bind(&sock_ev).unwrap();
+        let srv_ev = tokio::spawn(async move {
+            let (stream, _) = listener_ev.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            w.write_all(b"{\"QMP\":{\"version\":{}}}\r\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            w.write_all(b"{\"return\":{}}\r\n").await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            for _ in 0..12 {
+                w.write_all(b"{\"event\":\"VSERPORT_CHANGE\"}\r\n")
+                    .await
+                    .unwrap();
+            }
+            w.write_all(b"{\"return\":{\"running\":true,\"status\":\"running\"}}\r\n")
+                .await
+                .unwrap();
+        });
+        let client_ev = QmpClient::new(sock_ev.to_string_lossy().to_string());
+        let val = client_ev.execute("query-status").await.unwrap();
+        assert_eq!(val["return"]["running"], true);
+        srv_ev.await.unwrap();
+        let _ = std::fs::remove_file(&sock_ev);
+    }
+
+    #[tokio::test]
+    async fn set_appearance_propagates_errors_and_screenshot_rejects_empty_file() {
+        let drv = VphoneDriver::new(test_device_cfg(None, Some("false".into())));
+        assert!(drv.set_appearance(Appearance::Dark).await.is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-vphone-shot-err-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let nested_out = dir.join("nested").join("shot.png");
+        let drv_noop = VphoneDriver::new(test_device_cfg(None, Some("true".into())));
+        assert!(drv_noop.screenshot(&nested_out).await.is_err());
+        assert!(nested_out.parent().unwrap().is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -795,7 +795,6 @@ dependencies = [
  "chrono",
  "image",
  "iosmux-core",
- "serde",
  "serde_json",
  "tokio",
 ]
@@ -808,7 +807,6 @@ dependencies = [
  "chrono",
  "image",
  "iosmux-core",
- "serde",
  "serde_json",
  "tokio",
 ]
@@ -822,7 +820,6 @@ dependencies = [
  "image",
  "iosmux-core",
  "libc",
- "serde",
  "serde_json",
  "tokio",
  "toml",
@@ -832,7 +829,6 @@ dependencies = [
 name = "iosmux-farm"
 version = "0.12.1"
 dependencies = [
- "chrono",
  "iosmux-core",
  "serde",
  "serde_json",

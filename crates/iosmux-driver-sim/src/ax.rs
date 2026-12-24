@@ -1,0 +1,445 @@
+//! Simulator accessibility tree parsing and screen geometry helpers.
+
+use iosmux_core::{AxNode, AxSnapshot, AxSource, DeviceKind, IosmuxError, RectF32, Result};
+use serde_json::Value;
+
+use crate::commands::parse_sim_json_tolerant;
+
+pub(crate) fn default_point_size_for_kind(kind: DeviceKind) -> (f32, f32) {
+    if kind.is_ipad() {
+        (1032.0, 1376.0)
+    } else {
+        (402.0, 874.0)
+    }
+}
+
+pub(crate) fn json_value_to_string(v: &Value) -> Option<String> {
+    match v {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_frame(item: &Value) -> RectF32 {
+    let Some(f) = item.get("rect").or_else(|| item.get("frame")) else {
+        return RectF32::default();
+    };
+    if let Some(arr) = f.as_array()
+        && arr.len() >= 4
+    {
+        return RectF32 {
+            x: arr[0].as_f64().unwrap_or(0.0) as f32,
+            y: arr[1].as_f64().unwrap_or(0.0) as f32,
+            w: arr[2].as_f64().unwrap_or(0.0) as f32,
+            h: arr[3].as_f64().unwrap_or(0.0) as f32,
+        };
+    }
+    RectF32 {
+        x: f.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+        y: f.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+        w: f.get("width")
+            .or_else(|| f.get("w"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32,
+        h: f.get("height")
+            .or_else(|| f.get("h"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32,
+    }
+}
+
+fn parse_activation_point(item: &Value) -> Option<(f32, f32)> {
+    let ap = item
+        .get("activationPoint")
+        .or_else(|| item.get("activation_point"))?;
+    if let Some(arr) = ap.as_array()
+        && arr.len() >= 2
+    {
+        return Some((arr[0].as_f64()? as f32, arr[1].as_f64()? as f32));
+    }
+    let x = ap.get("x").and_then(Value::as_f64)? as f32;
+    let y = ap.get("y").and_then(Value::as_f64)? as f32;
+    Some((x, y))
+}
+
+pub(crate) fn parse_sim_ax(
+    raw: &str,
+    source: AxSource,
+    default_w: f32,
+    default_h: f32,
+) -> Result<AxSnapshot> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(AxSnapshot {
+            source,
+            point_width: default_w,
+            point_height: default_h,
+            front_bundle_id: None,
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: Vec::new(),
+        }
+        .finalize());
+    }
+
+    let val = parse_sim_json_tolerant(trimmed, &format!("{source:?} AX snapshot"))?;
+
+    if !val.is_object() && !val.is_array() {
+        return Err(IosmuxError::Parse {
+            context: format!("{source:?} AX snapshot"),
+            detail: format!("expected JSON object or array, got `{trimmed}`"),
+        });
+    }
+
+    if val.get("ok").and_then(Value::as_bool) == Some(false)
+        || val.get("success").and_then(Value::as_bool) == Some(false)
+    {
+        let msg = val
+            .get("error")
+            .or_else(|| val.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("backend reported snapshot failure");
+        return Err(IosmuxError::Parse {
+            context: format!("{source:?} AX snapshot"),
+            detail: msg.to_string(),
+        });
+    }
+
+    let mut pw = default_w;
+    let mut ph = default_h;
+    if let Some(w) = val
+        .pointer("/viewport/width")
+        .or_else(|| val.pointer("/data/viewport/width"))
+        .or_else(|| val.pointer("/screen/width"))
+        .or_else(|| val.get("point_width"))
+        .or_else(|| val.get("width"))
+        .and_then(Value::as_f64)
+        && w > 0.0
+    {
+        pw = w as f32;
+    }
+    if let Some(h) = val
+        .pointer("/viewport/height")
+        .or_else(|| val.pointer("/data/viewport/height"))
+        .or_else(|| val.pointer("/screen/height"))
+        .or_else(|| val.get("point_height"))
+        .or_else(|| val.get("height"))
+        .and_then(Value::as_f64)
+        && h > 0.0
+    {
+        ph = h as f32;
+    }
+
+    let front_bundle_id = val
+        .get("front_bundle_id")
+        .or_else(|| val.get("bundleId"))
+        .or_else(|| val.get("bundle_id"))
+        .or_else(|| val.pointer("/data/bundleId"))
+        .or_else(|| val.pointer("/data/bundle_id"))
+        .or_else(|| val.pointer("/app/bundleId"))
+        .or_else(|| val.pointer("/data/app/bundleId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let items = if let Some(arr) = val.as_array() {
+        Some(arr)
+    } else {
+        val.get("nodes")
+            .or_else(|| val.get("elements"))
+            .or_else(|| val.pointer("/data/nodes"))
+            .or_else(|| val.pointer("/data/elements"))
+            .and_then(Value::as_array)
+    };
+
+    if items.is_none() && val.get("error").is_some() {
+        let msg = val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unexpected error object in AX snapshot");
+        return Err(IosmuxError::Parse {
+            context: format!("{source:?} AX snapshot"),
+            detail: msg.to_string(),
+        });
+    }
+
+    let mut nodes = Vec::new();
+    if let Some(items) = items {
+        collect_sim_ax_nodes(items, &mut nodes);
+    }
+
+    Ok(AxSnapshot {
+        source,
+        point_width: pw,
+        point_height: ph,
+        front_bundle_id,
+        rev: String::new(),
+        screen_identity: String::new(),
+        nodes,
+    }
+    .finalize())
+}
+
+fn collect_sim_ax_nodes(items: &[Value], nodes: &mut Vec<AxNode>) {
+    for item in items {
+        let idx = nodes.len();
+        let ref_id = item
+            .get("ref")
+            .or_else(|| item.get("ref_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let id = item
+            .get("id")
+            .or_else(|| item.get("identifier"))
+            .or_else(|| item.get("AXUniqueId"))
+            .or_else(|| item.get("ref"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("e{idx}"));
+        let role = item
+            .get("role")
+            .or_else(|| item.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let label = item
+            .get("label")
+            .or_else(|| item.get("AXLabel"))
+            .or_else(|| item.get("name"))
+            .or_else(|| item.get("title"))
+            .or_else(|| item.get("AXTitle"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let value = item
+            .get("value")
+            .or_else(|| item.get("AXValue"))
+            .and_then(json_value_to_string);
+        let frame = parse_frame(item);
+        let clickable = item
+            .get("clickable")
+            .or_else(|| item.get("hittable"))
+            .or_else(|| item.get("actionable"))
+            .or_else(|| item.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let hidden_content_below = item
+            .get("hiddenContentBelow")
+            .or_else(|| item.get("hidden_content_below"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let occluded = item
+            .get("occluded")
+            .or_else(|| item.get("covered"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let under = item
+            .get("under")
+            .or_else(|| item.get("coveredBy"))
+            .or_else(|| item.get("covered_by"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let activation_point = parse_activation_point(item);
+        let is_secure = item
+            .get("isSecure")
+            .or_else(|| item.get("is_secure"))
+            .or_else(|| item.get("secure"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let is_container_noise = role.eq_ignore_ascii_case("Application")
+            && label.is_empty()
+            && item.get("children").is_some();
+        if !is_container_noise {
+            nodes.push(AxNode {
+                id,
+                ref_id,
+                role,
+                label,
+                value,
+                clickable,
+                frame,
+                hidden_content_below,
+                occluded,
+                under,
+                activation_point,
+                is_secure,
+            });
+        }
+        if let Some(children) = item.get("children").and_then(Value::as_array) {
+            collect_sim_ax_nodes(children, nodes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{UiOp, build_backend_command};
+    use iosmux_core::{HostTransport, SimBackend};
+
+    #[test]
+    fn axe_backend_builds_commands_and_parses_nested_describe_ui_tree() {
+        let udid = Some("11111111-2222-3333-4444-555555555555");
+        let (bin, args) = build_backend_command(
+            SimBackend::Axe,
+            None,
+            udid,
+            HostTransport::Ssh,
+            (402.0, 874.0),
+            &UiOp::Snapshot,
+        );
+        assert_eq!(bin, "axe");
+        assert_eq!(
+            args,
+            vec![
+                "describe-ui",
+                "--minimal-keys",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555"
+            ]
+        );
+
+        let (_, tap_args) = build_backend_command(
+            SimBackend::Axe,
+            None,
+            udid,
+            HostTransport::Local,
+            (402.0, 874.0),
+            &UiOp::Tap {
+                x: "120.0".into(),
+                y: "240.0".into(),
+            },
+        );
+        assert_eq!(
+            tap_args,
+            vec![
+                "tap",
+                "-x",
+                "120.0",
+                "-y",
+                "240.0",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555"
+            ]
+        );
+
+        let axe_json = r#"[{
+            "type": "Application",
+            "frame": {"x": 0, "y": 0, "width": 393, "height": 852},
+            "children": [
+                {
+                    "type": "Button",
+                    "AXUniqueId": "gen_btn",
+                    "AXLabel": "General",
+                    "frame": {"x": 16, "y": 200, "width": 360, "height": 44},
+                    "enabled": true
+                }
+            ]
+        }]"#;
+        let snap = parse_sim_ax(axe_json, AxSource::Axe, 393.0, 852.0).unwrap();
+        assert_eq!(snap.source, AxSource::Axe);
+        assert_eq!(snap.nodes.len(), 1);
+        assert_eq!(snap.nodes[0].id, "gen_btn");
+        assert_eq!(snap.nodes[0].label, "General");
+    }
+
+    #[test]
+    fn parse_sim_ax_finalizes_rev_identity_and_redacts_secrets() {
+        let raw = r#"{
+            "bundleId": "com.example.App",
+            "viewport": { "width": 402, "height": 874 },
+            "nodes": [
+                {
+                    "role": "navigationBar",
+                    "label": "Sign In",
+                    "clickable": false,
+                    "rect": { "x": 0, "y": 44, "width": 402, "height": 44 }
+                },
+                {
+                    "id": "pw_field",
+                    "role": "secureTextField",
+                    "label": "Password",
+                    "value": "hunter2-secret",
+                    "clickable": true,
+                    "rect": { "x": 20, "y": 140, "width": 362, "height": 44 }
+                },
+                {
+                    "ref": "@e9",
+                    "role": "button",
+                    "label": "Continue",
+                    "clickable": true,
+                    "frame": [20, 220, 362, 50],
+                    "activationPoint": { "x": 180, "y": 245 }
+                },
+                {
+                    "role": "button",
+                    "label": "BehindSheet",
+                    "occluded": true,
+                    "under": "AlertSheet",
+                    "rect": { "x": 20, "y": 300, "width": 100, "height": 44 }
+                }
+            ]
+        }"#;
+
+        let snap = parse_sim_ax(raw, AxSource::AgentDevice, 390.0, 844.0).unwrap();
+        assert_eq!(snap.source, AxSource::AgentDevice);
+        assert_eq!(snap.point_width, 402.0);
+        assert_eq!(snap.point_height, 874.0);
+        assert_eq!(snap.front_bundle_id.as_deref(), Some("com.example.App"));
+        assert_eq!(snap.rev.len(), 16);
+        assert_eq!(snap.screen_identity, "com.example.App|Sign In");
+        assert_eq!(snap.nodes.len(), 4);
+
+        // Missing refs are auto-populated by finalize()
+        assert_eq!(snap.nodes[0].ref_id.as_deref(), Some("@e1"));
+        assert_eq!(snap.nodes[1].ref_id.as_deref(), Some("@e2"));
+        // Explicit ref preserved
+        assert_eq!(snap.nodes[2].ref_id.as_deref(), Some("@e9"));
+
+        // Secret redaction performed by finalize()
+        assert!(snap.nodes[1].is_secure);
+        assert_eq!(snap.nodes[1].value.as_deref(), Some("[REDACTED]"));
+
+        // Activation point overrides frame center
+        assert_eq!(snap.nodes[2].tap_point(), (180.0, 245.0));
+
+        // Occlusion metadata preserved
+        assert!(snap.nodes[3].occluded);
+        assert_eq!(snap.nodes[3].under.as_deref(), Some("AlertSheet"));
+    }
+
+    #[test]
+    fn parse_sim_ax_rejects_unparseable_non_empty_stdout() {
+        let err = parse_sim_ax(
+            "Error: simulator is not booted",
+            AxSource::AgentDevice,
+            402.0,
+            874.0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, IosmuxError::Parse { .. }));
+
+        let scalar_err = parse_sim_ax("12345", AxSource::Baguette, 402.0, 874.0).unwrap_err();
+        assert!(matches!(scalar_err, IosmuxError::Parse { .. }));
+
+        let failed_obj = parse_sim_ax(
+            r#"{"ok": false, "message": "runner disconnected"}"#,
+            AxSource::SimUse,
+            402.0,
+            874.0,
+        )
+        .unwrap_err();
+        assert!(matches!(failed_obj, IosmuxError::Parse { .. }));
+
+        let empty = parse_sim_ax("   \n", AxSource::AgentDevice, 402.0, 874.0).unwrap();
+        assert!(empty.nodes.is_empty());
+        assert_eq!(empty.rev.len(), 16);
+    }
+}

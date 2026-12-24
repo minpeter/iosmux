@@ -1,18 +1,41 @@
+mod ax;
+mod commands;
+mod daemon;
+
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use iosmux_core::{
-    AppArtifact, Appearance, AxNode, AxSnapshot, AxSource, DeviceConfig, DeviceKind,
-    DeviceOrientation, DriverCapabilities, EdgeSwipeKind, FrameMeta, HardwareAction, HealthReport,
-    HealthStatus, InstalledApp, IosDriver, IosmuxError, KeyAction, LocationSpec, NetworkAction,
-    RecordAction, RecoverResult, RectF32, Result, RgbFrame, ScrollDir, SettleResult, TapTarget,
+    AppArtifact, Appearance, AxSnapshot, AxSource, DeviceConfig, DeviceKind, DeviceOrientation,
+    DriverCapabilities, EdgeSwipeKind, FrameMeta, HardwareAction, HealthReport, HealthStatus,
+    InstalledApp, IosDriver, IosmuxError, KeyAction, LocationSpec, NetworkAction, RecordAction,
+    RecoverResult, Result, RgbFrame, ScrollDir, SettleResult, TapTarget, scrub_secret,
+    scrub_secret_in_error,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+
+pub use ax::parse_agent_iphone_ax;
+pub use commands::{StatusRsdCapabilities, parse_apps_json, parse_status_rsd_capabilities};
+pub use daemon::{resolve_agent_iphone_socket, resolve_agent_iphone_socket_for_device};
+
+use ax::{has_keyboard_or_text_input, resolve_tap_target_point};
+use commands::{
+    DeviceSelection, build_alert_act_and_cli, build_appearance_subcmd,
+    build_ax_action_payload_and_cli, build_crashes_subcmd, build_drag_subcmd,
+    build_edge_swipe_subcmd, build_file_pull_subcmd, build_file_push_subcmd, build_fill_act_json,
+    build_go_ios_location_args, build_hardware_action_subcmd, build_key_combo_spec,
+    build_location_subcmd, build_long_press_act_json, build_network_ctl_subcmd,
+    build_open_url_subcmd, build_orientation_subcmd, build_pinch_act_json, build_press_key_subcmd,
+    build_record_subcmd, build_scroll_subcmd, build_syslog_subcmd, build_tap_target_subcmd,
+    build_type_text_subcmd, build_uninstall_subcmd, clamp_scroll_ratio, format_syslog_output,
+    is_tailnet_ip, map_condition_to_dvt_profile, parse_clipboard_get_value,
+    parse_go_ios_device_list, parse_json_or_raw, scroll_duration_secs, select_device_from_list,
+    unique_capture_filename, unique_screenshot_filename, zero_wda_diagnostic,
+};
+use daemon::{DaemonCallOutcome, call_daemon_rpc};
 
 /// Minimum consecutive low-byte HEVC P-frames (or identical AX `rev` polls) required
 /// before declaring a live screen visually settled (`iospilot` heuristic).
@@ -21,1642 +44,8 @@ pub const MIN_SETTLED_FRAMES: usize = 3;
 /// Default maximum foreground AX elements requested from `agent-iphone ax --max-elements`.
 const DEFAULT_AX_MAX_ELEMENTS: &str = "250";
 
-/// Bottom viewport height (pt) where iOS 27 Liquid Glass floating tab/search/tool bars sit.
-const LIQUID_GLASS_BAR_ZONE_PT: f32 = 90.0;
-
-/// Bottom viewport band (pt) occluded by iOS 27 Liquid Glass floating chrome.
-const LIQUID_GLASS_OCCLUSION_BAND_PT: f32 = 40.0;
-
 /// Default port for `agent-iphone serve-mirror`.
 const DEFAULT_MIRROR_PORT: u16 = 8765;
-
-/// Parsed device metadata and iOS 27+ zero-WDA CoreDevice RSD capabilities from
-/// `agent-iphone status` JSON output.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StatusRsdCapabilities {
-    pub connected: bool,
-    pub udid: Option<String>,
-    pub device_name: Option<String>,
-    pub product_type: Option<String>,
-    pub ios_version: Option<String>,
-    pub transport: Option<String>,
-    pub locked: Option<bool>,
-    pub ddi_mounted: Option<bool>,
-    pub point_width: Option<u32>,
-    pub point_height: Option<u32>,
-    pub has_displayservice: bool,
-    pub has_universalhid: bool,
-    pub has_remote_ax: bool,
-    pub has_pasteboardservice: bool,
-    pub detected_services: Vec<String>,
-}
-
-impl StatusRsdCapabilities {
-    /// Short canonical names of detected iOS 27+ zero-WDA CoreDevice RSD services.
-    pub fn zero_wda_service_names(&self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if self.has_displayservice {
-            out.push("displayservice");
-        }
-        if self.has_universalhid {
-            out.push("universalhid");
-        }
-        if self.has_remote_ax {
-            out.push("remoteAXService");
-        }
-        if self.has_pasteboardservice {
-            out.push("pasteboardservice");
-        }
-        out
-    }
-
-    /// True when the core zero-WDA stack (display + HID + RemoteAX) is advertised via RSD.
-    pub fn is_zero_wda_ready(&self) -> bool {
-        self.has_displayservice && self.has_universalhid && self.has_remote_ax
-    }
-}
-
-/// Parse `agent-iphone status` JSON output into device metadata and detected
-/// iOS 27+ zero-WDA CoreDevice RSD services (`displayservice`, `universalhid`,
-/// `remoteAXService`, `pasteboardservice`).
-///
-/// Returns `None` if `raw` is not valid JSON or represents an error payload (`"ok": false`).
-pub fn parse_status_rsd_capabilities(raw: &str) -> Option<StatusRsdCapabilities> {
-    let v: Value = serde_json::from_str(raw.trim()).ok()?;
-    if v.get("ok").and_then(Value::as_bool) == Some(false) {
-        return None;
-    }
-
-    let device = v.get("device");
-    let str_field = |top_key: &str, nested_key: &str| -> Option<String> {
-        v.get(top_key)
-            .and_then(Value::as_str)
-            .or_else(|| {
-                device
-                    .and_then(|d| d.get(nested_key))
-                    .and_then(Value::as_str)
-            })
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    };
-
-    let mut caps = StatusRsdCapabilities {
-        connected: v.get("connected").and_then(Value::as_bool).unwrap_or(true),
-        udid: str_field("udid", "udid"),
-        device_name: str_field("device_name", "device_name"),
-        product_type: str_field("product_type", "product_type"),
-        ios_version: str_field("ios_version", "ios_version"),
-        transport: str_field("transport", "tunnel_mode"),
-        locked: v.get("locked").and_then(Value::as_bool),
-        ddi_mounted: v.get("ddi_mounted").and_then(Value::as_bool),
-        point_width: v
-            .get("point_width")
-            .and_then(Value::as_u64)
-            .map(|n| n as u32),
-        point_height: v
-            .get("point_height")
-            .and_then(Value::as_u64)
-            .map(|n| n as u32),
-        ..Default::default()
-    };
-
-    if let Some(services) = v.get("rsd_services").and_then(Value::as_array) {
-        for svc in services.iter().filter_map(Value::as_str) {
-            let lower = svc.to_ascii_lowercase();
-            let mut matched = false;
-            if lower.contains("displayservice") {
-                caps.has_displayservice = true;
-                matched = true;
-            }
-            if lower.contains("universalhid") {
-                caps.has_universalhid = true;
-                matched = true;
-            }
-            if lower.contains("remoteaxservice") {
-                caps.has_remote_ax = true;
-                matched = true;
-            }
-            if lower.contains("pasteboardservice") {
-                caps.has_pasteboardservice = true;
-                matched = true;
-            }
-            if matched && !caps.detected_services.iter().any(|s| s == svc) {
-                caps.detected_services.push(svc.to_string());
-            }
-        }
-    }
-
-    Some(caps)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DeviceSelection<'a> {
-    Matched(&'a Value),
-    ConfiguredMissing {
-        configured_udid: String,
-        attached_udids: Vec<String>,
-    },
-    NoneAttached,
-}
-
-fn select_device_from_list<'a>(
-    devices: Option<&'a [Value]>,
-    configured_udid: Option<&str>,
-) -> DeviceSelection<'a> {
-    let arr = devices.unwrap_or(&[]);
-    let target = configured_udid.map(str::trim).filter(|s| !s.is_empty());
-
-    if let Some(target_udid) = target {
-        if let Some(found) = arr.iter().find(|d| {
-            d.get("udid")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|u| u.eq_ignore_ascii_case(target_udid))
-        }) {
-            return DeviceSelection::Matched(found);
-        }
-        let attached_udids = arr
-            .iter()
-            .filter_map(|d| d.get("udid").and_then(Value::as_str).map(str::trim))
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        return DeviceSelection::ConfiguredMissing {
-            configured_udid: target_udid.to_string(),
-            attached_udids,
-        };
-    }
-
-    match arr.first() {
-        Some(first) => DeviceSelection::Matched(first),
-        None => DeviceSelection::NoneAttached,
-    }
-}
-
-fn zero_wda_diagnostic(
-    prefer_zero_wda_ios27: bool,
-    caps: &StatusRsdCapabilities,
-) -> (&'static str, String) {
-    let ready = caps.is_zero_wda_ready();
-    let svcs = caps.zero_wda_service_names();
-    let rsd_label = if svcs.is_empty() {
-        "none".to_string()
-    } else {
-        svcs.join(",")
-    };
-    match (prefer_zero_wda_ios27, ready) {
-        (true, true) => ("zero_wda_ios27", format!("active (RSD: {rsd_label})")),
-        (true, false) => (
-            "wda_fallback",
-            format!("prefer_zero_wda_ios27=true but RSD stack incomplete (detected: {rsd_label})"),
-        ),
-        (false, true) => (
-            "wda",
-            format!("prefer_zero_wda_ios27=false (device advertises zero-WDA RSD: {rsd_label})"),
-        ),
-        (false, false) => (
-            "wda",
-            format!("prefer_zero_wda_ios27=false (RSD: {rsd_label})"),
-        ),
-    }
-}
-
-fn unique_capture_filename(ext: &str) -> String {
-    static LAST_NANOS: AtomicU64 = AtomicU64::new(0);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let mut prev = LAST_NANOS.load(Ordering::Relaxed);
-    let nanos = loop {
-        let next = now.max(prev.saturating_add(1));
-        match LAST_NANOS.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break next,
-            Err(actual) => prev = actual,
-        }
-    };
-    format!("iosmux-{}-{nanos}.{ext}", std::process::id())
-}
-
-fn unique_screenshot_filename() -> String {
-    unique_capture_filename("png")
-}
-
-fn is_interactive_role(role: &str) -> bool {
-    matches!(
-        role.to_ascii_lowercase().as_str(),
-        "button"
-            | "link"
-            | "textfield"
-            | "text_field"
-            | "securetextfield"
-            | "secure_text_field"
-            | "searchfield"
-            | "search_field"
-            | "switch"
-            | "toggle"
-            | "checkbox"
-            | "tab"
-            | "tabbaritem"
-            | "tab_bar_item"
-            | "cell"
-            | "menuitem"
-            | "menu_item"
-            | "slider"
-            | "stepper"
-            | "segmentedcontrol"
-            | "segmented_control"
-            | "picker"
-            | "pickerwheel"
-            | "keyboardkey"
-            | "key"
-    )
-}
-
-fn has_interactive_trait(item: &Value) -> bool {
-    item.get("traits")
-        .and_then(Value::as_array)
-        .map(|traits| {
-            traits.iter().filter_map(Value::as_str).any(|t| {
-                matches!(
-                    t.to_ascii_lowercase().as_str(),
-                    "button" | "link" | "adjustable" | "search_field" | "keyboard_key"
-                )
-            })
-        })
-        .unwrap_or(false)
-}
-
-fn json_value_to_string(v: &Value) -> Option<String> {
-    match v {
-        Value::Null => None,
-        Value::String(s) => Some(s.clone()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
-fn parse_activation_point(item: &Value) -> Option<(f32, f32)> {
-    let ap = item
-        .get("activation_point")
-        .or_else(|| item.get("accessibilityActivationPoint"))?;
-    if let (Some(x), Some(y)) = (
-        ap.get("x").and_then(Value::as_f64),
-        ap.get("y").and_then(Value::as_f64),
-    ) {
-        return Some((x as f32, y as f32));
-    }
-    if let Some(arr) = ap.as_array()
-        && arr.len() >= 2
-        && let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64())
-    {
-        return Some((x as f32, y as f32));
-    }
-    None
-}
-
-fn is_floating_bottom_bar_role(role: &str) -> bool {
-    let r = role.to_ascii_lowercase();
-    r.contains("tabbar")
-        || r.contains("tab_bar")
-        || r.contains("toolbar")
-        || r.contains("tool_bar")
-        || r.contains("searchbar")
-        || r.contains("search_bar")
-        || r.contains("floatingbar")
-        || r.contains("floating_bar")
-}
-
-fn is_chrome_or_container_role(role: &str) -> bool {
-    let r = role.to_ascii_lowercase();
-    is_floating_bottom_bar_role(&r)
-        || matches!(
-            r.as_str(),
-            "application"
-                | "window"
-                | "scrollview"
-                | "scroll_view"
-                | "table"
-                | "collectionview"
-                | "collection_view"
-                | "group"
-                | "statusbar"
-                | "status_bar"
-                | "navigationbar"
-                | "navigation_bar"
-                | "tab"
-                | "tabbaritem"
-                | "tab_bar_item"
-                | "searchfield"
-                | "search_field"
-        )
-}
-
-/// Apply the iOS 27 Liquid Glass bottom floating-bar occlusion heuristic (`iospilot` pattern).
-///
-/// When a floating bottom tab bar, toolbar, or search bar sits in the bottom 90pt of the
-/// viewport, underlying content nodes that horizontally overlap the floating bar and either
-/// intersect the bar's rect or have their tap point inside the bottom 40pt floating-bar band
-/// are tagged `occluded = true` with `under = Some("liquid_glass:...")`. Explicit occlusion
-/// already present on a node is preserved untouched.
-fn apply_liquid_glass_occlusion(nodes: &mut [AxNode], point_height: f32) {
-    if point_height <= 0.0 || nodes.is_empty() {
-        return;
-    }
-    let bar_zone_top = (point_height - LIQUID_GLASS_BAR_ZONE_PT).max(0.0);
-    let band_top = (point_height - LIQUID_GLASS_OCCLUSION_BAND_PT).max(0.0);
-
-    let floating_bars: Vec<(usize, RectF32, String)> = nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, n)| {
-            let f = n.frame;
-            if !is_floating_bottom_bar_role(&n.role) {
-                return None;
-            }
-            if f.w <= 0.0 || f.h <= 0.0 || f.h > 100.0 || f.y < bar_zone_top {
-                return None;
-            }
-            let desc = if n.label.trim().is_empty() {
-                format!("liquid_glass:{}", n.role)
-            } else {
-                format!("liquid_glass:{}({})", n.role, n.label.trim())
-            };
-            Some((idx, f, desc))
-        })
-        .collect();
-
-    if floating_bars.is_empty() {
-        return;
-    }
-
-    for (idx, node) in nodes.iter_mut().enumerate() {
-        if node.occluded || is_chrome_or_container_role(&node.role) {
-            continue;
-        }
-        let nf = node.frame;
-        if nf.w <= 0.0 || nf.h <= 0.0 || nf.h >= point_height * 0.5 {
-            continue;
-        }
-        let (_, cy) = node.tap_point();
-        let node_right = nf.x + nf.w;
-        let node_bottom = nf.y + nf.h;
-
-        for (bar_idx, bf, desc) in &floating_bars {
-            if idx == *bar_idx {
-                continue;
-            }
-            let bar_right = bf.x + bf.w;
-            let bar_bottom = bf.y + bf.h;
-            let horiz_overlap = nf.x < bar_right && node_right > bf.x;
-            if !horiz_overlap {
-                continue;
-            }
-            let overlaps_bar = node_bottom > bf.y && nf.y < bar_bottom;
-            let in_bottom_40pt = cy >= band_top;
-            if overlaps_bar || in_bottom_40pt {
-                node.occluded = true;
-                node.under = Some(desc.clone());
-                break;
-            }
-        }
-    }
-}
-
-/// Parse `agent-iphone ax` (or `agent-iphone read`) JSON output into a finalized [`AxSnapshot`].
-///
-/// Fails with [`IosmuxError::Parse`] when `raw` is not valid JSON or represents an error payload.
-/// Screen logical dimensions are resolved in order:
-/// 1. Top-level `point_width`/`width` & `point_height`/`height` (or `/geometry/*`, `/viewport/*`)
-/// 2. Frame dimensions of the foreground `application` root element if non-zero
-/// 3. Caller-supplied `(default_w, default_h)`
-pub fn parse_agent_iphone_ax(
-    raw: &str,
-    source: AxSource,
-    default_w: f32,
-    default_h: f32,
-) -> Result<AxSnapshot> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(IosmuxError::Parse {
-            context: "agent-iphone ax".into(),
-            detail: "empty output (expected JSON)".into(),
-        });
-    }
-
-    let val: Value = serde_json::from_str(trimmed).map_err(|err| IosmuxError::Parse {
-        context: "agent-iphone ax".into(),
-        detail: format!("malformed JSON: {err}"),
-    })?;
-
-    if !val.is_object() {
-        return Err(IosmuxError::Parse {
-            context: "agent-iphone ax".into(),
-            detail: "expected JSON object root".into(),
-        });
-    }
-
-    if val.get("ok").and_then(Value::as_bool) == Some(false) {
-        let msg = val
-            .get("message")
-            .or_else(|| val.get("error"))
-            .and_then(Value::as_str)
-            .unwrap_or("agent-iphone ax returned ok=false");
-        return Err(IosmuxError::Parse {
-            context: "agent-iphone ax".into(),
-            detail: msg.to_string(),
-        });
-    }
-
-    let mut nodes = Vec::new();
-    let mut pw = default_w;
-    let mut ph = default_h;
-    let mut found_explicit_dims = false;
-
-    let mut front_bundle_id = val
-        .get("front_bundle_id")
-        .or_else(|| val.get("bundle_id"))
-        .or_else(|| val.get("app_bundle_id"))
-        .or_else(|| val.pointer("/app/bundle_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    if let Some(w) = val
-        .get("point_width")
-        .or_else(|| val.get("width"))
-        .or_else(|| val.pointer("/geometry/width"))
-        .or_else(|| val.pointer("/viewport/width"))
-        .and_then(Value::as_f64)
-        && w > 0.0
-    {
-        pw = w as f32;
-        found_explicit_dims = true;
-    }
-    if let Some(h) = val
-        .get("point_height")
-        .or_else(|| val.get("height"))
-        .or_else(|| val.pointer("/geometry/height"))
-        .or_else(|| val.pointer("/viewport/height"))
-        .and_then(Value::as_f64)
-        && h > 0.0
-    {
-        ph = h as f32;
-        found_explicit_dims = true;
-    }
-
-    let items = val
-        .get("elements")
-        .or_else(|| val.get("nodes"))
-        .or_else(|| val.pointer("/data/elements"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| IosmuxError::Parse {
-            context: "agent-iphone ax".into(),
-            detail: "missing `elements` or `nodes` array in AX JSON".into(),
-        })?;
-
-    for (idx, item) in items.iter().enumerate() {
-        let id = item
-            .get("id")
-            .or_else(|| item.get("ref"))
-            .or_else(|| item.get("identifier"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("ax_{idx}"));
-
-        let ref_id = item
-            .get("ref")
-            .or_else(|| item.get("ref_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-
-        let role = item
-            .get("role")
-            .or_else(|| item.get("type"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string();
-
-        let label = item
-            .get("label")
-            .or_else(|| item.get("name"))
-            .or_else(|| item.get("title"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        let value = item.get("value").and_then(json_value_to_string);
-
-        let frame_v = item.get("frame").or_else(|| item.get("rect"));
-        let frame = RectF32 {
-            x: frame_v
-                .and_then(|r| r.get("x"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0) as f32,
-            y: frame_v
-                .and_then(|r| r.get("y"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0) as f32,
-            w: frame_v
-                .and_then(|r| r.get("w").or_else(|| r.get("width")))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0) as f32,
-            h: frame_v
-                .and_then(|r| r.get("h").or_else(|| r.get("height")))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0) as f32,
-        };
-
-        if role.eq_ignore_ascii_case("application") {
-            if !found_explicit_dims && frame.w > 0.0 && frame.h > 0.0 {
-                pw = frame.w;
-                ph = frame.h;
-                found_explicit_dims = true;
-            }
-            if front_bundle_id.is_none()
-                && let Some(ident) = item
-                    .get("identifier")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                front_bundle_id = Some(ident.to_string());
-            }
-        }
-
-        let clickable = if let Some(explicit) = item
-            .get("clickable")
-            .or_else(|| item.get("hittable"))
-            .and_then(Value::as_bool)
-        {
-            explicit
-        } else if item.get("enabled").and_then(Value::as_bool) == Some(false) {
-            false
-        } else {
-            is_interactive_role(&role) || has_interactive_trait(item)
-        };
-
-        let hidden_content_below = item
-            .get("hidden_content_below")
-            .or_else(|| item.get("hiddenContentBelow"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let occluded = item
-            .get("occluded")
-            .or_else(|| item.get("covered"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let under = item
-            .get("under")
-            .or_else(|| item.get("occluded_by"))
-            .or_else(|| item.get("covered_by"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-
-        let activation_point = parse_activation_point(item);
-
-        let is_secure = item
-            .get("is_secure")
-            .or_else(|| item.get("secure"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        nodes.push(AxNode {
-            id,
-            ref_id,
-            role,
-            label,
-            value,
-            clickable,
-            frame,
-            hidden_content_below,
-            occluded,
-            under,
-            activation_point,
-            is_secure,
-        });
-    }
-
-    apply_liquid_glass_occlusion(&mut nodes, ph);
-
-    Ok(AxSnapshot {
-        source,
-        point_width: pw,
-        point_height: ph,
-        front_bundle_id,
-        rev: String::new(),
-        screen_identity: String::new(),
-        nodes,
-    }
-    .finalize())
-}
-
-/// Zero-decode HEVC packet-size settling heuristic inspired by `iospilot` for future
-/// `jkcoxson/idevice` live `com.apple.coredevice.displayservice` streams.
-///
-/// During UI animations/scrolls, VideoToolbox emits large HEVC P/IDR packets; once the
-/// screen settles, consecutive inter-frame packets drop to tiny skip-macroblock deltas.
-/// Returns `true` when at least [`MIN_SETTLED_FRAMES`] trailing packets are all `<= threshold`.
-pub fn is_frame_settled(packet_sizes: &[usize], threshold: usize) -> bool {
-    if packet_sizes.len() < MIN_SETTLED_FRAMES {
-        return false;
-    }
-    packet_sizes[packet_sizes.len() - MIN_SETTLED_FRAMES..]
-        .iter()
-        .all(|&sz| sz <= threshold)
-}
-
-fn has_keyboard_or_text_input(snap: &AxSnapshot) -> bool {
-    snap.nodes.iter().any(|n| {
-        let r = n.role.to_ascii_lowercase();
-        r.contains("keyboard")
-            || r == "key"
-            || r.contains("textfield")
-            || r.contains("text_field")
-            || r.contains("searchfield")
-            || r.contains("search_field")
-            || r.contains("textview")
-            || r.contains("text_view")
-            || r.contains("textarea")
-            || r.contains("text_area")
-    })
-}
-
-fn build_scroll_subcmd(dir: ScrollDir, distance_ratio: f32) -> Vec<String> {
-    let d = match dir {
-        ScrollDir::Down => "down",
-        ScrollDir::Up => "up",
-        ScrollDir::Left => "left",
-        ScrollDir::Right => "right",
-    };
-    let ratio = if distance_ratio.is_finite() && distance_ratio > 0.0 {
-        distance_ratio.clamp(0.1, 1.0)
-    } else {
-        0.5
-    };
-    let duration = 0.15 + ratio * 0.45;
-    vec![
-        "swipe".to_string(),
-        d.to_string(),
-        "--duration".to_string(),
-        format!("{duration:.2}"),
-    ]
-}
-
-fn build_appearance_subcmd(mode: Appearance) -> Vec<String> {
-    let m = match mode {
-        Appearance::Light => "light",
-        Appearance::Dark => "dark",
-    };
-    vec![
-        "env-sim".to_string(),
-        "appearance".to_string(),
-        m.to_string(),
-    ]
-}
-
-fn build_tap_target_subcmd(target: &TapTarget) -> Vec<String> {
-    match target {
-        TapTarget::Point { x, y } => vec![
-            "tap".to_string(),
-            "--x".to_string(),
-            format!("{x:.1}"),
-            "--y".to_string(),
-            format!("{y:.1}"),
-            "--coord-space".to_string(),
-            "point".to_string(),
-        ],
-        TapTarget::Ref { ref_id } => vec![
-            "tap".to_string(),
-            "--ref".to_string(),
-            ref_id.trim().to_string(),
-        ],
-        TapTarget::Text { query } => {
-            let q = query.trim();
-            if q.starts_with('-') {
-                vec!["tap".to_string(), "--".to_string(), q.to_string()]
-            } else {
-                vec!["tap".to_string(), q.to_string()]
-            }
-        }
-    }
-}
-
-fn build_type_text_subcmd(text: &str) -> Vec<String> {
-    vec!["type".to_string(), "--".to_string(), text.to_string()]
-}
-
-fn build_press_key_subcmd(key: &KeyAction) -> Result<Vec<String>> {
-    match key {
-        KeyAction::Home => Ok(vec!["home".to_string()]),
-        KeyAction::Back => Ok(vec!["swipe".to_string(), "back".to_string()]),
-        KeyAction::Enter => Ok(vec!["key".to_string(), "enter".to_string()]),
-        KeyAction::Escape => Ok(vec!["key".to_string(), "escape".to_string()]),
-        KeyAction::Delete => Ok(vec!["key".to_string(), "delete".to_string()]),
-        KeyAction::Tab => Ok(vec!["key".to_string(), "tab".to_string()]),
-        KeyAction::Named(name) => {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
-                return Err(IosmuxError::Config("empty key name".into()));
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "lock" | "volume_up" | "volume_down" | "mute" | "siri"
-            ) {
-                Ok(vec!["button".to_string(), lower])
-            } else {
-                Ok(vec!["key".to_string(), trimmed.to_string()])
-            }
-        }
-    }
-}
-
-fn build_open_url_subcmd(url: &str) -> Result<Vec<String>> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err(IosmuxError::Config("empty URL".into()));
-    }
-    if trimmed.starts_with('-') {
-        Ok(vec![
-            "open-url".to_string(),
-            "--".to_string(),
-            trimmed.to_string(),
-        ])
-    } else {
-        Ok(vec!["open-url".to_string(), trimmed.to_string()])
-    }
-}
-
-fn build_syslog_subcmd(bundle_id: Option<&str>, lines: usize) -> Vec<String> {
-    let mut args = vec![
-        "syslog".to_string(),
-        "read".to_string(),
-        "--max".to_string(),
-        lines.max(1).to_string(),
-    ];
-    if let Some(bid) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--grep".to_string());
-        args.push(bid.to_string());
-    }
-    args
-}
-
-fn build_location_subcmd(driver_id: &str, spec: &LocationSpec) -> Result<Vec<String>> {
-    match spec {
-        LocationSpec::Point { lat, lon } => Ok(vec![
-            "env-sim".to_string(),
-            "location".to_string(),
-            "--lat".to_string(),
-            lat.to_string(),
-            "--lon".to_string(),
-            lon.to_string(),
-        ]),
-        LocationSpec::Clear => Ok(vec![
-            "env-sim".to_string(),
-            "location".to_string(),
-            "--clear".to_string(),
-        ]),
-        LocationSpec::Scenario { .. } => Err(IosmuxError::Unsupported {
-            driver: driver_id.to_string(),
-            op: "set_location(scenario)".into(),
-        }),
-        LocationSpec::Route { .. } => Err(IosmuxError::Unsupported {
-            driver: driver_id.to_string(),
-            op: "set_location(route)".into(),
-        }),
-    }
-}
-
-fn build_orientation_subcmd(
-    driver_id: &str,
-    orientation: DeviceOrientation,
-) -> Result<Vec<String>> {
-    match orientation {
-        DeviceOrientation::LandscapeLeft => Ok(vec!["rotate".to_string(), "left".to_string()]),
-        DeviceOrientation::LandscapeRight => Ok(vec!["rotate".to_string(), "right".to_string()]),
-        DeviceOrientation::Portrait => Err(IosmuxError::Unsupported {
-            driver: driver_id.to_string(),
-            op: "set_orientation(portrait): agent-iphone rotate only supports left or right".into(),
-        }),
-        DeviceOrientation::PortraitUpsideDown => Err(IosmuxError::Unsupported {
-            driver: driver_id.to_string(),
-            op: "set_orientation(portrait_upside_down): agent-iphone rotate only supports left or right".into(),
-        }),
-    }
-}
-
-fn build_hardware_action_subcmd(driver_id: &str, action: HardwareAction) -> Result<Vec<String>> {
-    let button = match action {
-        HardwareAction::Lock | HardwareAction::Side => "lock",
-        HardwareAction::VolumeUp => "volume_up",
-        HardwareAction::VolumeDown => "volume_down",
-        HardwareAction::Mute => "mute",
-        HardwareAction::Siri => "siri",
-        HardwareAction::ActionButton => "action",
-        other => {
-            return Err(IosmuxError::Unsupported {
-                driver: driver_id.to_string(),
-                op: format!("hardware_action({other:?})"),
-            });
-        }
-    };
-    Ok(vec!["button".to_string(), button.to_string()])
-}
-
-fn build_long_press_act_json(x: f32, y: f32, duration_ms: u64) -> Value {
-    let hold_secs = ((duration_ms.max(100) as f64) / 1000.0).clamp(0.1, 10.0);
-    json!({
-        "action": "long_press",
-        "x": x,
-        "y": y,
-        "coord_space": "point",
-        "hold": (hold_secs * 100.0).round() / 100.0,
-    })
-}
-
-fn build_pinch_act_json(cx: f32, cy: f32, r1: f32, r2: f32, duration_ms: u64) -> Value {
-    let scale = (f64::from(r2.max(1.0)) / f64::from(r1.max(1.0))).clamp(0.1, 10.0);
-    let duration_secs = ((duration_ms.max(80) as f64) / 1000.0).clamp(0.08, 5.0);
-    json!({
-        "action": "pinch",
-        "x": cx,
-        "y": cy,
-        "coord_space": "point",
-        "scale": (scale * 1000.0).round() / 1000.0,
-        "duration": (duration_secs * 100.0).round() / 100.0,
-    })
-}
-
-fn build_fill_act_json(x: f32, y: f32, value: &str) -> Value {
-    json!({
-        "action": "fill",
-        "x": x,
-        "y": y,
-        "coord_space": "point",
-        "text": value,
-        "clear": true,
-    })
-}
-
-fn build_key_combo_spec(keys: &[String]) -> Result<String> {
-    let cleaned: Vec<String> = keys
-        .iter()
-        .map(|k| k.trim().to_ascii_lowercase())
-        .filter(|k| !k.is_empty())
-        .collect();
-    if cleaned.is_empty() {
-        return Err(IosmuxError::Config(
-            "key_combo requires at least one key".into(),
-        ));
-    }
-    Ok(cleaned.join("+"))
-}
-
-fn build_edge_swipe_subcmd(edge: EdgeSwipeKind, dw: f32, dh: f32) -> Vec<String> {
-    match edge {
-        EdgeSwipeKind::BackEdge => vec!["swipe".into(), "back".into()],
-        EdgeSwipeKind::HomeIndicator => vec!["swipe".into(), "home_bar".into()],
-        EdgeSwipeKind::ControlCenter => {
-            let x = format!("{:.1}", dw * 0.88);
-            let y2 = format!("{:.1}", dh * 0.45);
-            vec![
-                "swipe".into(),
-                "--x".into(),
-                x.clone(),
-                "--y".into(),
-                "12.0".into(),
-                "--x2".into(),
-                x,
-                "--y2".into(),
-                y2,
-                "--coord-space".into(),
-                "point".into(),
-                "--duration".into(),
-                "0.25".into(),
-            ]
-        }
-        EdgeSwipeKind::NotificationCenter => {
-            let x = format!("{:.1}", dw * 0.50);
-            let y2 = format!("{:.1}", dh * 0.55);
-            vec![
-                "swipe".into(),
-                "--x".into(),
-                x.clone(),
-                "--y".into(),
-                "12.0".into(),
-                "--x2".into(),
-                x,
-                "--y2".into(),
-                y2,
-                "--coord-space".into(),
-                "point".into(),
-                "--duration".into(),
-                "0.25".into(),
-            ]
-        }
-    }
-}
-
-fn build_uninstall_subcmd(bundle_id: &str) -> Vec<String> {
-    vec![
-        "app".into(),
-        "uninstall".into(),
-        bundle_id.to_string(),
-        "--confirm-risky".into(),
-    ]
-}
-
-fn build_network_ctl_subcmd(
-    driver_id: &str,
-    action: &NetworkAction,
-) -> Result<(bool, Vec<String>)> {
-    match action {
-        NetworkAction::Capture { enable, .. } => {
-            let sub = if *enable { "start" } else { "stop" };
-            Ok((true, vec!["traffic".into(), "--mitm".into(), sub.into()]))
-        }
-        NetworkAction::Log { .. } => Ok((
-            false,
-            vec!["traffic".into(), "--mitm".into(), "exchanges".into()],
-        )),
-        NetworkAction::Clear => Ok((
-            true,
-            vec![
-                "traffic".into(),
-                "--mitm".into(),
-                "exchanges".into(),
-                "--mitm-clear".into(),
-            ],
-        )),
-        other => Err(IosmuxError::Unsupported {
-            driver: driver_id.to_string(),
-            op: format!("network_ctl({other:?})"),
-        }),
-    }
-}
-
-/// Resolve candidate local `agent-iphone` JSON-RPC 2.0 Unix domain socket paths in priority order.
-///
-/// Priority:
-/// 1. Per-device `agent_iphone_socket` (strict — no fallback to another device's socket)
-/// 2. Per-device `agent_iphone_runtime_dir` + `/daemon.sock` (strict)
-/// 3. `AGENT_IPHONE_SOCKET` env var (strict)
-/// 4. `AGENT_IPHONE_RUNTIME_DIR` env var + `/daemon.sock` (strict)
-/// 5. `$XDG_RUNTIME_DIR/agent-iphone/daemon.sock` (modern `agent-iphone v0.4.x` default)
-/// 6. `$XDG_CACHE_HOME/agent-iphone/daemon.sock` (legacy fallback)
-/// 7. `$HOME/.cache/agent-iphone/daemon.sock` (legacy fallback)
-fn resolve_agent_iphone_socket_candidates(
-    cfg_socket: Option<&str>,
-    cfg_runtime_dir: Option<&str>,
-    env_socket: Option<&str>,
-    env_runtime_dir: Option<&str>,
-    xdg_runtime_dir: Option<&str>,
-    xdg_cache_home: Option<&str>,
-    home: Option<&str>,
-) -> Vec<PathBuf> {
-    fn clean_opt(opt: Option<&str>) -> Option<&str> {
-        opt.map(str::trim).filter(|s| !s.is_empty())
-    }
-
-    if let Some(s) = clean_opt(cfg_socket) {
-        return vec![PathBuf::from(s)];
-    }
-    if let Some(dir) = clean_opt(cfg_runtime_dir) {
-        return vec![PathBuf::from(dir).join("daemon.sock")];
-    }
-    if let Some(s) = clean_opt(env_socket) {
-        return vec![PathBuf::from(s)];
-    }
-    if let Some(dir) = clean_opt(env_runtime_dir) {
-        return vec![PathBuf::from(dir).join("daemon.sock")];
-    }
-
-    let mut candidates = Vec::with_capacity(3);
-    if let Some(xdg_runtime) = clean_opt(xdg_runtime_dir) {
-        candidates.push(PathBuf::from(xdg_runtime).join("agent-iphone/daemon.sock"));
-    }
-    if let Some(xdg_cache) = clean_opt(xdg_cache_home) {
-        candidates.push(PathBuf::from(xdg_cache).join("agent-iphone/daemon.sock"));
-    }
-    if let Some(h) = clean_opt(home) {
-        candidates.push(PathBuf::from(h).join(".cache/agent-iphone/daemon.sock"));
-    }
-    candidates
-}
-
-fn pick_agent_iphone_socket(candidates: &[PathBuf]) -> Option<PathBuf> {
-    if let Some(existing) = candidates
-        .iter()
-        .find(|p| std::fs::symlink_metadata(p).is_ok())
-    {
-        return Some(existing.clone());
-    }
-    candidates.first().cloned()
-}
-
-/// Resolve the local `agent-iphone` JSON-RPC 2.0 Unix domain socket path using environment
-/// variables (`AGENT_IPHONE_SOCKET`, `AGENT_IPHONE_RUNTIME_DIR`, `$XDG_RUNTIME_DIR`,
-/// legacy `$XDG_CACHE_HOME` / `$HOME/.cache`).
-pub fn resolve_agent_iphone_socket() -> Option<PathBuf> {
-    let env_socket = std::env::var("AGENT_IPHONE_SOCKET").ok();
-    let env_runtime = std::env::var("AGENT_IPHONE_RUNTIME_DIR").ok();
-    let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
-    let xdg_cache = std::env::var("XDG_CACHE_HOME").ok();
-    let home = std::env::var("HOME").ok();
-    let candidates = resolve_agent_iphone_socket_candidates(
-        None,
-        None,
-        env_socket.as_deref(),
-        env_runtime.as_deref(),
-        xdg_runtime.as_deref(),
-        xdg_cache.as_deref(),
-        home.as_deref(),
-    );
-    pick_agent_iphone_socket(&candidates)
-}
-
-/// Resolve the `agent-iphone` daemon socket for a specific configured USB device,
-/// honoring per-device `agent_iphone_socket` / `agent_iphone_runtime_dir` overrides
-/// before global env vars and XDG runtime/cache defaults.
-pub fn resolve_agent_iphone_socket_for_device(cfg: &DeviceConfig) -> Option<PathBuf> {
-    let env_socket = std::env::var("AGENT_IPHONE_SOCKET").ok();
-    let env_runtime = std::env::var("AGENT_IPHONE_RUNTIME_DIR").ok();
-    let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
-    let xdg_cache = std::env::var("XDG_CACHE_HOME").ok();
-    let home = std::env::var("HOME").ok();
-    let candidates = resolve_agent_iphone_socket_candidates(
-        cfg.agent_iphone_socket.as_deref(),
-        cfg.agent_iphone_runtime_dir.as_deref(),
-        env_socket.as_deref(),
-        env_runtime.as_deref(),
-        xdg_runtime.as_deref(),
-        xdg_cache.as_deref(),
-        home.as_deref(),
-    );
-    pick_agent_iphone_socket(&candidates)
-}
-
-fn parse_clipboard_get_value(val: &Value) -> Result<String> {
-    if val.get("ok").and_then(Value::as_bool) == Some(false) {
-        let msg = val
-            .get("message")
-            .or_else(|| val.get("error"))
-            .and_then(Value::as_str)
-            .unwrap_or("agent-iphone clipboard get returned ok=false");
-        return Err(IosmuxError::CommandFailed {
-            cmd: "agent-iphone clipboard get".into(),
-            stderr: msg.to_string(),
-        });
-    }
-    if let Some(text) = val
-        .get("text")
-        .or_else(|| val.pointer("/clipboard/text"))
-        .and_then(Value::as_str)
-    {
-        return Ok(text.to_string());
-    }
-    Ok(String::new())
-}
-
-fn build_alert_act_and_cli(
-    action: &str,
-    label: Option<&str>,
-    confirm_risky: bool,
-) -> Result<(Option<Value>, Vec<String>)> {
-    let norm = action.trim().to_ascii_lowercase();
-    let clean_label = label.map(str::trim).filter(|s| !s.is_empty());
-    match norm.as_str() {
-        "status" => Ok((None, vec!["alert".into(), "status".into()])),
-        "dismiss" | "accept" | "tap" => {
-            if norm == "tap" && clean_label.is_none() {
-                return Err(IosmuxError::Config(
-                    "handle_alert(\"tap\") requires a non-empty button label".into(),
-                ));
-            }
-            let prefer = if norm == "accept" { "accept" } else { "cancel" };
-            let mut payload = json!({
-                "action": "handle_alert",
-                "prefer": prefer,
-                "confirm_risky": confirm_risky,
-            });
-            if let Some(lbl) = clean_label
-                && let Some(obj) = payload.as_object_mut()
-            {
-                obj.insert("label".into(), Value::String(lbl.to_string()));
-            }
-            let mut subcmd = vec!["alert".into(), norm];
-            if let Some(lbl) = clean_label {
-                subcmd.push(lbl.to_string());
-            }
-            if confirm_risky {
-                subcmd.push("--confirm-risky".into());
-            }
-            Ok((Some(payload), subcmd))
-        }
-        other => Err(IosmuxError::Config(format!(
-            "unsupported alert action `{other}` (use status|dismiss|accept|tap)"
-        ))),
-    }
-}
-
-fn build_ax_action_payload_and_cli(
-    target: &TapTarget,
-    action: &str,
-) -> Result<(Value, Vec<String>)> {
-    let norm = action.trim().to_ascii_lowercase();
-    if !matches!(
-        norm.as_str(),
-        "activate" | "increment" | "decrement" | "scroll_to_visible" | "show_menu" | "magic_tap"
-    ) {
-        return Err(IosmuxError::Config(format!(
-            "unsupported ax_action `{action}` (use activate|increment|decrement|scroll_to_visible|show_menu|magic_tap)"
-        )));
-    }
-    match target {
-        TapTarget::Ref { ref_id } => {
-            let trimmed = ref_id.trim();
-            if trimmed.is_empty() {
-                return Err(IosmuxError::Config(
-                    "ax_action ref_id must not be empty".into(),
-                ));
-            }
-            let payload = json!({
-                "action": "ax_action",
-                "ax_action": norm,
-                "ref": trimmed,
-            });
-            Ok((payload, vec!["ax-action".into(), trimmed.to_string(), norm]))
-        }
-        TapTarget::Text { query } => {
-            let trimmed = query.trim();
-            if trimmed.is_empty() {
-                return Err(IosmuxError::Config(
-                    "ax_action text query must not be empty".into(),
-                ));
-            }
-            let payload = if let Some(id) = trimmed.strip_prefix("id:") {
-                json!({
-                    "action": "ax_action",
-                    "ax_action": norm,
-                    "identifier": id.trim(),
-                })
-            } else if let Some((role, label)) = trimmed.split_once(':') {
-                json!({
-                    "action": "ax_action",
-                    "ax_action": norm,
-                    "role": role.trim(),
-                    "label": label.trim(),
-                })
-            } else {
-                json!({
-                    "action": "ax_action",
-                    "ax_action": norm,
-                    "label": trimmed,
-                })
-            };
-            Ok((payload, vec!["ax-action".into(), trimmed.to_string(), norm]))
-        }
-        TapTarget::Point { .. } => Err(IosmuxError::Config(
-            "ax_action requires a Ref or Text target (not raw x,y Point coordinates)".into(),
-        )),
-    }
-}
-
-enum DaemonCallOutcome {
-    Unreachable,
-    Response(Result<Value>),
-}
-
-/// Call a single JSON-RPC 2.0 method on an `agent-iphone daemon` Unix domain socket.
-/// Returns `DaemonCallOutcome::Unreachable` only when no daemon is listening (`NotFound`
-/// or `ConnectionRefused`), allowing safe fallback to the CLI subprocess.
-#[cfg(unix)]
-async fn call_daemon_rpc(
-    sock_path: &Path,
-    method: &str,
-    params: Value,
-    timeout: Duration,
-) -> DaemonCallOutcome {
-    use tokio::net::UnixStream;
-
-    let stream =
-        match tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(sock_path)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                return DaemonCallOutcome::Unreachable;
-            }
-            Ok(Err(e)) => return DaemonCallOutcome::Response(Err(IosmuxError::Io(e))),
-            Err(_) => {
-                return DaemonCallOutcome::Response(Err(IosmuxError::Timeout {
-                    cmd: format!("agent-iphone daemon connect ({method})"),
-                    timeout_secs: 3,
-                }));
-            }
-        };
-
-    static DAEMON_RPC_ID: AtomicU64 = AtomicU64::new(1);
-    let req_id = DAEMON_RPC_ID.fetch_add(1, Ordering::Relaxed);
-    let payload = json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "method": method,
-        "params": params,
-    });
-    let Ok(mut line_out) = serde_json::to_string(&payload) else {
-        return DaemonCallOutcome::Unreachable;
-    };
-    line_out.push('\n');
-
-    let (read_half, mut write_half) = stream.into_split();
-    let io_res = tokio::time::timeout(timeout, async {
-        write_half.write_all(line_out.as_bytes()).await?;
-        write_half.flush().await?;
-        let mut reader = BufReader::new(read_half);
-        let mut resp_line = String::new();
-        let n = reader.read_line(&mut resp_line).await?;
-        Ok::<(usize, String), std::io::Error>((n, resp_line))
-    })
-    .await;
-
-    match io_res {
-        Err(_) => DaemonCallOutcome::Response(Err(IosmuxError::Timeout {
-            cmd: format!("agent-iphone daemon:{method}"),
-            timeout_secs: timeout.as_secs().max(1),
-        })),
-        Ok(Err(e)) => DaemonCallOutcome::Response(Err(IosmuxError::Io(e))),
-        Ok(Ok((0, _))) => DaemonCallOutcome::Response(Err(IosmuxError::CommandFailed {
-            cmd: format!("agent-iphone daemon:{method}"),
-            stderr: "daemon closed IPC socket before responding".into(),
-        })),
-        Ok(Ok((_, resp_line))) => {
-            let val: Value = match serde_json::from_str(resp_line.trim()) {
-                Ok(v) => v,
-                Err(e) => {
-                    return DaemonCallOutcome::Response(Err(IosmuxError::Parse {
-                        context: format!("agent-iphone daemon:{method}"),
-                        detail: format!("malformed JSON-RPC response: {e}"),
-                    }));
-                }
-            };
-            if let Some(err_obj) = val.get("error").filter(|e| !e.is_null()) {
-                let msg = err_obj
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| err_obj.to_string());
-                return DaemonCallOutcome::Response(Err(IosmuxError::CommandFailed {
-                    cmd: format!("agent-iphone daemon:{method}"),
-                    stderr: msg,
-                }));
-            }
-            let result = val.get("result").cloned().unwrap_or(Value::Null);
-            DaemonCallOutcome::Response(Ok(result))
-        }
-    }
-}
-
-#[cfg(not(unix))]
-async fn call_daemon_rpc(
-    _sock_path: &Path,
-    _method: &str,
-    _params: Value,
-    _timeout: Duration,
-) -> DaemonCallOutcome {
-    DaemonCallOutcome::Unreachable
-}
-
-/// Parse `agent-iphone apps` JSON output into a list of [`InstalledApp`] entries.
-pub fn parse_apps_json(raw: &str) -> Result<Vec<InstalledApp>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(IosmuxError::Parse {
-            context: "agent-iphone apps".into(),
-            detail: "empty output (expected JSON)".into(),
-        });
-    }
-
-    let val: Value = serde_json::from_str(trimmed).map_err(|err| IosmuxError::Parse {
-        context: "agent-iphone apps".into(),
-        detail: format!("malformed JSON: {err}"),
-    })?;
-
-    if val.get("ok").and_then(Value::as_bool) == Some(false) {
-        let msg = val
-            .get("message")
-            .or_else(|| val.get("error"))
-            .and_then(Value::as_str)
-            .unwrap_or("agent-iphone apps returned ok=false");
-        return Err(IosmuxError::Parse {
-            context: "agent-iphone apps".into(),
-            detail: msg.to_string(),
-        });
-    }
-
-    let items = val
-        .as_array()
-        .or_else(|| {
-            val.get("apps")
-                .or_else(|| val.get("applications"))
-                .and_then(Value::as_array)
-        })
-        .ok_or_else(|| IosmuxError::Parse {
-            context: "agent-iphone apps".into(),
-            detail: "missing `apps` array in apps JSON".into(),
-        })?;
-
-    let mut apps = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(bundle_id) = item
-            .get("bundle_id")
-            .or_else(|| item.get("bundleId"))
-            .or_else(|| item.get("CFBundleIdentifier"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-
-        let name = item
-            .get("name")
-            .or_else(|| item.get("display_name"))
-            .or_else(|| item.get("CFBundleDisplayName"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        let app_type = item
-            .get("app_type")
-            .or_else(|| item.get("type"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| {
-                if item.get("is_developer_app").and_then(Value::as_bool) == Some(true) {
-                    "developer".to_string()
-                } else if item.get("is_internal").and_then(Value::as_bool) == Some(true) {
-                    "internal".to_string()
-                } else if item.get("is_first_party").and_then(Value::as_bool) == Some(true) {
-                    "system".to_string()
-                } else {
-                    "user".to_string()
-                }
-            });
-
-        let version = item
-            .get("version")
-            .or_else(|| item.get("bundle_version"))
-            .or_else(|| item.get("CFBundleShortVersionString"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-
-        let bundle_path = item
-            .get("bundle_path")
-            .or_else(|| item.get("path"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-
-        apps.push(InstalledApp {
-            bundle_id: bundle_id.to_string(),
-            name,
-            app_type,
-            version,
-            bundle_path,
-        });
-    }
-
-    Ok(apps)
-}
-
-fn build_crashes_subcmd(process_or_bundle: Option<&str>, limit: usize) -> Vec<String> {
-    let mut args = vec!["crashes".to_string()];
-    if let Some(proc_name) = process_or_bundle.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--process".to_string());
-        args.push(proc_name.to_string());
-    }
-    args.push("--limit".to_string());
-    args.push(limit.max(1).to_string());
-    args
-}
-
-fn parse_json_or_raw(raw: &str) -> Value {
-    let trimmed = raw.trim();
-    serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| serde_json::json!({ "raw": trimmed }))
-}
-
-fn build_file_push_subcmd(local: &Path, remote: &str) -> Result<Vec<String>> {
-    let local_str = local.to_string_lossy();
-    if local_str.trim().is_empty() {
-        return Err(IosmuxError::Config("empty local path".into()));
-    }
-    let remote_trimmed = remote.trim();
-    if remote_trimmed.is_empty() {
-        return Err(IosmuxError::Config("empty remote path".into()));
-    }
-    if local_str.starts_with('-') || remote_trimmed.starts_with('-') {
-        Ok(vec![
-            "push".to_string(),
-            "--".to_string(),
-            local_str.into_owned(),
-            remote_trimmed.to_string(),
-        ])
-    } else {
-        Ok(vec![
-            "push".to_string(),
-            local_str.into_owned(),
-            remote_trimmed.to_string(),
-        ])
-    }
-}
-
-fn build_file_pull_subcmd(remote: &str, local: &Path) -> Result<Vec<String>> {
-    let remote_trimmed = remote.trim();
-    if remote_trimmed.is_empty() {
-        return Err(IosmuxError::Config("empty remote path".into()));
-    }
-    let local_str = local.to_string_lossy();
-    if local_str.trim().is_empty() {
-        return Err(IosmuxError::Config("empty local path".into()));
-    }
-    if remote_trimmed.starts_with('-') || local_str.starts_with('-') {
-        Ok(vec![
-            "pull".to_string(),
-            "--overwrite".to_string(),
-            "--".to_string(),
-            remote_trimmed.to_string(),
-            local_str.into_owned(),
-        ])
-    } else {
-        Ok(vec![
-            "pull".to_string(),
-            remote_trimmed.to_string(),
-            local_str.into_owned(),
-            "--overwrite".to_string(),
-        ])
-    }
-}
-
-fn build_record_subcmd(action: &RecordAction) -> Vec<String> {
-    match action {
-        RecordAction::Start { out_path, max_secs } => {
-            let mut args = vec![
-                "record".to_string(),
-                "start".to_string(),
-                "--output".to_string(),
-                out_path.to_string_lossy().into_owned(),
-            ];
-            if let Some(secs) = max_secs {
-                args.push("--max-seconds".to_string());
-                args.push(secs.to_string());
-            }
-            args
-        }
-        RecordAction::Stop => vec!["record".to_string(), "stop".to_string()],
-        RecordAction::Status => vec!["record".to_string(), "status".to_string()],
-        RecordAction::Clip { out_path, seconds } => vec![
-            "record".to_string(),
-            "clip".to_string(),
-            "--output".to_string(),
-            out_path.to_string_lossy().into_owned(),
-            "--max-seconds".to_string(),
-            (*seconds).max(1).to_string(),
-        ],
-    }
-}
-
-fn resolve_tap_target_point(
-    target: &TapTarget,
-    snap: Option<&AxSnapshot>,
-    driver_id: &str,
-    op: &str,
-) -> Result<(f32, f32)> {
-    match target {
-        TapTarget::Point { x, y } => Ok((*x, *y)),
-        TapTarget::Ref { .. } | TapTarget::Text { .. } => {
-            let node = snap.and_then(|s| s.resolve_target(target)).ok_or_else(|| {
-                IosmuxError::CommandFailed {
-                    cmd: format!("{driver_id}:{op}"),
-                    stderr: format!("target {target:?} not found in current AX tree"),
-                }
-            })?;
-            Ok(node.tap_point())
-        }
-    }
-}
-
-fn build_drag_subcmd(x1: f32, y1: f32, x2: f32, y2: f32, duration_ms: u64) -> Vec<String> {
-    let duration_secs = (duration_ms.max(50) as f64) / 1000.0;
-    vec![
-        "swipe".to_string(),
-        "--x".to_string(),
-        format!("{x1:.1}"),
-        "--y".to_string(),
-        format!("{y1:.1}"),
-        "--x2".to_string(),
-        format!("{x2:.1}"),
-        "--y2".to_string(),
-        format!("{y2:.1}"),
-        "--coord-space".to_string(),
-        "point".to_string(),
-        "--duration".to_string(),
-        format!("{duration_secs:.2}"),
-    ]
-}
-
-fn format_syslog_output(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(arr) = val
-            .get("entries")
-            .or_else(|| val.get("lines"))
-            .or_else(|| val.get("logs"))
-            .and_then(Value::as_array)
-        {
-            let formatted: Vec<String> = arr
-                .iter()
-                .map(|entry| {
-                    if let Some(s) = entry.as_str() {
-                        return s.to_string();
-                    }
-                    let ts = entry.get("timestamp").and_then(Value::as_str).unwrap_or("");
-                    let proc_name = entry
-                        .get("process")
-                        .or_else(|| entry.get("subsystem"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let level = entry.get("level").and_then(Value::as_str).unwrap_or("");
-                    let msg = entry
-                        .get("message")
-                        .or_else(|| entry.get("line"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !msg.is_empty() {
-                        let mut parts = Vec::new();
-                        if !ts.is_empty() {
-                            parts.push(ts.to_string());
-                        }
-                        if !proc_name.is_empty() {
-                            parts.push(proc_name.to_string());
-                        }
-                        if !level.is_empty() {
-                            parts.push(format!("[{level}]"));
-                        }
-                        parts.push(msg.to_string());
-                        parts.join(" ")
-                    } else {
-                        entry.to_string()
-                    }
-                })
-                .collect();
-            return formatted.join("\n");
-        }
-        if let Some(text) = val
-            .get("output")
-            .or_else(|| val.get("text"))
-            .and_then(Value::as_str)
-        {
-            return text.to_string();
-        }
-    }
-    trimmed.to_string()
-}
-
-fn is_tailnet_ip(host: &str) -> bool {
-    let trimmed = host.trim();
-    if let Ok(v4) = trimmed.parse::<std::net::Ipv4Addr>() {
-        let [a, b, _, _] = v4.octets();
-        return a == 100 && (64..=127).contains(&b);
-    }
-    trimmed.to_ascii_lowercase().starts_with("fd7a:115c:a1e0:")
-}
-
-fn scrub_secret(text: &str, secret: &str) -> String {
-    if secret.is_empty() {
-        text.to_string()
-    } else {
-        text.replace(secret, "[REDACTED]")
-    }
-}
 
 /// Physical USB / Wi-Fi CoreDevice iPhone / iPad driver backed by `agent-iphone`
 /// (Rust `idevice` / `usbmuxd` / iOS 27+ zero-WDA `com.apple.coredevice.displayservice`).
@@ -1922,6 +311,53 @@ impl UsbDriver {
         self.run_cli_raw(&args).await
     }
 
+    fn build_status_health_report(
+        &self,
+        caps: &StatusRsdCapabilities,
+        udid: &str,
+        transport: &str,
+        mut details: Vec<String>,
+    ) -> HealthReport {
+        let product = caps.product_type.as_deref().unwrap_or("unknown");
+        let ios_ver = caps.ios_version.as_deref().unwrap_or("unknown");
+        let zero_wda_svcs = caps.zero_wda_service_names();
+        let rsd_label = if zero_wda_svcs.is_empty() {
+            "none".to_string()
+        } else {
+            zero_wda_svcs.join(",")
+        };
+        let (effective_mode, zero_wda_note) =
+            zero_wda_diagnostic(self.cfg.prefer_zero_wda_ios27, caps);
+        details.push(format!("product_type={product}"));
+        details.push(format!("ios_version={ios_ver}"));
+        details.push(format!("transport={transport}"));
+        details.push(format!("rsd_zero_wda_services={rsd_label}"));
+        details.push(format!("zero_wda_ready={}", caps.is_zero_wda_ready()));
+        details.push(format!("effective_mode={effective_mode}"));
+        details.push(format!("zero_wda_diagnostic={zero_wda_note}"));
+        if let Some(locked) = caps.locked {
+            details.push(format!("locked={locked}"));
+        }
+        if let Some(ddi) = caps.ddi_mounted {
+            details.push(format!("ddi_mounted={ddi}"));
+        }
+        let summary = format!(
+            "Physical iOS {product} (iOS {ios_ver}, {transport}, {udid}, mode: {effective_mode}, RSD: {rsd_label})"
+        );
+        HealthReport {
+            device_id: self.cfg.id.clone(),
+            kind: self.cfg.kind,
+            status: if caps.connected {
+                HealthStatus::Ready
+            } else {
+                HealthStatus::Degraded
+            },
+            summary,
+            details,
+            checked_at: Utc::now(),
+        }
+    }
+
     async fn tap_via_ax_with_occlusion_guard(&self, target: &TapTarget) -> Result<()> {
         let snap = self.snapshot_ax().await?;
         let node = snap
@@ -2023,45 +459,8 @@ impl IosDriver for UsbDriver {
                         if let Some(host) = configured_host {
                             details.push(format!("endpoint={host}"));
                         }
-                        let product = caps.product_type.as_deref().unwrap_or("unknown");
-                        let ios_ver = caps.ios_version.as_deref().unwrap_or("unknown");
                         let transport = caps.transport.as_deref().unwrap_or("wifi");
-                        let zero_wda_svcs = caps.zero_wda_service_names();
-                        let rsd_label = if zero_wda_svcs.is_empty() {
-                            "none".to_string()
-                        } else {
-                            zero_wda_svcs.join(",")
-                        };
-                        let (effective_mode, zero_wda_note) =
-                            zero_wda_diagnostic(self.cfg.prefer_zero_wda_ios27, &caps);
-                        details.push(format!("product_type={product}"));
-                        details.push(format!("ios_version={ios_ver}"));
-                        details.push(format!("transport={transport}"));
-                        details.push(format!("rsd_zero_wda_services={rsd_label}"));
-                        details.push(format!("zero_wda_ready={}", caps.is_zero_wda_ready()));
-                        details.push(format!("effective_mode={effective_mode}"));
-                        details.push(format!("zero_wda_diagnostic={zero_wda_note}"));
-                        if let Some(locked) = caps.locked {
-                            details.push(format!("locked={locked}"));
-                        }
-                        if let Some(ddi) = caps.ddi_mounted {
-                            details.push(format!("ddi_mounted={ddi}"));
-                        }
-                        let summary = format!(
-                            "Physical iOS {product} (iOS {ios_ver}, {transport}, {udid}, mode: {effective_mode}, RSD: {rsd_label})"
-                        );
-                        return Ok(HealthReport {
-                            device_id: self.cfg.id.clone(),
-                            kind: self.cfg.kind,
-                            status: if caps.connected {
-                                HealthStatus::Ready
-                            } else {
-                                HealthStatus::Degraded
-                            },
-                            summary,
-                            details,
-                            checked_at: Utc::now(),
-                        });
+                        return Ok(self.build_status_health_report(&caps, udid, transport, details));
                     }
                 }
                 Some(Err(err)) => {
@@ -2115,44 +514,8 @@ impl IosDriver for UsbDriver {
                 Ok(status_out) => {
                     if let Some(caps) = parse_status_rsd_capabilities(&status_out) {
                         let udid = caps.udid.as_deref().or(configured_udid).unwrap_or("?");
-                        let product = caps.product_type.as_deref().unwrap_or("unknown");
-                        let ios_ver = caps.ios_version.as_deref().unwrap_or("unknown");
                         let transport = caps.transport.as_deref().unwrap_or("wifi");
-                        let zero_wda_svcs = caps.zero_wda_service_names();
-                        let rsd_label = if zero_wda_svcs.is_empty() {
-                            "none".to_string()
-                        } else {
-                            zero_wda_svcs.join(",")
-                        };
-                        let (effective_mode, zero_wda_note) =
-                            zero_wda_diagnostic(self.cfg.prefer_zero_wda_ios27, &caps);
-                        details.push(format!("product_type={product}"));
-                        details.push(format!("ios_version={ios_ver}"));
-                        details.push(format!("transport={transport}"));
-                        details.push(format!("rsd_zero_wda_services={rsd_label}"));
-                        details.push(format!("zero_wda_ready={}", caps.is_zero_wda_ready()));
-                        details.push(format!("effective_mode={effective_mode}"));
-                        details.push(format!("zero_wda_diagnostic={zero_wda_note}"));
-                        if let Some(locked) = caps.locked {
-                            details.push(format!("locked={locked}"));
-                        }
-                        if let Some(ddi) = caps.ddi_mounted {
-                            details.push(format!("ddi_mounted={ddi}"));
-                        }
-                        Ok(HealthReport {
-                            device_id: self.cfg.id.clone(),
-                            kind: self.cfg.kind,
-                            status: if caps.connected {
-                                HealthStatus::Ready
-                            } else {
-                                HealthStatus::Degraded
-                            },
-                            summary: format!(
-                                "Physical iOS {product} (iOS {ios_ver}, {transport}, {udid}, mode: {effective_mode}, RSD: {rsd_label})"
-                            ),
-                            details,
-                            checked_at: Utc::now(),
-                        })
+                        Ok(self.build_status_health_report(&caps, udid, transport, details))
                     } else {
                         details.push("status_probe=unparseable_or_error".into());
                         Ok(HealthReport {
@@ -2260,48 +623,9 @@ impl IosDriver for UsbDriver {
                 match status_res {
                     Ok(status_out) => {
                         if let Some(caps) = parse_status_rsd_capabilities(&status_out) {
-                            let product = caps.product_type.as_deref().unwrap_or("unknown");
-                            let ios_ver = caps.ios_version.as_deref().unwrap_or("unknown");
                             let transport =
                                 caps.transport.as_deref().or(dev_transport).unwrap_or(conn);
-                            let zero_wda_svcs = caps.zero_wda_service_names();
-                            let rsd_label = if zero_wda_svcs.is_empty() {
-                                "none".to_string()
-                            } else {
-                                zero_wda_svcs.join(",")
-                            };
-                            let (effective_mode, zero_wda_note) =
-                                zero_wda_diagnostic(self.cfg.prefer_zero_wda_ios27, &caps);
-
-                            details.push(format!("product_type={product}"));
-                            details.push(format!("ios_version={ios_ver}"));
-                            details.push(format!("transport={transport}"));
-                            details.push(format!("rsd_zero_wda_services={rsd_label}"));
-                            details.push(format!("zero_wda_ready={}", caps.is_zero_wda_ready()));
-                            details.push(format!("effective_mode={effective_mode}"));
-                            details.push(format!("zero_wda_diagnostic={zero_wda_note}"));
-                            if let Some(locked) = caps.locked {
-                                details.push(format!("locked={locked}"));
-                            }
-                            if let Some(ddi) = caps.ddi_mounted {
-                                details.push(format!("ddi_mounted={ddi}"));
-                            }
-
-                            let summary = format!(
-                                "Physical iOS {product} (iOS {ios_ver}, {transport}, {udid}, mode: {effective_mode}, RSD: {rsd_label})"
-                            );
-                            Ok(HealthReport {
-                                device_id: self.cfg.id.clone(),
-                                kind: self.cfg.kind,
-                                status: if caps.connected {
-                                    HealthStatus::Ready
-                                } else {
-                                    HealthStatus::Degraded
-                                },
-                                summary,
-                                details,
-                                checked_at: Utc::now(),
-                            })
+                            Ok(self.build_status_health_report(&caps, udid, transport, details))
                         } else {
                             if let Some(t) = dev_transport {
                                 details.push(format!("transport={t}"));
@@ -2528,8 +852,23 @@ impl IosDriver for UsbDriver {
 
         let bytes = tokio::fs::metadata(out_path)
             .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+            .map_err(|err| IosmuxError::CommandFailed {
+                cmd: format!("{}:screenshot", self.cfg.id),
+                stderr: format!(
+                    "screenshot output `{}` was not created: {err}",
+                    out_path.display()
+                ),
+            })?
+            .len();
+        if bytes == 0 {
+            return Err(IosmuxError::CommandFailed {
+                cmd: format!("{}:screenshot", self.cfg.id),
+                stderr: format!(
+                    "screenshot output `{}` is empty (0 bytes)",
+                    out_path.display()
+                ),
+            });
+        }
         Ok(FrameMeta {
             path: out_path.to_path_buf(),
             width,
@@ -2651,8 +990,18 @@ impl IosDriver for UsbDriver {
             ScrollDir::Left => "left",
             ScrollDir::Right => "right",
         };
+        let ratio = clamp_scroll_ratio(distance_ratio);
+        let duration = ((scroll_duration_secs(ratio) as f64) * 100.0).round() / 100.0;
         if let Some(res) = self
-            .try_daemon_rpc("act", json!({ "action": "scroll", "direction": dir_str }))
+            .try_daemon_rpc(
+                "act",
+                json!({
+                    "action": "scroll",
+                    "direction": dir_str,
+                    "distance_ratio": ratio,
+                    "duration": duration,
+                }),
+            )
             .await
         {
             res?;
@@ -2672,12 +1021,15 @@ impl IosDriver for UsbDriver {
     }
 
     async fn type_text(&self, text: &str, secret: bool) -> Result<()> {
-        if !secret
-            && let Some(res) = self
-                .try_daemon_rpc("act", json!({ "action": "type", "text": text }))
-                .await
+        if let Some(res) = self
+            .try_daemon_rpc("act", json!({ "action": "type", "text": text }))
+            .await
         {
-            res?;
+            if secret {
+                res.map_err(|err| scrub_secret_in_error(err, text))?;
+            } else {
+                res?;
+            }
             return Ok(());
         }
         let subcmd = build_type_text_subcmd(text);
@@ -3277,86 +1629,6 @@ impl IosDriver for UsbDriver {
     }
 }
 
-fn map_condition_to_dvt_profile(cond: iosmux_core::DeviceCondition) -> &'static str {
-    use iosmux_core::DeviceCondition;
-    match cond {
-        DeviceCondition::Network3G => "SlowNetwork3G",
-        DeviceCondition::NetworkLte => "SlowNetworkLTE",
-        DeviceCondition::NetworkVeryBad => "SlowNetworkVeryBadNetwork",
-        DeviceCondition::NetworkLoss100 => "SlowNetwork100PercentLoss",
-        DeviceCondition::NetworkWifi => "SlowNetworkWiFi",
-        DeviceCondition::ThermalFair => "ThermalFair",
-        DeviceCondition::ThermalSerious => "ThermalSerious",
-        DeviceCondition::ThermalCritical => "ThermalCritical",
-        DeviceCondition::LowPowerOn => "LowPowerModeOn",
-        DeviceCondition::LowPowerOff => "LowPowerModeOff",
-        DeviceCondition::Reset => "clear",
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct GoIosDeviceEntry {
-    udid: String,
-    device_name: Option<String>,
-    product_type: Option<String>,
-    ios_version: Option<String>,
-}
-
-fn parse_go_ios_device_list(raw: &str, target_udid: Option<&str>) -> Option<GoIosDeviceEntry> {
-    let v: Value = serde_json::from_str(raw.trim()).ok()?;
-    let list = v.get("deviceList").and_then(Value::as_array)?;
-    let target = target_udid.map(str::trim).filter(|s| !s.is_empty());
-    for entry in list {
-        let udid = entry
-            .get("Udid")
-            .or_else(|| entry.get("udid"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        if let Some(t) = target
-            && !udid.eq_ignore_ascii_case(t)
-        {
-            continue;
-        }
-        return Some(GoIosDeviceEntry {
-            udid: udid.to_string(),
-            device_name: entry
-                .get("DeviceName")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            product_type: entry
-                .get("ProductType")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            ios_version: entry
-                .get("ProductVersion")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-        });
-    }
-    None
-}
-
-fn build_go_ios_location_args(udid: Option<&str>, spec: &LocationSpec) -> Option<Vec<String>> {
-    let mut args = vec!["setlocation".to_string()];
-    if let Some(u) = udid.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--udid".into());
-        args.push(u.to_string());
-    }
-    match spec {
-        LocationSpec::Point { lat, lon } => {
-            args.push(lat.to_string());
-            args.push(lon.to_string());
-            Some(args)
-        }
-        LocationSpec::Clear => {
-            args.push("reset".into());
-            Some(args)
-        }
-        LocationSpec::Scenario { .. } | LocationSpec::Route { .. } => None,
-    }
-}
-
 impl UsbDriver {
     async fn try_go_ios_health_fallback(
         &self,
@@ -3434,8 +1706,10 @@ impl UsbDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    fn test_driver(udid: Option<&str>) -> UsbDriver {
+    pub(crate) fn test_driver(udid: Option<&str>) -> UsbDriver {
         let cfg: DeviceConfig = serde_json::from_value(serde_json::json!({
             "id": "usb-iphone",
             "driver": "usb",
@@ -3447,339 +1721,6 @@ mod tests {
         }))
         .expect("deserialize minimal DeviceConfig");
         UsbDriver::new(cfg)
-    }
-
-    #[test]
-    fn parse_status_rsd_capabilities_extracts_device_and_zero_wda_services() {
-        let sample = r#"{
-            "ok": true,
-            "connected": true,
-            "device_name": "Test iPhone 16 Pro",
-            "product_type": "iPhone17,1",
-            "ios_version": "27.3",
-            "transport": "wifi",
-            "udid": "00008140-0000000000000001",
-            "locked": false,
-            "ddi_mounted": true,
-            "point_width": 393,
-            "point_height": 852,
-            "rsd_services": [
-                "com.apple.coredevice.deviceinfo",
-                "com.apple.coredevice.displayservice",
-                "com.apple.coredevice.hid.universalhidservice",
-                "com.apple.accessibility.axAuditDaemon.remoteAXService",
-                "com.apple.coredevice.pasteboardservice"
-            ]
-        }"#;
-
-        let caps = parse_status_rsd_capabilities(sample).expect("valid status JSON");
-        assert!(caps.connected);
-        assert_eq!(caps.product_type.as_deref(), Some("iPhone17,1"));
-        assert_eq!(caps.ios_version.as_deref(), Some("27.3"));
-        assert_eq!(caps.transport.as_deref(), Some("wifi"));
-        assert_eq!(caps.locked, Some(false));
-        assert_eq!(caps.ddi_mounted, Some(true));
-        assert!(caps.has_displayservice);
-        assert!(caps.has_universalhid);
-        assert!(caps.has_remote_ax);
-        assert!(caps.has_pasteboardservice);
-        assert!(caps.is_zero_wda_ready());
-        assert_eq!(
-            caps.zero_wda_service_names(),
-            vec![
-                "displayservice",
-                "universalhid",
-                "remoteAXService",
-                "pasteboardservice"
-            ]
-        );
-        assert_eq!(caps.detected_services.len(), 4);
-
-        let (mode, diag) = zero_wda_diagnostic(true, &caps);
-        assert_eq!(mode, "zero_wda_ios27");
-        assert!(diag.contains("active"));
-
-        let (mode_disabled, _) = zero_wda_diagnostic(false, &caps);
-        assert_eq!(mode_disabled, "wda");
-
-        let partial = StatusRsdCapabilities {
-            has_displayservice: true,
-            ..Default::default()
-        };
-        let (mode_fallback, diag_fallback) = zero_wda_diagnostic(true, &partial);
-        assert_eq!(mode_fallback, "wda_fallback");
-        assert!(diag_fallback.contains("incomplete"));
-
-        let err_payload = r#"{"ok":false,"error":"PROTOCOL_ERROR","message":"No route to host"}"#;
-        assert!(parse_status_rsd_capabilities(err_payload).is_none());
-    }
-
-    #[test]
-    fn configured_udid_missing_does_not_fall_back_to_another_device() {
-        let attached = vec![
-            serde_json::json!({"udid": "AAA-1111", "connection_type": "usb"}),
-            serde_json::json!({"udid": "BBB-2222", "connection_type": "wifi"}),
-        ];
-
-        // Configured UDID missing MUST NOT silently fall back to AAA-1111.
-        let sel = select_device_from_list(Some(&attached), Some("CCC-9999"));
-        assert_eq!(
-            sel,
-            DeviceSelection::ConfiguredMissing {
-                configured_udid: "CCC-9999".to_string(),
-                attached_udids: vec!["AAA-1111".to_string(), "BBB-2222".to_string()],
-            }
-        );
-
-        // Configured UDID missing when no devices are attached.
-        let empty: Vec<Value> = vec![];
-        let sel_empty = select_device_from_list(Some(&empty), Some("CCC-9999"));
-        assert_eq!(
-            sel_empty,
-            DeviceSelection::ConfiguredMissing {
-                configured_udid: "CCC-9999".to_string(),
-                attached_udids: vec![],
-            }
-        );
-
-        // Matching configured UDID (case-insensitive) selects the exact device.
-        let sel_match = select_device_from_list(Some(&attached), Some("bbb-2222"));
-        assert_eq!(sel_match, DeviceSelection::Matched(&attached[1]));
-
-        // Unconfigured UDID falls back to the first attached device or NoneAttached.
-        assert_eq!(
-            select_device_from_list(Some(&attached), None),
-            DeviceSelection::Matched(&attached[0])
-        );
-        assert_eq!(
-            select_device_from_list(Some(&empty), None),
-            DeviceSelection::NoneAttached
-        );
-    }
-
-    #[test]
-    fn parse_agent_iphone_ax_maps_elements_and_infers_screen_dimensions() {
-        let sample = r#"{
-            "count": 3,
-            "elements": [
-                {
-                    "frame": { "h": 852.0, "w": 393.0, "x": 0.0, "y": 0.0 },
-                    "id": "app00001",
-                    "identifier": "com.apple.Preferences",
-                    "label": "Settings",
-                    "role": "application",
-                    "value": null
-                },
-                {
-                    "frame": { "h": 44.0, "w": 361.0, "x": 16.0, "y": 200.0 },
-                    "id": "btn00001",
-                    "identifier": "GENERAL_ROW",
-                    "label": "General",
-                    "role": "button",
-                    "value": null
-                },
-                {
-                    "frame": { "h": 44.0, "w": 361.0, "x": 16.0, "y": 150.0 },
-                    "id": "btn00002",
-                    "identifier": "WIFI_ROW",
-                    "label": "Wi-Fi, HomeNet",
-                    "role": "button",
-                    "value": "HomeNet"
-                }
-            ],
-            "ok": true
-        }"#;
-
-        let snap = parse_agent_iphone_ax(sample, AxSource::CoreDeviceZeroWda, 402.0, 874.0)
-            .expect("valid AX JSON");
-        assert_eq!(snap.source, AxSource::CoreDeviceZeroWda);
-        assert_eq!(snap.point_width, 393.0);
-        assert_eq!(snap.point_height, 852.0);
-        assert_eq!(
-            snap.front_bundle_id.as_deref(),
-            Some("com.apple.Preferences")
-        );
-        assert_eq!(snap.rev.len(), 16);
-        assert_eq!(snap.screen_identity, "com.apple.Preferences");
-        assert_eq!(snap.nodes.len(), 3);
-
-        assert_eq!(snap.nodes[0].id, "app00001");
-        assert_eq!(snap.nodes[0].ref_id.as_deref(), Some("@e1"));
-        assert_eq!(snap.nodes[0].role, "application");
-        assert!(!snap.nodes[0].clickable);
-
-        assert_eq!(snap.nodes[1].id, "btn00001");
-        assert_eq!(snap.nodes[1].ref_id.as_deref(), Some("@e2"));
-        assert_eq!(snap.nodes[1].label, "General");
-        assert_eq!(snap.nodes[1].value, None);
-        assert!(snap.nodes[1].clickable);
-        assert_eq!(snap.nodes[1].frame.x, 16.0);
-        assert_eq!(snap.nodes[1].frame.y, 200.0);
-        assert_eq!(snap.nodes[1].frame.w, 361.0);
-        assert_eq!(snap.nodes[1].frame.h, 44.0);
-
-        assert_eq!(snap.nodes[2].id, "btn00002");
-        assert_eq!(snap.nodes[2].value.as_deref(), Some("HomeNet"));
-        assert!(snap.nodes[2].clickable);
-    }
-
-    #[test]
-    fn parse_agent_iphone_ax_fails_on_malformed_json_and_error_payloads() {
-        let err =
-            parse_agent_iphone_ax("not json at all", AxSource::CoreDeviceZeroWda, 393.0, 852.0)
-                .expect_err("malformed JSON must return Parse error");
-        assert!(matches!(err, IosmuxError::Parse { .. }));
-
-        let err2 = parse_agent_iphone_ax(
-            r#"{"ok":false,"message":"remoteAXService disconnected"}"#,
-            AxSource::CoreDeviceZeroWda,
-            393.0,
-            852.0,
-        )
-        .expect_err("ok=false must return Parse error");
-        assert!(matches!(err2, IosmuxError::Parse { .. }));
-    }
-
-    #[test]
-    fn parse_agent_iphone_ax_applies_liquid_glass_occlusion_and_finalize_redaction() {
-        let sample = r#"{
-            "ok": true,
-            "point_width": 393,
-            "point_height": 852,
-            "bundle_id": "com.example.App",
-            "elements": [
-                {
-                    "id": "hdr1",
-                    "role": "heading",
-                    "label": "Sign In",
-                    "frame": { "x": 16, "y": 60, "w": 361, "h": 34 }
-                },
-                {
-                    "id": "pw1",
-                    "role": "secureTextField",
-                    "label": "Password",
-                    "value": "hunter2-secret",
-                    "frame": { "x": 16, "y": 140, "w": 361, "h": 44 }
-                },
-                {
-                    "id": "explicit_occ",
-                    "role": "button",
-                    "label": "Dismissed Behind Sheet",
-                    "occluded": true,
-                    "under": "sheet:Confirm",
-                    "frame": { "x": 16, "y": 300, "w": 361, "h": 44 }
-                },
-                {
-                    "id": "row_under_glass",
-                    "role": "cell",
-                    "label": "Privacy Policy",
-                    "frame": { "x": 16, "y": 768, "w": 361, "h": 48 }
-                },
-                {
-                    "id": "tab_bar",
-                    "role": "tabBar",
-                    "label": "Main Tabs",
-                    "frame": { "x": 12, "y": 784, "w": 369, "h": 56 }
-                },
-                {
-                    "id": "tab_home",
-                    "role": "tab",
-                    "label": "Home",
-                    "frame": { "x": 24, "y": 790, "w": 80, "h": 44 }
-                }
-            ]
-        }"#;
-
-        let snap = parse_agent_iphone_ax(sample, AxSource::CoreDeviceZeroWda, 393.0, 852.0)
-            .expect("valid AX JSON");
-
-        // Finalize populated rev, screen_identity, refs, and secret redaction.
-        assert_eq!(snap.rev.len(), 16);
-        assert_eq!(snap.screen_identity, "com.example.App|Sign In");
-
-        let pw = &snap.nodes[1];
-        assert!(pw.is_secure);
-        assert_eq!(pw.value.as_deref(), Some("[REDACTED]"));
-        assert!(!pw.occluded);
-
-        // Explicit occlusion from upstream is preserved verbatim.
-        let explicit = &snap.nodes[2];
-        assert!(explicit.occluded);
-        assert_eq!(explicit.under.as_deref(), Some("sheet:Confirm"));
-
-        // Underlying cell overlapping the Liquid Glass floating bottom bar is tagged occluded.
-        let under_glass = &snap.nodes[3];
-        assert!(under_glass.occluded);
-        assert_eq!(
-            under_glass.under.as_deref(),
-            Some("liquid_glass:tabBar(Main Tabs)")
-        );
-
-        // The floating tab bar itself and its tab items remain clickable / unoccluded.
-        assert!(!snap.nodes[4].occluded);
-        assert!(!snap.nodes[5].occluded);
-    }
-
-    #[test]
-    fn is_frame_settled_detects_hevc_quiet_tail() {
-        assert!(!is_frame_settled(&[], 512));
-        assert!(!is_frame_settled(&[120, 110], 512));
-        assert!(is_frame_settled(&[180, 160, 150], 512));
-        assert!(is_frame_settled(
-            &[28_400, 12_100, 3_600, 220, 195, 180],
-            512
-        ));
-        assert!(is_frame_settled(&[512, 512, 512], 512));
-        assert!(!is_frame_settled(&[513, 180, 160], 512));
-        assert!(!is_frame_settled(&[28_400, 180, 160, 9_200], 512));
-    }
-
-    #[test]
-    fn unique_screenshot_filename_is_collision_free_and_well_formatted() {
-        let a = unique_screenshot_filename();
-        let b = unique_screenshot_filename();
-        assert_ne!(a, b);
-        assert!(a.starts_with(&format!("iosmux-{}-", std::process::id())));
-        assert!(a.ends_with(".png"));
-    }
-
-    #[test]
-    fn keyboard_guard_and_secret_scrubbing_work() {
-        let no_kb = AxSnapshot {
-            source: AxSource::CoreDeviceZeroWda,
-            point_width: 393.0,
-            point_height: 852.0,
-            front_bundle_id: None,
-            rev: String::new(),
-            screen_identity: String::new(),
-            nodes: vec![AxNode {
-                id: "b1".into(),
-                role: "button".into(),
-                label: "Continue".into(),
-                clickable: true,
-                ..Default::default()
-            }],
-        };
-        assert!(!has_keyboard_or_text_input(&no_kb));
-
-        let with_tf = AxSnapshot {
-            nodes: vec![AxNode {
-                id: "tf1".into(),
-                role: "textField".into(),
-                label: "Email".into(),
-                clickable: true,
-                ..Default::default()
-            }],
-            ..no_kb
-        };
-        assert!(has_keyboard_or_text_input(&with_tf));
-
-        let scrubbed = scrub_secret(
-            "failed typing my-super-secret into field",
-            "my-super-secret",
-        );
-        assert!(!scrubbed.contains("my-super-secret"));
-        assert!(scrubbed.contains("[REDACTED]"));
     }
 
     #[test]
@@ -4069,350 +2010,6 @@ exit 1
         assert!(rendered.contains("[REDACTED]"));
     }
 
-    #[test]
-    fn full_platform_command_builders_emit_verified_agent_iphone_flags() {
-        let drv = test_driver(Some("00008140-0000000000000001"));
-
-        // set_location
-        let loc_pt = build_location_subcmd(
-            "usb-iphone",
-            &LocationSpec::Point {
-                lat: 37.3349,
-                lon: -122.009,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            drv.build_cli_args_owned(true, None, &loc_pt),
-            vec![
-                "--allow-control",
-                "--udid",
-                "00008140-0000000000000001",
-                "env-sim",
-                "location",
-                "--lat",
-                "37.3349",
-                "--lon",
-                "-122.009",
-            ]
-        );
-        let loc_clear = build_location_subcmd("usb-iphone", &LocationSpec::Clear).unwrap();
-        assert_eq!(
-            drv.build_cli_args_owned(true, None, &loc_clear),
-            vec![
-                "--allow-control",
-                "--udid",
-                "00008140-0000000000000001",
-                "env-sim",
-                "location",
-                "--clear",
-            ]
-        );
-        assert!(matches!(
-            build_location_subcmd(
-                "usb-iphone",
-                &LocationSpec::Scenario {
-                    name: "City Run".into()
-                }
-            ),
-            Err(IosmuxError::Unsupported { .. })
-        ));
-        assert!(matches!(
-            build_location_subcmd(
-                "usb-iphone",
-                &LocationSpec::Route {
-                    waypoints: vec![(37.0, -122.0)],
-                    speed_mps: None,
-                    interval_secs: None,
-                }
-            ),
-            Err(IosmuxError::Unsupported { .. })
-        ));
-
-        // set_orientation
-        assert_eq!(
-            drv.build_cli_args_owned(
-                true,
-                None,
-                &build_orientation_subcmd("usb-iphone", DeviceOrientation::LandscapeLeft).unwrap()
-            ),
-            vec![
-                "--allow-control",
-                "--udid",
-                "00008140-0000000000000001",
-                "rotate",
-                "left",
-            ]
-        );
-        assert_eq!(
-            build_orientation_subcmd("usb-iphone", DeviceOrientation::LandscapeRight).unwrap(),
-            vec!["rotate", "right"]
-        );
-        assert!(matches!(
-            build_orientation_subcmd("usb-iphone", DeviceOrientation::Portrait),
-            Err(IosmuxError::Unsupported { .. })
-        ));
-        assert!(matches!(
-            build_orientation_subcmd("usb-iphone", DeviceOrientation::PortraitUpsideDown),
-            Err(IosmuxError::Unsupported { .. })
-        ));
-
-        // hardware_action
-        assert_eq!(
-            build_hardware_action_subcmd("usb-iphone", HardwareAction::Lock).unwrap(),
-            vec!["button", "lock"]
-        );
-        assert_eq!(
-            build_hardware_action_subcmd("usb-iphone", HardwareAction::Side).unwrap(),
-            vec!["button", "lock"]
-        );
-        assert_eq!(
-            build_hardware_action_subcmd("usb-iphone", HardwareAction::VolumeUp).unwrap(),
-            vec!["button", "volume_up"]
-        );
-        assert_eq!(
-            build_hardware_action_subcmd("usb-iphone", HardwareAction::VolumeDown).unwrap(),
-            vec!["button", "volume_down"]
-        );
-        assert_eq!(
-            build_hardware_action_subcmd("usb-iphone", HardwareAction::Mute).unwrap(),
-            vec!["button", "mute"]
-        );
-        assert_eq!(
-            build_hardware_action_subcmd("usb-iphone", HardwareAction::Siri).unwrap(),
-            vec!["button", "siri"]
-        );
-        assert!(matches!(
-            build_hardware_action_subcmd("usb-iphone", HardwareAction::Shake),
-            Err(IosmuxError::Unsupported { .. })
-        ));
-        assert!(matches!(
-            build_hardware_action_subcmd("usb-iphone", HardwareAction::MemoryWarning),
-            Err(IosmuxError::Unsupported { .. })
-        ));
-
-        // crashes (read-only)
-        assert_eq!(
-            drv.build_cli_args_owned(false, None, &build_crashes_subcmd(Some("MyApp"), 10)),
-            vec![
-                "--udid",
-                "00008140-0000000000000001",
-                "crashes",
-                "--process",
-                "MyApp",
-                "--limit",
-                "10",
-            ]
-        );
-        assert_eq!(
-            build_crashes_subcmd(None, 0),
-            vec!["crashes", "--limit", "1"]
-        );
-
-        // file_push & file_pull
-        let push_cmd = build_file_push_subcmd(Path::new("/tmp/a.txt"), "remote/a.txt").unwrap();
-        assert_eq!(
-            drv.build_cli_args_owned(true, None, &push_cmd),
-            vec![
-                "--allow-control",
-                "--udid",
-                "00008140-0000000000000001",
-                "push",
-                "/tmp/a.txt",
-                "remote/a.txt",
-            ]
-        );
-        let pull_cmd = build_file_pull_subcmd("remote/a.txt", Path::new("/tmp/out.txt")).unwrap();
-        assert_eq!(
-            drv.build_cli_args_owned(false, None, &pull_cmd),
-            vec![
-                "--udid",
-                "00008140-0000000000000001",
-                "pull",
-                "remote/a.txt",
-                "/tmp/out.txt",
-                "--overwrite",
-            ]
-        );
-        assert!(matches!(
-            build_file_push_subcmd(Path::new(""), "remote.txt"),
-            Err(IosmuxError::Config(_))
-        ));
-        assert!(matches!(
-            build_file_pull_subcmd("   ", Path::new("/tmp/out.txt")),
-            Err(IosmuxError::Config(_))
-        ));
-
-        // record_video
-        assert_eq!(
-            drv.build_cli_args_owned(
-                true,
-                None,
-                &build_record_subcmd(&RecordAction::Start {
-                    out_path: PathBuf::from("/tmp/rec.mp4"),
-                    max_secs: Some(30),
-                })
-            ),
-            vec![
-                "--allow-control",
-                "--udid",
-                "00008140-0000000000000001",
-                "record",
-                "start",
-                "--output",
-                "/tmp/rec.mp4",
-                "--max-seconds",
-                "30",
-            ]
-        );
-        assert_eq!(
-            build_record_subcmd(&RecordAction::Start {
-                out_path: PathBuf::from("/tmp/rec.mp4"),
-                max_secs: None,
-            }),
-            vec!["record", "start", "--output", "/tmp/rec.mp4"]
-        );
-        assert_eq!(
-            build_record_subcmd(&RecordAction::Stop),
-            vec!["record", "stop"]
-        );
-        assert_eq!(
-            build_record_subcmd(&RecordAction::Status),
-            vec!["record", "status"]
-        );
-        assert_eq!(
-            build_record_subcmd(&RecordAction::Clip {
-                out_path: PathBuf::from("/tmp/clip.mp4"),
-                seconds: 5,
-            }),
-            vec![
-                "record",
-                "clip",
-                "--output",
-                "/tmp/clip.mp4",
-                "--max-seconds",
-                "5",
-            ]
-        );
-
-        // drag -> swipe --x --y --x2 --y2 --coord-space point --duration
-        assert_eq!(
-            drv.build_cli_args_owned(
-                true,
-                None,
-                &build_drag_subcmd(50.0, 400.5, 310.25, 120.0, 600)
-            ),
-            vec![
-                "--allow-control",
-                "--udid",
-                "00008140-0000000000000001",
-                "swipe",
-                "--x",
-                "50.0",
-                "--y",
-                "400.5",
-                "--x2",
-                "310.2",
-                "--y2",
-                "120.0",
-                "--coord-space",
-                "point",
-                "--duration",
-                "0.60",
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_apps_json_handles_agent_iphone_payload_and_errors() {
-        let sample = r#"{
-            "ok": true,
-            "count": 3,
-            "apps": [
-                {
-                    "bundle_id": "com.apple.Preferences",
-                    "name": "Settings",
-                    "version": "1.0",
-                    "is_first_party": true,
-                    "is_removable": false
-                },
-                {
-                    "bundle_id": "com.example.DevApp",
-                    "name": "DevApp",
-                    "bundle_version": "42",
-                    "is_developer_app": true,
-                    "bundle_path": "/var/containers/Bundle/Application/UUID/DevApp.app"
-                },
-                {
-                    "bundle_id": "com.example.StoreApp",
-                    "name": "StoreApp",
-                    "version": "2.3.4",
-                    "is_removable": true
-                }
-            ]
-        }"#;
-
-        let apps = parse_apps_json(sample).expect("valid apps JSON");
-        assert_eq!(apps.len(), 3);
-
-        assert_eq!(apps[0].bundle_id, "com.apple.Preferences");
-        assert_eq!(apps[0].name, "Settings");
-        assert_eq!(apps[0].app_type, "system");
-        assert_eq!(apps[0].version.as_deref(), Some("1.0"));
-        assert_eq!(apps[0].bundle_path, None);
-
-        assert_eq!(apps[1].bundle_id, "com.example.DevApp");
-        assert_eq!(apps[1].name, "DevApp");
-        assert_eq!(apps[1].app_type, "developer");
-        assert_eq!(apps[1].version.as_deref(), Some("42"));
-        assert_eq!(
-            apps[1].bundle_path.as_deref(),
-            Some("/var/containers/Bundle/Application/UUID/DevApp.app")
-        );
-
-        assert_eq!(apps[2].bundle_id, "com.example.StoreApp");
-        assert_eq!(apps[2].app_type, "user");
-        assert_eq!(apps[2].version.as_deref(), Some("2.3.4"));
-
-        // Bare array with explicit app_type also parses cleanly.
-        let bare = r#"[{"bundleId":"com.example.Bare","display_name":"Bare","app_type":"custom"}]"#;
-        let bare_apps = parse_apps_json(bare).expect("bare array JSON");
-        assert_eq!(bare_apps.len(), 1);
-        assert_eq!(bare_apps[0].bundle_id, "com.example.Bare");
-        assert_eq!(bare_apps[0].name, "Bare");
-        assert_eq!(bare_apps[0].app_type, "custom");
-
-        // Error cases.
-        assert!(matches!(
-            parse_apps_json(""),
-            Err(IosmuxError::Parse { .. })
-        ));
-        assert!(matches!(
-            parse_apps_json("not json"),
-            Err(IosmuxError::Parse { .. })
-        ));
-        assert!(matches!(
-            parse_apps_json(r#"{"ok":false,"error":"NO_DEVICE"}"#),
-            Err(IosmuxError::Parse { .. })
-        ));
-        assert!(matches!(
-            parse_apps_json(r#"{"ok":true}"#),
-            Err(IosmuxError::Parse { .. })
-        ));
-    }
-
-    #[test]
-    fn parse_json_or_raw_falls_back_to_raw_object() {
-        assert_eq!(
-            parse_json_or_raw(r#"{"ok":true,"count":2}"#),
-            serde_json::json!({"ok": true, "count": 2})
-        );
-        assert_eq!(
-            parse_json_or_raw("plain crash output\n"),
-            serde_json::json!({"raw": "plain crash output"})
-        );
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn drag_resolves_ax_targets_and_invokes_swipe() {
@@ -4461,193 +2058,6 @@ echo '{"ok":true}'
             lines[1],
             "--allow-control swipe --x 70.0 --y 120.0 --x2 250.0 --y2 520.0 --coord-space point --duration 0.45"
         );
-    }
-
-    #[test]
-    fn parity_payload_and_subcmd_builders_match_agent_iphone_schema() {
-        let lp = build_long_press_act_json(120.0, 240.0, 850);
-        assert_eq!(lp["action"], "long_press");
-        assert_eq!(lp["x"], 120.0);
-        assert_eq!(lp["y"], 240.0);
-        assert_eq!(lp["coord_space"], "point");
-        assert_eq!(lp["hold"], 0.85);
-
-        let lp_min = build_long_press_act_json(10.0, 20.0, 10);
-        assert_eq!(lp_min["hold"], 0.1);
-
-        let pinch = build_pinch_act_json(200.0, 400.0, 50.0, 125.0, 350);
-        assert_eq!(pinch["action"], "pinch");
-        assert_eq!(pinch["x"], 200.0);
-        assert_eq!(pinch["y"], 400.0);
-        assert_eq!(pinch["scale"], 2.5);
-        assert_eq!(pinch["duration"], 0.35);
-
-        let fill = build_fill_act_json(50.0, 80.0, "hello world");
-        assert_eq!(fill["action"], "fill");
-        assert_eq!(fill["text"], "hello world");
-        assert_eq!(fill["clear"], true);
-
-        assert_eq!(
-            build_key_combo_spec(&["Cmd".into(), " Shift ".into(), "A".into()]).unwrap(),
-            "cmd+shift+a"
-        );
-        assert!(build_key_combo_spec(&["  ".into()]).is_err());
-
-        assert_eq!(
-            build_edge_swipe_subcmd(EdgeSwipeKind::BackEdge, 393.0, 852.0),
-            vec!["swipe", "back"]
-        );
-        assert_eq!(
-            build_edge_swipe_subcmd(EdgeSwipeKind::HomeIndicator, 393.0, 852.0),
-            vec!["swipe", "home_bar"]
-        );
-        let cc = build_edge_swipe_subcmd(EdgeSwipeKind::ControlCenter, 393.0, 852.0);
-        assert_eq!(cc[0], "swipe");
-        assert!(cc.contains(&"12.0".to_string()));
-        let nc = build_edge_swipe_subcmd(EdgeSwipeKind::NotificationCenter, 393.0, 852.0);
-        assert_eq!(nc[0], "swipe");
-        assert!(nc.contains(&"196.5".to_string()));
-
-        assert_eq!(
-            build_uninstall_subcmd("com.example.App"),
-            vec!["app", "uninstall", "com.example.App", "--confirm-risky"]
-        );
-
-        assert_eq!(
-            build_hardware_action_subcmd("usb-iphone", HardwareAction::ActionButton).unwrap(),
-            vec!["button", "action"]
-        );
-
-        assert_eq!(
-            build_network_ctl_subcmd(
-                "usb-iphone",
-                &NetworkAction::Capture {
-                    bundle_id: "com.example.App".into(),
-                    enable: true,
-                    relaunch: false,
-                }
-            )
-            .unwrap(),
-            (
-                true,
-                vec!["traffic".into(), "--mitm".into(), "start".into()]
-            )
-        );
-        assert_eq!(
-            build_network_ctl_subcmd(
-                "usb-iphone",
-                &NetworkAction::Capture {
-                    bundle_id: "com.example.App".into(),
-                    enable: false,
-                    relaunch: false,
-                }
-            )
-            .unwrap(),
-            (true, vec!["traffic".into(), "--mitm".into(), "stop".into()])
-        );
-        assert_eq!(
-            build_network_ctl_subcmd(
-                "usb-iphone",
-                &NetworkAction::Log {
-                    bundle_id: None,
-                    filter: None,
-                }
-            )
-            .unwrap(),
-            (
-                false,
-                vec!["traffic".into(), "--mitm".into(), "exchanges".into()]
-            )
-        );
-        assert_eq!(
-            build_network_ctl_subcmd("usb-iphone", &NetworkAction::Clear).unwrap(),
-            (
-                true,
-                vec![
-                    "traffic".into(),
-                    "--mitm".into(),
-                    "exchanges".into(),
-                    "--mitm-clear".into()
-                ]
-            )
-        );
-        assert!(matches!(
-            build_network_ctl_subcmd(
-                "usb-iphone",
-                &NetworkAction::MockAdd {
-                    url: "*".into(),
-                    status: Some(200),
-                    body: None,
-                    body_file: None,
-                    latency_ms: None,
-                    fail: None,
-                }
-            ),
-            Err(IosmuxError::Unsupported { .. })
-        ));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn call_daemon_rpc_handles_success_error_and_unreachable() {
-        use tokio::net::UnixListener;
-
-        // Keep the Unix socket path short (< 104 bytes) so macOS SUN_LEN never rejects it.
-        let dir = PathBuf::from("/tmp").join(format!("im-uds-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let missing = dir.join("missing.sock");
-        assert!(matches!(
-            call_daemon_rpc(&missing, "ping", json!({}), Duration::from_secs(1)).await,
-            DaemonCallOutcome::Unreachable
-        ));
-
-        let sock = dir.join("daemon.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (stream, _) = listener.accept().await.unwrap();
-                let (read_half, mut write_half) = stream.into_split();
-                let mut reader = BufReader::new(read_half);
-                let mut line = String::new();
-                reader.read_line(&mut line).await.unwrap();
-                let req: Value = serde_json::from_str(line.trim()).unwrap();
-                assert_eq!(req["jsonrpc"], "2.0");
-                let id = req["id"].clone();
-                let resp = if req["method"] == "ping" {
-                    json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true, "pong": true}})
-                } else {
-                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "boom"}})
-                };
-                let mut out = serde_json::to_string(&resp).unwrap();
-                out.push('\n');
-                write_half.write_all(out.as_bytes()).await.unwrap();
-                write_half.flush().await.unwrap();
-            }
-        });
-
-        match call_daemon_rpc(&sock, "ping", json!({"udid": "U1"}), Duration::from_secs(2)).await {
-            DaemonCallOutcome::Response(Ok(v)) => {
-                assert_eq!(v["pong"], true);
-            }
-            other => panic!(
-                "expected Ok response, got {:?}",
-                std::mem::discriminant(&other)
-            ),
-        }
-
-        match call_daemon_rpc(&sock, "act", json!({}), Duration::from_secs(2)).await {
-            DaemonCallOutcome::Response(Err(IosmuxError::CommandFailed { stderr, .. })) => {
-                assert!(stderr.contains("boom"));
-            }
-            other => panic!(
-                "expected CommandFailed, got {:?}",
-                std::mem::discriminant(&other)
-            ),
-        }
-
-        server.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -4820,169 +2230,6 @@ echo '{"ok":true}'
         );
     }
 
-    #[test]
-    fn go_ios_fallback_parsers_and_location_args() {
-        let sample = r#"{"deviceList":[{"Udid":"00008140-0000000000000001","DeviceName":"iPhone 16","ProductVersion":"27.2.1","ProductType":"iPhone17,3"}]}"#;
-        let parsed = parse_go_ios_device_list(sample, Some("00008140-0000000000000001")).unwrap();
-        assert_eq!(parsed.udid, "00008140-0000000000000001");
-        assert_eq!(parsed.product_type.as_deref(), Some("iPhone17,3"));
-        assert_eq!(parsed.ios_version.as_deref(), Some("27.2.1"));
-
-        let args = build_go_ios_location_args(
-            Some("00008140-0000000000000001"),
-            &LocationSpec::Point {
-                lat: 37.5665,
-                lon: 126.978,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            args,
-            vec![
-                "setlocation",
-                "--udid",
-                "00008140-0000000000000001",
-                "37.5665",
-                "126.978"
-            ]
-        );
-        let reset = build_go_ios_location_args(None, &LocationSpec::Clear).unwrap();
-        assert_eq!(reset, vec!["setlocation", "reset"]);
-    }
-
-    #[test]
-    fn socket_resolution_honors_per_device_and_xdg_runtime_priority() {
-        // 1. Per-device socket wins exclusively
-        let c1 = resolve_agent_iphone_socket_candidates(
-            Some("/run/user/1000/agent-iphone-ipad/daemon.sock"),
-            Some("/run/user/1000/ignored"),
-            Some("/tmp/env.sock"),
-            Some("/tmp/env-rt"),
-            Some("/run/user/1000"),
-            Some("/home/u/.cache"),
-            Some("/home/u"),
-        );
-        assert_eq!(
-            c1,
-            vec![PathBuf::from(
-                "/run/user/1000/agent-iphone-ipad/daemon.sock"
-            )]
-        );
-
-        // 2. Per-device runtime_dir wins exclusively over env/XDG
-        let c2 = resolve_agent_iphone_socket_candidates(
-            None,
-            Some("/run/user/1000/agent-iphone-ipad"),
-            Some("/tmp/env.sock"),
-            None,
-            Some("/run/user/1000"),
-            None,
-            Some("/home/u"),
-        );
-        assert_eq!(
-            c2,
-            vec![PathBuf::from(
-                "/run/user/1000/agent-iphone-ipad/daemon.sock"
-            )]
-        );
-
-        // 3. AGENT_IPHONE_RUNTIME_DIR wins over XDG_RUNTIME_DIR
-        let c3 = resolve_agent_iphone_socket_candidates(
-            None,
-            None,
-            None,
-            Some("/run/user/1000/custom-rt"),
-            Some("/run/user/1000"),
-            None,
-            Some("/home/u"),
-        );
-        assert_eq!(
-            c3,
-            vec![PathBuf::from("/run/user/1000/custom-rt/daemon.sock")]
-        );
-
-        // 4. Default order prioritizes XDG_RUNTIME_DIR ahead of legacy XDG_CACHE_HOME / HOME/.cache
-        let c4 = resolve_agent_iphone_socket_candidates(
-            None,
-            None,
-            None,
-            None,
-            Some("/run/user/1000"),
-            Some("/home/u/.cache"),
-            Some("/home/u"),
-        );
-        assert_eq!(
-            c4,
-            vec![
-                PathBuf::from("/run/user/1000/agent-iphone/daemon.sock"),
-                PathBuf::from("/home/u/.cache/agent-iphone/daemon.sock"),
-                PathBuf::from("/home/u/.cache/agent-iphone/daemon.sock"),
-            ]
-        );
-    }
-
-    #[test]
-    fn clipboard_alert_and_ax_action_builders_validate_inputs() {
-        assert_eq!(
-            parse_clipboard_get_value(&json!({"ok": true, "text": "hello iOS"})).unwrap(),
-            "hello iOS"
-        );
-        assert_eq!(
-            parse_clipboard_get_value(&json!({"ok": true, "text": null, "empty": true})).unwrap(),
-            ""
-        );
-        assert!(parse_clipboard_get_value(&json!({"ok": false, "message": "denied"})).is_err());
-
-        let (st_payload, st_cli) = build_alert_act_and_cli("status", None, false).unwrap();
-        assert!(st_payload.is_none());
-        assert_eq!(st_cli, vec!["alert", "status"]);
-
-        let (ac_payload, ac_cli) = build_alert_act_and_cli("accept", Some("Allow"), true).unwrap();
-        let ac_val = ac_payload.unwrap();
-        assert_eq!(ac_val["action"], "handle_alert");
-        assert_eq!(ac_val["prefer"], "accept");
-        assert_eq!(ac_val["label"], "Allow");
-        assert_eq!(ac_val["confirm_risky"], true);
-        assert_eq!(ac_cli, vec!["alert", "accept", "Allow", "--confirm-risky"]);
-
-        assert!(build_alert_act_and_cli("tap", None, false).is_err());
-        assert!(build_alert_act_and_cli("bogus", None, false).is_err());
-
-        let (ax_ref_payload, ax_ref_cli) = build_ax_action_payload_and_cli(
-            &TapTarget::Ref {
-                ref_id: "@e7".into(),
-            },
-            "increment",
-        )
-        .unwrap();
-        assert_eq!(ax_ref_payload["action"], "ax_action");
-        assert_eq!(ax_ref_payload["ax_action"], "increment");
-        assert_eq!(ax_ref_payload["ref"], "@e7");
-        assert_eq!(ax_ref_cli, vec!["ax-action", "@e7", "increment"]);
-
-        let (ax_id_payload, _) = build_ax_action_payload_and_cli(
-            &TapTarget::Text {
-                query: "id:volumeSlider".into(),
-            },
-            "decrement",
-        )
-        .unwrap();
-        assert_eq!(ax_id_payload["identifier"], "volumeSlider");
-        assert!(
-            build_ax_action_payload_and_cli(&TapTarget::Point { x: 10.0, y: 20.0 }, "activate")
-                .is_err()
-        );
-        assert!(
-            build_ax_action_payload_and_cli(
-                &TapTarget::Ref {
-                    ref_id: "@e1".into()
-                },
-                "invalid_op"
-            )
-            .is_err()
-        );
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_ipc_roundtrip_for_clipboard_alert_ax_action_and_control_lock() {
@@ -5096,6 +2343,94 @@ echo '{"ok":true}'
         assert_eq!(recorded[0].1["operation"], "acquire");
         assert_eq!(recorded[6].1["operation"], "release");
         assert_eq!(recorded[6].1["end_keep_awake"], false);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_ipc_handles_secret_type_text_scroll_distance_and_rejects_empty_screenshot() {
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-usb-ipc-sec-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let seen_srv = std::sync::Arc::clone(&seen);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_conn = std::sync::Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let params = req.get("params").cloned().unwrap_or(Value::Null);
+                    seen_conn
+                        .lock()
+                        .await
+                        .push((method.clone(), params.clone()));
+                    let result = match method.as_str() {
+                        "observe" => json!({"ok": true, "width": 393, "height": 852}),
+                        _ => json!({"ok": true}),
+                    };
+                    let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    let _ = w.write_all(out.as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-sec-test",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "udid": "00008140-TEST",
+            "agent_iphone_runtime_dir": dir.to_string_lossy()
+        }))
+        .unwrap();
+        let drv = UsbDriver::new(cfg);
+
+        // Secret type_text MUST go over private Unix-socket daemon IPC rather than argv.
+        drv.type_text("my-top-secret-pw", true).await.unwrap();
+        // Scroll MUST forward distance_ratio over daemon IPC.
+        drv.scroll(ScrollDir::Down, 0.75).await.unwrap();
+        // Screenshot with missing/0-byte file MUST fail instead of returning Ok(bytes: 0).
+        let missing_shot = dir.join("missing.png");
+        assert!(drv.screenshot(&missing_shot).await.is_err());
+
+        let recorded = seen.lock().await;
+        assert_eq!(recorded[0].0, "act");
+        assert_eq!(recorded[0].1["action"], "type");
+        assert_eq!(recorded[0].1["text"], "my-top-secret-pw");
+
+        assert_eq!(recorded[1].0, "act");
+        assert_eq!(recorded[1].1["action"], "scroll");
+        assert_eq!(recorded[1].1["direction"], "down");
+        assert!((recorded[1].1["distance_ratio"].as_f64().unwrap() - 0.75).abs() < 1e-6);
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

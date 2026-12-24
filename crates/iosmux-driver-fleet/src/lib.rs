@@ -20,7 +20,7 @@ use iosmux_core::config::validate_fleet_coordinator_url;
 use iosmux_core::{
     AppArtifact, Appearance, AxSnapshot, DeviceConfig, DeviceKind, DriverCapabilities, FrameMeta,
     HealthReport, HealthStatus, IosDriver, IosmuxError, KeyAction, RecoverResult, Result,
-    ScrollDir, Selector, SettleResult, TapTarget, X86SimFidelity, pack_app_to_ipa,
+    ScrollDir, Selector, SettleResult, TapTarget, X86SimFidelity, pack_app_to_ipa, scrub_secret,
 };
 use iosmux_driver_x86sim::{extract_bundle_id, parse_wait_still_output, parse_x86sim_snapshot};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -41,6 +41,16 @@ const DEFAULT_FLEET_ID: &str = "global-fleet";
 const MIN_FLEET_TTL_SECS: u64 = 30;
 /// Maximum lease TTL requested from `FleetCoordinatorDO` (seconds).
 const MAX_FLEET_TTL_SECS: u64 = 3600;
+/// Minimum client acquire timeout (seconds), matching the DO burst wake budget.
+const CLIENT_ACQUIRE_TIMEOUT_SECS: u64 = 360;
+/// Header name carrying the coordinator fleet namespace.
+const HEADER_FLEET_ID: &str = "x-fleet-id";
+/// Optional response headers from `/slot/:id/screenshot` carrying device point geometry and scale.
+const HEADER_SCREEN_POINT_WIDTH: &str = "x-screen-point-width";
+const HEADER_SCREEN_POINT_HEIGHT: &str = "x-screen-point-height";
+const HEADER_SCREEN_SCALE: &str = "x-screen-scale";
+/// Default maximum pixel scale used for `X86SimFidelity::Fast`.
+const FIDELITY_FAST_MAX_SCALE: u8 = 2;
 /// Lease-invalid error codes from `FleetCoordinatorDO` / `node-agent` / `BurstSimulatorContainer`
 /// that clear cached local lease state.
 const STALE_LEASE_CODES: [&str; 9] = [
@@ -65,12 +75,19 @@ pub struct ActiveFleetLease {
     pub node_id: String,
     pub slot_id: String,
     pub tier: String,
-    pub proxy_url: String,
     pub expires_at_ms: u64,
     pub acquired_at_ms: u64,
     pub bundle_id: Option<String>,
     pub fleet_url: String,
     pub fleet_id: String,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 enum RequestBody<'a> {
@@ -95,6 +112,8 @@ pub struct FleetDriver {
     client: Client,
     lease: Arc<Mutex<Option<ActiveFleetLease>>>,
     lease_state_dir: Option<PathBuf>,
+    /// Cached `(point_width, point_height, scale)` reported by `/screenshot` headers or `/status`.
+    screen_geometry: Arc<Mutex<Option<(f32, f32, f32)>>>,
 }
 
 impl fmt::Debug for FleetDriver {
@@ -117,6 +136,7 @@ impl FleetDriver {
             client,
             lease: Arc::new(Mutex::new(None)),
             lease_state_dir: None,
+            screen_geometry: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -224,8 +244,56 @@ impl FleetDriver {
     }
 
     fn acquire_timeout(&self) -> Duration {
-        // Cold boots (180s) and CF Container wakes (195s+) need generous client timeout.
-        self.command_timeout().max(Duration::from_secs(210))
+        // Cold boots (180s), warm burst snapshots (240s), and cold R2 hydration wakes (360s)
+        // need a client acquire timeout that stays >= the DO burst wake dispatch budget.
+        self.command_timeout()
+            .max(Duration::from_secs(CLIENT_ACQUIRE_TIMEOUT_SECS))
+    }
+
+    fn default_fidelity_scale(&self) -> f32 {
+        default_scale_for_fidelity(self.cfg.fidelity, self.cfg.pixel_density)
+    }
+
+    async fn effective_scale(&self) -> f32 {
+        if let Some((_, _, scale)) = *self.screen_geometry.lock().await
+            && scale.is_finite()
+            && scale > 0.0
+        {
+            return scale;
+        }
+        self.default_fidelity_scale()
+    }
+
+    async fn update_screen_geometry(
+        &self,
+        point_width: Option<f32>,
+        point_height: Option<f32>,
+        scale: Option<f32>,
+    ) {
+        if point_width.is_none() && point_height.is_none() && scale.is_none() {
+            return;
+        }
+        let mut guard = self.screen_geometry.lock().await;
+        let (cur_w, cur_h, cur_s) = guard.unwrap_or((0.0, 0.0, 0.0));
+        let next_w = point_width.unwrap_or(cur_w);
+        let next_h = point_height.unwrap_or(cur_h);
+        let next_s = scale.unwrap_or(cur_s);
+        if next_s > 0.0 || (next_w > 0.0 && next_h > 0.0) {
+            *guard = Some((next_w, next_h, next_s));
+        }
+    }
+
+    async fn update_screen_geometry_from_headers(&self, headers: &HeaderMap) {
+        let pw = parse_positive_f32_header(headers, HEADER_SCREEN_POINT_WIDTH);
+        let ph = parse_positive_f32_header(headers, HEADER_SCREEN_POINT_HEIGHT);
+        let scale = parse_positive_f32_header(headers, HEADER_SCREEN_SCALE);
+        self.update_screen_geometry(pw, ph, scale).await;
+    }
+
+    async fn update_screen_geometry_from_json(&self, payload: &Value) {
+        if let Some((pw, ph, scale)) = extract_screen_geometry_from_json(payload) {
+            self.update_screen_geometry(pw, ph, scale).await;
+        }
     }
 
     fn state_dir_path(&self) -> PathBuf {
@@ -408,6 +476,7 @@ impl FleetDriver {
         };
         if should_clear_mem {
             *guard = None;
+            *self.screen_geometry.lock().await = None;
         }
         self.clear_persisted_lease_if_matches(expected_lease_id);
     }
@@ -427,7 +496,7 @@ impl FleetDriver {
             ))
         })?;
         headers.insert(AUTHORIZATION, auth_val);
-        headers.insert(HeaderName::from_static("x-fleet-id"), fleet_val);
+        headers.insert(HeaderName::from_static(HEADER_FLEET_ID), fleet_val);
         Ok(headers)
     }
 
@@ -588,6 +657,23 @@ impl FleetDriver {
                 None,
             ));
         }
+        Ok(payload)
+    }
+
+    /// Query `GET /proxy/:leaseId/slot/:slotId/status` for the active leased slot and refresh
+    /// cached screen geometry (`pointWidth`, `pointHeight`, `scale`) if reported.
+    pub async fn slot_status(&self) -> Result<Value> {
+        let payload = self
+            .proxy_json(
+                Method::GET,
+                "status",
+                Duration::from_secs(15),
+                None,
+                None,
+                "fleet:slot_status",
+            )
+            .await?;
+        self.update_screen_geometry_from_json(&payload).await;
         Ok(payload)
     }
 
@@ -831,19 +917,12 @@ impl FleetDriver {
             .get("acquiredAtMs")
             .and_then(Value::as_u64)
             .unwrap_or_else(now_epoch_ms);
-        let proxy_url = payload
-            .get("proxyUrl")
-            .and_then(Value::as_str)
-            .filter(|p| p.starts_with("/proxy/"))
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("/proxy/{lease_id}"));
 
         let active = ActiveFleetLease {
             lease_id,
             node_id,
             slot_id,
             tier,
-            proxy_url,
             expires_at_ms,
             acquired_at_ms,
             bundle_id: effective_bundle.map(ToOwned::to_owned),
@@ -851,6 +930,8 @@ impl FleetDriver {
             fleet_id,
         };
         *guard = Some(active.clone());
+        *self.screen_geometry.lock().await = None;
+        self.update_screen_geometry_from_json(&payload).await;
         self.persist_lease(&active);
         Ok(active)
     }
@@ -864,7 +945,30 @@ impl FleetDriver {
         redact_secret: Option<&str>,
         cmd_desc: &str,
     ) -> Result<Value> {
-        let lease = self.ensure_active_lease(None).await?;
+        self.proxy_json_with_bundle_hint(
+            None,
+            method,
+            action_subpath,
+            timeout,
+            json_body,
+            redact_secret,
+            cmd_desc,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn proxy_json_with_bundle_hint(
+        &self,
+        bundle_hint: Option<&str>,
+        method: Method,
+        action_subpath: &str,
+        timeout: Duration,
+        json_body: Option<&Value>,
+        redact_secret: Option<&str>,
+        cmd_desc: &str,
+    ) -> Result<Value> {
+        let lease = self.ensure_active_lease(bundle_hint).await?;
         let base_url = self.base_url()?;
         let token = self.resolve_token()?;
         let url = build_slot_proxy_url(&base_url, &lease, action_subpath)?;
@@ -896,6 +1000,9 @@ impl FleetDriver {
                 &token,
                 redact_secret,
             ));
+        }
+        if action_subpath == "status" {
+            self.update_screen_geometry_from_json(&payload).await;
         }
         Ok(payload)
     }
@@ -934,12 +1041,14 @@ impl FleetDriver {
                 {
                     let released_id = current.lease_id.clone();
                     *guard = None;
+                    *self.screen_geometry.lock().await = None;
                     self.clear_persisted_lease_if_matches(Some(&released_id));
                     return Ok(());
                 }
                 if clear_on_error {
                     let released_id = current.lease_id.clone();
                     *guard = None;
+                    *self.screen_geometry.lock().await = None;
                     self.clear_persisted_lease_if_matches(Some(&released_id));
                 }
                 Err(format_http_error(
@@ -954,6 +1063,7 @@ impl FleetDriver {
                 if clear_on_error {
                     let released_id = current.lease_id.clone();
                     *guard = None;
+                    *self.screen_geometry.lock().await = None;
                     self.clear_persisted_lease_if_matches(Some(&released_id));
                 }
                 Err(err)
@@ -1023,6 +1133,7 @@ impl IosDriver for FleetDriver {
                 });
             }
         };
+        self.update_screen_geometry_from_json(&status_json).await;
 
         let totals = status_json.get("totals");
         let active_leases = totals
@@ -1035,6 +1146,7 @@ impl IosDriver for FleetDriver {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let total_nodes = nodes.len();
+        let now_ms = now_epoch_ms();
         let healthy_nodes = nodes
             .iter()
             .filter(|n| {
@@ -1047,7 +1159,7 @@ impl IosDriver for FleetDriver {
                 let circuit_open = n
                     .get("circuitOpenUntilMs")
                     .and_then(Value::as_u64)
-                    .is_some();
+                    .is_some_and(|until| until > now_ms);
                 healthy && admission_allowed && !cordoned && !circuit_open
             })
             .count();
@@ -1119,17 +1231,15 @@ impl IosDriver for FleetDriver {
                 let token = self.resolve_token()?;
 
                 // If given an uncompressed `.app` directory, pack to a private temp `.ipa` before upload.
-                let mut temp_pack_dir: Option<PathBuf> = None;
+                // Guarded by RAII `TempDirGuard` so cancellation or errors always clean up the temp dir.
+                let mut _temp_pack_guard: Option<TempDirGuard> = None;
                 let (upload_path, upload_filename) = if path.is_dir() {
                     let raw_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
                     let out_name = sanitize_upload_filename(&format!("{raw_stem}.ipa"), ".ipa");
                     let tmp_dir = create_private_temp_dir("iosmux-fleet-pack")?;
                     let tmp_file = tmp_dir.join(&out_name);
-                    if let Err(err) = pack_app_to_ipa(path, &tmp_file).await {
-                        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-                        return Err(err);
-                    }
-                    temp_pack_dir = Some(tmp_dir);
+                    _temp_pack_guard = Some(TempDirGuard(tmp_dir));
+                    pack_app_to_ipa(path, &tmp_file).await?;
                     (tmp_file, out_name)
                 } else {
                     let raw_name = path
@@ -1220,9 +1330,6 @@ impl IosDriver for FleetDriver {
                 }
                 .await;
 
-                if let Some(tmp_dir) = temp_pack_dir {
-                    let _ = tokio::fs::remove_dir_all(tmp_dir).await;
-                }
                 upload_res
             }
             _ => Err(IosmuxError::Unsupported {
@@ -1233,12 +1340,12 @@ impl IosDriver for FleetDriver {
     }
 
     async fn open(&self, bundle_id: &str) -> Result<()> {
-        let _ = self.ensure_active_lease(Some(bundle_id)).await?;
         let body = json!({
             "bundleId": bundle_id,
             "terminateRunning": true,
         });
-        self.proxy_json(
+        self.proxy_json_with_bundle_hint(
+            Some(bundle_id),
             Method::POST,
             "open",
             self.command_timeout().min(Duration::from_secs(45)),
@@ -1322,6 +1429,7 @@ impl IosDriver for FleetDriver {
             })
             .await?;
         let status = resp.status();
+        let resp_headers = resp.headers().clone();
         if !status.is_success() {
             let (_, payload) = self
                 .decode_json_response(resp, &token, None, "fleet:screenshot")
@@ -1347,6 +1455,8 @@ impl IosDriver for FleetDriver {
             )
             .await?;
         let (width, height) = validate_png_bytes(&png_bytes)?;
+        self.update_screen_geometry_from_headers(&resp_headers)
+            .await;
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1363,10 +1473,7 @@ impl IosDriver for FleetDriver {
     }
 
     async fn tap(&self, x: f32, y: f32) -> Result<()> {
-        let scale = match self.cfg.fidelity {
-            X86SimFidelity::Fast => self.cfg.pixel_density.clamp(1, 2) as f32,
-            X86SimFidelity::High => self.cfg.pixel_density.max(1) as f32,
-        };
+        let scale = self.effective_scale().await;
         let px = (x * scale).round();
         let py = (y * scale).round();
         let body = json!({ "x": px, "y": py });
@@ -1650,7 +1757,7 @@ fn build_http_client() -> Client {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("iosmux-driver-fleet/0.9.0")
+        .user_agent(concat!("iosmux-driver-fleet/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("reqwest rustls HTTP client should initialize")
 }
@@ -1764,7 +1871,7 @@ fn create_private_temp_dir(prefix: &str) -> Result<PathBuf> {
     )))
 }
 
-/// Validate PNG magic bytes (`\x89PNG\r\n\x1a\n`) and decode IHDR dimensions from memory.
+/// Validate PNG magic bytes (`\x89PNG\r\n\x1a\n`) and decode header-only dimensions from memory.
 fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32)> {
     const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if bytes.len() < 24 || &bytes[..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
@@ -1776,21 +1883,28 @@ fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32)> {
             ),
         });
     }
-    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| IosmuxError::Parse {
+            context: "fleet:screenshot".into(),
+            detail: format!("invalid PNG header: {e}"),
+        })?;
+    if reader.format() != Some(image::ImageFormat::Png) {
+        return Err(IosmuxError::Parse {
+            context: "fleet:screenshot".into(),
+            detail: "upstream payload did not match PNG format".into(),
+        });
+    }
+    let (width, height) = reader.into_dimensions().map_err(|e| IosmuxError::Parse {
+        context: "fleet:screenshot".into(),
+        detail: format!("invalid PNG dimensions: {e}"),
+    })?;
     if width == 0 || height == 0 {
         return Err(IosmuxError::Parse {
             context: "fleet:screenshot".into(),
             detail: "PNG header reported zero image dimensions".into(),
         });
     }
-    // Verify image decoder accepts the PNG payload before writing to disk.
-    image::load_from_memory_with_format(bytes, image::ImageFormat::Png).map_err(|e| {
-        IosmuxError::Parse {
-            context: "fleet:screenshot".into(),
-            detail: format!("invalid PNG payload: {e}"),
-        }
-    })?;
     Ok((width, height))
 }
 
@@ -1847,14 +1961,9 @@ fn percent_encode_query(raw: &str) -> String {
 }
 
 fn sanitize_secret_text(raw: &str, token: &str, secret: Option<&str>) -> String {
-    let mut out = raw.to_string();
-    if !token.is_empty() {
-        out = out.replace(token, "[REDACTED]");
-    }
-    if let Some(s) = secret
-        && !s.is_empty()
-    {
-        out = out.replace(s, "[REDACTED]");
+    let mut out = scrub_secret(raw, token);
+    if let Some(s) = secret {
+        out = scrub_secret(&out, s);
     }
     out
 }
@@ -1869,11 +1978,9 @@ fn is_stale_lease_response(status: StatusCode, payload: &Value) -> bool {
             | StatusCode::NOT_FOUND
             | StatusCode::CONFLICT
             | StatusCode::SERVICE_UNAVAILABLE
-    ) {
-        if let Some(code) = payload.get("code").and_then(Value::as_str) {
-            return STALE_LEASE_CODES.contains(&code);
-        }
-        return status == StatusCode::NOT_FOUND;
+    ) && let Some(code) = payload.get("code").and_then(Value::as_str)
+    {
+        return STALE_LEASE_CODES.contains(&code);
     }
     false
 }
@@ -1907,6 +2014,48 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn default_scale_for_fidelity(fidelity: X86SimFidelity, pixel_density: u8) -> f32 {
+    match fidelity {
+        X86SimFidelity::Fast => pixel_density.clamp(1, FIDELITY_FAST_MAX_SCALE) as f32,
+        X86SimFidelity::High => pixel_density.max(1) as f32,
+    }
+}
+
+fn parse_positive_f32_header(headers: &HeaderMap, name: &str) -> Option<f32> {
+    let val = headers.get(name)?.to_str().ok()?.trim();
+    let parsed: f32 = val.parse().ok()?;
+    (parsed.is_finite() && parsed > 0.0).then_some(parsed)
+}
+
+fn parse_positive_f32_field(obj: &Value, key: &str) -> Option<f32> {
+    let v = obj.get(key)?;
+    let parsed = v
+        .as_f64()
+        .map(|n| n as f32)
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f32>().ok()))?;
+    (parsed.is_finite() && parsed > 0.0).then_some(parsed)
+}
+
+fn extract_screen_geometry_from_json(
+    payload: &Value,
+) -> Option<(Option<f32>, Option<f32>, Option<f32>)> {
+    let candidates = [
+        Some(payload),
+        payload.get("slot"),
+        payload.get("screen"),
+        payload.get("lease"),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let pw = parse_positive_f32_field(candidate, "pointWidth");
+        let ph = parse_positive_f32_field(candidate, "pointHeight");
+        let scale = parse_positive_f32_field(candidate, "scale");
+        if pw.is_some() || ph.is_some() || scale.is_some() {
+            return Some((pw, ph, scale));
+        }
+    }
+    None
 }
 
 fn current_uid() -> u32 {
@@ -1973,6 +2122,8 @@ fidelity = "fast"
         invalid_png_next: bool,
         force_redirect: bool,
         fail_secret_type: bool,
+        screenshot_headers: Vec<(String, String)>,
+        slot_status_geometry: Option<(u32, u32, u32)>,
     }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<RecordedRequest> {
@@ -2067,6 +2218,7 @@ fidelity = "fast"
                         return;
                     }
 
+                    let mut extra_resp_headers: Vec<(String, String)> = Vec::new();
                     let (status_line, content_type, resp_bytes): (&str, &str, Vec<u8>) = match (
                         method.as_str(),
                         path.as_str(),
@@ -2157,8 +2309,24 @@ fidelity = "fast"
                                     b"<html><body>proxy login</body></html>".to_vec(),
                                 )
                             } else {
+                                extra_resp_headers = st.screenshot_headers.clone();
                                 ("200 OK", "image/png", PNG_1X1.to_vec())
                             }
+                        }
+                        ("GET", p) if p.ends_with("/slot/slot-1/status") => {
+                            let payload = if let Some((pw, ph, scale)) = st.slot_status_geometry {
+                                json!({
+                                    "ok": true,
+                                    "slotId": "slot-1",
+                                    "pointWidth": pw,
+                                    "pointHeight": ph,
+                                    "scale": scale
+                                })
+                            } else {
+                                json!({ "ok": true, "slotId": "slot-1" })
+                            }
+                            .to_string();
+                            ("200 OK", "application/json", payload.into_bytes())
                         }
                         ("GET", p) if p.ends_with("/slot/slot-1/ax") => {
                             let payload = json!({
@@ -2223,8 +2391,12 @@ fidelity = "fast"
                         }
                     };
 
+                    let mut extra_hdr_block = String::new();
+                    for (k, v) in extra_resp_headers {
+                        extra_hdr_block.push_str(&format!("{k}: {v}\r\n"));
+                    }
                     let header = format!(
-                        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\n{extra_hdr_block}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         resp_bytes.len()
                     );
                     let _ = stream.write_all(header.as_bytes()).await;
@@ -2450,5 +2622,202 @@ fidelity = "fast"
 
         let rep = insecure.health_check().await.unwrap();
         assert_eq!(rep.status, HealthStatus::Unavailable);
+    }
+
+    #[test]
+    fn stale_lease_response_requires_explicit_code_on_404_and_legacy_lease_deserializes() {
+        // Generic reverse-proxy 404 without a lease error code must NOT wipe active lease
+        assert!(!is_stale_lease_response(
+            StatusCode::NOT_FOUND,
+            &json!({"ok": false, "raw": "<html>404 Not Found</html>"})
+        ));
+        assert!(!is_stale_lease_response(
+            StatusCode::NOT_FOUND,
+            &json!({"ok": false, "code": "NOT_FOUND"})
+        ));
+        // Explicit lease/slot 404 codes still evict
+        assert!(is_stale_lease_response(
+            StatusCode::NOT_FOUND,
+            &json!({"ok": false, "code": "LEASE_NOT_FOUND"})
+        ));
+        assert!(is_stale_lease_response(
+            StatusCode::NOT_FOUND,
+            &json!({"ok": false, "code": "SLOT_NOT_FOUND"})
+        ));
+
+        // Legacy persisted lease JSON containing removed `proxy_url` field still loads cleanly
+        let legacy_json = json!({
+            "lease_id": "lease-legacy",
+            "node_id": "bm-1",
+            "slot_id": "slot-1",
+            "tier": "bare-metal",
+            "proxy_url": "/proxy/lease-legacy",
+            "expires_at_ms": 9_999_999_999_999u64,
+            "acquired_at_ms": 1_000_000u64,
+            "bundle_id": null,
+            "fleet_url": "https://fleet.example",
+            "fleet_id": "default"
+        });
+        let parsed: ActiveFleetLease = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.lease_id, "lease-legacy");
+    }
+
+    #[tokio::test]
+    async fn health_check_treats_expired_circuit_open_timestamp_as_healthy() {
+        let token = "fleet-circuit-test-tok";
+        let (url, state, server_handle) = spawn_mock_coordinator(token).await;
+        let drv = FleetDriver::new(make_fleet_config(&url, Some(token)));
+
+        // Expired circuitOpenUntilMs (in the past) -> node is healthy (Parked)
+        state.lock().await.node_circuit_open_until_ms = Some(now_epoch_ms().saturating_sub(60_000));
+        let rep_past = drv.health_check().await.unwrap();
+        assert_eq!(rep_past.status, HealthStatus::Parked);
+
+        // Future circuitOpenUntilMs -> circuit open -> Degraded
+        state.lock().await.node_circuit_open_until_ms = Some(now_epoch_ms().saturating_add(60_000));
+        let rep_future = drv.health_check().await.unwrap();
+        assert_eq!(rep_future.status, HealthStatus::Degraded);
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn contract_fixtures_match_rust_constants() {
+        use std::collections::BTreeSet;
+
+        let raw = include_str!("../../../infra/cf-do-fleet/contract-fixtures.json");
+        let fixtures: Value = serde_json::from_str(raw).expect("valid contract-fixtures.json");
+
+        assert_eq!(
+            fixtures["defaultFleetId"].as_str(),
+            Some(DEFAULT_FLEET_ID),
+            "defaultFleetId mismatch"
+        );
+
+        let limits = &fixtures["limits"];
+        assert_eq!(limits["minLeaseTtlSecs"].as_u64(), Some(MIN_FLEET_TTL_SECS));
+        assert_eq!(limits["maxLeaseTtlSecs"].as_u64(), Some(MAX_FLEET_TTL_SECS));
+        assert_eq!(
+            limits["maxInstallUploadBytes"].as_u64(),
+            Some(MAX_INSTALL_UPLOAD_BYTES)
+        );
+        let client_acquire_ms = limits["clientAcquireTimeoutMs"]
+            .as_u64()
+            .expect("clientAcquireTimeoutMs");
+        let max_cold_wake_ms = limits["maxColdBurstWakeMs"]
+            .as_u64()
+            .expect("maxColdBurstWakeMs");
+        assert!(
+            client_acquire_ms >= max_cold_wake_ms,
+            "clientAcquireTimeoutMs ({client_acquire_ms}) must be >= maxColdBurstWakeMs ({max_cold_wake_ms})"
+        );
+        let drv = FleetDriver::new(make_fleet_config("http://127.0.0.1:8787", Some("tok")));
+        assert_eq!(
+            drv.acquire_timeout().as_millis() as u64,
+            client_acquire_ms,
+            "acquire_timeout() must match clientAcquireTimeoutMs"
+        );
+
+        let fixture_codes: BTreeSet<&str> = fixtures["staleLeaseCodes"]
+            .as_array()
+            .expect("staleLeaseCodes array")
+            .iter()
+            .map(|v| v.as_str().expect("string stale lease code"))
+            .collect();
+        let rust_codes: BTreeSet<&str> = STALE_LEASE_CODES.into_iter().collect();
+        assert_eq!(
+            fixture_codes, rust_codes,
+            "STALE_LEASE_CODES must match contract-fixtures.json exactly"
+        );
+
+        let fidelity = &fixtures["fidelityDefaultScale"];
+        let fast_scale = fidelity["fast"].as_u64().expect("fast scale");
+        let high_scale = fidelity["high"].as_u64().expect("high scale");
+        assert_eq!(fast_scale, 2);
+        assert_eq!(high_scale, 3);
+        assert_eq!(u64::from(FIDELITY_FAST_MAX_SCALE), fast_scale);
+        assert_eq!(
+            default_scale_for_fidelity(X86SimFidelity::Fast, 3),
+            fast_scale as f32
+        );
+        assert_eq!(
+            default_scale_for_fidelity(X86SimFidelity::High, 3),
+            high_scale as f32
+        );
+
+        let headers = &fixtures["headers"];
+        assert_eq!(headers["fleetId"].as_str(), Some(HEADER_FLEET_ID));
+        assert_eq!(
+            headers["screenPointWidth"].as_str(),
+            Some(HEADER_SCREEN_POINT_WIDTH)
+        );
+        assert_eq!(
+            headers["screenPointHeight"].as_str(),
+            Some(HEADER_SCREEN_POINT_HEIGHT)
+        );
+        assert_eq!(headers["screenScale"].as_str(), Some(HEADER_SCREEN_SCALE));
+    }
+
+    #[tokio::test]
+    async fn screenshot_scale_header_and_slot_status_align_tap_coordinates() {
+        let token = "fleet-scale-test-tok";
+        let (url, state, server_handle) = spawn_mock_coordinator(token).await;
+        let state_dir = std::env::temp_dir().join(format!(
+            "iosmux-fleet-scale-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::create_dir_all(&state_dir);
+
+        // Configure fidelity=high and pixel_density=3 (default scale would be 3.0)
+        let mut cfg = make_fleet_config(&url, Some(token));
+        cfg.fidelity = X86SimFidelity::High;
+        cfg.pixel_density = 3;
+        let drv = FleetDriver::new(cfg).with_lease_state_dir(state_dir.clone());
+
+        // Server reports scale=2 on /screenshot response headers
+        state.lock().await.screenshot_headers = vec![
+            (HEADER_SCREEN_POINT_WIDTH.to_string(), "393".to_string()),
+            (HEADER_SCREEN_POINT_HEIGHT.to_string(), "852".to_string()),
+            (HEADER_SCREEN_SCALE.to_string(), "2".to_string()),
+        ];
+
+        let shot_path = state_dir.join("scaled-shot.png");
+        drv.screenshot(&shot_path).await.unwrap();
+
+        // Tap (100, 200) must honor cached x-screen-scale: 2 -> (200, 400), NOT 3x (300, 600)
+        drv.tap(100.0, 200.0).await.unwrap();
+        {
+            let st = state.lock().await;
+            let tap_req = st
+                .requests
+                .iter()
+                .rev()
+                .find(|(m, p, _, _)| m == "POST" && p.ends_with("/tap"))
+                .expect("tap request should be recorded");
+            let tap_body: Value = serde_json::from_slice(&tap_req.3).unwrap();
+            assert_eq!(tap_body["x"].as_f64(), Some(200.0));
+            assert_eq!(tap_body["y"].as_f64(), Some(400.0));
+        }
+
+        // GET /slot/:id/status returning pointWidth/pointHeight/scale=3 updates cached scale
+        state.lock().await.slot_status_geometry = Some((402, 874, 3));
+        drv.slot_status().await.unwrap();
+        drv.tap(100.0, 200.0).await.unwrap();
+        {
+            let st = state.lock().await;
+            let tap_req = st
+                .requests
+                .iter()
+                .rev()
+                .find(|(m, p, _, _)| m == "POST" && p.ends_with("/tap"))
+                .expect("second tap request should be recorded");
+            let tap_body: Value = serde_json::from_slice(&tap_req.3).unwrap();
+            assert_eq!(tap_body["x"].as_f64(), Some(300.0));
+            assert_eq!(tap_body["y"].as_f64(), Some(600.0));
+        }
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

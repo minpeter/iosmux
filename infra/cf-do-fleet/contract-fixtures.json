@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared Rust (iosmux-driver-fleet) <-> TypeScript (infra/cf-do-fleet) wire contract fixtures",
+  "defaultFleetId": "global-fleet",
+  "headers": {
+    "fleetId": "x-fleet-id",
+    "leaseId": "x-fleet-lease-id",
+    "fenceToken": "x-fleet-fence-token",
+    "screenPointWidth": "x-screen-point-width",
+    "screenPointHeight": "x-screen-point-height",
+    "screenScale": "x-screen-scale"
+  },
+  "limits": {
+    "minLeaseTtlSecs": 30,
+    "maxLeaseTtlSecs": 3600,
+    "maxInstallUploadBytes": 104857600,
+    "clientAcquireTimeoutMs": 360000,
+    "maxColdBurstWakeMs": 360000
+  },
+  "staleLeaseCodes": [
+    "LEASE_NOT_FOUND",
+    "LEASE_EXPIRED",
+    "LEASE_MISMATCH",
+    "LEASE_NOT_ACTIVE",
+    "LEASE_BACKEND_LOST",
+    "STALE_FENCE_TOKEN",
+    "CONTAINER_NOT_RUNNING",
+    "SLOT_NOT_FOUND",
+    "SLOT_MISMATCH"
+  ],
+  "endpoints": {
+    "proxySlotPrefix": "/proxy/{leaseId}/slot/{slotId}",
+    "logsQueryParam": "lines",
+    "allowedGetSubpaths": ["status", "ax", "screenshot", "logs"],
+    "allowedPostSubpaths": [
+      "open",
+      "terminate",
+      "install",
+      "tap",
+      "type",
+      "key",
+      "scroll",
+      "appearance",
+      "open-url",
+      "wait-still",
+      "recover"
+    ]
+  },
+  "fidelityDefaultScale": {
+    "fast": 2,
+    "high": 3
+  }
+}

@@ -2,6 +2,19 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.12.1] — 2026-12-24
+
+### Highlights — Host/Kernel/Toolchain Preflight Diagnostics, Orphan/Stuck `x86sim` Scope Detection & `zsign` Auto-Fix
+
+- **Host, Kernel, Runtime-Drift & Toolchain Preflight Engine (`iosmux-core::preflight`)**:
+  - Added fast, zero-network local preflight checks surfaced automatically in `iosmux doctor` (CLI + `--json`) and MCP (`iosmux_doctor`, `iosmux_devices(action="doctor")`), plus `iosmux doctor --preflight` (<0.5s local-only mode) and `iosmux doctor --strict` (non-zero CI exit on required failures or unavailable enabled devices).
+  - Audits Linux RAM headroom (`>= 15%`), `fs.inotify.max_user_instances` (`>= 4096`), `fs.inotify.max_user_watches` (`>= 65536`), `/dev/udmabuf` rw access, `zram` compressed swap, `/dev/kvm` rw access, installed `x86sim` version (`>= 0.19.1`), and running `x86sim serve`/`ctl boot` process version drift via `/proc`.
+  - Scans Linux systemd user cgroup v2 `x86sim.slice` (`x86sim-<pid>.scope`) to detect orphan leftover scopes (stray non-runtime processes such as `sleep`) and stuck-starting scopes alive `>= 10m` without guest `launchd_sim`/`SpringBoard`/`Carousel`/`PineBoard`, emitting exact `systemctl --user stop` remediation hints.
+  - Audits config- & OS-aware local toolchain binaries (`zsign`, `xtool`, `agent-iphone`, `pymobiledevice3`, `ssh`, `rsync`, `docker`, `vphone-cli`, `simbox`, `mitmdump`, `ios_webkit_debug_proxy`) with clear `impact` and `fix` instructions.
+- **Enhanced `iosmux doctor --fix` & SHA-256 Verified `zsign` Auto-Install (`iosmux-core::ecosystem`)**:
+  - Upgraded `zsign` in `plan_ecosystem_installs()` from manual build hint to auto-installable SHA-256-verified official `zhlynn/zsign` GitHub release tarballs (`zsign-linux-musl-static.tar.gz`, `zsign-linux-aarch64.tar.gz`, `zsign-macos-arm64.tar.gz`) into `~/.local/bin/zsign`.
+  - Surfaced `host_fix_plan` (`HostRemediationAction`) alongside missing tool plans in `iosmux doctor --fix` so manual kernel/runtime remediations are visible without ever auto-mutating host sysctls or running simulators under `--apply`.
+
 ## [0.12.0] — 2026-12-24
 
 ### Highlights — Parallel Agent Concurrency Isolation, Streamable HTTP MCP & `x86Sim v0.19.1` Catch-Up

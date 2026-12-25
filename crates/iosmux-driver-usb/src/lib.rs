@@ -80,11 +80,21 @@ impl UsbDriver {
     }
 
     fn current_lock_identity(&self) -> (String, String) {
-        self.active_lock
+        if let Some(active) = self
+            .active_lock
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-            .unwrap_or_else(|| self.default_lock_identity())
+        {
+            return active;
+        }
+        if let Ok(env_owner) = std::env::var("IOSMUX_LEASE_OWNER") {
+            let trimmed = env_owner.trim();
+            if !trimmed.is_empty() {
+                return self.lock_identity_for_owner(trimmed);
+            }
+        }
+        self.default_lock_identity()
     }
 
     fn rpc_accepts_session_key(method: &str) -> bool {
@@ -94,9 +104,13 @@ impl UsbDriver {
                 | "phone_control_lock"
                 | "act"
                 | "phone_act"
+                | "read"
+                | "phone_read"
                 | "observe"
                 | "phone_observe"
+                | "clipboard_get"
                 | "clipboard_set"
+                | "alert_status"
                 | "dnd"
                 | "fill_secret"
                 | "push"
@@ -2657,7 +2671,7 @@ echo '{"ok":true}'
                                 _ => json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}),
                             }
                         }
-                        "act" => {
+                        "act" | "read" => {
                             let guard = held_conn.lock().await;
                             if let Some(cur) = guard.as_deref()
                                 && sk.as_deref() != Some(cur)
@@ -2667,6 +2681,8 @@ echo '{"ok":true}'
                                     "id": id,
                                     "error": {"ok": false, "error": "CONTROL_LOCKED", "message": "Control is held by another session"}
                                 })
+                            } else if method == "read" {
+                                json!({"jsonrpc": "2.0", "id": id, "result": {"elements": []}})
                             } else {
                                 json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}})
                             }
@@ -2713,6 +2729,7 @@ echo '{"ok":true}'
             Some("iosmux:usb-iphone-lock:iosmux-mcp:99:sess-a")
         );
         drv.tap(100.0, 200.0).await.unwrap();
+        drv.snapshot_ax().await.unwrap();
         drv.on_lease_renewed("iosmux-mcp:99:sess-a", 180)
             .await
             .unwrap();

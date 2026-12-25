@@ -369,6 +369,18 @@ impl IosDriver for ResilientDriver {
             .await
     }
 
+    async fn on_lease_acquired(&self, owner: &str, ttl_secs: u64, reason: &str) -> Result<()> {
+        self.inner.on_lease_acquired(owner, ttl_secs, reason).await
+    }
+
+    async fn on_lease_renewed(&self, owner: &str, ttl_secs: u64) -> Result<()> {
+        self.inner.on_lease_renewed(owner, ttl_secs).await
+    }
+
+    async fn on_lease_released(&self, owner: &str) -> Result<()> {
+        self.inner.on_lease_released(owner).await
+    }
+
     async fn tap_target(&self, target: &TapTarget) -> Result<()> {
         self.exec_write("tap_target", || self.inner.tap_target(target))
             .await
@@ -909,6 +921,133 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ax_res["action"], "activate");
+    }
+
+    #[tokio::test]
+    async fn forwards_lease_lifecycle_hooks_even_when_circuit_open() {
+        struct LeaseHookMock {
+            events: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl IosDriver for LeaseHookMock {
+            fn id(&self) -> &str {
+                "lease-hook-mock"
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::PhysicalIphone
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities::default()
+            }
+            async fn health_check(&self) -> Result<HealthReport> {
+                Ok(HealthReport {
+                    device_id: "lease-hook-mock".into(),
+                    kind: DeviceKind::PhysicalIphone,
+                    status: HealthStatus::Ready,
+                    summary: "ok".into(),
+                    details: vec![],
+                    checked_at: chrono::Utc::now(),
+                })
+            }
+            async fn prepare(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn install(&self, _: &AppArtifact) -> Result<String> {
+                Ok("com.test".into())
+            }
+            async fn open(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn terminate(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn snapshot_ax(&self) -> Result<AxSnapshot> {
+                Err(IosmuxError::Timeout {
+                    cmd: "ax".into(),
+                    timeout_secs: 1,
+                })
+            }
+            async fn screenshot(&self, _: &Path) -> Result<FrameMeta> {
+                Err(IosmuxError::Timeout {
+                    cmd: "screenshot".into(),
+                    timeout_secs: 1,
+                })
+            }
+            async fn tap(&self, _: f32, _: f32) -> Result<()> {
+                Err(IosmuxError::Timeout {
+                    cmd: "tap".into(),
+                    timeout_secs: 1,
+                })
+            }
+            async fn scroll(&self, _: ScrollDir, _: f32) -> Result<()> {
+                Ok(())
+            }
+            async fn set_appearance(&self, _: Appearance) -> Result<()> {
+                Ok(())
+            }
+            async fn park(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn on_lease_acquired(
+                &self,
+                owner: &str,
+                ttl_secs: u64,
+                reason: &str,
+            ) -> Result<()> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("acquire:{owner}:{ttl_secs}:{reason}"));
+                Ok(())
+            }
+            async fn on_lease_renewed(&self, owner: &str, ttl_secs: u64) -> Result<()> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("renew:{owner}:{ttl_secs}"));
+                Ok(())
+            }
+            async fn on_lease_released(&self, owner: &str) -> Result<()> {
+                self.events.lock().unwrap().push(format!("release:{owner}"));
+                Ok(())
+            }
+        }
+
+        let mock = Arc::new(LeaseHookMock {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let drv = ResilientDriver::wrap(
+            Arc::clone(&mock) as Arc<dyn IosDriver>,
+            ResilienceConfig {
+                max_retries: 0,
+                base_backoff_ms: 1,
+                recovery_threshold: 10,
+                circuit_open_threshold: 1,
+                cooldown_secs: 60,
+                auto_recover: false,
+            },
+        );
+        // Trip the circuit breaker open first; lease hooks must still pass through
+        // so external locks are never silently dropped or leaked.
+        assert!(drv.tap(1.0, 2.0).await.is_err());
+        assert_eq!(drv.metrics().circuit_state, "open");
+
+        drv.on_lease_acquired("owner-1", 60, "test-acquire")
+            .await
+            .unwrap();
+        drv.on_lease_renewed("owner-1", 90).await.unwrap();
+        drv.on_lease_released("owner-1").await.unwrap();
+
+        let recorded = mock.events.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "acquire:owner-1:60:test-acquire".to_string(),
+                "renew:owner-1:90".to_string(),
+                "release:owner-1".to_string(),
+            ]
+        );
     }
 
     #[test]

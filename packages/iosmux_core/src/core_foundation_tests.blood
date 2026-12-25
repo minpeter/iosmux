@@ -182,3 +182,66 @@ test "config parses iosmux.example.toml" {
         assert(cfg.devices.len() > 0u64)
     }
 }
+
+test "native visual diff matches pure Blood bit-for-bit including overlay and masks" {
+    provide { iosmux.sys.Native } {
+        let w: u32 = 40u32
+        let h: u32 = 50u32
+        let n = (w * h * 3u32).to_u64()
+        let buf_a = iosmux.sys.zero_bytes(n)
+        let buf_b = iosmux.sys.zero_bytes(n)
+        for y in 0u32..h {
+            for x in 0u32..w {
+                let off = ((y * w + x) * 3u32).to_u64()
+                let r = ((x * 5u32) % 256u32).to_u8()
+                let g = ((y * 4u32) % 256u32).to_u8()
+                let b = 120u8
+                buf_a[off] = r; buf_a[off + 1u64] = g; buf_a[off + 2u64] = b
+                buf_b[off] = r; buf_b[off + 1u64] = g; buf_b[off + 2u64] = b
+            }
+        }
+        // Change in status bar (masked)
+        for x in 2u32..10u32 {
+            let off = ((1u32 * w + x) * 3u32).to_u64()
+            buf_b[off] = 250u8
+        }
+        // Change inside custom mask (masked)
+        for y in 10u32..15u32 {
+            for x in 5u32..10u32 {
+                let off = ((y * w + x) * 3u32).to_u64()
+                buf_b[off + 1u64] = 240u8
+            }
+        }
+        // Unmasked changed region (10x8 at (15, 22))
+        for y in 22u32..30u32 {
+            for x in 15u32..25u32 {
+                let off = ((y * w + x) * 3u32).to_u64()
+                buf_b[off] = 245u8
+                buf_b[off + 2u64] = 10u8
+            }
+        }
+        let fa_pure = iosmux.core.RgbFrame { width: w, height: h, rgb: buf_a.clone() }
+        let fb_pure = iosmux.core.RgbFrame { width: w, height: h, rgb: buf_b.clone() }
+        let opts = iosmux.core.diff.VisualDiffOptions {
+            tolerance: 8u8,
+            threshold_pct: 0.2,
+            mask_status_bar: true,
+            masks: [iosmux.core.diff.DiffMask { x: 5u32, y: 10u32, w: 5u32, h: 5u32 }],
+            resize_to_baseline: false,
+        }
+        let (rep_pure, ov_pure) = iosmux.core.diff.compare_rgb_frames(fa_pure, fb_pure, opts.clone(), true)
+        let fa_nat = iosmux.core.RgbFrame { width: w, height: h, rgb: move buf_a }
+        let fb_nat = iosmux.core.RgbFrame { width: w, height: h, rgb: move buf_b }
+        let (rep_nat, ov_nat) = iosmux.core.diff.compare_rgb_frames_native(move fa_nat, fb_nat, opts, true)
+
+        assert(rep_pure == rep_nat)
+        assert(rep_nat.changed_pixels == 80u64)
+        let .Some(p_ov) = ov_pure else { assert(false); return }
+        let .Some(n_ov) = ov_nat else { assert(false); return }
+        assert(p_ov.width == n_ov.width && p_ov.height == n_ov.height)
+        assert(p_ov.rgb.len() == n_ov.rgb.len())
+        for i in 0u64..p_ov.rgb.len() {
+            assert(p_ov.rgb[i] == n_ov.rgb[i])
+        }
+    }
+}

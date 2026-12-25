@@ -26,6 +26,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <curl/curl.h>
+#include <zlib.h>
 
 /* =========================================================================
  * Process, Identity, Time, Permissions & File Locking
@@ -779,4 +780,698 @@ void iosmux_cache_del(const char *key) {
     g_cache_slots[idx].val_len = 0;
     g_cache_slots[idx].stored_ns = 0;
     g_cache_slots[idx].in_use = 0;
+}
+
+/* =========================================================================
+ * Fast Streaming RGB24 PNG Codec (zlib) & Single-Pass/In-Place Visual Diff
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t w;
+    uint32_t h;
+    uint8_t *data;
+    size_t len;
+} IosmuxImgBuf;
+
+static inline uint32_t rd_u32_be(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
+}
+
+static inline void wr_u32_be(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v & 0xFFU);
+}
+
+static inline uint32_t rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void wr_u64_le(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) {
+        p[i] = (uint8_t)((v >> (i * 8)) & 0xFFULL);
+    }
+}
+
+static inline uint8_t paeth_pred(int a, int b, int c) {
+    int p = a + b - c;
+    int pa = p - a; if (pa < 0) pa = -pa;
+    int pb = p - b; if (pb < 0) pb = -pb;
+    int pc = p - c; if (pc < 0) pc = -pc;
+    if (pa <= pb && pa <= pc) return (uint8_t)a;
+    if (pb <= pc) return (uint8_t)b;
+    return (uint8_t)c;
+}
+
+static int png_unfilter_row(uint8_t ftype, uint8_t *cur, const uint8_t *prev, size_t row_bytes, size_t bpp) {
+    switch (ftype) {
+        case 0:
+            return 0;
+        case 1:
+            for (size_t i = bpp; i < row_bytes; i++) {
+                cur[i] = (uint8_t)(cur[i] + cur[i - bpp]);
+            }
+            return 0;
+        case 2:
+            for (size_t i = 0; i < row_bytes; i++) {
+                cur[i] = (uint8_t)(cur[i] + prev[i]);
+            }
+            return 0;
+        case 3:
+            for (size_t i = 0; i < bpp && i < row_bytes; i++) {
+                cur[i] = (uint8_t)(cur[i] + (prev[i] >> 1));
+            }
+            for (size_t i = bpp; i < row_bytes; i++) {
+                cur[i] = (uint8_t)(cur[i] + (((unsigned)cur[i - bpp] + (unsigned)prev[i]) >> 1));
+            }
+            return 0;
+        case 4:
+            for (size_t i = 0; i < bpp && i < row_bytes; i++) {
+                cur[i] = (uint8_t)(cur[i] + paeth_pred(0, prev[i], 0));
+            }
+            for (size_t i = bpp; i < row_bytes; i++) {
+                cur[i] = (uint8_t)(cur[i] + paeth_pred(cur[i - bpp], prev[i], prev[i - bpp]));
+            }
+            return 0;
+        default:
+            return -1;
+    }
+}
+
+static void png_row_to_rgb24(
+    uint8_t color_type,
+    uint32_t w,
+    const uint8_t *src,
+    const uint8_t *plte,
+    uint32_t plte_entries,
+    uint8_t *dst
+) {
+    if (color_type == 2) {
+        memcpy(dst, src, (size_t)w * 3);
+    } else if (color_type == 6) {
+        for (uint32_t x = 0; x < w; x++) {
+            dst[x * 3]     = src[x * 4];
+            dst[x * 3 + 1] = src[x * 4 + 1];
+            dst[x * 3 + 2] = src[x * 4 + 2];
+        }
+    } else if (color_type == 0) {
+        for (uint32_t x = 0; x < w; x++) {
+            uint8_t g = src[x];
+            dst[x * 3] = g; dst[x * 3 + 1] = g; dst[x * 3 + 2] = g;
+        }
+    } else if (color_type == 4) {
+        for (uint32_t x = 0; x < w; x++) {
+            uint8_t g = src[x * 2];
+            dst[x * 3] = g; dst[x * 3 + 1] = g; dst[x * 3 + 2] = g;
+        }
+    } else if (color_type == 3) {
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t idx = src[x];
+            if (idx < plte_entries) {
+                dst[x * 3]     = plte[idx * 3];
+                dst[x * 3 + 1] = plte[idx * 3 + 1];
+                dst[x * 3 + 2] = plte[idx * 3 + 2];
+            } else {
+                dst[x * 3] = 0; dst[x * 3 + 1] = 0; dst[x * 3 + 2] = 0;
+            }
+        }
+    }
+}
+
+/* Probe PNG IHDR for fast 8-bit non-interlaced RGB24 decode support.
+ * Writes little-endian (w, h) into out_dims[8] and returns 0 if supported, -1 otherwise. */
+int32_t iosmux_png_probe_rgb(const uint8_t *data, size_t len, uint8_t *out_dims, size_t out_dims_len) {
+    static const uint8_t PNG_SIG[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (!data || !out_dims || out_dims_len < 8 || len < 33) return -1;
+    if (memcmp(data, PNG_SIG, 8) != 0) return -1;
+    uint32_t clen = rd_u32_be(data + 8);
+    if (clen != 13 || memcmp(data + 12, "IHDR", 4) != 0) return -1;
+    const uint8_t *cdata = data + 16;
+    uint32_t w = rd_u32_be(cdata);
+    uint32_t h = rd_u32_be(cdata + 4);
+    uint8_t bit_depth = cdata[8];
+    uint8_t color_type = cdata[9];
+    uint8_t comp = cdata[10];
+    uint8_t filt = cdata[11];
+    uint8_t interlace = cdata[12];
+    if (w == 0 || h == 0 || w > 16384 || h > 16384) return -1;
+    if ((uint64_t)w * (uint64_t)h > 67108864ULL) return -1;
+    if (bit_depth != 8 || comp != 0 || filt != 0 || interlace != 0) return -1;
+    if (color_type != 0 && color_type != 2 && color_type != 3 && color_type != 4 && color_type != 6) return -1;
+    out_dims[0] = (uint8_t)(w & 0xFFU);
+    out_dims[1] = (uint8_t)((w >> 8) & 0xFFU);
+    out_dims[2] = (uint8_t)((w >> 16) & 0xFFU);
+    out_dims[3] = (uint8_t)((w >> 24) & 0xFFU);
+    out_dims[4] = (uint8_t)(h & 0xFFU);
+    out_dims[5] = (uint8_t)((h >> 8) & 0xFFU);
+    out_dims[6] = (uint8_t)((h >> 16) & 0xFFU);
+    out_dims[7] = (uint8_t)((h >> 24) & 0xFFU);
+    return 0;
+}
+
+/* Streaming row-by-row 8-bit non-interlaced PNG -> RGB24 decoder directly into caller buffer.
+ * Returns 0 on success, -1 to signal fallback to Blood image.decode. */
+int32_t iosmux_png_decode_rgb_into(const uint8_t *data, size_t len, uint8_t *out_rgb, size_t out_len) {
+    static const uint8_t PNG_SIG[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (!data || !out_rgb || len < 33 || memcmp(data, PNG_SIG, 8) != 0) return -1;
+
+    uint32_t w = 0, h = 0;
+    uint8_t bit_depth = 0, color_type = 0;
+    int got_ihdr = 0;
+    uint8_t plte[768];
+    uint32_t plte_entries = 0;
+
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    int zs_init = 0;
+    int zs_done = 0;
+
+    uint8_t *prev_row = NULL;
+    uint8_t *cur_row = NULL;
+    size_t row_bytes = 0;
+    size_t bpp = 0;
+    size_t scanline_bytes = 0;
+    size_t scan_fill = 0;
+    uint32_t row_y = 0;
+
+    size_t pos = 8;
+    while (pos + 12 <= len) {
+        uint32_t clen = rd_u32_be(data + pos);
+        const uint8_t *ctype = data + pos + 4;
+        if (clen > len - pos - 12) goto fail;
+        const uint8_t *cdata = data + pos + 8;
+        pos += 12 + (size_t)clen;
+
+        if (memcmp(ctype, "IHDR", 4) == 0) {
+            if (got_ihdr || clen != 13) goto fail;
+            w = rd_u32_be(cdata);
+            h = rd_u32_be(cdata + 4);
+            bit_depth = cdata[8];
+            color_type = cdata[9];
+            uint8_t comp = cdata[10];
+            uint8_t filt = cdata[11];
+            uint8_t interlace = cdata[12];
+            if (w == 0 || h == 0 || w > 16384 || h > 16384) goto fail;
+            if ((uint64_t)w * (uint64_t)h > 67108864ULL) goto fail;
+            if (out_len < (size_t)w * (size_t)h * 3) goto fail;
+            if (bit_depth != 8 || comp != 0 || filt != 0 || interlace != 0) goto fail;
+            switch (color_type) {
+                case 0: bpp = 1; break;
+                case 2: bpp = 3; break;
+                case 3: bpp = 1; break;
+                case 4: bpp = 2; break;
+                case 6: bpp = 4; break;
+                default: goto fail;
+            }
+            row_bytes = (size_t)w * bpp;
+            scanline_bytes = 1 + row_bytes;
+            got_ihdr = 1;
+        } else if (memcmp(ctype, "PLTE", 4) == 0) {
+            if (!got_ihdr || (clen % 3) != 0 || clen > 768) goto fail;
+            memcpy(plte, cdata, clen);
+            plte_entries = clen / 3;
+        } else if (memcmp(ctype, "IDAT", 4) == 0) {
+            if (!got_ihdr) goto fail;
+            if (color_type == 3 && plte_entries == 0) goto fail;
+            if (!zs_init) {
+                prev_row = (uint8_t *)calloc(row_bytes, 1);
+                cur_row = (uint8_t *)malloc(scanline_bytes);
+                if (!prev_row || !cur_row) goto fail;
+                if (inflateInit(&zs) != Z_OK) goto fail;
+                zs_init = 1;
+            }
+            if (zs_done || clen == 0) continue;
+            zs.next_in = (Bytef *)cdata;
+            zs.avail_in = (uInt)clen;
+            while (zs.avail_in > 0 && !zs_done) {
+                if (row_y >= h) {
+                    uint8_t scratch[64];
+                    zs.next_out = scratch;
+                    zs.avail_out = sizeof(scratch);
+                    int rc = inflate(&zs, Z_NO_FLUSH);
+                    if (rc == Z_STREAM_END) { zs_done = 1; break; }
+                    if (rc != Z_OK && rc != Z_BUF_ERROR) goto fail;
+                    if (zs.avail_out == sizeof(scratch)) break;
+                    continue;
+                }
+                zs.next_out = cur_row + scan_fill;
+                zs.avail_out = (uInt)(scanline_bytes - scan_fill);
+                int rc = inflate(&zs, Z_NO_FLUSH);
+                if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) goto fail;
+                scan_fill = scanline_bytes - (size_t)zs.avail_out;
+                if (scan_fill == scanline_bytes) {
+                    if (png_unfilter_row(cur_row[0], cur_row + 1, prev_row, row_bytes, bpp) != 0) goto fail;
+                    png_row_to_rgb24(color_type, w, cur_row + 1, plte, plte_entries, out_rgb + (size_t)row_y * (size_t)w * 3);
+                    memcpy(prev_row, cur_row + 1, row_bytes);
+                    scan_fill = 0;
+                    row_y++;
+                }
+                if (rc == Z_STREAM_END) {
+                    zs_done = 1;
+                    break;
+                }
+                if (rc == Z_BUF_ERROR && zs.avail_in == 0) break;
+            }
+        } else if (memcmp(ctype, "IEND", 4) == 0) {
+            break;
+        }
+    }
+
+    if (!got_ihdr || !zs_init || row_y != h) goto fail;
+    inflateEnd(&zs);
+    free(prev_row);
+    free(cur_row);
+    return 0;
+
+fail:
+    if (zs_init) inflateEnd(&zs);
+    free(prev_row);
+    free(cur_row);
+    return -1;
+}
+
+static int imgbuf_ensure(IosmuxBuf *b, size_t add) {
+    if (b->len + add <= b->cap) return 0;
+    size_t nc = b->cap ? b->cap * 2 : 8192;
+    while (nc < b->len + add) nc *= 2;
+    uint8_t *np = (uint8_t *)realloc(b->data, nc);
+    if (!np) return -1;
+    b->data = np;
+    b->cap = nc;
+    return 0;
+}
+
+static int imgbuf_append(IosmuxBuf *b, const void *src, size_t n) {
+    if (imgbuf_ensure(b, n) != 0) return -1;
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return 0;
+}
+
+/* Fast streaming RGB24 PNG encoder (color_type=2, zero RGBA expansion, zlib level 1). */
+uint64_t iosmux_png_encode_rgb(uint32_t w, uint32_t h, const uint8_t *rgb, size_t rgb_len) {
+    static const uint8_t PNG_SIG[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    static const uint8_t IEND_CHUNK[12] = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+    if (!rgb || w == 0 || h == 0 || w > 16384 || h > 16384) return 0;
+    uint64_t expected = (uint64_t)w * (uint64_t)h * 3ULL;
+    if (expected > 256ULL * 1024ULL * 1024ULL || rgb_len < (size_t)expected) return 0;
+
+    size_t row_bytes = (size_t)w * 3;
+    uint8_t *fbuf = (uint8_t *)malloc(1 + row_bytes);
+    if (!fbuf) return 0;
+
+    IosmuxBuf out = {NULL, 0, 0};
+    size_t init_cap = rgb_len / 8 + 4096;
+    if (init_cap < 4096) init_cap = 4096;
+    if (init_cap > 4ULL * 1024ULL * 1024ULL) init_cap = 4ULL * 1024ULL * 1024ULL;
+    out.data = (uint8_t *)malloc(init_cap);
+    if (!out.data) { free(fbuf); return 0; }
+    out.cap = init_cap;
+
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    int zs_init = 0;
+
+    /* PNG signature + IHDR chunk (25 bytes) */
+    uint8_t ihdr[25];
+    wr_u32_be(ihdr, 13);
+    memcpy(ihdr + 4, "IHDR", 4);
+    wr_u32_be(ihdr + 8, w);
+    wr_u32_be(ihdr + 12, h);
+    ihdr[16] = 8; /* bit depth */
+    ihdr[17] = 2; /* truecolor RGB24 */
+    ihdr[18] = 0; /* deflate */
+    ihdr[19] = 0; /* adaptive filter */
+    ihdr[20] = 0; /* non-interlaced */
+    uLong ihdr_crc = crc32(0L, ihdr + 4, 17);
+    wr_u32_be(ihdr + 21, (uint32_t)ihdr_crc);
+
+    if (imgbuf_append(&out, PNG_SIG, 8) != 0) goto fail;
+    if (imgbuf_append(&out, ihdr, 25) != 0) goto fail;
+
+    /* Reserve IDAT length (4) + "IDAT" (4) */
+    size_t idat_hdr_pos = out.len;
+    uint8_t idat_hdr[8] = {0, 0, 0, 0, 'I', 'D', 'A', 'T'};
+    if (imgbuf_append(&out, idat_hdr, 8) != 0) goto fail;
+
+    if (deflateInit2(&zs, 1, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY) != Z_OK) goto fail;
+    zs_init = 1;
+
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *row = rgb + (size_t)y * row_bytes;
+        if (y > 0 && memcmp(row, row - row_bytes, row_bytes) == 0) {
+            fbuf[0] = 2; /* Up filter -> all-zero scanline */
+            memset(fbuf + 1, 0, row_bytes);
+        } else {
+            fbuf[0] = 1; /* Sub filter */
+            fbuf[1] = row[0];
+            fbuf[2] = row[1];
+            fbuf[3] = row[2];
+            for (size_t i = 3; i < row_bytes; i++) {
+                fbuf[1 + i] = (uint8_t)(row[i] - row[i - 3]);
+            }
+        }
+        zs.next_in = fbuf;
+        zs.avail_in = (uInt)(1 + row_bytes);
+        int flush = (y + 1 == h) ? Z_FINISH : Z_NO_FLUSH;
+        for (;;) {
+            if (imgbuf_ensure(&out, 16384) != 0) goto fail;
+            zs.next_out = out.data + out.len;
+            size_t avail = out.cap - out.len;
+            if (avail > 0x40000000ULL) avail = 0x40000000ULL;
+            zs.avail_out = (uInt)avail;
+            int rc = deflate(&zs, flush);
+            if (rc == Z_STREAM_ERROR) goto fail;
+            out.len += avail - (size_t)zs.avail_out;
+            if (flush == Z_FINISH) {
+                if (rc == Z_STREAM_END) break;
+            } else {
+                if (zs.avail_in == 0 && zs.avail_out > 0) break;
+            }
+        }
+    }
+
+    deflateEnd(&zs);
+    zs_init = 0;
+    free(fbuf);
+    fbuf = NULL;
+
+    size_t idat_data_len = out.len - (idat_hdr_pos + 8);
+    if (idat_data_len > 0x7FFFFFFFULL) goto fail;
+    wr_u32_be(out.data + idat_hdr_pos, (uint32_t)idat_data_len);
+    uLong idat_crc = crc32(0L, out.data + idat_hdr_pos + 4, (uInt)(4 + idat_data_len));
+    uint8_t crc_be[4];
+    wr_u32_be(crc_be, (uint32_t)idat_crc);
+    if (imgbuf_append(&out, crc_be, 4) != 0) goto fail;
+    if (imgbuf_append(&out, IEND_CHUNK, 12) != 0) goto fail;
+
+    IosmuxImgBuf *res = (IosmuxImgBuf *)malloc(sizeof(IosmuxImgBuf));
+    if (!res) goto fail;
+    res->w = w;
+    res->h = h;
+    res->data = out.data;
+    res->len = out.len;
+    return (uint64_t)(uintptr_t)res;
+
+fail:
+    if (zs_init) deflateEnd(&zs);
+    free(fbuf);
+    free(out.data);
+    return 0;
+}
+
+uint32_t iosmux_img_buf_w(uint64_t handle) {
+    if (!handle) return 0;
+    return ((IosmuxImgBuf *)(uintptr_t)handle)->w;
+}
+
+uint32_t iosmux_img_buf_h(uint64_t handle) {
+    if (!handle) return 0;
+    return ((IosmuxImgBuf *)(uintptr_t)handle)->h;
+}
+
+uint64_t iosmux_img_buf_len(uint64_t handle) {
+    if (!handle) return 0;
+    return (uint64_t)((IosmuxImgBuf *)(uintptr_t)handle)->len;
+}
+
+uint64_t iosmux_img_buf_copy(uint64_t handle, uint8_t *dst, size_t dst_len) {
+    if (!handle || !dst) return 0;
+    IosmuxImgBuf *b = (IosmuxImgBuf *)(uintptr_t)handle;
+    size_t n = b->len < dst_len ? b->len : dst_len;
+    if (n > 0) memcpy(dst, b->data, n);
+    return (uint64_t)n;
+}
+
+void iosmux_img_buf_free(uint64_t handle) {
+    if (!handle) return;
+    IosmuxImgBuf *b = (IosmuxImgBuf *)(uintptr_t)handle;
+    free(b->data);
+    free(b);
+}
+
+typedef struct {
+    uint32_t x, y, x1, y1;
+} IosmuxMaskRect;
+
+static int32_t compare_rgb_core(
+    const uint8_t *base_rgb, size_t base_len, uint32_t bw, uint32_t bh,
+    const uint8_t *cur_rgb,  size_t cur_len,  uint32_t cw, uint32_t ch,
+    uint8_t tolerance,
+    uint32_t status_bar_h,
+    const uint8_t *masks_bytes, size_t masks_len,
+    int32_t render_overlay,
+    uint8_t *out_diff_rgb, size_t out_diff_len,
+    uint8_t *out_stats_bytes, size_t out_stats_len
+) {
+    if (!base_rgb || !cur_rgb || !out_stats_bytes || out_stats_len < 64) return -EINVAL;
+    uint32_t w = bw < cw ? bw : cw;
+    uint32_t h = bh < ch ? bh : ch;
+    if (w == 0 || h == 0) {
+        memset(out_stats_bytes, 0, 64);
+        return 0;
+    }
+    size_t ow = (size_t)w;
+    size_t oh = (size_t)h;
+    if (render_overlay) {
+        if (!out_diff_rgb || out_diff_len < ow * oh * 3) return -EINVAL;
+    }
+
+    size_t mask_count = masks_bytes ? (masks_len / 16) : 0;
+    IosmuxMaskRect stack_masks[32];
+    IosmuxMaskRect *masks = stack_masks;
+    if (mask_count > 32) {
+        masks = (IosmuxMaskRect *)malloc(mask_count * sizeof(IosmuxMaskRect));
+        if (!masks) return -ENOMEM;
+    }
+    for (size_t i = 0; i < mask_count; i++) {
+        const uint8_t *mp = masks_bytes + i * 16;
+        uint32_t mx = rd_u32_le(mp);
+        uint32_t my = rd_u32_le(mp + 4);
+        uint32_t mw = rd_u32_le(mp + 8);
+        uint32_t mh = rd_u32_le(mp + 12);
+        masks[i].x = mx;
+        masks[i].y = my;
+        uint64_t x1 = (uint64_t)mx + (uint64_t)mw;
+        uint64_t y1 = (uint64_t)my + (uint64_t)mh;
+        masks[i].x1 = x1 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)x1;
+        masks[i].y1 = y1 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)y1;
+    }
+
+    uint64_t compared_pixels = 0;
+    uint64_t changed_pixels = 0;
+    uint64_t l1_sum = 0;
+    uint8_t max_ch_diff = 0;
+    uint32_t min_x = 0xFFFFFFFFU, min_y = 0xFFFFFFFFU, max_x = 0, max_y = 0;
+
+    size_t b_stride = (size_t)bw * 3;
+    size_t c_stride = (size_t)cw * 3;
+    size_t o_stride = ow * 3;
+    int full_bounds_ok = (base_len >= (size_t)h * b_stride && cur_len >= (size_t)h * c_stride);
+
+    for (uint32_t y = 0; y < h; y++) {
+        size_t b_row = (size_t)y * b_stride;
+        size_t c_row = (size_t)y * c_stride;
+        size_t o_row = (size_t)y * o_stride;
+        int in_status_bar = (y < status_bar_h);
+
+        if (full_bounds_ok && in_status_bar) {
+            if (render_overlay) {
+                const uint8_t *bp = base_rgb + b_row;
+                uint8_t *op = out_diff_rgb + o_row;
+                for (uint32_t x = 0; x < w; x++) {
+                    uint32_t br = bp[0], bg = bp[1], bb = bp[2];
+                    uint32_t g = (77U * br + 150U * bg + 29U * bb) >> 9;
+                    op[0] = (uint8_t)g;
+                    op[1] = (uint8_t)g;
+                    op[2] = (uint8_t)(g + 16U > 255U ? 255U : g + 16U);
+                    bp += 3;
+                    op += 3;
+                }
+            }
+            continue;
+        }
+
+        if (full_bounds_ok && mask_count == 0) {
+            const uint8_t *bp = base_rgb + b_row;
+            const uint8_t *cp = cur_rgb + c_row;
+            uint8_t *op = render_overlay ? (out_diff_rgb + o_row) : NULL;
+            compared_pixels += (uint64_t)w;
+            for (uint32_t x = 0; x < w; x++) {
+                uint8_t br = bp[0], bg = bp[1], bb = bp[2];
+                uint8_t cr = cp[0], cg = cp[1], cb = cp[2];
+                bp += 3; cp += 3;
+
+                uint8_t dr = br >= cr ? (uint8_t)(br - cr) : (uint8_t)(cr - br);
+                uint8_t dg = bg >= cg ? (uint8_t)(bg - cg) : (uint8_t)(cg - bg);
+                uint8_t db = bb >= cb ? (uint8_t)(bb - cb) : (uint8_t)(cb - bb);
+                uint8_t ch_max = dr > dg ? dr : dg;
+                if (db > ch_max) ch_max = db;
+                l1_sum += (uint64_t)((unsigned)dr + (unsigned)dg + (unsigned)db) / 3ULL;
+                if (ch_max > max_ch_diff) max_ch_diff = ch_max;
+
+                if (ch_max > tolerance) {
+                    changed_pixels++;
+                    if (x < min_x) min_x = x;
+                    if (y < min_y) min_y = y;
+                    if (x > max_x) max_x = x;
+                    if (y > max_y) max_y = y;
+                    if (op) {
+                        uint32_t boost = (uint32_t)ch_max + 80U;
+                        op[0] = 255;
+                        op[1] = 24;
+                        op[2] = (uint8_t)(boost > 255U ? 255U : boost);
+                        op += 3;
+                    }
+                } else if (op) {
+                    uint32_t g = (((77U * (uint32_t)br + 150U * (uint32_t)bg + 29U * (uint32_t)bb) >> 8) * 3U) / 5U;
+                    op[0] = (uint8_t)g;
+                    op[1] = (uint8_t)g;
+                    op[2] = (uint8_t)g;
+                    op += 3;
+                }
+            }
+        } else {
+            for (uint32_t x = 0; x < w; x++) {
+                size_t bx = b_row + (size_t)x * 3;
+                size_t cx = c_row + (size_t)x * 3;
+                if (bx + 2 >= base_len || cx + 2 >= cur_len) continue;
+                uint8_t br = base_rgb[bx], bg = base_rgb[bx + 1], bb = base_rgb[bx + 2];
+                uint8_t cr = cur_rgb[cx],  cg = cur_rgb[cx + 1],  cb = cur_rgb[cx + 2];
+
+                int masked = in_status_bar;
+                if (!masked) {
+                    for (size_t m = 0; m < mask_count; m++) {
+                        if (x >= masks[m].x && x < masks[m].x1 && y >= masks[m].y && y < masks[m].y1) {
+                            masked = 1;
+                            break;
+                        }
+                    }
+                }
+                if (masked) {
+                    if (render_overlay) {
+                        size_t ox = o_row + (size_t)x * 3;
+                        uint32_t g = (77U * (uint32_t)br + 150U * (uint32_t)bg + 29U * (uint32_t)bb) >> 9;
+                        out_diff_rgb[ox]     = (uint8_t)g;
+                        out_diff_rgb[ox + 1] = (uint8_t)g;
+                        out_diff_rgb[ox + 2] = (uint8_t)(g + 16U > 255U ? 255U : g + 16U);
+                    }
+                    continue;
+                }
+                compared_pixels++;
+                uint8_t dr = br >= cr ? (uint8_t)(br - cr) : (uint8_t)(cr - br);
+                uint8_t dg = bg >= cg ? (uint8_t)(bg - cg) : (uint8_t)(cg - bg);
+                uint8_t db = bb >= cb ? (uint8_t)(bb - cb) : (uint8_t)(cb - bb);
+                uint8_t ch_max = dr > dg ? dr : dg;
+                if (db > ch_max) ch_max = db;
+                l1_sum += (uint64_t)((unsigned)dr + (unsigned)dg + (unsigned)db) / 3ULL;
+                if (ch_max > max_ch_diff) max_ch_diff = ch_max;
+
+                if (ch_max > tolerance) {
+                    changed_pixels++;
+                    if (x < min_x) min_x = x;
+                    if (y < min_y) min_y = y;
+                    if (x > max_x) max_x = x;
+                    if (y > max_y) max_y = y;
+                    if (render_overlay) {
+                        size_t ox = o_row + (size_t)x * 3;
+                        uint32_t boost = (uint32_t)ch_max + 80U;
+                        out_diff_rgb[ox]     = 255;
+                        out_diff_rgb[ox + 1] = 24;
+                        out_diff_rgb[ox + 2] = (uint8_t)(boost > 255U ? 255U : boost);
+                    }
+                } else if (render_overlay) {
+                    size_t ox = o_row + (size_t)x * 3;
+                    uint32_t g = (((77U * (uint32_t)br + 150U * (uint32_t)bg + 29U * (uint32_t)bb) >> 8) * 3U) / 5U;
+                    out_diff_rgb[ox]     = (uint8_t)g;
+                    out_diff_rgb[ox + 1] = (uint8_t)g;
+                    out_diff_rgb[ox + 2] = (uint8_t)g;
+                }
+            }
+        }
+    }
+
+    if (render_overlay && changed_pixels > 0) {
+        size_t x0 = min_x >= 2 ? (size_t)(min_x - 2) : 0;
+        size_t y0 = min_y >= 2 ? (size_t)(min_y - 2) : 0;
+        size_t rx = (size_t)max_x + 2;
+        size_t ry = (size_t)max_y + 2;
+        size_t x1 = rx < ow ? rx : (ow - 1);
+        size_t y1 = ry < oh ? ry : (oh - 1);
+        for (size_t t = 0; t < 2; t++) {
+            size_t yt = (y0 + t < oh) ? (y0 + t) : (oh - 1);
+            size_t yb = (y1 >= t) ? (y1 - t) : 0;
+            for (size_t x = x0; x <= x1; x++) {
+                size_t o1 = (yt * ow + x) * 3;
+                out_diff_rgb[o1] = 0; out_diff_rgb[o1 + 1] = 230; out_diff_rgb[o1 + 2] = 255;
+                size_t o2 = (yb * ow + x) * 3;
+                out_diff_rgb[o2] = 0; out_diff_rgb[o2 + 1] = 230; out_diff_rgb[o2 + 2] = 255;
+            }
+            size_t xl = (x0 + t < ow) ? (x0 + t) : (ow - 1);
+            size_t xr = (x1 >= t) ? (x1 - t) : 0;
+            for (size_t y = y0; y <= y1; y++) {
+                size_t o1 = (y * ow + xl) * 3;
+                out_diff_rgb[o1] = 0; out_diff_rgb[o1 + 1] = 230; out_diff_rgb[o1 + 2] = 255;
+                size_t o2 = (y * ow + xr) * 3;
+                out_diff_rgb[o2] = 0; out_diff_rgb[o2 + 1] = 230; out_diff_rgb[o2 + 2] = 255;
+            }
+        }
+    }
+
+    if (masks != stack_masks) free(masks);
+
+    wr_u64_le(out_stats_bytes + 0,  compared_pixels);
+    wr_u64_le(out_stats_bytes + 8,  changed_pixels);
+    wr_u64_le(out_stats_bytes + 16, l1_sum);
+    wr_u64_le(out_stats_bytes + 24, (uint64_t)max_ch_diff);
+    wr_u64_le(out_stats_bytes + 32, (uint64_t)min_x);
+    wr_u64_le(out_stats_bytes + 40, (uint64_t)min_y);
+    wr_u64_le(out_stats_bytes + 48, (uint64_t)max_x);
+    wr_u64_le(out_stats_bytes + 56, (uint64_t)max_y);
+    return 0;
+}
+
+int32_t iosmux_compare_rgb(
+    const uint8_t *base_rgb, size_t base_len, uint32_t bw, uint32_t bh,
+    const uint8_t *cur_rgb,  size_t cur_len,  uint32_t cw, uint32_t ch,
+    uint8_t tolerance,
+    uint32_t status_bar_h,
+    const uint8_t *masks_bytes, size_t masks_len,
+    int32_t render_overlay,
+    uint8_t *out_diff_rgb, size_t out_diff_len,
+    uint8_t *out_stats_bytes, size_t out_stats_len
+) {
+    return compare_rgb_core(
+        base_rgb, base_len, bw, bh,
+        cur_rgb, cur_len, cw, ch,
+        tolerance, status_bar_h,
+        masks_bytes, masks_len,
+        render_overlay,
+        out_diff_rgb, out_diff_len,
+        out_stats_bytes, out_stats_len
+    );
+}
+
+int32_t iosmux_compare_rgb_inplace(
+    uint8_t *base_and_out_rgb, size_t base_len, uint32_t w, uint32_t h,
+    const uint8_t *cur_rgb, size_t cur_len,
+    uint8_t tolerance,
+    uint32_t status_bar_h,
+    const uint8_t *masks_bytes, size_t masks_len,
+    int32_t render_overlay,
+    uint8_t *out_stats_bytes, size_t out_stats_len
+) {
+    return compare_rgb_core(
+        base_and_out_rgb, base_len, w, h,
+        cur_rgb, cur_len, w, h,
+        tolerance, status_bar_h,
+        masks_bytes, masks_len,
+        render_overlay,
+        render_overlay ? base_and_out_rgb : NULL,
+        render_overlay ? base_len : 0,
+        out_stats_bytes, out_stats_len
+    );
 }

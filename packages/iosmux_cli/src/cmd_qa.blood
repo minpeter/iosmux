@@ -138,7 +138,7 @@ pub fn cmd_diff(
     masks: Vec<str>,
     resize_to_baseline: bool,
     json_mode: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let parsed_masks: Vec<iosmux.core.diff.DiffMask> = []
     for raw_mask in masks {
         match iosmux.core.diff.DiffMask.parse(raw_mask) {
@@ -158,8 +158,8 @@ pub fn cmd_diff(
         masks: move parsed_masks,
         resize_to_baseline,
     }
-    let (report, overlay_opt) = iosmux.core.diff.compare_rgb_frames(
-        base_rgb,
+    let (report, overlay_opt) = iosmux.core.diff.compare_rgb_frames_native(
+        move base_rgb,
         cur_rgb,
         opts,
         diff_out.is_some(),

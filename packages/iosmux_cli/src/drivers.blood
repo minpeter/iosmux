@@ -449,13 +449,16 @@ pub fn encode_rgb_png(
     width: u32,
     height: u32,
     rgb: [u8],
-) -> Vec<u8> fails { iosmux.core.IosmuxError } {
+) -> Vec<u8> needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let px_count = width.to_u64() * height.to_u64()
     if px_count == 0u64 || rgb.len < px_count * 3u64 {
         fail iosmux.core.IosmuxError.Parse {
             context: "png_encode",
             detail: "invalid RGB buffer dimensions ${width}x${height} (bytes=${rgb.len})",
         }
+    }
+    if iosmux.sys.png_encode_rgb_fast(width, height, rgb) is .Some(fast_png) {
+        return fast_png
     }
     let rgba: Vec<u8> = Vec.with_capacity<u8>(px_count * 4u64)
     for i in 0u64..px_count {
@@ -477,12 +480,19 @@ pub fn encode_rgb_png(
 
 pub fn decode_image_to_rgb(
     path: str,
-) -> iosmux.core.RgbFrame needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+) -> iosmux.core.RgbFrame needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let raw = try {
         std.sys.Fs.read(path)?
     } catch {
         std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
             msg: "failed to read image `$path`: $kind",
+        }
+    }
+    if iosmux.sys.png_decode_rgb_fast(raw.view_of()) is .Some(dec) {
+        return iosmux.core.RgbFrame {
+            width: dec.0,
+            height: dec.1,
+            rgb: move dec.2,
         }
     }
     let img = try {

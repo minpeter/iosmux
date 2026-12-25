@@ -73,6 +73,42 @@ pub extern service Native {
     fn cache_get_copy(key: std.ffi.CStr, ttl_ns: i64, mut dst: [u8]) -> i64 = "iosmux_cache_get_copy";
     fn cache_put(key: std.ffi.CStr, val: [u8]) -> i32 = "iosmux_cache_put";
     fn cache_del(key: std.ffi.CStr) = "iosmux_cache_del";
+
+    fn png_probe_rgb(data: [u8], mut out_dims: [u8]) -> i32 = "iosmux_png_probe_rgb";
+    fn png_decode_rgb_into(data: [u8], mut out_rgb: [u8]) -> i32 = "iosmux_png_decode_rgb_into";
+    fn png_encode_rgb(w: u32, h: u32, rgb: [u8]) -> u64 = "iosmux_png_encode_rgb";
+    fn img_buf_w(handle: u64) -> u32 = "iosmux_img_buf_w";
+    fn img_buf_h(handle: u64) -> u32 = "iosmux_img_buf_h";
+    fn img_buf_len(handle: u64) -> u64 = "iosmux_img_buf_len";
+    fn img_buf_copy(handle: u64, mut dst: [u8]) -> u64 = "iosmux_img_buf_copy";
+    fn img_buf_free(handle: u64) = "iosmux_img_buf_free";
+
+    fn compare_rgb(
+        base_rgb: [u8],
+        bw: u32,
+        bh: u32,
+        cur_rgb: [u8],
+        cw: u32,
+        ch: u32,
+        tolerance: u8,
+        status_bar_h: u32,
+        masks_bytes: [u8],
+        render_overlay: i32,
+        mut out_diff_rgb: [u8],
+        mut out_stats_bytes: [u8],
+    ) -> i32 = "iosmux_compare_rgb";
+
+    fn compare_rgb_inplace(
+        mut base_and_out_rgb: [u8],
+        w: u32,
+        h: u32,
+        cur_rgb: [u8],
+        tolerance: u8,
+        status_bar_h: u32,
+        masks_bytes: [u8],
+        render_overlay: i32,
+        mut out_stats_bytes: [u8],
+    ) -> i32 = "iosmux_compare_rgb_inplace";
 }
 
 /// Signal constants (POSIX Linux/macOS).
@@ -117,13 +153,9 @@ pub fn clk_tck() -> i64 needs { Native } {
     Native.sysconf_clk_tck()
 }
 
-/// Allocate a zero-filled `Vec<u8>` of length `n`.
+/// Allocate a zero-filled `Vec<u8>` of length `n` via OS-backed `Bytes.zeroed`.
 pub fn zero_bytes(n: u64) -> Vec<u8> {
-    let v = Vec.with_capacity<u8>(n)
-    for _ in 0u64..n {
-        v.push(0u8)
-    }
-    v
+    std.bytes.Bytes.zeroed(n).into_vec()
 }
 
 pub fn hostname() -> str needs { Native } {
@@ -478,4 +510,138 @@ pub fn cache_del(key: str) needs { Native } {
             std.Malformed { .. } => ()
         }
     }
+}
+
+/// Statistics returned by the native single-pass RGB visual diff kernel.
+pub struct CompareRgbStats {
+    pub compared_pixels: u64,
+    pub changed_pixels: u64,
+    pub l1_sum: u64,
+    pub max_channel_diff: u8,
+    pub min_x: u32,
+    pub min_y: u32,
+    pub max_x: u32,
+    pub max_y: u32,
+}
+
+priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (buf[off + i].to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+priv fn decode_compare_stats(stats_buf: [u8]) -> CompareRgbStats {
+    CompareRgbStats {
+        compared_pixels: read_u64_le(stats_buf, 0u64),
+        changed_pixels: read_u64_le(stats_buf, 8u64),
+        l1_sum: read_u64_le(stats_buf, 16u64),
+        max_channel_diff: read_u64_le(stats_buf, 24u64).to_u8(),
+        min_x: read_u64_le(stats_buf, 32u64).to_u32(),
+        min_y: read_u64_le(stats_buf, 40u64).to_u32(),
+        max_x: read_u64_le(stats_buf, 48u64).to_u32(),
+        max_y: read_u64_le(stats_buf, 56u64).to_u32(),
+    }
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    let acc = 0u32
+    for i in 0u64..4u64 {
+        acc = acc | (buf[off + i].to_u32() << (i.to_u32() * 8u32))
+    }
+    acc
+}
+
+/// Zero-copy streaming C+zlib 8-bit non-interlaced PNG -> RGB24 decoder directly into Blood `Vec<u8>`.
+/// Returns `.None` on non-PNG or unsupported PNG variants so callers can fall back to `image.decode`.
+pub fn png_decode_rgb_fast(data: [u8]) -> Option<(u32, u32, Vec<u8>)> needs { Native } {
+    let dims = zero_bytes(8u64)
+    if Native.png_probe_rgb(data, mut dims) != 0i32 {
+        return .None
+    }
+    let w = read_u32_le(dims.view_of(), 0u64)
+    let h = read_u32_le(dims.view_of(), 4u64)
+    let total = w.to_u64() * h.to_u64() * 3u64
+    if total == 0u64 { return .None }
+    let out = zero_bytes(total)
+    if Native.png_decode_rgb_into(data, mut out) != 0i32 {
+        return .None
+    }
+    .Some((w, h, move out))
+}
+
+/// Fast C+zlib RGB24 PNG encoder (color_type=2, zero RGBA expansion).
+pub fn png_encode_rgb_fast(width: u32, height: u32, rgb: [u8]) -> Option<Vec<u8>> needs { Native } {
+    let handle = Native.png_encode_rgb(width, height, rgb)
+    if handle == 0u64 { return .None }
+    defer Native.img_buf_free(handle)
+    let n = Native.img_buf_len(handle)
+    if n == 0u64 { return .None }
+    let out = zero_bytes(n)
+    let copied = Native.img_buf_copy(handle, mut out)
+    if copied != n { return .None }
+    .Some(move out)
+}
+
+/// Native single-pass RGB comparison into a caller-supplied output overlay buffer.
+pub fn compare_rgb_native(
+    base_rgb: [u8],
+    bw: u32,
+    bh: u32,
+    cur_rgb: [u8],
+    cw: u32,
+    ch: u32,
+    tolerance: u8,
+    status_bar_h: u32,
+    masks_bytes: [u8],
+    render_overlay: bool,
+    mut out_diff_rgb: [u8],
+) -> Option<CompareRgbStats> needs { Native } {
+    let stats_buf = zero_bytes(64u64)
+    let ro = if render_overlay { 1i32 } else { 0i32 }
+    let rc = Native.compare_rgb(
+        base_rgb,
+        bw,
+        bh,
+        cur_rgb,
+        cw,
+        ch,
+        tolerance,
+        status_bar_h,
+        masks_bytes,
+        ro,
+        mut out_diff_rgb,
+        mut stats_buf,
+    )
+    if rc != 0i32 { return .None }
+    .Some(decode_compare_stats(stats_buf.view_of()))
+}
+
+/// Native single-pass RGB comparison that overwrites `base_and_out_rgb` in-place when `render_overlay` is true.
+pub fn compare_rgb_inplace_native(
+    mut base_and_out_rgb: [u8],
+    w: u32,
+    h: u32,
+    cur_rgb: [u8],
+    tolerance: u8,
+    status_bar_h: u32,
+    masks_bytes: [u8],
+    render_overlay: bool,
+) -> Option<CompareRgbStats> needs { Native } {
+    let stats_buf = zero_bytes(64u64)
+    let ro = if render_overlay { 1i32 } else { 0i32 }
+    let rc = Native.compare_rgb_inplace(
+        mut base_and_out_rgb,
+        w,
+        h,
+        cur_rgb,
+        tolerance,
+        status_bar_h,
+        masks_bytes,
+        ro,
+        mut stats_buf,
+    )
+    if rc != 0i32 { return .None }
+    .Some(decode_compare_stats(stats_buf.view_of()))
 }

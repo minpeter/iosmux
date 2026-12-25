@@ -96,3 +96,40 @@ test "process-wide ttl cache and file stat helpers" {
         assert stat_mtime_ns(p) is .Some(_)
     }
 }
+
+test "fast zlib rgb24 png encode and streaming decode round-trip" {
+    provide { Native } {
+        let w = 23u32
+        let h = 19u32
+        let n = (w * h * 3u32).to_u64()
+        let rgb = zero_bytes(n)
+        for y in 0u32..h {
+            for x in 0u32..w {
+                let off = ((y * w + x) * 3u32).to_u64()
+                // Include repeated rows (y=5..8) to exercise Up filter + gradient rows for Sub filter
+                let yy = if y >= 5u32 && y <= 8u32 { 5u32 } else { y }
+                rgb[off] = ((x * 11u32 + yy * 3u32) % 256u32).to_u8()
+                rgb[off + 1u64] = ((yy * 13u32) % 256u32).to_u8()
+                rgb[off + 2u64] = ((x * 7u32 + 40u32) % 256u32).to_u8()
+            }
+        }
+        let .Some(png) = png_encode_rgb_fast(w, h, rgb.view_of()) else {
+            assert false
+            return
+        }
+        assert png.len() > 33u64
+        let .Some(dec) = png_decode_rgb_fast(png.view_of()) else {
+            assert false
+            return
+        }
+        assert dec.0 == w
+        assert dec.1 == h
+        assert dec.2.len() == n
+        for i in 0u64..n {
+            assert dec.2[i] == rgb[i]
+        }
+        // Non-PNG bytes cleanly return .None for fallback
+        let bad: [u8] = "not-a-png-file"
+        assert png_decode_rgb_fast(bad) is .None
+    }
+}

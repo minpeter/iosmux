@@ -60,11 +60,18 @@ priv fn tq_rgb_to_rgba_image(width: u32, height: u32, rgb: [u8]) -> image.Image 
 
 priv fn tq_load_rgb_frame(
     path: str,
-) -> iosmux.core.RgbFrame needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+) -> iosmux.core.RgbFrame needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let raw = try {
         std.sys.Fs.read(path)?
     } catch {
         e => fail iosmux.core.IosmuxError.Io { msg: "failed to read image `$path`: $e" }
+    }
+    if iosmux.sys.png_decode_rgb_fast(raw.view_of()) is .Some(dec) {
+        return iosmux.core.RgbFrame {
+            width: dec.0,
+            height: dec.1,
+            rgb: move dec.2,
+        }
     }
     let img = try {
         image.decode(raw, image.Caps.default())?
@@ -98,7 +105,7 @@ priv fn tq_load_rgb_frame(
 priv fn tq_save_rgb_image(
     path: str,
     frame: iosmux.core.RgbFrame,
-) needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+) needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
     if parent_opt is .Some(parent) {
         if !parent.is_empty() {
@@ -109,15 +116,18 @@ priv fn tq_save_rgb_image(
             }
         }
     }
-    let img = tq_rgb_to_rgba_image(frame.width, frame.height, frame.rgb.view_of())
     let lower = iosmux.core.ascii_lower(path)
     let encoded: Vec<u8> = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        let img = tq_rgb_to_rgba_image(frame.width, frame.height, frame.rgb.view_of())
         try {
             image.jpeg_encode(img, 82u32)?
         } catch {
             _ => fail iosmux.core.IosmuxError.Io { msg: "failed to JPEG-encode diff image `$path`" }
         }
+    } else if iosmux.sys.png_encode_rgb_fast(frame.width, frame.height, frame.rgb.view_of()) is .Some(fast_png) {
+        fast_png
     } else {
+        let img = tq_rgb_to_rgba_image(frame.width, frame.height, frame.rgb.view_of())
         try {
             image.png_encode(img)?
         } catch {
@@ -434,7 +444,7 @@ priv fn tq_visual_diff_tool(
         resize_to_baseline,
     }
     let need_overlay = include_image || (diff_out_path is .Some(_))
-    let (report, overlay_opt) = iosmux.core.diff.compare_rgb_frames(baseline, current, opts, need_overlay)
+    let (report, overlay_opt) = iosmux.core.diff.compare_rgb_frames_native(move baseline, current, opts, need_overlay)
 
     let saved_diff_path: Option<str> = .None
     if diff_out_path is .Some(out_p) {

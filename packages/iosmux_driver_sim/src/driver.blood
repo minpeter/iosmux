@@ -1272,7 +1272,7 @@ pub fn SimDriver.health_check(
     }
 
     let mem_probe = iosmux.core.sim_guard.MACOS_MEMORY_PROBE_SHELL
-    let dyld_probe = iosmux.core.sim_guard.build_macos_dyld_cache_probe_shell(.Some(udid.clone()))
+    let dyld_probe = iosmux.core.sim_guard.MACOS_DYLD_CACHE_FILES_PROBE_SHELL
     let probe = "${REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; df -h / | tail -n 1; echo '---IOSMUX_SEP---'; $mem_probe; echo '---IOSMUX_SEP---'; $dyld_probe"
 
     let cache_key = sim_host_health_cache_key(d.host)

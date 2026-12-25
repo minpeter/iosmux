@@ -1112,6 +1112,11 @@ test "sim_guard v019 dyld json fb25870208 missing runtime and probe builder" {
     )
     assert(probe_cmd.contains("simslim measure 11111111-2222-3333-4444-555555555555 --json"))
     assert(probe_cmd.contains("RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*"))
+    assert(!probe_cmd.contains("find "))
+    assert(iosmux.core.sim_guard.MACOS_DYLD_CACHE_FILES_PROBE_SHELL.starts_with("/bin/sh -c "))
+    assert(!iosmux.core.sim_guard.MACOS_DYLD_CACHE_FILES_PROBE_SHELL.contains("find "))
+    assert(!iosmux.core.sim_guard.MACOS_DYLD_CACHE_FILES_PROBE_SHELL.contains("simslim measure"))
+    assert(iosmux.core.sim_guard.MACOS_DYLD_CACHE_FILES_PROBE_SHELL.contains("RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*"))
 
     let default_probe = iosmux.core.sim_guard.build_macos_dyld_cache_probe_shell(.None)
     assert(default_probe == iosmux.core.sim_guard.MACOS_DYLD_CACHE_PROBE_SHELL)

@@ -9,7 +9,12 @@ namespace iosmux.cli.ui
 // background SWR cache refreshes never block one another.
 
 pub const HEALTH_CACHE_FRESH_TTL_NS: i64 = 12_000_000_000i64
-pub const HEALTH_CACHE_STALE_TTL_NS: i64 = 60_000_000_000i64
+pub const HEALTH_CACHE_STALE_TTL_NS: i64 = 600_000_000_000i64
+/// Number of consecutive transient timeout/unreachable probe failures required before
+/// replacing a recently-known healthy (`Ready`/`Degraded`/`Parked`) status with `Unavailable`.
+pub const HEALTH_TRANSIENT_FAILURE_GRACE: u8 = 2u8
+/// Maximum age of a prior healthy report that may be preserved across a single transient blip.
+pub const HEALTH_TRANSIENT_PRESERVE_MAX_AGE_NS: i64 = 1_200_000_000_000i64
 pub const ECOSYSTEM_CACHE_FRESH_TTL_NS: i64 = 300_000_000_000i64
 pub const ECOSYSTEM_CACHE_STALE_TTL_NS: i64 = 3_600_000_000_000i64
 const SLOW_REQUEST_LOG_THRESHOLD_NS: i64 = 1_000_000_000i64
@@ -55,6 +60,7 @@ priv struct UiWorkerCtx {
     policy: iosmux.cli.ui_assets.UiSecurityPolicy,
     drivers: std.sync.Shared<std.sync.Mutex<Vec<iosmux.drivers.Driver>>>,
     health_cache: std.sync.Shared<std.sync.Mutex<HealthCacheSlot>>,
+    health_transient_failures: std.sync.Shared<std.sync.Mutex<Map<str, u8>>>,
     health_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>,
     ecosystem_cache: std.sync.Shared<std.sync.Mutex<EcosystemCacheSlot>>,
     ecosystem_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>,
@@ -68,6 +74,7 @@ priv struct UiWorkerCtx {
 priv fn release_ui_worker_ctx(move ctx: UiWorkerCtx) {
     std.sync.Shared.release_mutex(move ctx.drivers)
     std.sync.Shared.release_mutex(move ctx.health_cache)
+    std.sync.Shared.release_mutex(move ctx.health_transient_failures)
     std.sync.Shared.release_mutex(move ctx.health_refresh_lock)
     std.sync.Shared.release_mutex(move ctx.ecosystem_cache)
     std.sync.Shared.release_mutex(move ctx.ecosystem_refresh_lock)
@@ -260,6 +267,102 @@ priv fn peek_health_cache(
     })
 }
 
+pub fn is_transient_health_unavailable(rep: iosmux.core.HealthReport) -> bool {
+    if rep.status != .Unavailable {
+        return false
+    }
+    let lower = iosmux.core.ascii_lower(rep.summary)
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("host unreachable")
+        || lower.contains("connection refused")
+        || lower.contains("broken pipe")
+}
+
+pub fn merge_health_reports_with_grace(
+    prev: Option<Vec<iosmux.core.HealthReport>>,
+    fresh: Vec<iosmux.core.HealthReport>,
+    mut failure_counts: Map<str, u8>,
+    force: bool,
+) -> Vec<iosmux.core.HealthReport> {
+    let prev_map = Map.new<str, iosmux.core.HealthReport>()
+    if prev is .Some(prev_list) {
+        for r in prev_list {
+            prev_map.insert(r.device_id.clone(), r.clone())
+        }
+    }
+
+    let out: Vec<iosmux.core.HealthReport> = Vec.with_capacity<iosmux.core.HealthReport>(fresh.len())
+    for rep in fresh {
+        if rep.status != .Unavailable || !is_transient_health_unavailable(rep) {
+            let _ = failure_counts.remove(rep.device_id)
+            out.push(rep.clone())
+            continue
+        }
+        let cur: u8 = failure_counts.get(rep.device_id) ?? 0u8
+        let next_count: u8 = if cur < 255u8 { cur + 1u8 } else { 255u8 }
+        failure_counts.insert(rep.device_id.clone(), next_count)
+        let preserved_opt: Option<iosmux.core.HealthReport> = if !force && next_count < HEALTH_TRANSIENT_FAILURE_GRACE {
+            let prior_opt: Option<iosmux.core.HealthReport> = try {
+                .Some(prev_map.get(rep.device_id)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            match prior_opt {
+                .Some(prior) if prior.status != .Unavailable => {
+                    let filtered_details: Vec<str> = []
+                    for d in prior.details {
+                        if !d.starts_with("transient_probe_retry=") {
+                            filtered_details.push(d.clone())
+                        }
+                    }
+                    filtered_details.push(
+                        "transient_probe_retry=$next_count/$HEALTH_TRANSIENT_FAILURE_GRACE: ${rep.summary}",
+                    )
+                    .Some(iosmux.core.HealthReport {
+                        device_id: prior.device_id.clone(),
+                        kind: prior.kind,
+                        status: prior.status,
+                        summary: prior.summary.clone(),
+                        details: filtered_details,
+                        checked_at: prior.checked_at.clone(),
+                    })
+                }
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        match preserved_opt {
+            .Some(preserved) => out.push(preserved),
+            .None => out.push(rep.clone()),
+        }
+    }
+    out
+}
+
+priv fn store_health_reports_with_grace(
+    ctx: UiWorkerCtx,
+    fresh: Vec<iosmux.core.HealthReport>,
+    force: bool,
+) -> Vec<iosmux.core.HealthReport> needs { iosmux.sys.Native } {
+    std.sync.Shared.with_mutex(ctx.health_cache, { mut slot =>
+        std.sync.Shared.with_mutex(ctx.health_transient_failures, { mut failures =>
+            let now_done = iosmux.sys.now_monotonic_ns()
+            let prev: Option<Vec<iosmux.core.HealthReport>> = match slot.ts_ns {
+                .Some(ts) if !slot.reports.is_empty() && (now_done - ts) < HEALTH_TRANSIENT_PRESERVE_MAX_AGE_NS => {
+                    .Some(slot.reports.clone())
+                }
+                _ => .None,
+            }
+            let merged = merge_health_reports_with_grace(prev, fresh, mut failures, force)
+            slot.reports = merged.clone()
+            slot.ts_ns = .Some(now_done)
+            merged
+        })
+    })
+}
+
 priv fn refresh_health_reports_locked(
     ctx: UiWorkerCtx,
     force_refresh: bool,
@@ -272,12 +375,7 @@ priv fn refresh_health_reports_locked(
             }
         }
         let fresh = run_health_probes_parallel(ctx.drivers)
-        let now_done = iosmux.sys.now_monotonic_ns()
-        std.sync.Shared.with_mutex(ctx.health_cache, { mut slot =>
-            slot.reports = fresh.clone()
-            slot.ts_ns = .Some(now_done)
-        })
-        fresh
+        store_health_reports_with_grace(ctx, fresh, force_refresh)
     })
 }
 
@@ -1059,11 +1157,7 @@ priv fn ui_bg_refresh_worker_loop(
                 let still_stale = !(peek_health_cache(ctx.health_cache, now_check, false) is .Fresh { .. })
                 if still_stale {
                     let fresh = run_health_probes_parallel(ctx.drivers)
-                    let now_done = iosmux.sys.now_monotonic_ns()
-                    std.sync.Shared.with_mutex(ctx.health_cache, { mut slot =>
-                        slot.reports = fresh
-                        slot.ts_ns = .Some(now_done)
-                    })
+                    let _ = store_health_reports_with_grace(ctx, fresh, false)
                 }
             })
         }
@@ -1077,6 +1171,7 @@ priv fn run_ui_accept_pool(
     policy: iosmux.cli.ui_assets.UiSecurityPolicy,
     drivers: std.sync.Shared<std.sync.Mutex<Vec<iosmux.drivers.Driver>>>,
     health_cache: std.sync.Shared<std.sync.Mutex<HealthCacheSlot>>,
+    health_transient_failures: std.sync.Shared<std.sync.Mutex<Map<str, u8>>>,
     health_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>,
     ecosystem_cache: std.sync.Shared<std.sync.Mutex<EcosystemCacheSlot>>,
     ecosystem_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>,
@@ -1098,6 +1193,7 @@ priv fn run_ui_accept_pool(
                 policy: policy.clone(),
                 drivers: std.sync.Shared.share(drivers),
                 health_cache: std.sync.Shared.share(health_cache),
+                health_transient_failures: std.sync.Shared.share(health_transient_failures),
                 health_refresh_lock: std.sync.Shared.share(health_refresh_lock),
                 ecosystem_cache: std.sync.Shared.share(ecosystem_cache),
                 ecosystem_refresh_lock: std.sync.Shared.share(ecosystem_refresh_lock),
@@ -1123,6 +1219,7 @@ priv fn run_ui_accept_pool(
                     policy: policy.clone(),
                     drivers: std.sync.Shared.share(drivers),
                     health_cache: std.sync.Shared.share(health_cache),
+                    health_transient_failures: std.sync.Shared.share(health_transient_failures),
                     health_refresh_lock: std.sync.Shared.share(health_refresh_lock),
                     ecosystem_cache: std.sync.Shared.share(ecosystem_cache),
                     ecosystem_refresh_lock: std.sync.Shared.share(ecosystem_refresh_lock),
@@ -1229,6 +1326,7 @@ pub fn serve_mission_control_ui(
 
     let drivers = std.sync.Shared.new_mutex<Vec<iosmux.drivers.Driver>>(move built_drivers)
     let health_cache = std.sync.Shared.new_mutex<HealthCacheSlot>(HealthCacheSlot {})
+    let health_transient_failures = std.sync.Shared.new_mutex<Map<str, u8>>(Map.new<str, u8>())
     let health_refresh_lock = std.sync.Shared.new_mutex<bool>(false)
     let ecosystem_cache = std.sync.Shared.new_mutex<EcosystemCacheSlot>(EcosystemCacheSlot {})
     let ecosystem_refresh_lock = std.sync.Shared.new_mutex<bool>(false)
@@ -1256,6 +1354,7 @@ pub fn serve_mission_control_ui(
     defer std.sync.Shared.release_mutex(move ecosystem_refresh_lock)
     defer std.sync.Shared.release_mutex(move ecosystem_cache)
     defer std.sync.Shared.release_mutex(move health_refresh_lock)
+    defer std.sync.Shared.release_mutex(move health_transient_failures)
     defer std.sync.Shared.release_mutex(move health_cache)
     defer std.sync.Shared.release_mutex(move drivers)
 
@@ -1268,6 +1367,7 @@ pub fn serve_mission_control_ui(
                 policy,
                 drivers,
                 health_cache,
+                health_transient_failures,
                 health_refresh_lock,
                 ecosystem_cache,
                 ecosystem_refresh_lock,

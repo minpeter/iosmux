@@ -503,3 +503,86 @@ test "serves embedded ui plain and gzip with rfc9110 q=0 and favicon 204" {
         assert(fav_text.ends_with("\r\n\r\n"))
     }
 }
+
+test "transient health timeout preserves prior ready until threshold" {
+    provide { iosmux.sys.Native } {
+        assert(iosmux.cli.ui.HEALTH_CACHE_STALE_TTL_NS == 600_000_000_000i64)
+        assert(iosmux.cli.ui.HEALTH_TRANSIENT_FAILURE_GRACE == 2u8)
+        assert(iosmux.cli.ui.HEALTH_TRANSIENT_PRESERVE_MAX_AGE_NS == 1_200_000_000_000i64)
+
+        let ready = iosmux.core.HealthReport {
+            device_id: "sim-iphone",
+            kind: .IphoneSim,
+            status: .Ready,
+            summary: "Booted",
+            details: [],
+            checked_at: "2026-12-26T00:00:00Z",
+        }
+        let transient_err = iosmux.core.HealthReport.unavailable(
+            "sim-iphone",
+            .IphoneSim,
+            "host unreachable: command timed out (simctl health probe) after 12s",
+        )
+        let hard_err = iosmux.core.HealthReport.unavailable(
+            "sim-iphone",
+            .IphoneSim,
+            "UDID 21168BCA not found on host",
+        )
+
+        let counts = Map.new<str, u8>()
+
+        // 1st transient timeout preserves prior Ready status and records retry diagnostic.
+        let after_first = iosmux.cli.ui.merge_health_reports_with_grace(
+            .Some([ready.clone()]),
+            [transient_err.clone()],
+            mut counts,
+            false,
+        )
+        assert(after_first.len() == 1u64)
+        assert(after_first[0u64].status == .Ready)
+        let saw_retry_note = false
+        for d in after_first[0u64].details {
+            if d.starts_with("transient_probe_retry=1/2:") {
+                saw_retry_note = true
+            }
+        }
+        assert(saw_retry_note)
+
+        // 2nd consecutive transient timeout reaches threshold and flips to Unavailable.
+        let after_second = iosmux.cli.ui.merge_health_reports_with_grace(
+            .Some(after_first),
+            [transient_err.clone()],
+            mut counts,
+            false,
+        )
+        assert(after_second[0u64].status == .Unavailable)
+
+        // Recovery clears failure counter immediately.
+        let recovered = iosmux.cli.ui.merge_health_reports_with_grace(
+            .Some(after_second),
+            [ready.clone()],
+            mut counts,
+            false,
+        )
+        assert(recovered[0u64].status == .Ready)
+        assert(counts.len() == 0u64)
+
+        // Non-transient Unavailable (e.g. missing UDID) bypasses grace immediately.
+        let hard = iosmux.cli.ui.merge_health_reports_with_grace(
+            .Some([ready.clone()]),
+            [hard_err],
+            mut counts,
+            false,
+        )
+        assert(hard[0u64].status == .Unavailable)
+
+        // Explicit force (?refresh=1) surfaces live Unavailable immediately without grace.
+        let forced = iosmux.cli.ui.merge_health_reports_with_grace(
+            .Some([ready]),
+            [transient_err],
+            mut counts,
+            true,
+        )
+        assert(forced[0u64].status == .Unavailable)
+    }
+}

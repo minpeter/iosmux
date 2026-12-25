@@ -430,6 +430,13 @@ pub fn build_http_response_with_headers(
     extra_headers: Vec<(str, str)>,
     body: [u8],
 ) -> Vec<u8> {
+    let has_custom_cache_control = false
+    for hdr in extra_headers {
+        if iosmux.core.ascii_lower(hdr.0) == "cache-control" {
+            has_custom_cache_control = true
+            break
+        }
+    }
     let out = std.bytes.Bytes.with_capacity(256u64 + body.len)
     out.push_str("HTTP/1.1 ")
     out.push_u64(status.to_u64())
@@ -439,7 +446,11 @@ pub fn build_http_response_with_headers(
     out.push_str(content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_u64(body.len)
-    out.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n")
+    out.push_str("\r\n")
+    if !has_custom_cache_control {
+        out.push_str("Cache-Control: no-store\r\n")
+    }
+    out.push_str("X-Content-Type-Options: nosniff\r\nConnection: close\r\n")
     for hdr in extra_headers {
         out.push_str(hdr.0)
         out.push_str(": ")
@@ -507,13 +518,78 @@ pub fn accepts_gzip(headers: Map<str, str>) -> bool {
     false
 }
 
+pub fn not_modified_response(etag: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("HTTP/1.1 304 Not Modified\r\nETag: ")
+    out.push_str(etag)
+    out.push_str("\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn if_none_match_matches(header: str, etag: str) -> bool {
+    let trimmed_etag = etag.trim()
+    let target = iosmux.core.strip_prefix_str(trimmed_etag, "W/") ?? trimmed_etag
+    for token in header.split(",") {
+        let t = token.trim()
+        if t == "*" {
+            return true
+        }
+        let norm = iosmux.core.strip_prefix_str(t, "W/") ?? t
+        if norm == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn driver_error_response(err: iosmux.core.IosmuxError) -> Vec<u8> {
+    let msg = err.to_string()
+    match err {
+        .PhaseViolation { .. } => {
+            let b = std.json.object()
+            b.push("error", iosmux.core.json_str(msg))
+            b.push("code", iosmux.core.json_str("phase_violation"))
+            json_response(409u16, "Conflict", b.finish())
+        }
+        .Unsupported { .. } => {
+            let b = std.json.object()
+            b.push("error", iosmux.core.json_str(msg))
+            b.push("code", iosmux.core.json_str("unsupported"))
+            json_response(501u16, "Not Implemented", b.finish())
+        }
+        .Timeout { .. } => {
+            let b = std.json.object()
+            b.push("error", iosmux.core.json_str(msg))
+            b.push("code", iosmux.core.json_str("timeout"))
+            json_response(504u16, "Gateway Timeout", b.finish())
+        }
+        _ => json_error_response(502u16, "Bad Gateway", msg),
+    }
+}
+
+pub fn device_parked_conflict_response(dev_id: str) -> Vec<u8> {
+    let b = std.json.object()
+    b.push(
+        "error",
+        iosmux.core.json_str(
+            "device `$dev_id` is parked; boot or acquire it before live capture or interaction",
+        ),
+    )
+    b.push("code", iosmux.core.json_str("device_parked"))
+    json_response(409u16, "Conflict", b.finish())
+}
+
 pub fn build_index_html_response() -> Vec<u8> {
     let html = index_html()
     build_http_response_with_headers(
         200u16,
         "OK",
         "text/html; charset=utf-8",
-        [("Vary", "Accept-Encoding")],
+        [
+            ("Vary", "Accept-Encoding"),
+            ("ETag", INDEX_HTML_ETAG),
+            ("Cache-Control", "no-cache"),
+        ],
         html,
     )
 }
@@ -522,6 +598,10 @@ pub fn build_index_html_response_for_headers(
     headers: Map<str, str>,
     gzipped_html: [u8],
 ) -> Vec<u8> {
+    let inm = headers.get("if-none-match") ?? ""
+    if !inm.is_empty() && if_none_match_matches(inm, INDEX_HTML_ETAG) {
+        return not_modified_response(INDEX_HTML_ETAG)
+    }
     if accepts_gzip(headers) && gzipped_html.len > 0u64 {
         build_http_response_with_headers(
             200u16,
@@ -530,6 +610,8 @@ pub fn build_index_html_response_for_headers(
             [
                 ("Content-Encoding", "gzip"),
                 ("Vary", "Accept-Encoding"),
+                ("ETag", INDEX_HTML_ETAG),
+                ("Cache-Control", "no-cache"),
             ],
             gzipped_html,
         )

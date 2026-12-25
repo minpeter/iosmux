@@ -32,8 +32,18 @@ def _split_chunks(text: str, limit: int) -> list[str]:
     return out
 
 
+def _fnv1a64(raw_bytes: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for b in raw_bytes:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
 def render_blood_bundle(raw_bytes: bytes) -> str:
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+    etag_val = f'W/"iosmux-ui-{_fnv1a64(raw_bytes):016x}-{len(raw_bytes)}"'
+    etag_escaped = etag_val.replace('"', '\\"')
     html_text = raw_bytes.decode("utf-8")
 
     # Tokenize around "\r" and "\"#" so every raw string literal uses single-hash r#"..."#
@@ -67,6 +77,7 @@ def render_blood_bundle(raw_bytes: bytes) -> str:
         "",
         f"pub const INDEX_HTML_LEN: u64 = {len(raw_bytes)}u64",
         f'pub const INDEX_HTML_SHA256: str = "{sha256_hex}"',
+        f'pub const INDEX_HTML_ETAG: str = "{etag_escaped}"',
         "",
     ]
 

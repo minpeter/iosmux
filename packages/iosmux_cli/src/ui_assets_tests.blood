@@ -434,11 +434,39 @@ test "serves embedded ui plain and gzip with rfc9110 q=0 and favicon 204" {
         } catch { std.Malformed { .. } => "" }
         assert(plain_head.starts_with("HTTP/1.1 200 OK\r\n"))
         assert(plain_head.contains("Vary: Accept-Encoding"))
+        assert(plain_head.contains("Cache-Control: no-cache"))
+        assert(plain_head.contains("ETag: ${iosmux.cli.ui_assets.INDEX_HTML_ETAG}"))
+        assert(!plain_head.contains("Cache-Control: no-store"))
         assert(!plain_head.contains("Content-Encoding: gzip"))
         let plain_body = try {
             std.text.from_utf8_slice(plain_resp.view_of()[(psplit + 4u64)..plain_resp.len()])?
         } catch { std.Malformed { .. } => "" }
         assert(plain_body == html)
+
+        // 1b. If-None-Match matching ETag -> 304 Not Modified; mismatch -> 200 OK
+        let .Some(not_mod_req) = iosmux.cli.ui_assets.parse_http_request(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nIf-None-Match: ${iosmux.cli.ui_assets.INDEX_HTML_ETAG}\r\n\r\n",
+        ) else { assert(false); return }
+        let not_mod_resp = iosmux.cli.ui_assets.build_index_html_response_for_headers(
+            not_mod_req.headers,
+            gz_bundle.view_of(),
+        )
+        let not_mod_text = try { std.text.from_utf8(not_mod_resp)? } catch { std.Malformed { .. } => "" }
+        assert(not_mod_text.starts_with("HTTP/1.1 304 Not Modified\r\n"))
+        assert(not_mod_text.contains("ETag: ${iosmux.cli.ui_assets.INDEX_HTML_ETAG}\r\n"))
+        assert(not_mod_text.contains("Cache-Control: no-cache\r\n"))
+        assert(not_mod_text.contains("Vary: Accept-Encoding\r\n"))
+        assert(not_mod_text.ends_with("\r\n\r\n"))
+
+        let .Some(mismatch_req) = iosmux.cli.ui_assets.parse_http_request(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nIf-None-Match: \"stale-etag\"\r\n\r\n",
+        ) else { assert(false); return }
+        let mismatch_resp = iosmux.cli.ui_assets.build_index_html_response_for_headers(
+            mismatch_req.headers,
+            gz_bundle.view_of(),
+        )
+        assert(iosmux.cli.ui_assets.extract_http_status(mismatch_resp.view_of()) == 200u16)
+        assert(iosmux.cli.ui_assets.if_none_match_matches("*", iosmux.cli.ui_assets.INDEX_HTML_ETAG))
 
         // 2. Gzip GET / -> 200 OK, Content-Encoding: gzip, Vary: Accept-Encoding, round-trip matches HTML
         let .Some(gzip_req) = iosmux.cli.ui_assets.parse_http_request(
@@ -585,4 +613,93 @@ test "transient health timeout preserves prior ready until threshold" {
         )
         assert(forced[0u64].status == .Unavailable)
     }
+}
+
+test "driver error mapping, parked 409 conflict short-circuit, and point_dims warmup cooldown" {
+    // 1. Driver error status + code mapping
+    let r_phase = iosmux.cli.ui_assets.driver_error_response(
+        iosmux.core.IosmuxError.PhaseViolation {
+            host: "usb-iphone",
+            detail: "CONTROL_LOCK_NOT_HELD",
+        },
+    )
+    let s_phase = try { std.text.from_utf8(r_phase)? } catch { std.Malformed { .. } => "" }
+    assert(s_phase.starts_with("HTTP/1.1 409 Conflict\r\n"))
+    assert(s_phase.contains("\"code\":\"phase_violation\""))
+
+    let r_unsup = iosmux.cli.ui_assets.driver_error_response(
+        iosmux.core.IosmuxError.Unsupported { driver: "usb", op: "install" },
+    )
+    let s_unsup = try { std.text.from_utf8(r_unsup)? } catch { std.Malformed { .. } => "" }
+    assert(s_unsup.starts_with("HTTP/1.1 501 Not Implemented\r\n"))
+    assert(s_unsup.contains("\"code\":\"unsupported\""))
+
+    let r_to = iosmux.cli.ui_assets.driver_error_response(
+        iosmux.core.IosmuxError.Timeout { cmd: "screenshot", timeout_secs: 10u64 },
+    )
+    let s_to = try { std.text.from_utf8(r_to)? } catch { std.Malformed { .. } => "" }
+    assert(s_to.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"))
+    assert(s_to.contains("\"code\":\"timeout\""))
+
+    let r_io = iosmux.cli.ui_assets.driver_error_response(
+        iosmux.core.IosmuxError.Io { msg: "broken pipe" },
+    )
+    let s_io = try { std.text.from_utf8(r_io)? } catch { std.Malformed { .. } => "" }
+    assert(s_io.starts_with("HTTP/1.1 502 Bad Gateway\r\n"))
+
+    // 2. Fresh cached Parked device short-circuits with 409 device_parked; stale/Ready do not.
+    let parked_rep = iosmux.core.HealthReport {
+        device_id: "x86sim-parked",
+        kind: .X86Sim,
+        status: .Parked,
+        summary: "Parked",
+        details: [],
+        checked_at: "2026-12-26T00:00:00Z",
+    }
+    let ready_rep = iosmux.core.HealthReport {
+        device_id: "sim-ready",
+        kind: .IphoneSim,
+        status: .Ready,
+        summary: "Booted",
+        details: [],
+        checked_at: "2026-12-26T00:00:00Z",
+    }
+    let t0: i64 = 10_000_000_000_000i64
+    let hit = iosmux.cli.ui.check_cached_parked_conflict(
+        .Some(t0),
+        [parked_rep.clone(), ready_rep.clone()],
+        t0 + 5_000_000_000i64,
+        "x86sim-parked",
+    )
+    match hit {
+        .Some(resp) => {
+            let txt = try { std.text.from_utf8(resp)? } catch { std.Malformed { .. } => "" }
+            assert(txt.starts_with("HTTP/1.1 409 Conflict\r\n"))
+            assert(txt.contains("\"code\":\"device_parked\""))
+        }
+        .None => assert(false),
+    }
+    assert(
+        iosmux.cli.ui.check_cached_parked_conflict(
+            .Some(t0),
+            [parked_rep.clone(), ready_rep.clone()],
+            t0 + 5_000_000_000i64,
+            "sim-ready",
+        ) is .None
+    )
+    assert(
+        iosmux.cli.ui.check_cached_parked_conflict(
+            .Some(t0),
+            [parked_rep, ready_rep],
+            t0 + iosmux.cli.ui.HEALTH_CACHE_FRESH_TTL_NS,
+            "x86sim-parked",
+        ) is .None
+    )
+
+    // 3. point_dims background warmup deduplication & 60s cooldown
+    assert(iosmux.cli.ui.POINT_DIMS_WARMUP_COOLDOWN_NS == 60_000_000_000i64)
+    assert(iosmux.cli.ui.should_attempt_point_dims_warmup(false, .None, t0))
+    assert(!iosmux.cli.ui.should_attempt_point_dims_warmup(false, .Some(t0), t0 + 30_000_000_000i64))
+    assert(iosmux.cli.ui.should_attempt_point_dims_warmup(false, .Some(t0), t0 + 60_000_000_000i64))
+    assert(!iosmux.cli.ui.should_attempt_point_dims_warmup(true, .None, t0))
 }

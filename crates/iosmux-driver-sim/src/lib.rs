@@ -12,9 +12,9 @@ use iosmux_core::{
     A11ySettings, AppArtifact, Appearance, AxSnapshot, AxSource, BiometricAction, BiometricKind,
     DaemonLogDiagnosis, DeviceConfig, DeviceKind, DriverCapabilities, DynamicTypeSize, FrameMeta,
     HealthReport, HealthStatus, HostConfig, HostPhaseManager, HostTransport, InstalledApp,
-    IosDriver, IosmuxError, KeyAction, LaunchOptions, LocationSpec, MACOS_MEMORY_PROBE_SHELL,
-    PrivacyAction, RecoverResult, Result, RgbFrame, ScrollDir, SettleResult, SimBackend,
-    SimslimMode, StatusBarSpec, TapTarget, build_macos_dyld_cache_probe_shell,
+    IosDriver, IosmuxError, KeyAction, LaunchOptions, LocationSpec,
+    MACOS_DYLD_CACHE_FILES_PROBE_SHELL, MACOS_MEMORY_PROBE_SHELL, PrivacyAction, RecoverResult,
+    Result, RgbFrame, ScrollDir, SettleResult, SimBackend, SimslimMode, StatusBarSpec, TapTarget,
     diagnose_disabled_daemon_logs, evaluate_memory_gate, is_ssh_mux_error_stderr,
     parse_macos_memory_probe, reset_ssh_control_master, scrub_secret_in_error, validate_ssh_host,
 };
@@ -1256,7 +1256,6 @@ impl IosDriver for SimDriver {
             }
         };
 
-        let dyld_probe = build_macos_dyld_cache_probe_shell(Some(udid));
         let probe = format!(
             "{REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; \
              (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; \
@@ -1264,7 +1263,7 @@ impl IosDriver for SimDriver {
              {mem_probe}; echo '---IOSMUX_SEP---'; \
              {dyld_probe}",
             mem_probe = MACOS_MEMORY_PROBE_SHELL,
-            dyld_probe = dyld_probe,
+            dyld_probe = MACOS_DYLD_CACHE_FILES_PROBE_SHELL,
         );
         let health_timeout = self
             .cmd_timeout()

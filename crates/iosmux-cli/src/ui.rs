@@ -27,10 +27,10 @@ use iosmux_core::http_util::{
     normalize_allowed_hosts, percent_decode,
 };
 use iosmux_core::{
-    DeviceConfig, DeviceKind, EcosystemReport, HealthReport, HostConfig, HostPhaseManager,
-    HostProviderKind, HostTransport, IosDriver, IosmuxConfig, LeaseManager, ServiceBackend,
-    ServiceStartSpec, downscale_rgb, list_managed_services, probe_ecosystem_multi_host,
-    start_managed_service, stop_managed_service,
+    DeviceConfig, DeviceKind, EcosystemReport, HealthReport, HealthStatus, HostConfig,
+    HostPhaseManager, HostProviderKind, HostTransport, IosDriver, IosmuxConfig, LeaseManager,
+    ServiceBackend, ServiceStartSpec, downscale_rgb, list_managed_services,
+    probe_ecosystem_multi_host, start_managed_service, stop_managed_service,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -48,7 +48,12 @@ const MJPEG_DEFAULT_MAX_WIDTH: u32 = 720;
 const MJPEG_MAX_CONSECUTIVE_ERRORS: usize = 5;
 const REQUEST_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_CACHE_FRESH_TTL: Duration = Duration::from_secs(12);
-const HEALTH_CACHE_STALE_TTL: Duration = Duration::from_secs(60);
+const HEALTH_CACHE_STALE_TTL: Duration = Duration::from_secs(600);
+/// Number of consecutive transient timeout/unreachable probe failures required before
+/// replacing a recently-known healthy (`Ready`/`Degraded`/`Parked`) status with `Unavailable`.
+const HEALTH_TRANSIENT_FAILURE_GRACE: u8 = 2;
+/// Maximum age of a prior healthy report that may be preserved across a single transient blip.
+const HEALTH_TRANSIENT_PRESERVE_MAX_AGE: Duration = Duration::from_secs(1200);
 const ECOSYSTEM_CACHE_FRESH_TTL: Duration = Duration::from_secs(300);
 const ECOSYSTEM_CACHE_STALE_TTL: Duration = Duration::from_secs(3600);
 const SLOW_REQUEST_LOG_THRESHOLD: Duration = Duration::from_secs(1);
@@ -70,6 +75,7 @@ pub struct UiServerState {
     pub ecosystem_cache: Mutex<Option<(Instant, EcosystemReport)>>,
     pub ecosystem_refresh_lock: Mutex<()>,
     pub health_cache: Mutex<Option<(Instant, Vec<HealthReport>)>>,
+    pub health_transient_failures: Mutex<HashMap<String, u8>>,
     pub health_refresh_lock: Mutex<()>,
     pub point_dims_cache: Mutex<HashMap<String, (f32, f32)>>,
     pub mjpeg_stream_slots: Arc<Semaphore>,
@@ -514,6 +520,83 @@ async fn probe_all_health_reports(drivers: &[Arc<dyn IosDriver>]) -> Vec<HealthR
     out
 }
 
+fn is_transient_health_unavailable(rep: &HealthReport) -> bool {
+    if rep.status != HealthStatus::Unavailable {
+        return false;
+    }
+    let lower = rep.summary.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("host unreachable")
+        || lower.contains("connection refused")
+        || lower.contains("broken pipe")
+}
+
+fn merge_health_reports_with_grace(
+    prev: Option<&[HealthReport]>,
+    fresh: Vec<HealthReport>,
+    failure_counts: &mut HashMap<String, u8>,
+    force: bool,
+) -> Vec<HealthReport> {
+    let prev_map: HashMap<&str, &HealthReport> = prev
+        .into_iter()
+        .flat_map(|slice| slice.iter())
+        .map(|r| (r.device_id.as_str(), r))
+        .collect();
+
+    fresh
+        .into_iter()
+        .map(|rep| {
+            if rep.status != HealthStatus::Unavailable {
+                failure_counts.remove(&rep.device_id);
+                return rep;
+            }
+            if !is_transient_health_unavailable(&rep) {
+                failure_counts.remove(&rep.device_id);
+                return rep;
+            }
+            let count = failure_counts.entry(rep.device_id.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            if !force
+                && *count < HEALTH_TRANSIENT_FAILURE_GRACE
+                && let Some(prior) = prev_map.get(rep.device_id.as_str())
+                && prior.status != HealthStatus::Unavailable
+            {
+                let mut preserved = (*prior).clone();
+                let note = format!(
+                    "transient_probe_retry={}/{}: {}",
+                    *count, HEALTH_TRANSIENT_FAILURE_GRACE, rep.summary
+                );
+                preserved
+                    .details
+                    .retain(|d| !d.starts_with("transient_probe_retry="));
+                preserved.details.push(note);
+                return preserved;
+            }
+            rep
+        })
+        .collect()
+}
+
+async fn store_health_reports_with_grace(
+    state: &UiServerState,
+    fresh: Vec<HealthReport>,
+    force: bool,
+) -> Vec<HealthReport> {
+    let mut cache = state.health_cache.lock().await;
+    let mut failures = state.health_transient_failures.lock().await;
+    let prev = cache.as_ref().and_then(|(ts, reps)| {
+        if ts.elapsed() < HEALTH_TRANSIENT_PRESERVE_MAX_AGE {
+            Some(reps.as_slice())
+        } else {
+            None
+        }
+    });
+    let merged = merge_health_reports_with_grace(prev, fresh, &mut failures, force);
+    *cache = Some((Instant::now(), merged.clone()));
+    merged
+}
+
 async fn refresh_health_reports_locked(state: &UiServerState, force: bool) -> Vec<HealthReport> {
     let _refresh_guard = state.health_refresh_lock.lock().await;
     if !force {
@@ -525,9 +608,7 @@ async fn refresh_health_reports_locked(state: &UiServerState, force: bool) -> Ve
         }
     }
     let out = probe_all_health_reports(&state.drivers).await;
-    let mut guard = state.health_cache.lock().await;
-    *guard = Some((Instant::now(), out.clone()));
-    out
+    store_health_reports_with_grace(state, out, force).await
 }
 
 async fn get_health_reports(state: &Arc<UiServerState>, force: bool) -> Vec<HealthReport> {
@@ -556,8 +637,7 @@ async fn get_health_reports(state: &Arc<UiServerState>, force: bool) -> Vec<Heal
                         };
                         if still_stale {
                             let out = probe_all_health_reports(&st.drivers).await;
-                            let mut cache = st.health_cache.lock().await;
-                            *cache = Some((Instant::now(), out));
+                            let _ = store_health_reports_with_grace(&st, out, false).await;
                         }
                     }
                 });
@@ -1305,6 +1385,7 @@ pub async fn serve_mission_control_ui(
         ecosystem_cache: Mutex::new(None),
         ecosystem_refresh_lock: Mutex::new(()),
         health_cache: Mutex::new(None),
+        health_transient_failures: Mutex::new(HashMap::new()),
         health_refresh_lock: Mutex::new(()),
         point_dims_cache: Mutex::new(HashMap::new()),
         mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
@@ -1471,6 +1552,7 @@ mod tests {
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
             health_cache: Mutex::new(None),
+            health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
             point_dims_cache: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
@@ -1521,6 +1603,7 @@ mod tests {
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
             health_cache: Mutex::new(None),
+            health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
             point_dims_cache: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
@@ -1766,6 +1849,7 @@ mod tests {
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
             health_cache: Mutex::new(None),
+            health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
             point_dims_cache: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
@@ -2141,6 +2225,7 @@ mod tests {
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
             health_cache: Mutex::new(None),
+            health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
             point_dims_cache: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(1)),
@@ -2296,6 +2381,7 @@ mod tests {
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
             health_cache: Mutex::new(None),
+            health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
             point_dims_cache: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
@@ -2349,5 +2435,75 @@ mod tests {
                 .unwrap();
         let favicon_resp = handle_request(Arc::clone(&state), favicon_req).await;
         assert!(favicon_resp.starts_with(b"HTTP/1.1 204 No Content\r\n"));
+    }
+
+    #[test]
+    fn transient_health_timeout_preserves_prior_ready_until_threshold() {
+        let mut ready = HealthReport::unavailable("sim-iphone", DeviceKind::IphoneSim, "Booted");
+        ready.status = HealthStatus::Ready;
+        let transient_err = HealthReport::unavailable(
+            "sim-iphone",
+            DeviceKind::IphoneSim,
+            "host unreachable: command timed out (simctl health probe) after 12s",
+        );
+        let hard_err = HealthReport::unavailable(
+            "sim-iphone",
+            DeviceKind::IphoneSim,
+            "UDID 21168BCA not found on host",
+        );
+
+        let mut counts = HashMap::new();
+
+        // 1st transient timeout preserves prior Ready status and records retry diagnostic.
+        let after_first = merge_health_reports_with_grace(
+            Some(std::slice::from_ref(&ready)),
+            vec![transient_err.clone()],
+            &mut counts,
+            false,
+        );
+        assert_eq!(after_first[0].status, HealthStatus::Ready);
+        assert!(
+            after_first[0]
+                .details
+                .iter()
+                .any(|d| d.starts_with("transient_probe_retry=1/2:"))
+        );
+
+        // 2nd consecutive transient timeout reaches threshold and flips to Unavailable.
+        let after_second = merge_health_reports_with_grace(
+            Some(&after_first),
+            vec![transient_err.clone()],
+            &mut counts,
+            false,
+        );
+        assert_eq!(after_second[0].status, HealthStatus::Unavailable);
+
+        // Recovery clears failure counter immediately.
+        let recovered = merge_health_reports_with_grace(
+            Some(&after_second),
+            vec![ready.clone()],
+            &mut counts,
+            false,
+        );
+        assert_eq!(recovered[0].status, HealthStatus::Ready);
+        assert!(counts.is_empty());
+
+        // Non-transient Unavailable (e.g. missing UDID) bypasses grace immediately.
+        let hard = merge_health_reports_with_grace(
+            Some(std::slice::from_ref(&ready)),
+            vec![hard_err],
+            &mut counts,
+            false,
+        );
+        assert_eq!(hard[0].status, HealthStatus::Unavailable);
+
+        // Explicit force (?refresh=1) surfaces live Unavailable immediately without grace.
+        let forced = merge_health_reports_with_grace(
+            Some(std::slice::from_ref(&ready)),
+            vec![transient_err],
+            &mut counts,
+            true,
+        );
+        assert_eq!(forced[0].status, HealthStatus::Unavailable);
     }
 }

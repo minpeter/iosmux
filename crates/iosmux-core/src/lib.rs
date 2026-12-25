@@ -144,11 +144,12 @@ pub use shrink::{
 };
 pub use sim_guard::{
     DEFAULT_MIN_FREE_RAM_PCT, DaemonLogDiagnosis, DaemonMissingFinding, DyldCacheHealth,
-    DyldCacheStatus, HostMemorySnapshot, MACOS_DYLD_CACHE_PROBE_SHELL, MACOS_MEMORY_PROBE_SHELL,
-    MemoryGateResult, SimslimAutoReport, SimslimAutoWakeup, analyze_dyld_shared_cache_probe,
-    build_macos_dyld_cache_probe_shell, build_simslim_auto_report_command,
-    diagnose_disabled_daemon_logs, evaluate_memory_gate, parse_linux_meminfo,
-    parse_macos_memory_probe, parse_simslim_auto_report, read_local_linux_memory,
+    DyldCacheStatus, HostMemorySnapshot, MACOS_DYLD_CACHE_FILES_PROBE_SHELL,
+    MACOS_DYLD_CACHE_PROBE_SHELL, MACOS_MEMORY_PROBE_SHELL, MemoryGateResult, SimslimAutoReport,
+    SimslimAutoWakeup, analyze_dyld_shared_cache_probe, build_macos_dyld_cache_probe_shell,
+    build_simslim_auto_report_command, diagnose_disabled_daemon_logs, evaluate_memory_gate,
+    parse_linux_meminfo, parse_macos_memory_probe, parse_simslim_auto_report,
+    read_local_linux_memory,
 };
 pub use simbox::{
     SimboxCommandResult, build_bisect_args, build_chaos_args, build_driver_args, build_equiv_args,

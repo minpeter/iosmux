@@ -18,39 +18,83 @@ pub const DEFAULT_MIN_FREE_RAM_PCT: u8 = 15;
 pub const MACOS_MEMORY_PROBE_SHELL: &str =
     "sysctl -n hw.memsize 2>/dev/null || true; vm_stat 2>/dev/null || true";
 
-/// Lightweight macOS shell snippet to check CoreSimulator `dyld_shared_cache` files
+/// O(1) macOS shell snippet to check CoreSimulator `dyld_shared_cache` files
 /// (both legacy `CoreSimulator/Caches/dyld` and iOS 27+ prebuilt `RuntimeRoot/.../dyld_sim_shared_cache*`)
-/// and run `simslim measure <booted_udid> --json` when available.
-pub const MACOS_DYLD_CACHE_PROBE_SHELL: &str = "\
-cache_files=$(find \"$HOME/Library/Developer/CoreSimulator/Caches/dyld\" /Library/Developer/CoreSimulator/Caches/dyld -maxdepth 4 \\( -name '*.dylddata' -o -name 'dyld_sim_shared_cache*' \\) 2>/dev/null | head -n 5); \
-if [ -z \"$cache_files\" ]; then \
-  cache_files=$(find /Library/Developer/CoreSimulator/Volumes /Library/Developer/CoreSimulator/Profiles/Runtimes /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes -path '*/RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*' 2>/dev/null | head -n 5); \
-fi; \
-if [ -n \"$cache_files\" ]; then echo \"DYLD_CACHE_FILES=present\"; else echo \"DYLD_CACHE_FILES=missing\"; fi; \
-if command -v simslim >/dev/null 2>&1; then \
+/// using fixed-depth POSIX `/bin/sh` globs (zsh-safe, zero recursive `find`, no `simslim measure`).
+/// Intended for hot `health_check()` probes where traversing `RuntimeRoot` via `find` or invoking
+/// `simslim measure` synchronously can exceed the probe timeout under heavy host load.
+pub const MACOS_DYLD_CACHE_FILES_PROBE_SHELL: &str = "\
+/bin/sh -c 'cache_files=\"\"; \
+for p in \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*.dylddata \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*/*.dylddata \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*/*/*.dylddata \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*/*/*/*.dylddata \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*/dyld_sim_shared_cache* \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*/*/dyld_sim_shared_cache* \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*/*/*/dyld_sim_shared_cache* \
+  /Library/Developer/CoreSimulator/Caches/dyld/*.dylddata \
+  /Library/Developer/CoreSimulator/Caches/dyld/*/*.dylddata \
+  /Library/Developer/CoreSimulator/Caches/dyld/*/*/*.dylddata \
+  /Library/Developer/CoreSimulator/Caches/dyld/*/*/*/*.dylddata \
+  /Library/Developer/CoreSimulator/Caches/dyld/*/dyld_sim_shared_cache* \
+  /Library/Developer/CoreSimulator/Caches/dyld/*/*/dyld_sim_shared_cache* \
+  /Library/Developer/CoreSimulator/Caches/dyld/*/*/*/dyld_sim_shared_cache* \
+  /Library/Developer/CoreSimulator/Volumes/*/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache* \
+  /Library/Developer/CoreSimulator/Volumes/*/*.simruntime/Contents/Resources/RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache* \
+  /Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache* \
+  /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*; do \
+  if [ -e \"$p\" ]; then cache_files=\"$p\"; break; fi; \
+done; \
+if [ -n \"$cache_files\" ]; then echo \"DYLD_CACHE_FILES=present\"; else echo \"DYLD_CACHE_FILES=missing\"; fi'";
+
+/// Full macOS diagnostic shell snippet to check CoreSimulator `dyld_shared_cache` files
+/// (via O(1) fixed-depth POSIX globs) and run `simslim measure <booted_udid> --json` when available.
+pub const MACOS_DYLD_CACHE_PROBE_SHELL: &str = concat!(
+    "/bin/sh -c 'cache_files=\"\"; \
+for p in \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*.dylddata \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*/*.dylddata \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*/*/*.dylddata \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*/*/*/*.dylddata \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*/dyld_sim_shared_cache* \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*/*/dyld_sim_shared_cache* \
+  \"$HOME\"/Library/Developer/CoreSimulator/Caches/dyld/*/*/*/dyld_sim_shared_cache* \
+  /Library/Developer/CoreSimulator/Caches/dyld/*.dylddata \
+  /Library/Developer/CoreSimulator/Caches/dyld/*/*.dylddata \
+  /Library/Developer/CoreSimulator/Caches/dyld/*/*/*.dylddata \
+  /Library/Developer/CoreSimulator/Caches/dyld/*/*/*/*.dylddata \
+  /Library/Developer/CoreSimulator/Caches/dyld/*/dyld_sim_shared_cache* \
+  /Library/Developer/CoreSimulator/Caches/dyld/*/*/dyld_sim_shared_cache* \
+  /Library/Developer/CoreSimulator/Caches/dyld/*/*/*/dyld_sim_shared_cache* \
+  /Library/Developer/CoreSimulator/Volumes/*/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache* \
+  /Library/Developer/CoreSimulator/Volumes/*/*.simruntime/Contents/Resources/RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache* \
+  /Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache* \
+  /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*; do \
+  if [ -e \"$p\" ]; then cache_files=\"$p\"; break; fi; \
+done; \
+if [ -n \"$cache_files\" ]; then echo \"DYLD_CACHE_FILES=present\"; else echo \"DYLD_CACHE_FILES=missing\"; fi'; ",
+    "if command -v simslim >/dev/null 2>&1; then \
   udid=$(xcrun simctl list devices booted 2>/dev/null | sed -n 's/.*(\\([0-9A-Fa-f-]\\{36\\}\\)).*/\\1/p' | head -n 1); \
   if [ -n \"$udid\" ]; then \
     json_out=$(simslim measure \"$udid\" --json 2>/dev/null | tr '\\n' ' ' || true); \
     if [ -n \"$json_out\" ]; then echo \"SIMSLIM_MEASURE_JSON=$json_out\"; fi; \
   fi; \
-fi";
+fi"
+);
 
 /// Build a parameterized macOS `dyld_shared_cache` probe shell command.
 ///
 /// When `udid` is provided, runs `simslim measure <udid> --json` for that specific simulator
 /// (capturing `sharedCacheUnshared` and `dyldCacheMissing` flags introduced in `simslim v0.19.0`)
-/// alongside the legacy + iOS 27+ prebuilt `RuntimeRoot` cache file probe.
+/// alongside the O(1) legacy + iOS 27+ prebuilt `RuntimeRoot` cache file probe.
 pub fn build_macos_dyld_cache_probe_shell(udid: Option<&str>) -> String {
     let Some(u) = udid.map(str::trim).filter(|s| !s.is_empty()) else {
         return MACOS_DYLD_CACHE_PROBE_SHELL.to_string();
     };
     let escaped = shell_escape(u);
     format!(
-        "cache_files=$(find \"$HOME/Library/Developer/CoreSimulator/Caches/dyld\" /Library/Developer/CoreSimulator/Caches/dyld -maxdepth 4 \\( -name '*.dylddata' -o -name 'dyld_sim_shared_cache*' \\) 2>/dev/null | head -n 5); \
-if [ -z \"$cache_files\" ]; then \
-  cache_files=$(find /Library/Developer/CoreSimulator/Volumes /Library/Developer/CoreSimulator/Profiles/Runtimes /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes -path '*/RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*' 2>/dev/null | head -n 5); \
-fi; \
-if [ -n \"$cache_files\" ]; then echo \"DYLD_CACHE_FILES=present\"; else echo \"DYLD_CACHE_FILES=missing\"; fi; \
+        "{MACOS_DYLD_CACHE_FILES_PROBE_SHELL}; \
 if command -v simslim >/dev/null 2>&1; then \
   json_out=$(simslim measure {escaped} --json 2>/dev/null | tr '\\n' ' ' || true); \
   if [ -n \"$json_out\" ]; then echo \"SIMSLIM_MEASURE_JSON=$json_out\"; fi; \
@@ -941,6 +985,18 @@ Pages purgeable:                           9715.
         assert!(probe_cmd.contains("simslim measure 11111111-2222-3333-4444-555555555555 --json"));
         assert!(
             probe_cmd.contains(
+                "RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*"
+            )
+        );
+        assert!(
+            !probe_cmd.contains("find "),
+            "dyld probe must use O(1) fixed-depth globs instead of recursive find"
+        );
+        assert!(MACOS_DYLD_CACHE_FILES_PROBE_SHELL.starts_with("/bin/sh -c "));
+        assert!(!MACOS_DYLD_CACHE_FILES_PROBE_SHELL.contains("find "));
+        assert!(!MACOS_DYLD_CACHE_FILES_PROBE_SHELL.contains("simslim measure"));
+        assert!(
+            MACOS_DYLD_CACHE_FILES_PROBE_SHELL.contains(
                 "RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*"
             )
         );

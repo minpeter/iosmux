@@ -822,10 +822,13 @@ impl SimDriver {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| IosmuxError::CommandFailed {
-            cmd: "sim-ui".into(),
-            stderr: "no simulator UI backend available".into(),
-        }))
+        Err(classify_sim_parked_error(
+            &self.cfg.id,
+            last_err.unwrap_or_else(|| IosmuxError::CommandFailed {
+                cmd: "sim-ui".into(),
+                stderr: "no simulator UI backend available".into(),
+            }),
+        ))
     }
 
     async fn run_ui_op_with_backend(
@@ -1517,7 +1520,9 @@ impl IosDriver for SimDriver {
                             shell_escape(udid),
                             shell_escape(&out_str),
                         );
-                        self.run_host_shell(&script).await?;
+                        self.run_host_shell(&script)
+                            .await
+                            .map_err(|e| classify_sim_parked_error(&self.cfg.id, e))?;
                     } else {
                         let out_str = out_path.to_string_lossy();
                         self.run_ui_op(UiOp::Screenshot(&out_str), None).await?;
@@ -1536,7 +1541,10 @@ impl IosDriver for SimDriver {
                         u = shell_escape(udid),
                         r = shell_escape(&remote_tmp),
                     );
-                    let encoded = self.run_host_shell(&script).await?;
+                    let encoded = self
+                        .run_host_shell(&script)
+                        .await
+                        .map_err(|e| classify_sim_parked_error(&self.cfg.id, e))?;
                     let png_bytes = iosmux_core::base64::decode(&encoded).map_err(|detail| {
                         IosmuxError::Parse {
                             context: "ssh screenshot base64".into(),
@@ -1578,10 +1586,13 @@ impl IosDriver for SimDriver {
         // as a literal filename on macOS 26), stream base64 over multiplexed SSH, and decode directly
         // in memory (~4x smaller transfer payload than PNG, zero local disk writes).
         let cmd = format!(
-            "tmp=$(mktemp /tmp/iosmux-rgb-XXXXXX.jpg); trap 'rm -f \"$tmp\"' EXIT; xcrun simctl io {} screenshot --type=jpeg \"$tmp\" >/dev/null 2>&1 && base64 < \"$tmp\"",
+            "tmp=$(mktemp /tmp/iosmux-rgb-XXXXXX.jpg); trap 'rm -f \"$tmp\"' EXIT; xcrun simctl io {} screenshot --type=jpeg \"$tmp\" >/dev/null && base64 < \"$tmp\"",
             shell_escape(udid)
         );
-        let b64 = self.run_host_shell(&cmd).await?;
+        let b64 = self
+            .run_host_shell(&cmd)
+            .await
+            .map_err(|e| classify_sim_parked_error(&self.cfg.id, e))?;
         let jpeg_bytes = iosmux_core::base64::decode(&b64).map_err(|e| IosmuxError::Parse {
             context: "simctl rgb screenshot base64".into(),
             detail: e,
@@ -2309,6 +2320,32 @@ impl IosDriver for SimDriver {
     }
 }
 
+/// Reclassify `simctl` / simulator UI failures caused by a shut-down (parked) simulator as
+/// [`IosmuxError::PhaseViolation`] with a `DEVICE_PARKED` marker so HTTP/MCP callers return
+/// `409 Conflict` immediately without retry loops or `502 Bad Gateway` noise.
+fn classify_sim_parked_error(device_id: &str, err: IosmuxError) -> IosmuxError {
+    match &err {
+        IosmuxError::CommandFailed { stderr, .. } if is_sim_parked_stderr(stderr) => {
+            IosmuxError::PhaseViolation {
+                host: device_id.to_string(),
+                detail: format!(
+                    "DEVICE_PARKED: simulator `{device_id}` is shut down/parked; boot or acquire it before live capture or interaction ({stderr})"
+                ),
+            }
+        }
+        _ => err,
+    }
+}
+
+fn is_sim_parked_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("state: shutdown")
+        || lower.contains("invalid device state")
+        || lower.contains("device is not booted")
+        || lower.contains("simulator is not booted")
+        || lower.contains("is not booted")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2728,5 +2765,42 @@ DYLD_CACHE_FILES=present
             !std::path::Path::new(&format!("/proc/{pid}")).exists(),
             "reaped axe_serve child pid {pid} should no longer exist"
         );
+    }
+
+    #[test]
+    fn classifies_shutdown_simctl_error_as_device_parked_phase_violation() {
+        for sample in [
+            "An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):\nUnable to run command 'screenshot' because device is in state: Shutdown",
+            "Invalid device state",
+            "Unable to lookup in current state: Shutdown",
+            "Error: simulator is not booted",
+        ] {
+            let err = classify_sim_parked_error(
+                "sim-iphone",
+                IosmuxError::CommandFailed {
+                    cmd: "xcrun simctl io UDID screenshot".into(),
+                    stderr: sample.into(),
+                },
+            );
+            match err {
+                IosmuxError::PhaseViolation { host, detail } => {
+                    assert_eq!(host, "sim-iphone");
+                    assert!(
+                        detail.contains("DEVICE_PARKED"),
+                        "expected DEVICE_PARKED for `{sample}`, got: {detail}"
+                    );
+                }
+                other => panic!("expected PhaseViolation for `{sample}`, got: {other:?}"),
+            }
+        }
+
+        let unrelated = classify_sim_parked_error(
+            "sim-iphone",
+            IosmuxError::CommandFailed {
+                cmd: "xcrun simctl io UDID screenshot".into(),
+                stderr: "ssh: connect to host macbox port 22: Operation timed out".into(),
+            },
+        );
+        assert!(matches!(unrelated, IosmuxError::CommandFailed { .. }));
     }
 }

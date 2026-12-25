@@ -469,7 +469,9 @@ impl X86SimDriver {
             full.push(p);
         }
         full.extend_from_slice(args);
-        self.run_cli_with_timeout(&full, timeout).await
+        self.run_cli_with_timeout(&full, timeout)
+            .await
+            .map_err(|err| self.map_parked_cli_error(err))
     }
 
     async fn run_phone_cli_stdin(&self, args: &[&str], stdin_bytes: &[u8]) -> Result<String> {
@@ -486,11 +488,17 @@ impl X86SimDriver {
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(IosmuxError::command_failed_with_output(
-                cmd_desc, out.status, &stdout, &stderr,
-            ));
+            return Err(
+                self.map_parked_cli_error(IosmuxError::command_failed_with_output(
+                    cmd_desc, out.status, &stdout, &stderr,
+                )),
+            );
         }
         Ok(stdout)
+    }
+
+    fn map_parked_cli_error(&self, err: IosmuxError) -> IosmuxError {
+        classify_x86sim_parked_error(&self.cfg.id, self.phone_name(), err)
     }
 
     async fn run_phone_cli(&self, args: &[&str]) -> Result<String> {
@@ -1479,12 +1487,14 @@ impl IosDriver for X86SimDriver {
         } else {
             raw_stderr.replace(text, "[REDACTED]")
         };
-        Err(IosmuxError::command_failed_with_output(
-            cmd_desc,
-            out.status,
-            &safe_stdout,
-            &safe_stderr,
-        ))
+        Err(
+            self.map_parked_cli_error(IosmuxError::command_failed_with_output(
+                cmd_desc,
+                out.status,
+                &safe_stdout,
+                &safe_stderr,
+            )),
+        )
     }
 
     async fn press_key(&self, key: &KeyAction) -> Result<()> {
@@ -1492,11 +1502,13 @@ impl IosDriver for X86SimDriver {
             KeyAction::Home => {
                 self.run_phone_cli(&["home"]).await?;
             }
-            KeyAction::Back => {
-                if self.run_phone_cli(&["key", "escape"]).await.is_err() {
+            KeyAction::Back => match self.run_phone_cli(&["key", "escape"]).await {
+                Ok(_) => {}
+                Err(e @ IosmuxError::PhaseViolation { .. }) => return Err(e),
+                Err(_) => {
                     self.run_phone_cli(&["swipe", "back"]).await?;
                 }
-            }
+            },
             KeyAction::Enter => {
                 self.run_phone_cli(&["key", "return"]).await?;
             }
@@ -2471,6 +2483,43 @@ impl IosDriver for X86SimDriver {
     }
 }
 
+/// Detect `x86sim` CLI error output caused by targeting an off/parked device and reclassify it
+/// as [`IosmuxError::PhaseViolation`] with a `DEVICE_PARKED` marker so HTTP/MCP callers return
+/// `409 Conflict` instead of `502 Bad Gateway` even after health-cache TTL expiry.
+fn classify_x86sim_parked_error(
+    device_id: &str,
+    phone: Option<&str>,
+    err: IosmuxError,
+) -> IosmuxError {
+    match &err {
+        IosmuxError::CommandFailed { stderr, .. } if is_x86sim_parked_stderr(stderr) => {
+            let target = phone.unwrap_or(device_id);
+            IosmuxError::PhaseViolation {
+                host: device_id.to_string(),
+                detail: format!(
+                    "DEVICE_PARKED: x86sim device `{target}` is off/parked; boot or acquire it before live capture or interaction ({stderr})"
+                ),
+            }
+        }
+        _ => err,
+    }
+}
+
+fn is_x86sim_parked_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    (lower.contains("fb2png: ring:")
+        && (lower.contains("no such file") || lower.contains("os error 2")))
+        || lower.contains(" is off (")
+        || lower.contains("start it: sim_start")
+        || lower.contains("device is off")
+        || lower.contains("is not running")
+        || lower.contains("not booted")
+        || (lower.contains("simhid.sock")
+            && (lower.contains("connection refused")
+                || lower.contains("no such file")
+                || lower.contains("is the device running?")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3117,5 +3166,44 @@ exit 0
         assert_eq!(rec["lost_frames"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_parked_x86sim_cli_errors_as_phase_violation() {
+        for sample in [
+            "fb2png: ring: No such file or directory (os error 2)",
+            "x86sim: bench-ocr is off (start it: sim_start); its last boot said: ...",
+            "simtouch: cannot connect to /home/u/.local/share/x86sim/var/device-a64-bench-ocr/data/simhid.sock (is the device running?): Connection refused (os error 111)",
+        ] {
+            let err = classify_x86sim_parked_error(
+                "x86sim-local",
+                Some("bench-ocr"),
+                IosmuxError::CommandFailed {
+                    cmd: "x86sim --phone bench-ocr screenshot /tmp/a.png".into(),
+                    stderr: sample.into(),
+                },
+            );
+            match err {
+                IosmuxError::PhaseViolation { host, detail } => {
+                    assert_eq!(host, "x86sim-local");
+                    assert!(
+                        detail.contains("DEVICE_PARKED"),
+                        "expected DEVICE_PARKED tag for `{sample}`, got: {detail}"
+                    );
+                }
+                other => panic!("expected PhaseViolation for `{sample}`, got: {other:?}"),
+            }
+        }
+
+        // Unrelated command failures must remain CommandFailed (not false-positive parked).
+        let other_err = classify_x86sim_parked_error(
+            "x86sim-local",
+            Some("bench-ocr"),
+            IosmuxError::CommandFailed {
+                cmd: "x86sim --phone bench-ocr launch com.example.bad".into(),
+                stderr: "unknown option --bad-flag".into(),
+            },
+        );
+        assert!(matches!(other_err, IosmuxError::CommandFailed { .. }));
     }
 }

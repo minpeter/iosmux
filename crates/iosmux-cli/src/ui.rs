@@ -337,11 +337,18 @@ fn if_none_match_matches(header: &str, etag: &str) -> bool {
 
 fn driver_error_response(err: &IosmuxError) -> Vec<u8> {
     match err {
-        IosmuxError::PhaseViolation { .. } => json_response(
-            409,
-            "Conflict",
-            &json!({"error": err.to_string(), "code": "phase_violation"}),
-        ),
+        IosmuxError::PhaseViolation { detail, .. } => {
+            let code = if detail.contains("DEVICE_PARKED") {
+                "device_parked"
+            } else {
+                "phase_violation"
+            };
+            json_response(
+                409,
+                "Conflict",
+                &json!({"error": err.to_string(), "code": code}),
+            )
+        }
         IosmuxError::Unsupported { .. } => json_response(
             501,
             "Not Implemented",
@@ -1291,12 +1298,21 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
 }
 
 /// Capture one frame from `drv`, downscale to `max_width`, and encode as JPEG.
-/// Returns `Err((fatal, message))` where `fatal == true` signals a non-retryable lock/support error.
+/// Returns `Err((fatal, err))` where `fatal == true` signals a non-retryable lock/parked/support error.
 async fn capture_jpeg_frame(
     drv: &Arc<dyn IosDriver>,
     max_width: u32,
     quality: u8,
-) -> std::result::Result<Vec<u8>, (bool, String)> {
+) -> std::result::Result<Vec<u8>, (bool, IosmuxError)> {
+    let encode_err = |msg: String| {
+        (
+            false,
+            IosmuxError::CommandFailed {
+                cmd: format!("{}:mjpeg_encode", drv.id()),
+                stderr: msg,
+            },
+        )
+    };
     match drv.screenshot_rgb().await {
         Ok(Some(frame)) => {
             let encoded = tokio::task::spawn_blocking(move || {
@@ -1306,10 +1322,11 @@ async fn capture_jpeg_frame(
                 JpegEncoder::new_with_quality(&mut buf, quality)
                     .write_image(&scaled, dw, dh, ExtendedColorType::Rgb8)
                     .map(|()| buf.into_inner())
-                    .map_err(|e| (false, e.to_string()))
+                    .map_err(|e| e.to_string())
             })
             .await
-            .map_err(|e| (false, e.to_string()))??;
+            .map_err(|e| encode_err(e.to_string()))?
+            .map_err(encode_err)?;
             Ok(encoded)
         }
         Ok(None) => {
@@ -1322,18 +1339,19 @@ async fn capture_jpeg_frame(
                     .as_nanos()
             ));
             drv.screenshot(&tmp_png).await.map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_png);
                 let fatal = matches!(
                     e,
                     IosmuxError::PhaseViolation { .. } | IosmuxError::Unsupported { .. }
                 );
-                (fatal, e.to_string())
+                (fatal, e)
             })?;
             let p = tmp_png.clone();
             tokio::task::spawn_blocking(move || {
-                let raw = std::fs::read(&p).map_err(|e| (false, e.to_string()));
+                let raw = std::fs::read(&p).map_err(|e| e.to_string());
                 let _ = std::fs::remove_file(&p);
                 let img = image::load_from_memory(&raw?)
-                    .map_err(|e| (false, e.to_string()))?
+                    .map_err(|e| e.to_string())?
                     .to_rgb8();
                 let (w, h) = img.dimensions();
                 let (dw, dh, scaled) = downscale_rgb(w, h, img.as_raw(), max_width);
@@ -1341,19 +1359,31 @@ async fn capture_jpeg_frame(
                 JpegEncoder::new_with_quality(&mut buf, quality)
                     .write_image(&scaled, dw, dh, ExtendedColorType::Rgb8)
                     .map(|()| buf.into_inner())
-                    .map_err(|e| (false, e.to_string()))
+                    .map_err(|e| e.to_string())
             })
             .await
-            .map_err(|e| (false, e.to_string()))?
+            .map_err(|e| encode_err(e.to_string()))?
+            .map_err(encode_err)
         }
         Err(e) => {
             let fatal = matches!(
                 e,
                 IosmuxError::PhaseViolation { .. } | IosmuxError::Unsupported { .. }
             );
-            Err((fatal, e.to_string()))
+            Err((fatal, e))
         }
     }
+}
+
+async fn write_mjpeg_frame(stream: &mut TcpStream, jpeg: &[u8]) -> bool {
+    let part_head = format!(
+        "--iosmuxframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+        jpeg.len()
+    );
+    stream.write_all(part_head.as_bytes()).await.is_ok()
+        && stream.write_all(jpeg).await.is_ok()
+        && stream.write_all(b"\r\n").await.is_ok()
+        && stream.flush().await.is_ok()
 }
 
 /// Extract `<device_id>` when `req` targets `GET /api/devices/:id/stream.mjpeg`.
@@ -1407,6 +1437,20 @@ async fn handle_mjpeg_stream(
     };
 
     let params = parse_mjpeg_stream_params(&req.query);
+    let first_tick = Instant::now();
+    // Preflight the first frame before committing `200 OK` multipart headers so parked,
+    // locked, unsupported, or timed-out devices return a proper 409/501/504/502 JSON error
+    // instead of an empty 200 OK stream.
+    let first_jpeg = match capture_jpeg_frame(&drv, params.max_width, params.quality).await {
+        Ok(jpeg) => jpeg,
+        Err((_, err)) => {
+            let resp = driver_error_response(&err);
+            let status = extract_http_status(&resp);
+            let _ = stream.write_all(&resp).await;
+            return status;
+        }
+    };
+
     let headers = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: multipart/x-mixed-replace; boundary=iosmuxframe\r\n",
@@ -1416,28 +1460,35 @@ async fn handle_mjpeg_stream(
         "Connection: close\r\n",
         "\r\n"
     );
-    if stream.write_all(headers.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+    if stream.write_all(headers.as_bytes()).await.is_err()
+        || !write_mjpeg_frame(stream, &first_jpeg).await
+    {
         return 200;
     }
 
     let frame_interval = Duration::from_millis(1000 / u64::from(params.fps));
     let mut consecutive_errors = 0usize;
     let mut drain_buf = [0u8; 64];
+    let first_remaining = frame_interval.saturating_sub(first_tick.elapsed());
+    if !first_remaining.is_zero() {
+        tokio::select! {
+            biased;
+            read_res = stream.read(&mut drain_buf) => {
+                match read_res {
+                    Ok(0) | Err(_) => return 200,
+                    Ok(_) => {}
+                }
+            }
+            _ = tokio::time::sleep(first_remaining) => {}
+        }
+    }
 
     loop {
         let tick_start = Instant::now();
         match capture_jpeg_frame(&drv, params.max_width, params.quality).await {
             Ok(jpeg) => {
                 consecutive_errors = 0;
-                let part_head = format!(
-                    "--iosmuxframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-                    jpeg.len()
-                );
-                if stream.write_all(part_head.as_bytes()).await.is_err()
-                    || stream.write_all(&jpeg).await.is_err()
-                    || stream.write_all(b"\r\n").await.is_err()
-                    || stream.flush().await.is_err()
-                {
+                if !write_mjpeg_frame(stream, &jpeg).await {
                     break;
                 }
             }
@@ -3226,5 +3277,43 @@ mod tests {
         assert_eq!(parked_fallback.load(Ordering::SeqCst), 0);
         assert_eq!(parked_ax.load(Ordering::SeqCst), 0);
         assert_eq!(parked_tap.load(Ordering::SeqCst), 0);
+
+        // 3. Stale/cold cache on parked/locked devices: driver-level PhaseViolation still returns
+        //    409 Conflict on screen.jpg AND preflights stream.mjpeg to 409 instead of an empty 200 OK.
+        {
+            *state.health_cache.lock().await = None;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                serve_connection(st_srv, stream).await;
+            }
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /api/devices/usb-locked/stream.mjpeg HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            addr.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut raw_resp = Vec::new();
+        client.read_to_end(&mut raw_resp).await.unwrap();
+        let stream_resp = String::from_utf8(raw_resp).unwrap();
+        assert!(
+            stream_resp.starts_with("HTTP/1.1 409 Conflict\r\n"),
+            "expected 409 Conflict on locked stream.mjpeg preflight, got: {stream_resp}"
+        );
+        assert!(stream_resp.contains(r#""code":"phase_violation""#));
+        let _ = srv.await;
+
+        // 4. Driver-level DEVICE_PARKED PhaseViolation maps to 409 with `code: "device_parked"`.
+        let parked_err = IosmuxError::PhaseViolation {
+            host: "x86sim-local".into(),
+            detail: "DEVICE_PARKED: x86sim device `bench-ocr` is off/parked".into(),
+        };
+        let parked_resp = String::from_utf8(driver_error_response(&parked_err)).unwrap();
+        assert!(parked_resp.starts_with("HTTP/1.1 409 Conflict\r\n"));
+        assert!(parked_resp.contains(r#""code":"device_parked""#));
     }
 }

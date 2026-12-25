@@ -79,7 +79,7 @@ test "builds valid http responses, healthz, and sse frames" {
     assert(hz_text.starts_with("HTTP/1.1 200 OK\r\n"))
     assert(hz_text.contains("\"status\":\"ok\""))
     assert(hz_text.contains("\"service\":\"iosmux-ui\""))
-    assert(hz_text.contains("\"version\":\"0.14.0\""))
+    assert(hz_text.contains("\"version\":\"0.15.0\""))
 
     let sse_hdr = iosmux.cli.ui_assets.build_sse_headers([("X-Stream", "1")])
     let sse_hdr_text = try { std.text.from_utf8(sse_hdr)? } catch { std.Malformed { .. } => "" }
@@ -216,18 +216,32 @@ test "route matching, post payload parsers, and overview json builders" {
     assert(iosmux.cli.ui_assets.parse_service_stop_id("{\"id\":\"webkit-9221\"}") == "webkit-9221")
 
     let cfg = iosmux.core.IosmuxConfig.default()
-    let hc = iosmux.core.HostConfig {
+    let hc_macbox = iosmux.core.HostConfig {
         transport: .Ssh,
         ssh_target: .Some("macbox"),
+        provider: .Macbox,
     }
-    cfg.hosts.insert("macbox", hc)
+    let hc_m4 = iosmux.core.HostConfig {
+        transport: .Ssh,
+        ssh_target: .Some("m4mini"),
+        provider: .Tart,
+    }
+    cfg.hosts.insert("macbox", hc_macbox)
+    cfg.hosts.insert("m4mini", hc_m4)
     cfg.devices.push(iosmux.core.DeviceConfig {
         id: "sim-iphone",
         driver: "sim",
         kind: .IphoneSim,
-        host: .Some("macbox"),
+        host: .Some("m4mini"),
         udid: .Some("UDID-123"),
         stream_port: .Some(3201u16),
+    })
+    cfg.devices.push(iosmux.core.DeviceConfig {
+        id: "sim-macbox",
+        driver: "sim",
+        kind: .IphoneSim,
+        host: .Some("macbox"),
+        udid: .Some("UDID-456"),
     })
 
     match iosmux.cli.ui_assets.parse_service_start_spec(
@@ -237,11 +251,42 @@ test "route matching, post payload parsers, and overview json builders" {
         .Ok(spec) => {
             assert(spec.backend == .ServeSim)
             assert(spec.port == .Some(3201u16))
-            assert(spec.ssh_host == .Some("macbox"))
+            assert(spec.ssh_host == .Some("m4mini"))
             assert(spec.udid == .Some("UDID-123"))
         }
         .Err(_) => assert(false),
     }
+
+    // serve-sim guard must reject x86_64 macbox with 400 Bad Request
+    match iosmux.cli.ui_assets.parse_service_start_spec(
+        "{\"backend\":\"serve-sim\",\"device_id\":\"sim-macbox\"}",
+        cfg,
+    ) {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e.status == 400u16),
+    }
+
+    // MJPEG stream param clamping & route matching
+    let mjpeg_def = iosmux.cli.ui_assets.parse_mjpeg_stream_params(Map.new<str, str>())
+    assert(mjpeg_def.fps == 6u8 && mjpeg_def.quality == 72u8 && mjpeg_def.max_width == 720u32)
+    let low_q = Map.new<str, str>()
+    low_q.insert("fps", "0")
+    low_q.insert("quality", "5")
+    low_q.insert("max_width", "80")
+    let mjpeg_low = iosmux.cli.ui_assets.parse_mjpeg_stream_params(low_q)
+    assert(mjpeg_low.fps == 1u8 && mjpeg_low.quality == 30u8 && mjpeg_low.max_width == 240u32)
+    let high_q = Map.new<str, str>()
+    high_q.insert("fps", "120")
+    high_q.insert("quality", "100")
+    high_q.insert("max_width", "4096")
+    let mjpeg_high = iosmux.cli.ui_assets.parse_mjpeg_stream_params(high_q)
+    assert(mjpeg_high.fps == 15u8 && mjpeg_high.quality == 90u8 && mjpeg_high.max_width == 1440u32)
+    assert(iosmux.cli.ui_assets.percent_encode_path_segment("sim iphone:1") == "sim%20iphone%3A1")
+    let .Some(mjpeg_req) = iosmux.cli.ui_assets.parse_http_request("GET /api/devices/sim%201/stream.mjpeg?fps=10 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") else {
+        assert(false)
+        return
+    }
+    assert(iosmux.cli.ui_assets.match_mjpeg_stream_route(mjpeg_req) == .Some("sim 1"))
 
     let health: Vec<iosmux.core.HealthReport> = [iosmux.core.HealthReport {
         device_id: "sim-iphone",
@@ -252,12 +297,15 @@ test "route matching, post payload parsers, and overview json builders" {
         checked_at: "2026-01-01T00:00:00Z",
     }]
     let devs = iosmux.cli.ui_assets.build_devices_overview_json(cfg, health, Map.new<str, (f32, f32)>())
-    assert(devs.len() == 1u64)
+    assert(devs.len() == 2u64)
     assert((iosmux.core.json_get_str(devs[0u64], "status") ?? "") == "Ready")
     assert((iosmux.core.json_get_f64(devs[0u64], "point_width") ?? 0.0) == 402.0)
+    assert((iosmux.core.json_get_str(devs[0u64], "mjpeg_url") ?? "") == "/api/devices/sim-iphone/stream.mjpeg")
+    assert(iosmux.core.json_get_bool(devs[0u64], "serve_sim_supported") == .Some(true))
+    assert(iosmux.core.json_get_bool(devs[1u64], "serve_sim_supported") == .Some(false))
 
     let ov = iosmux.cli.ui_assets.build_overview_json(devs, [], [], [], .None)
-    assert((iosmux.core.json_get_str(ov, "version") ?? "") == "0.14.0")
+    assert((iosmux.core.json_get_str(ov, "version") ?? "") == "0.15.0")
 
     let snap = iosmux.core.AxSnapshot {
         source: .Axe,

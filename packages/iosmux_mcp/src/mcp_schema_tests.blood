@@ -90,7 +90,7 @@ test "catalog byte budgets codex compaction limit and container depth" {
     )
     assert(full_rep.within_budget)
     assert(full_rep.tool_count == 49u64)
-    assert(full_rep.total_bytes == 45_199u64)
+    assert(full_rep.total_bytes == 46_256u64)
     assert(full_rep.total_bytes <= iosmux.mcp.schema.FULL_CATALOG_BYTE_LIMIT)
     assert(full_rep.max_input_schema_bytes == 2_770u64)
     assert(full_rep.max_input_schema_bytes <= iosmux.mcp.schema.CODEX_COMPACTION_LIMIT_BYTES)

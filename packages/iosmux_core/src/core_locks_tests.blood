@@ -703,22 +703,22 @@ test "lease ensure_auto_lease, dead-pid reaping, queue anti-jump, and heartbeat"
         assert(detached_conflict)
 
         // Heartbeat state: pulse, tick renew, then eviction detection after force-release
-        let hb_lease = mgr.acquire("dev-hb", "hb-owner", 3u64, .None)?
+        let hb_lease = mgr.acquire("dev-hb", "hb-owner", 60u64, .None)?
         let hb = iosmux.core.lease.LeaseHeartbeatState.start(
             "dev-hb",
             "hb-owner",
             hb_lease.fencing_token,
-            3u64,
-            10u64,
+            60u64,
+            120u64,
         )
-        let t1 = hb.origin_ns + 1_500_000_000i64
+        let t1 = hb.origin_ns + 25_000_000_000i64
         hb.pulse_at(t1)
         assert(hb.tick_if_due_at(mgr, t1))
         assert(!hb.is_stopped())
 
         // Force-release evicts lease -> next due tick detects conflict and stops heartbeat
         let _ = mgr.release("dev-hb", .Some("operator"), true)?
-        let t2 = hb.origin_ns + 3_500_000_000i64
+        let t2 = hb.origin_ns + 50_000_000_000i64
         hb.pulse_at(t2)
         assert(!hb.tick_if_due_at(mgr, t2))
         assert(hb.is_stopped())

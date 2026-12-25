@@ -3,13 +3,13 @@ namespace iosmux.cli.args_tests
 test "version and help outcomes match crate metadata" {
     let v1 = iosmux.cli.args.parse_cli(["iosmux", "--version"])
     match v1 {
-        .Version { text } => assert(text == "iosmux 0.14.0"),
+        .Version { text } => assert(text == "iosmux 0.15.0"),
         _ => assert(false),
     }
 
     let v2 = iosmux.cli.args.parse_cli(["-V"])
     match v2 {
-        .Version { text } => assert(text == "iosmux 0.14.0"),
+        .Version { text } => assert(text == "iosmux 0.15.0"),
         _ => assert(false),
     }
 
@@ -479,7 +479,14 @@ test "ui_assets HTTP parsing, security middleware, SSE framing, and SPA HTML" {
     assert(html.starts_with("<!doctype html>"))
     assert(html.contains("<title>iosmux</title>"))
     assert(html.contains("/api/overview"))
-    assert(html.len() == 81191u64)
+    assert(html.contains("stream.mjpeg"))
+    assert(html.contains("d.mjpeg_url"))
+    assert(html.contains("toggle-live"))
+    assert(html.contains("mjpeg-fps"))
+    assert(html.contains("d.serve_sim_supported === true"))
+    assert(html.contains("visibilitychange"))
+    assert(html.contains("beforeunload"))
+    assert(html.len() == 97313u64)
     assert(html.ends_with("</html>\n"))
 }
 

@@ -95,6 +95,8 @@ pub struct HostConfig {
     pub remote_lock: Option<bool> = .None,
     pub build_timeout_secs: Option<u64> = .None,
     pub xctest_timeout_secs: Option<u64> = .None,
+    pub simslim_profile: Option<str> = .None,
+    pub warm_idle_secs: Option<u64> = .None,
     pub ephemeral_template_udid: Option<str> = .None,
     pub max_ephemeral_clones: Option<u64> = .None,
 }
@@ -157,6 +159,8 @@ pub struct DeviceConfig {
     pub disable_shared_jitcache_autosave: Option<bool> = .None,
     pub qmp_socket: Option<str> = .None,
     pub vphone_cli: Option<str> = .None,
+    pub vphone_transport: Option<str> = .None,
+    pub vphone_socket: Option<str> = .None,
     pub pregrant_tcc: bool = true,
     pub park_with_qmp_stop: bool = true,
     pub agent_iphone_cmd: Option<str> = .None,
@@ -358,6 +362,8 @@ priv fn parse_host_config(tbl: toml.Value) -> HostConfig fails { IosmuxError } {
     if tbl.get_bool("remote_lock") is .Some(b) { h.remote_lock = .Some(b) }
     if tbl.get_int("build_timeout_secs") is .Some(i) { h.build_timeout_secs = .Some(if i < 0i64 { 0u64 } else { i.to_u64() }) }
     if tbl.get_int("xctest_timeout_secs") is .Some(i) { h.xctest_timeout_secs = .Some(if i < 0i64 { 0u64 } else { i.to_u64() }) }
+    if tbl.get_str("simslim_profile") is .Some(s) { h.simslim_profile = .Some(s) }
+    if tbl.get_int("warm_idle_secs") is .Some(i) { h.warm_idle_secs = .Some(if i < 0i64 { 0u64 } else { i.to_u64() }) }
     if tbl.get_str("ephemeral_template_udid") is .Some(s) { h.ephemeral_template_udid = .Some(s) }
     if tbl.get_int("max_ephemeral_clones") is .Some(i) { h.max_ephemeral_clones = .Some(if i < 0i64 { 0u64 } else { i.to_u64() }) }
     h
@@ -404,6 +410,8 @@ priv fn parse_device_config(tbl: toml.Value) -> DeviceConfig fails { IosmuxError
     if tbl.get_bool("disable_shared_jitcache_autosave") is .Some(b) { d.disable_shared_jitcache_autosave = .Some(b) }
     if tbl.get_str("qmp_socket") is .Some(s) { d.qmp_socket = .Some(s) }
     if tbl.get_str("vphone_cli") is .Some(s) { d.vphone_cli = .Some(s) }
+    if tbl.get_str("vphone_transport") is .Some(s) { d.vphone_transport = .Some(s) }
+    if tbl.get_str("vphone_socket") is .Some(s) { d.vphone_socket = .Some(s) }
     if tbl.get_bool("pregrant_tcc") is .Some(b) { d.pregrant_tcc = b }
     if tbl.get_bool("park_with_qmp_stop") is .Some(b) { d.park_with_qmp_stop = b }
     if tbl.get_str("agent_iphone_cmd") is .Some(s) { d.agent_iphone_cmd = .Some(s) }

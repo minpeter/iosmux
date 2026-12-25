@@ -111,7 +111,7 @@ test "mcp_initialize_ping_notifications_and_jsonrpc_validation" {
             return
         }
         assert(iosmux.mcp.json_get_str(info, "name") == .Some("iosmux"))
-        assert(iosmux.mcp.json_get_str(info, "version") == .Some("0.14.0"))
+        assert(iosmux.mcp.json_get_str(info, "version") == .Some("0.15.0"))
         let .Some(caps) = iosmux.mcp.json_get_val(res, "capabilities") else {
             assert(false)
             return

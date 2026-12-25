@@ -219,8 +219,14 @@ priv fn resolve_point_dims(state: UiState, dev_id: str, kind: iosmux.core.Device
     }
 }
 
-priv fn encode_rgb_as_jpeg(width: u32, height: u32, rgb: Vec<u8>) -> Option<Vec<u8>> {
-    let (dw, dh, scaled_rgb) = iosmux.core.som.downscale_rgb(width, height, rgb, SCREEN_MAX_DIM)
+priv fn encode_rgb_as_jpeg_with_params(
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+    max_dim: u32,
+    quality: u32,
+) -> Option<Vec<u8>> {
+    let (dw, dh, scaled_rgb) = iosmux.core.som.downscale_rgb(width, height, rgb, max_dim)
     let out_px = dw.to_u64() * dh.to_u64()
     if out_px == 0u64 || scaled_rgb.len() < out_px * 3u64 {
         return .None
@@ -235,11 +241,69 @@ priv fn encode_rgb_as_jpeg(width: u32, height: u32, rgb: Vec<u8>) -> Option<Vec<
     }
     let out_img = image.Image { w: dw, h: dh, pixels: move rgba }
     let jpg: Option<Vec<u8>> = try {
-        .Some(image.jpeg_encode(out_img, SCREEN_JPEG_QUALITY)?)
+        .Some(image.jpeg_encode(out_img, quality)?)
     } catch {
         _ => .None
     }
     jpg
+}
+
+priv fn encode_rgb_as_jpeg(width: u32, height: u32, rgb: Vec<u8>) -> Option<Vec<u8>> {
+    encode_rgb_as_jpeg_with_params(width, height, rgb, SCREEN_MAX_DIM, SCREEN_JPEG_QUALITY)
+}
+
+priv fn capture_jpeg_frame(
+    mut state: UiState,
+    idx: u64,
+    dev_id: str,
+    max_width: u32,
+    quality: u8,
+) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let drv = state.drivers[idx].clone()
+    let rgb_res: Option<iosmux.core.RgbFrame> = try {
+        drv.screenshot_rgb()?
+    } catch {
+        _ => .None
+    }
+    if rgb_res is .Some(frame) {
+        state.drivers[idx] = drv
+        return encode_rgb_as_jpeg_with_params(
+            frame.width,
+            frame.height,
+            frame.rgb,
+            max_width,
+            quality.to_u32(),
+        )
+    }
+
+    let tmp_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let safe = sanitize_filename_segment(dev_id)
+    let pid = iosmux.sys.getpid()
+    let ts = iosmux.sys.now_monotonic_ns()
+    let tmp_path = "$tmp_dir/iosmux-ui-mjpeg-$safe-$pid-$ts.png"
+    let shot_ok = try {
+        let _meta = drv.screenshot(tmp_path)?
+        true
+    } catch {
+        _ => false
+    }
+    state.drivers[idx] = drv
+    if !shot_ok {
+        return .None
+    }
+    let png_bytes: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(tmp_path)?)
+    } catch {
+        _ => .None
+    }
+    try { std.sys.Fs.remove(tmp_path)? } catch { _ => {} }
+    let .Some(bytes) = png_bytes else {
+        return .None
+    }
+    let .Some(decoded) = iosmux.sys.png_decode_rgb_fast(bytes.view_of()) else {
+        return .None
+    }
+    encode_rgb_as_jpeg_with_params(decoded.0, decoded.1, decoded.2, max_width, quality.to_u32())
 }
 
 priv fn handle_device_screen(
@@ -488,6 +552,65 @@ priv fn send_all_quiet(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } {
     }
 }
 
+priv fn send_all_checked(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, bytes)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn handle_mjpeg_stream(
+    fd: std.os.Fd,
+    mut state: UiState,
+    req: iosmux.cli.ui_assets.ParsedHttpRequest,
+    dev_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, iosmux.sys.Native } {
+    let .Some(idx) = find_driver_index(state.drivers, dev_id) else {
+        let resp = iosmux.cli.ui_assets.json_error_response(
+            404u16,
+            "Not Found",
+            "device `$dev_id` not found",
+        )
+        send_all_quiet(fd, resp.view_of())
+        return
+    }
+    let params = iosmux.cli.ui_assets.parse_mjpeg_stream_params(req.query)
+    let hdrs = iosmux.cli.ui_assets.build_mjpeg_stream_headers()
+    if !send_all_checked(fd, hdrs.view_of()) {
+        return
+    }
+    let interval_ms: u64 = 1000u64 / params.fps.to_u64()
+    let consecutive_errors: u64 = 0u64
+    let crlf: [u8; 2] = b"\r\n"
+
+    while true {
+        let tick_start = iosmux.sys.now_monotonic_ns()
+        if capture_jpeg_frame(mut state, idx, dev_id, params.max_width, params.quality) is .Some(jpeg) {
+            consecutive_errors = 0u64
+            let part_hdr = iosmux.cli.ui_assets.build_mjpeg_part_header(jpeg.len())
+            if !send_all_checked(fd, part_hdr.view_of())
+                || !send_all_checked(fd, jpeg.view_of())
+                || !send_all_checked(fd, crlf)
+            {
+                break
+            }
+        } else {
+            consecutive_errors = consecutive_errors + 1u64
+            if consecutive_errors >= iosmux.cli.ui_assets.MJPEG_MAX_CONSECUTIVE_ERRORS {
+                break
+            }
+        }
+        let elapsed_ns = iosmux.sys.now_monotonic_ns() - tick_start
+        let elapsed_ms = if elapsed_ns > 0i64 { (elapsed_ns / 1_000_000i64).to_u64() } else { 0u64 }
+        if elapsed_ms < interval_ms {
+            iosmux.sys.sleep_ms(interval_ms - elapsed_ms)
+        }
+    }
+    try { std.sys.Net.shutdown_write(fd)? } catch { _ => {} }
+}
+
 priv fn handle_connection(
     fd: std.os.Fd,
     mut state: UiState,
@@ -561,6 +684,12 @@ priv fn handle_connection(
 
     if iosmux.cli.ui_assets.check_request_security(state.policy, req) is .Some(err_resp) {
         send_all_quiet(fd, err_resp.view_of())
+        return
+    }
+
+    // Native multipart MJPEG stream endpoint (`GET /api/devices/:id/stream.mjpeg`).
+    if iosmux.cli.ui_assets.match_mjpeg_stream_route(req) is .Some(dev_id) {
+        handle_mjpeg_stream(fd, mut state, req, dev_id)
         return
     }
 

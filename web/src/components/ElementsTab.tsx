@@ -5,6 +5,7 @@ import { sizeOfDevice } from '@/lib/geometry';
 import type { AxCacheEntry, DeviceOverview, Point } from '@/types';
 
 export function ElementsTab({
+  loaded,
   device,
   ax,
   dimsMap,
@@ -18,6 +19,7 @@ export function ElementsTab({
   onCopy,
   onSpotChange,
 }: {
+  loaded: boolean;
   device: DeviceOverview | null;
   ax: AxCacheEntry | null;
   dimsMap: Record<string, [number, number]>;
@@ -114,7 +116,15 @@ export function ElementsTab({
           }
         }}
       >
-        {!device ? (
+        {!loaded ? (
+          <div className="skel-panel" aria-busy="true" data-skeleton="true">
+            <div className="sec skel-stack" aria-hidden="true">
+              <span className="skel skel-val" style={{ width: '90%' }} data-skeleton="true" />
+              <span className="skel skel-val" style={{ width: '72%' }} data-skeleton="true" />
+              <span className="skel skel-btn" style={{ width: 112 }} data-skeleton="true" />
+            </div>
+          </div>
+        ) : !device ? (
           <p className="empty">Select a device to read its elements.</p>
         ) : (
           <>

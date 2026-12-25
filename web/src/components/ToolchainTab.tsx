@@ -180,10 +180,21 @@ export function ToolchainTab({
       </div>
 
       <div className="body scroll" id="tools-body" ref={toolsBodyRef}>
-        {!ecosystem ? (
-          <p className="empty">
-            {loaded ? 'No toolchain report in the last sync.' : 'Waiting for the first sync.'}
-          </p>
+        {!loaded ? (
+          <div className="skel-panel" aria-busy="true" data-skeleton="true">
+            <div className="sec skel-stack" aria-hidden="true">
+              {Array.from({ length: 6 }, (_, i) => (
+                <span
+                  key={i}
+                  className="skel skel-val"
+                  style={{ width: `${88 - (i % 3) * 14}%` }}
+                  data-skeleton="true"
+                />
+              ))}
+            </div>
+          </div>
+        ) : !ecosystem ? (
+          <p className="empty">No toolchain report in the last sync.</p>
         ) : !hits.length ? (
           <div className="empty">
             <p>

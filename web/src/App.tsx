@@ -16,7 +16,7 @@ import {
 } from 'react';
 import { DeviceTab } from '@/components/DeviceTab';
 import { ElementsTab } from '@/components/ElementsTab';
-import { BrandHeader, UtilBar } from '@/components/HeaderBars';
+import { PanelFooter, UtilBar } from '@/components/HeaderBars';
 import { Lineup } from '@/components/Lineup';
 import { SessionsTab } from '@/components/SessionsTab';
 import { Stage, type PingItem } from '@/components/Stage';
@@ -35,6 +35,7 @@ import {
 } from '@/lib/api';
 import { hostBusy, num, parseAx, reasonOf, toneOf } from '@/lib/format';
 import { sizeOfDevice } from '@/lib/geometry';
+import { readLayoutHint, saveLayoutHint } from '@/lib/layoutHint';
 import {
   FPS_CHOICES,
   type AxCacheEntry,
@@ -117,6 +118,7 @@ export function App(): ReactElement {
 
   // Machine-local theme preference (auto | light | dark).
   const [theme, setTheme] = useState<ThemeMode>(readThemePref);
+  const [layoutHint] = useState(readLayoutHint);
   useEffect(() => {
     if (theme === 'auto') delete document.documentElement.dataset.theme;
     else document.documentElement.dataset.theme = theme;
@@ -183,6 +185,10 @@ export function App(): ReactElement {
 
   // Mutable state for screen captures, live MJPEG, AX cache, and interactions.
   const [dimsMap, setDimsMap] = useState<Record<string, [number, number]>>({});
+
+  useEffect(() => {
+    if (data) saveLayoutHint(data, selectedDevice, dimsMap);
+  }, [data, selectedDevice, dimsMap]);
   const [frame, setFrame] = useState<FrameState | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [shotErr, setShotErr] = useState<string | null>(null);
@@ -828,11 +834,10 @@ export function App(): ReactElement {
     <>
       <SvgDefs />
       <div className="app-shell">
-        <BrandHeader version={data?.version} />
-
         <Lineup
           loaded={Boolean(data)}
           syncErr={syncErr}
+          layoutHint={layoutHint}
           devices={devices}
           hostLocks={hostLocks}
           leases={leases}
@@ -842,6 +847,7 @@ export function App(): ReactElement {
         />
 
         <UtilBar
+          loaded={Boolean(data)}
           refreshing={manualRefreshing}
           syncErr={syncErr}
           syncedAt={syncedAt}
@@ -851,6 +857,8 @@ export function App(): ReactElement {
         />
 
         <Stage
+          loaded={Boolean(data)}
+          layoutHint={layoutHint}
           device={selectedDevice}
           lease={selectedLease}
           dimsMap={dimsMap}
@@ -959,6 +967,7 @@ export function App(): ReactElement {
             <div className="body scroll" id="device-body" ref={deviceBodyRef}>
               <DeviceTab
                 loaded={Boolean(data)}
+                meterHintCount={layoutHint.selected.meterCount}
                 device={selectedDevice}
                 lease={selectedLease}
                 dimsMap={dimsMap}
@@ -978,6 +987,7 @@ export function App(): ReactElement {
             hidden={tab !== 'elements'}
           >
             <ElementsTab
+              loaded={Boolean(data)}
               device={selectedDevice}
               ax={selectedAx}
               dimsMap={dimsMap}
@@ -1033,6 +1043,11 @@ export function App(): ReactElement {
               onToolSetChange={(next) => void setToolSetParam(next)}
             />
           </section>
+
+          <PanelFooter
+            version={data?.version ?? layoutHint.version}
+            loaded={Boolean(data)}
+          />
         </aside>
       </div>
     </>

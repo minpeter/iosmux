@@ -26,7 +26,32 @@ export function SessionsTab({
   onReleaseLease: (deviceId: string) => void;
 }): ReactElement {
   if (!loaded) {
-    return <p className="empty">Waiting for the first sync.</p>;
+    return (
+      <div className="skel-panel" aria-busy="true" data-skeleton="true">
+        <section className="sec" aria-hidden="true">
+          <div className="sec-h">
+            <h3>Services</h3>
+          </div>
+          <span className="skel skel-val" style={{ width: '58%' }} data-skeleton="true" />
+        </section>
+        <section className="sec" aria-hidden="true">
+          <div className="sec-h">
+            <h3>Leases</h3>
+          </div>
+          <span className="skel skel-val" style={{ width: '52%' }} data-skeleton="true" />
+        </section>
+        <section className="sec" aria-hidden="true">
+          <div className="sec-h">
+            <h3>Host locks</h3>
+          </div>
+          <div className="skel-stack">
+            <span className="skel skel-val" style={{ width: '44%' }} data-skeleton="true" />
+            <span className="skel skel-val" style={{ width: '82%' }} data-skeleton="true" />
+            <span className="skel skel-val" style={{ width: '74%' }} data-skeleton="true" />
+          </div>
+        </section>
+      </div>
+    );
   }
 
   return (

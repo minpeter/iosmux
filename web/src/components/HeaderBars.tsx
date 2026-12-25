@@ -3,20 +3,42 @@ import { Icon } from '@/components/SvgDefs';
 import { clock } from '@/lib/format';
 import type { ThemeMode } from '@/types';
 
-export function BrandHeader({ version }: { version?: string }): ReactElement {
+/**
+ * Brand wordmark & version anchored in the right inspector panel footer.
+ * Pure typographic wordmark (zero invented SVG logo).
+ */
+export function PanelFooter({
+  version,
+  loaded,
+}: {
+  version?: string;
+  loaded: boolean;
+}): ReactElement {
+  const versionLabel = version ? (version.startsWith('v') ? version : `v${version}`) : null;
   return (
-    <header className="brand">
+    <footer className="panel-foot" aria-label="Application version">
       <h1>iosmux</h1>
-      {version ? (
-        <p className="ver mono" id="version">
-          {version.startsWith('v') ? version : `v${version}`}
-        </p>
+      {versionLabel ? (
+        <span className="ver mono" id="version">
+          {versionLabel}
+        </span>
+      ) : !loaded ? (
+        <span
+          className="skel skel-ver"
+          data-skeleton="true"
+          aria-hidden="true"
+        />
       ) : null}
-    </header>
+    </footer>
   );
 }
 
+/**
+ * Quiet right-column utility bar: exception-only status indicator (dot appears only
+ * on error or active probe, avoiding permanent green-dot clutter) plus refresh and theme controls.
+ */
 export function UtilBar({
+  loaded,
   refreshing,
   syncErr,
   syncedAt,
@@ -24,6 +46,7 @@ export function UtilBar({
   onRefresh,
   onCycleTheme,
 }: {
+  loaded: boolean;
   refreshing: boolean;
   syncErr: string | null;
   syncedAt: Date | null;
@@ -31,6 +54,9 @@ export function UtilBar({
   onRefresh: () => void;
   onCycleTheme: () => void;
 }): ReactElement {
+  const isInitialLoading = !loaded && !syncErr;
+  const showDot = Boolean(syncErr || refreshing);
+
   const syncText = refreshing
     ? 'Syncing…'
     : syncErr
@@ -39,24 +65,36 @@ export function UtilBar({
         : 'Offline'
       : syncedAt
         ? clock(syncedAt)
-        : 'Connecting…';
+        : '';
 
   const syncTitle = syncErr
     ? `Sync failed: ${syncErr}`
     : syncedAt
       ? `Last synced at ${clock(syncedAt)}`
-      : 'Connecting to iosmux';
+      : 'Syncing devices';
 
   const themeLabel = `Theme: ${theme === 'auto' ? 'match system' : theme}`;
 
   return (
     <div className="util">
       <p id="sync" role="status" className={syncErr ? 'bad' : undefined} title={syncTitle}>
-        <i
-          className={`sync-dot${syncErr ? ' is-bad' : syncedAt && !refreshing ? ' is-ok' : ''}`}
-          aria-hidden="true"
-        />
-        <span>{syncText}</span>
+        {isInitialLoading ? (
+          <span
+            className="skel skel-sync"
+            data-skeleton="true"
+            aria-label="Syncing devices"
+          />
+        ) : (
+          <>
+            {showDot ? (
+              <i
+                className={`sync-dot${syncErr ? ' is-bad' : ' is-busy'}`}
+                aria-hidden="true"
+              />
+            ) : null}
+            <span>{syncText}</span>
+          </>
+        )}
       </p>
       <button
         type="button"

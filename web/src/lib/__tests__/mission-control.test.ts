@@ -17,6 +17,7 @@ import {
   formOf,
   frameMetrics,
 } from '@/lib/geometry';
+import { buildLayoutHint, DEFAULT_LAYOUT_HINT } from '@/lib/layoutHint';
 
 describe('format helpers', () => {
   it('guards serve-sim strictly on serve_sim_supported === true', () => {
@@ -208,5 +209,57 @@ describe('geometry helpers', () => {
     // Click at exact center of frame (left 50 + 100, top 20 + 100 + 100)
     expect(computePointAt(150, 220, imgRect, 400, 400)).toEqual({ x: 200, y: 200 });
     expect(computePlace({ x: 200, y: 200 }, imgRect, 400, 400)).toEqual({ left: 100, top: 200 });
+  });
+});
+
+describe('layoutHint', () => {
+  it('derives non-sensitive fleet skeleton geometry from overview payloads', () => {
+    const hint = buildLayoutHint(
+      {
+        version: '0.15.0',
+        devices: [
+          {
+            id: 'sim-iphone',
+            driver: 'sim',
+            kind: 'iphone_sim',
+            host: 'macbox',
+            point_width: 402,
+            point_height: 874,
+            serve_sim_supported: false,
+          },
+          {
+            id: 'usb-iphone',
+            driver: 'usb',
+            kind: 'physical_iphone',
+            point_width: 402,
+            point_height: 874,
+            details: ['ram_free=40% (6400/16000 MiB, gate>=15%)'],
+          },
+        ],
+        host_locks: [{ host: 'macbox', transport: 'ssh', max_concurrent_sims: 2 }],
+      },
+      {
+        id: 'usb-iphone',
+        driver: 'usb',
+        kind: 'physical_iphone',
+        point_width: 402,
+        point_height: 874,
+        details: ['ram_free=40% (6400/16000 MiB, gate>=15%)'],
+      },
+      {},
+    );
+    expect(hint).not.toBeNull();
+    expect(hint?.version).toBe('0.15.0');
+    expect(hint?.racks).toHaveLength(2);
+    expect(hint?.racks[0]).toMatchObject({ host: 'macbox', hasLock: true, slotCount: 2 });
+    expect(hint?.racks[1].devices[0].selected).toBe(true);
+    expect(hint?.selected).toMatchObject({
+      kind: 'physical_iphone',
+      pw: 402,
+      ph: 874,
+      hasStreamAction: false,
+      meterCount: 1,
+    });
+    expect(DEFAULT_LAYOUT_HINT.racks).toHaveLength(2);
   });
 });

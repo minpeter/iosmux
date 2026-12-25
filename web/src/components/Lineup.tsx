@@ -4,6 +4,7 @@ import { DeviceSilhouette } from '@/components/DeviceSilhouette';
 import { Icon } from '@/components/SvgDefs';
 import { hostBusy, statusOf, toneOf } from '@/lib/format';
 import { sizeOfDevice } from '@/lib/geometry';
+import type { LayoutHint } from '@/lib/layoutHint';
 import type { DeviceOverview, HostLockOverview, LeaseOverview } from '@/types';
 
 function compactHostBusy(label: string): string {
@@ -15,6 +16,7 @@ function compactHostBusy(label: string): string {
 export function Lineup({
   loaded,
   syncErr,
+  layoutHint,
   devices,
   hostLocks,
   leases,
@@ -24,6 +26,7 @@ export function Lineup({
 }: {
   loaded: boolean;
   syncErr: string | null;
+  layoutHint: LayoutHint;
   devices: DeviceOverview[];
   hostLocks: HostLockOverview[];
   leases: LeaseOverview[];
@@ -42,11 +45,79 @@ export function Lineup({
   }, []);
 
   if (!loaded) {
+    if (syncErr) {
+      return (
+        <nav className="lineup" id="lineup" aria-label="Devices">
+          <p className="blank">{`Can’t reach iosmux: ${syncErr}. Retrying…`}</p>
+        </nav>
+      );
+    }
+
+    const totalHintDevices = layoutHint.racks.reduce((sum, r) => sum + r.devices.length, 0);
+    const room =
+      totalHintDevices > 12 ? 32 : viewportH < 760 || totalHintDevices > 8 ? 40 : 48;
+    const tallest = Math.max(
+      1,
+      ...layoutHint.racks.flatMap((r) => r.devices.map((d) => d.ph)),
+    );
+
     return (
-      <nav className="lineup" id="lineup" aria-label="Devices">
-        <p className="blank">
-          {syncErr ? `Can’t reach iosmux: ${syncErr}. Retrying…` : 'Reading devices…'}
-        </p>
+      <nav
+        className="lineup is-loading"
+        id="lineup"
+        aria-label="Devices"
+        aria-busy="true"
+        data-skeleton="true"
+      >
+        {layoutHint.racks.map((rack, rIdx) => (
+          <section
+            key={`sk-rack-${rIdx}`}
+            className="rack"
+            style={{ '--n': rack.devices.length } as CSSProperties}
+            aria-hidden="true"
+          >
+            <header>
+              <span
+                className="skel skel-host"
+                data-skeleton="true"
+                style={{ width: rIdx === 0 ? 52 : 76 }}
+              />
+              {rack.hasLock && rack.slotCount > 0 ? (
+                <span className="pips skel-pips">
+                  {Array.from({ length: Math.min(rack.slotCount, 6) }, (_, pIdx) => (
+                    <i key={pIdx} />
+                  ))}
+                </span>
+              ) : null}
+            </header>
+            <div className="cells">
+              {rack.devices.map((d, dIdx) => (
+                <div
+                  key={`sk-cell-${rIdx}-${dIdx}`}
+                  className={`cell cell-skel${d.selected ? ' is-selected-skel' : ''}`}
+                  data-skeleton="true"
+                >
+                  <span className="sil" style={{ height: room + 8 }}>
+                    <DeviceSilhouette
+                      kind={d.kind}
+                      width={d.pw}
+                      height={d.ph}
+                      room={room}
+                      tallest={tallest}
+                      skeleton
+                    />
+                  </span>
+                  <span className="nm">
+                    <span className="skel skel-nm" data-skeleton="true" />
+                  </span>
+                  <span className="st">
+                    <span className="skel skel-st" data-skeleton="true" />
+                  </span>
+                </div>
+              ))}
+            </div>
+          </section>
+        ))}
       </nav>
     );
   }
@@ -70,7 +141,7 @@ export function Lineup({
     else racks.set(key, [d]);
   }
 
-  const room = devices.length > 12 ? 30 : viewportH < 760 || devices.length > 8 ? 38 : 46;
+  const room = devices.length > 12 ? 32 : viewportH < 760 || devices.length > 8 ? 40 : 48;
   const tallest = Math.max(...devices.map((d) => sizeOfDevice(d, dimsMap)[1]));
   let n = 0;
 
@@ -103,15 +174,19 @@ export function Lineup({
                 const lease = leases.find((l) => l.device_id === d.id);
                 const [w, ht] = sizeOfDevice(d, dimsMap);
                 const selected = d.id === selectedId;
+                const tone = toneOf(d);
+                const status = statusOf(d);
+                const showStatusDot =
+                  tone === 'ready' || tone === 'degraded' || tone === 'unavailable';
                 return (
                   <button
                     key={d.id}
                     type="button"
-                    className={`cell is-${toneOf(d)}`}
+                    className={`cell is-${tone}`}
                     data-id={d.id}
                     data-n={hotkey}
                     aria-pressed={selected ? 'true' : 'false'}
-                    title={`${d.id}${hotkey < 10 ? ` (press ${hotkey})` : ''}`}
+                    aria-label={`${d.id}, ${status}${lease ? ', leased' : ''}${hotkey < 10 ? `, press ${hotkey}` : ''}`}
                     onClick={() => onSelect(d.id)}
                   >
                     <span className="sil" style={{ height: room + 8 }}>
@@ -121,6 +196,8 @@ export function Lineup({
                         height={ht}
                         room={room}
                         tallest={tallest}
+                        tone={tone}
+                        selected={selected}
                       />
                     </span>
                     <span className="nm">{d.id}</span>
@@ -130,8 +207,10 @@ export function Lineup({
                           <Icon name="lock" />
                           <span className="sr">Leased,</span>
                         </>
+                      ) : showStatusDot ? (
+                        <i className={`st-dot is-${tone}`} aria-hidden="true" />
                       ) : null}
-                      {statusOf(d)}
+                      {status}
                     </span>
                   </button>
                 );

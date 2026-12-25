@@ -11,17 +11,82 @@ export function Icon({ name, className }: { name: IconName; className?: string }
 }
 
 /**
- * Minimal hidden SVG icon sprite shared across Mission Control controls.
+ * Shared SVG icon sprite and precision hardware material gradients for Apple
+ * device silhouettes in the Mission Control shelf.
  */
 export function SvgDefs(): ReactElement {
   return (
     <svg
       width={0}
       height={0}
-      style={{ position: 'absolute' }}
+      style={{ position: 'absolute', pointerEvents: 'none' }}
       aria-hidden="true"
       focusable="false"
     >
+      <defs>
+        {/* Brushed titanium / anodized aluminum chassis gradients */}
+        <linearGradient id="hw-chassis" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="var(--hw-metal-hi)" />
+          <stop offset="48%" stopColor="var(--hw-metal-mid)" />
+          <stop offset="100%" stopColor="var(--hw-metal-lo)" />
+        </linearGradient>
+        <linearGradient id="hw-chassis-active" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="var(--hw-metal-sel-hi)" />
+          <stop offset="50%" stopColor="var(--hw-metal-sel-mid)" />
+          <stop offset="100%" stopColor="var(--hw-metal-sel-lo)" />
+        </linearGradient>
+        <linearGradient id="hw-rim" x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stopColor="var(--hw-rim-hi)" />
+          <stop offset="100%" stopColor="var(--hw-rim-lo)" />
+        </linearGradient>
+
+        {/* Awake OLED glass: quiet studio titanium-sapphire aurora (no flat neon fill) */}
+        <linearGradient id="hw-glass-ready" x1="15%" y1="0%" x2="85%" y2="100%">
+          <stop offset="0%" stopColor="var(--hw-ready-top)" />
+          <stop offset="52%" stopColor="var(--hw-ready-mid)" />
+          <stop offset="100%" stopColor="var(--hw-ready-bot)" />
+        </linearGradient>
+
+        {/* Sleeping / parked laminated obsidian glass */}
+        <linearGradient id="hw-glass-parked" x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stopColor="var(--hw-sleep-top)" />
+          <stop offset="100%" stopColor="var(--hw-sleep-bot)" />
+        </linearGradient>
+
+        {/* Degraded: dimmed charcoal OLED with restrained warm-amber floor */}
+        <linearGradient id="hw-glass-degraded" x1="15%" y1="0%" x2="85%" y2="100%">
+          <stop offset="0%" stopColor="var(--hw-warn-top)" />
+          <stop offset="100%" stopColor="var(--hw-warn-bot)" />
+        </linearGradient>
+
+        {/* Unavailable: quiet dimmed obsidian glass (state read via dot + label) */}
+        <linearGradient id="hw-glass-unavailable" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="var(--hw-unavail-top)" />
+          <stop offset="100%" stopColor="var(--hw-unavail-bot)" />
+        </linearGradient>
+
+        {/* Subtle diagonal laminated-glass specular sheen */}
+        <linearGradient id="hw-sheen" x1="0%" y1="0%" x2="85%" y2="75%">
+          <stop offset="0%" stopColor="#ffffff" stopOpacity="0.22" />
+          <stop offset="36%" stopColor="#ffffff" stopOpacity="0.06" />
+          <stop offset="62%" stopColor="#ffffff" stopOpacity="0" />
+        </linearGradient>
+
+        {/* Apple Watch contoured fluoroelastomer strap */}
+        <linearGradient id="hw-strap" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stopColor="var(--hw-strap-edge)" />
+          <stop offset="50%" stopColor="var(--hw-strap-mid)" />
+          <stop offset="100%" stopColor="var(--hw-strap-edge)" />
+        </linearGradient>
+
+        {/* Apple Vision Pro laminated curved visor highlight */}
+        <linearGradient id="hw-visor-sheen" x1="12%" y1="0%" x2="72%" y2="85%">
+          <stop offset="0%" stopColor="#ffffff" stopOpacity="0.26" />
+          <stop offset="32%" stopColor="#ffffff" stopOpacity="0.07" />
+          <stop offset="58%" stopColor="#ffffff" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+
       <symbol id="i-sync" viewBox="0 0 16 16">
         <path d="M13.5 8a5.5 5.5 0 1 1-1.7-4M13.5 1.8v2.9h-2.9" />
       </symbol>

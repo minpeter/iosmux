@@ -1,4 +1,4 @@
-import type { ReactElement } from 'react';
+import { type ReactElement, useState } from 'react';
 import { ActionButton } from '@/components/Controls';
 import { Icon } from '@/components/SvgDefs';
 import {
@@ -12,6 +12,11 @@ import {
 } from '@/lib/format';
 import { sizeOfDevice } from '@/lib/geometry';
 import type { DetailEntry, DeviceOverview, LeaseOverview, MeterSpec } from '@/types';
+
+/** Insert soft wrap opportunity after compact commas so long RSD service lists wrap cleanly between tokens. */
+function wrapFriendly(text: string): string {
+  return text.replace(/,(?=\S)/g, ',\u200b');
+}
 
 export function LeaseRow({
   lease,
@@ -67,6 +72,7 @@ export function LeaseRow({
 
 export function DeviceTab({
   loaded,
+  meterHintCount = 0,
   device,
   lease,
   dimsMap,
@@ -76,6 +82,7 @@ export function DeviceTab({
   onCopy,
 }: {
   loaded: boolean;
+  meterHintCount?: number;
   device: DeviceOverview | null;
   lease: LeaseOverview | null;
   dimsMap: Record<string, [number, number]>;
@@ -84,12 +91,84 @@ export function DeviceTab({
   onReleaseLease: (deviceId: string) => void;
   onCopy: (text: string, what: string) => void;
 }): ReactElement {
-  if (!device) {
+  const [diagOpen, setDiagOpen] = useState(false);
+
+  if (!loaded) {
     return (
-      <p className="empty">
-        {loaded ? 'Select a device to inspect it.' : 'Waiting for first sync.'}
-      </p>
+      <div className="skel-panel" aria-busy="true" data-skeleton="true">
+        <section className="sec">
+          <div className="sec-h">
+            <h3>Device</h3>
+          </div>
+          <dl className="kv" aria-hidden="true">
+            <div>
+              <dt>Status</dt>
+              <dd>
+                <span className="skel skel-val" style={{ width: 64 }} data-skeleton="true" />
+              </dd>
+            </div>
+            <div>
+              <dt>Model</dt>
+              <dd className="skel-stack">
+                <span className="skel skel-val" style={{ width: '92%' }} data-skeleton="true" />
+                <span className="skel skel-val" style={{ width: '74%' }} data-skeleton="true" />
+              </dd>
+            </div>
+            <div>
+              <dt>Host</dt>
+              <dd>
+                <span className="skel skel-val" style={{ width: '68%' }} data-skeleton="true" />
+              </dd>
+            </div>
+            <div>
+              <dt>Screen</dt>
+              <dd>
+                <span className="skel skel-val" style={{ width: 92 }} data-skeleton="true" />
+              </dd>
+            </div>
+            <div>
+              <dt>UDID</dt>
+              <dd>
+                <span className="skel skel-val" style={{ width: '84%' }} data-skeleton="true" />
+              </dd>
+            </div>
+          </dl>
+        </section>
+
+        {meterHintCount > 0 ? (
+          <section className="sec" aria-hidden="true">
+            <div className="sec-h">
+              <h3>Host</h3>
+            </div>
+            {Array.from({ length: meterHintCount }, (_, i) => (
+              <div key={i} className="meter">
+                <p>
+                  <span className="skel skel-val" style={{ width: 56 }} data-skeleton="true" />
+                  <span className="skel skel-val" style={{ width: 108 }} data-skeleton="true" />
+                </p>
+                <div className="bar">
+                  <span className="skel skel-bar" data-skeleton="true" />
+                </div>
+              </div>
+            ))}
+          </section>
+        ) : null}
+
+        <section className="sec" aria-hidden="true">
+          <div className="sec-h">
+            <span className="diag-title">
+              <Icon name="chevron" className="chev" />
+              <h3>Diagnostics</h3>
+            </span>
+            <span className="skel skel-val" style={{ width: 48 }} data-skeleton="true" />
+          </div>
+        </section>
+      </div>
     );
+  }
+
+  if (!device) {
+    return <p className="empty">Select a device to inspect it.</p>;
   }
 
   const all = (device.details || []).flatMap(parseDetail);
@@ -154,7 +233,7 @@ export function DeviceTab({
           {summary ? (
             <div>
               <dt>Model</dt>
-              <dd>{summary}</dd>
+              <dd>{wrapFriendly(summary)}</dd>
             </div>
           ) : null}
           <div>
@@ -212,7 +291,11 @@ export function DeviceTab({
       ) : null}
 
       <section className="sec">
-        <details className="diag-disclosure">
+        <details
+          className="diag-disclosure"
+          open={diagOpen}
+          onToggle={(ev) => setDiagOpen(ev.currentTarget.open)}
+        >
           <summary className="sec-h">
             <span className="diag-title">
               <Icon name="chevron" className="chev" />
@@ -233,28 +316,30 @@ export function DeviceTab({
               </button>
             ) : null}
           </summary>
-          {rows.length ? (
-            <dl className="kv">
-              {rows.map((e, idx) =>
-                e.k ? (
-                  <div key={idx} className={e.sub ? 'sub' : undefined}>
-                    <dt>
-                      <span className="mono">{e.k}</span>
-                    </dt>
-                    <dd>{e.v}</dd>
-                  </div>
-                ) : (
-                  <div key={idx}>
-                    <dd style={{ gridColumn: '1 / -1' }}>{e.v}</dd>
-                  </div>
-                ),
-              )}
-            </dl>
-          ) : (
-            <p className="none">
-              {all.length ? 'Nothing else reported.' : 'No diagnostics reported.'}
-            </p>
-          )}
+          {diagOpen ? (
+            rows.length ? (
+              <dl className="kv">
+                {rows.map((e, idx) =>
+                  e.k ? (
+                    <div key={idx} className={e.sub ? 'sub' : undefined}>
+                      <dt>
+                        <span className="mono">{e.k}</span>
+                      </dt>
+                      <dd>{wrapFriendly(e.v)}</dd>
+                    </div>
+                  ) : (
+                    <div key={idx}>
+                      <dd style={{ gridColumn: '1 / -1' }}>{wrapFriendly(e.v)}</dd>
+                    </div>
+                  ),
+                )}
+              </dl>
+            ) : (
+              <p className="none">
+                {all.length ? 'Nothing else reported.' : 'No diagnostics reported.'}
+              </p>
+            )
+          ) : null}
         </details>
       </section>
     </div>

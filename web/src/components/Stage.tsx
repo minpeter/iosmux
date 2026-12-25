@@ -29,6 +29,7 @@ import {
   frameMetrics,
   sizeOfDevice,
 } from '@/lib/geometry';
+import type { LayoutHint } from '@/lib/layoutHint';
 import {
   FPS_CHOICES,
   type DeviceOverview,
@@ -45,6 +46,8 @@ export interface PingItem {
 }
 
 export function Stage({
+  loaded,
+  layoutHint,
   device,
   lease,
   dimsMap,
@@ -75,6 +78,8 @@ export function Stage({
   onTapAt,
   onDismissToast,
 }: {
+  loaded: boolean;
+  layoutHint: LayoutHint;
   device: DeviceOverview | null;
   lease: LeaseOverview | null;
   dimsMap: Record<string, [number, number]>;
@@ -143,13 +148,18 @@ export function Stage({
     return () => ro.disconnect();
   }, [onCursorChange]);
 
-  const pointDims = useMemo<[number, number]>(
-    () => (frame ? [frame.pw, frame.ph] : sizeOfDevice(device, dimsMap)),
-    [frame, device, dimsMap],
-  );
+  const isLoading = !loaded;
+
+  const pointDims = useMemo<[number, number]>(() => {
+    if (frame) return [frame.pw, frame.ph];
+    if (device) return sizeOfDevice(device, dimsMap);
+    return [layoutHint.selected.pw, layoutHint.selected.ph];
+  }, [frame, device, dimsMap, layoutHint.selected.pw, layoutHint.selected.ph]);
+
+  const activeKind = device?.kind ?? (isLoading ? layoutHint.selected.kind : undefined);
 
   const layout = useMemo(() => {
-    if (!device || canvasSize.width <= 0 || canvasSize.height <= 0) return null;
+    if ((!device && !isLoading) || canvasSize.width <= 0 || canvasSize.height <= 0) return null;
     let [w, ht] = pointDims;
     if (frame && frame.nw > 0 && frame.nh > 0) {
       const ar = frame.nw / frame.nh;
@@ -158,7 +168,7 @@ export function Stage({
         [w, ht] = ar > 1 ? [long, long / ar] : [long * ar, long];
       }
     }
-    const form = formOf(device.kind, w, ht);
+    const form = formOf(activeKind, w, ht);
     const metrics = frameMetrics(form, w, ht);
     const chromePx = metrics.bezel * 2 + 2;
     const availW = Math.max(40, canvasSize.width - chromePx);
@@ -169,13 +179,14 @@ export function Stage({
     const innerRadius = Math.max(4, Math.min(34, Math.round(metrics.innerRadiusPt * k)));
     const outerRadius = innerRadius + metrics.bezel;
     return {
+      form,
       screenW,
       screenH,
       bezel: metrics.bezel,
       innerRadius,
       outerRadius,
     };
-  }, [device, pointDims, frame, canvasSize]);
+  }, [device, isLoading, activeKind, pointDims, frame, canvasSize]);
 
   const localImgRect = useMemo(
     () =>
@@ -207,6 +218,7 @@ export function Stage({
   };
 
   const handleScreenClick = (ev: MouseEvent<HTMLDivElement>) => {
+    if (!device) return;
     const up = lastPointerUpRef.current;
     const at =
       up && Math.abs(up.clientX - ev.clientX) <= 1 && Math.abs(up.clientY - ev.clientY) <= 1
@@ -226,7 +238,7 @@ export function Stage({
   };
 
   const handleScreenKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
-    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (!device || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     const go = ev.key === 'Enter' || ev.key === ' ';
     const stepMap: Record<string, [number, number]> = {
       ArrowLeft: [-1, 0],
@@ -313,29 +325,51 @@ export function Stage({
   const summaryText = device?.summary ? tidySummary(device.summary) : '';
 
   return (
-    <main className="stage" aria-label="Device stage">
+    <main className="stage" aria-label="Device stage" aria-busy={isLoading ? 'true' : undefined}>
       <div className="stage-bar">
         <div className="ident">
-          <div className="ident-row">
-            <h2 id="st-name">{device ? device.id : 'No device selected'}</h2>
-            {lease ? (
-              <span className="ident-lock" title={`Leased by ${lease.owner}`}>
-                <Icon name="lock" />
-              </span>
-            ) : null}
-          </div>
-          <p id="st-sub" title={device?.summary || ''}>
-            {device ? (
-              <>
-                {summaryText || statusOf(device)}
-                {device.host ? ` · ${device.host}` : ''}
-              </>
-            ) : null}
-          </p>
+          {isLoading ? (
+            <div className="ident-skel" data-skeleton="true" aria-hidden="true">
+              <span className="skel skel-h2" data-skeleton="true" />
+              <span className="skel skel-sub" data-skeleton="true" />
+            </div>
+          ) : (
+            <>
+              <div className="ident-row">
+                <h2 id="st-name">{device ? device.id : 'No device selected'}</h2>
+                {lease ? (
+                  <span className="ident-lock" title={`Leased by ${lease.owner}`}>
+                    <Icon name="lock" />
+                  </span>
+                ) : null}
+              </div>
+              <p id="st-sub" title={device?.summary || ''}>
+                {device ? (
+                  <>
+                    {summaryText || statusOf(device)}
+                    {device.host ? ` · ${device.host}` : ''}
+                  </>
+                ) : null}
+              </p>
+            </>
+          )}
         </div>
 
         <div className="acts" id="acts">
-          {device ? (
+          {isLoading ? (
+            <div className="acts-skel" data-skeleton="true" aria-hidden="true">
+              <span className="skel skel-btn" style={{ width: 76 }} data-skeleton="true" />
+              {layoutHint.selected.hasStreamAction ? (
+                <span className="skel skel-btn" style={{ width: 96 }} data-skeleton="true" />
+              ) : null}
+              <span className="skel skel-btn" style={{ width: 64 }} data-skeleton="true" />
+              <span
+                className="skel skel-btn is-primary-skel"
+                style={{ width: 76 }}
+                data-skeleton="true"
+              />
+            </div>
+          ) : device ? (
             <>
               {!live && (frame || capturing) ? (
                 <ActionButton
@@ -364,11 +398,16 @@ export function Stage({
                 type="button"
                 className="btn live"
                 data-act="toggle-live"
+                data-gestalt-live-status="true"
                 aria-pressed={live ? 'true' : 'false'}
                 title={live ? 'Stop live MJPEG stream (L)' : 'Start live MJPEG stream (L)'}
                 onClick={onToggleLive}
               >
-                <i className="live-dot" aria-hidden="true" />
+                <i
+                  className="live-dot"
+                  data-gestalt-live-status="true"
+                  aria-hidden="true"
+                />
                 Live
               </button>
               {live ? (
@@ -418,18 +457,36 @@ export function Stage({
 
       <div className="canvas" id="canvas" ref={canvasRef}>
         <div
-          className="device-frame"
+          className={`device-frame${isLoading ? ' is-loading' : ''}`}
           id="device"
-          hidden={!device || !layout}
+          data-form={layout?.form}
+          data-skeleton={isLoading ? 'true' : undefined}
+          hidden={(!device && !isLoading) || !layout}
           style={frameStyle}
         >
+          {/* Ultra-minimal machined Apple hardware side keys (zero impact on .screen rect) */}
+          {layout?.form === 'phone' ? (
+            <>
+              <span className="hw-key hw-key-action" aria-hidden="true" />
+              <span className="hw-key hw-key-vol-up" aria-hidden="true" />
+              <span className="hw-key hw-key-vol-dn" aria-hidden="true" />
+              <span className="hw-key hw-key-power" aria-hidden="true" />
+            </>
+          ) : layout?.form === 'watch' ? (
+            <>
+              <span className="hw-key hw-key-crown" aria-hidden="true" />
+              <span className="hw-key hw-key-side" aria-hidden="true" />
+            </>
+          ) : null}
+
           <div
             className="screen"
             id="screen"
             ref={screenRef}
-            tabIndex={0}
-            role={frame ? 'application' : 'button'}
+            tabIndex={device ? 0 : -1}
+            role={device ? (frame ? 'application' : 'button') : undefined}
             aria-label={screenAriaLabel}
+            aria-hidden={isLoading ? 'true' : undefined}
             data-live={frame ? '1' : '0'}
             style={screenStyle}
             onPointerUp={handlePointerUp}
@@ -439,85 +496,95 @@ export function Stage({
             onBlur={() => onCursorChange(null)}
             onKeyDown={handleScreenKeyDown}
           >
-            {live && liveUrl ? (
-              <img
-                key={`live-${liveKey}`}
-                ref={liveImgRef}
-                src={liveUrl}
-                alt=""
-                draggable={false}
-                style={{ visibility: liveConnecting ? 'hidden' : 'visible' }}
-                onLoad={(ev) => onLiveLoad(ev.currentTarget)}
-                onError={onLiveError}
-              />
-            ) : frame && !frame.live ? (
-              <img src={frame.src} alt="" draggable={false} />
-            ) : null}
+            {isLoading ? (
+              <div className="off off-skel" data-skeleton="true">
+                <span className="skel skel-screen-icon" data-skeleton="true" />
+                <span className="skel skel-screen-line" data-skeleton="true" />
+                <span className="skel skel-screen-meta" data-skeleton="true" />
+              </div>
+            ) : (
+              <>
+                {live && liveUrl ? (
+                  <img
+                    key={`live-${liveKey}`}
+                    ref={liveImgRef}
+                    src={liveUrl}
+                    alt=""
+                    draggable={false}
+                    style={{ visibility: liveConnecting ? 'hidden' : 'visible' }}
+                    onLoad={(ev) => onLiveLoad(ev.currentTarget)}
+                    onError={onLiveError}
+                  />
+                ) : frame && !frame.live ? (
+                  <img src={frame.src} alt="" draggable={false} />
+                ) : null}
 
-            <div className="off" id="off" hidden={Boolean(frame)}>
-              {!frame ? (
-                <>
-                  <Icon name="frame" />
-                  {liveConnecting ? (
+                <div className="off" id="off" hidden={Boolean(frame)}>
+                  {!frame ? (
                     <>
-                      <b>Connecting live stream…</b>
-                      <span>{mjpegFps} fps MJPEG</span>
+                      <Icon name="frame" />
+                      {liveConnecting ? (
+                        <>
+                          <b>Connecting live stream…</b>
+                          <span>{mjpegFps} fps MJPEG</span>
+                        </>
+                      ) : capturing ? (
+                        <b>Capturing…</b>
+                      ) : shotErr ? (
+                        <>
+                          <b>Capture failed</b>
+                          <span>{shotErr}</span>
+                          <span>Click to try again</span>
+                        </>
+                      ) : (
+                        <>
+                          <b>Click to capture</b>
+                          <span>{fallbackSize.map(num).join(' × ')} pt</span>
+                        </>
+                      )}
                     </>
-                  ) : capturing ? (
-                    <b>Capturing…</b>
-                  ) : shotErr ? (
+                  ) : null}
+                </div>
+
+                <div className="cross" id="cross" hidden={!cursor || !cursorPos}>
+                  {cursor && cursorPos ? (
                     <>
-                      <b>Capture failed</b>
-                      <span>{shotErr}</span>
-                      <span>Click to try again</span>
+                      <i className="cx" style={{ left: cursorPos.left }} />
+                      <i className="cy" style={{ top: cursorPos.top }} />
+                      <output
+                        style={{
+                          left: cursorPos.left,
+                          top: cursorPos.top,
+                          transform: `translate(${cursor.x > pointDims[0] / 2 ? 'calc(-100% - 9px)' : '9px'}, ${cursor.y > pointDims[1] / 2 ? 'calc(-100% - 9px)' : '9px'})`,
+                        }}
+                      >
+                        {`${num(cursor.x)}, ${num(cursor.y)}`}
+                      </output>
                     </>
-                  ) : (
-                    <>
-                      <b>Click to capture</b>
-                      <span>{fallbackSize.map(num).join(' × ')} pt</span>
-                    </>
-                  )}
-                </>
-              ) : null}
-            </div>
+                  ) : null}
+                </div>
 
-            <div className="cross" id="cross" hidden={!cursor || !cursorPos}>
-              {cursor && cursorPos ? (
-                <>
-                  <i className="cx" style={{ left: cursorPos.left }} />
-                  <i className="cy" style={{ top: cursorPos.top }} />
-                  <output
-                    style={{
-                      left: cursorPos.left,
-                      top: cursorPos.top,
-                      transform: `translate(${cursor.x > pointDims[0] / 2 ? 'calc(-100% - 9px)' : '9px'}, ${cursor.y > pointDims[1] / 2 ? 'calc(-100% - 9px)' : '9px'})`,
-                    }}
-                  >
-                    {`${num(cursor.x)}, ${num(cursor.y)}`}
-                  </output>
-                </>
-              ) : null}
-            </div>
-
-            <div
-              className="spot"
-              id="spot"
-              hidden={!spotPos}
-              style={spotPos ? { left: spotPos.left, top: spotPos.top } : undefined}
-            />
-
-            {pings.map((ping) => {
-              const pos = computePlace(ping.point, localImgRect, pointDims[0], pointDims[1]);
-              return (
-                <span
-                  key={ping.id}
-                  className="ping"
-                  style={{ left: pos.left, top: pos.top }}
+                <div
+                  className="spot"
+                  id="spot"
+                  hidden={!spotPos}
+                  style={spotPos ? { left: spotPos.left, top: spotPos.top } : undefined}
                 />
-              );
-            })}
 
-            <div className="scan" id="scan" hidden={!(capturing || liveConnecting)} />
+                {pings.map((ping) => {
+                  const pos = computePlace(ping.point, localImgRect, pointDims[0], pointDims[1]);
+                  return (
+                    <span
+                      key={ping.id}
+                      className="ping"
+                      style={{ left: pos.left, top: pos.top }}
+                    />
+                  );
+                })}
+
+                <div className="scan" id="scan" hidden={!(capturing || liveConnecting)} />
+              </>
+            )}
           </div>
         </div>
       </div>

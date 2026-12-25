@@ -1625,6 +1625,14 @@ mod tests {
     use super::*;
     use crate::remote_lock::{InMemoryRemoteLockTransport, RemoteLockTransport};
 
+    struct LockFileCleanup(PathBuf);
+
+    impl Drop for LockFileCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     fn temp_lock_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "iosmux-phase-lock-test-{tag}-{}",
@@ -1681,6 +1689,7 @@ mod tests {
     #[tokio::test]
     async fn cold_boot_lock_serializes_concurrent_boots_and_reports_probe_state() {
         let host = format!("test-coldboot-{}", std::process::id());
+        let _cleanup = LockFileCleanup(lock_path_in_dir(&default_lock_dir(), &host, "coldboot"));
         assert_eq!(HostPhaseManager::probe_cold_boot_lock(&host).state, "idle");
 
         let permit = HostPhaseManager::acquire_cold_boot_lock(&host)
@@ -2074,6 +2083,8 @@ max_concurrent_sims = 1
 
         // 2. Local HostConfig acquires & releases cleanly.
         let host_local = format!("test-coldboot-cfg-{}", std::process::id());
+        let _cleanup =
+            LockFileCleanup(lock_path_in_dir(&default_lock_dir(), &host_local, "coldboot"));
         let local_cfg = HostConfig {
             lock_timeout_secs: Some(5),
             ..Default::default()

@@ -5,6 +5,8 @@ mod cmd_qa;
 mod drivers;
 mod ui;
 
+use std::time::Duration;
+
 use anyhow::Result;
 use clap::Parser;
 use iosmux_core::HostPhaseManager;
@@ -12,8 +14,62 @@ use iosmux_core::HostPhaseManager;
 use crate::cli::{Cli, Commands};
 use crate::drivers::load_config;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+const WORKER_THREADS_LIGHT: usize = 2;
+const WORKER_THREADS_SERVER: usize = 4;
+const MAX_BLOCKING_THREADS_LIGHT: usize = 16;
+const MAX_BLOCKING_THREADS_SERVER: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuntimeProfile {
+    worker_cap: usize,
+    max_blocking_threads: usize,
+}
+
+/// Select a right-sized Tokio worker pool per subcommand so long-lived stdio MCP
+/// servers and single-shot CLI commands do not spawn `num_cpus` idle OS threads.
+fn runtime_profile_for(cmd: &Commands) -> RuntimeProfile {
+    match cmd {
+        Commands::Ui { .. }
+        | Commands::Doctor(_)
+        | Commands::Route { .. }
+        | Commands::Exec { .. }
+        | Commands::Watch { .. }
+        | Commands::Run { .. }
+        | Commands::Matrix(_)
+        | Commands::Crawl(_)
+        | Commands::Xctest(_)
+        | Commands::Dev(_)
+        | Commands::Shrink(_)
+        | Commands::Ecosystem => RuntimeProfile {
+            worker_cap: WORKER_THREADS_SERVER,
+            max_blocking_threads: MAX_BLOCKING_THREADS_SERVER,
+        },
+        Commands::Mcp(args) if args.http.is_some() => RuntimeProfile {
+            worker_cap: WORKER_THREADS_SERVER,
+            max_blocking_threads: MAX_BLOCKING_THREADS_SERVER,
+        },
+        _ => RuntimeProfile {
+            worker_cap: WORKER_THREADS_LIGHT,
+            max_blocking_threads: MAX_BLOCKING_THREADS_LIGHT,
+        },
+    }
+}
+
+fn resolve_worker_threads(
+    default_cap: usize,
+    env_override: Option<&str>,
+    avail_cpus: usize,
+) -> usize {
+    if let Some(raw) = env_override
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed >= 1
+    {
+        return parsed;
+    }
+    default_cap.min(avail_cpus.max(1)).max(1)
+}
+
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -25,9 +81,8 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let json_mode = cli.json;
 
-    // Fast-path commands that never require loading an `iosmux.toml` config.
+    // Pure synchronous fast-path commands: skip Tokio runtime initialization completely.
     match &cli.command {
-        Commands::Init { out, force } => return cmd_ops::cmd_init(out, *force, json_mode).await,
         Commands::Usage { dirs, days } => return cmd_ops::cmd_usage(dirs, *days, json_mode),
         Commands::CompileFlow { session, name, out } => {
             return cmd_qa::cmd_compile_flow(session, name.as_deref(), out.as_deref(), json_mode);
@@ -58,6 +113,31 @@ async fn main() -> Result<()> {
             );
         }
         _ => {}
+    }
+
+    let profile = runtime_profile_for(&cli.command);
+    let avail_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let env_workers = std::env::var("TOKIO_WORKER_THREADS").ok();
+    let worker_threads =
+        resolve_worker_threads(profile.worker_cap, env_workers.as_deref(), avail_cpus);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(profile.max_blocking_threads)
+        .thread_keep_alive(Duration::from_secs(10))
+        .enable_all()
+        .build()?;
+
+    rt.block_on(run_async(cli))
+}
+
+async fn run_async(cli: Cli) -> Result<()> {
+    let json_mode = cli.json;
+
+    if let Commands::Init { out, force } = &cli.command {
+        return cmd_ops::cmd_init(out, *force, json_mode).await;
     }
 
     let (cfg, cfg_path) = load_config(cli.config.as_deref())?;
@@ -421,5 +501,51 @@ mod tests {
                 other => panic!("unexpected command for {argv:?}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn runtime_profile_caps_worker_threads_by_subcommand_and_honors_env_override() {
+        let stdio_mcp = Cli::try_parse_from(["iosmux", "mcp"]).unwrap();
+        assert_eq!(
+            runtime_profile_for(&stdio_mcp.command),
+            RuntimeProfile {
+                worker_cap: WORKER_THREADS_LIGHT,
+                max_blocking_threads: MAX_BLOCKING_THREADS_LIGHT,
+            }
+        );
+
+        let http_mcp =
+            Cli::try_parse_from(["iosmux", "mcp", "--http", "127.0.0.1:7788"]).unwrap();
+        assert_eq!(
+            runtime_profile_for(&http_mcp.command),
+            RuntimeProfile {
+                worker_cap: WORKER_THREADS_SERVER,
+                max_blocking_threads: MAX_BLOCKING_THREADS_SERVER,
+            }
+        );
+
+        let ui_cmd = Cli::try_parse_from(["iosmux", "ui"]).unwrap();
+        assert_eq!(
+            runtime_profile_for(&ui_cmd.command),
+            RuntimeProfile {
+                worker_cap: WORKER_THREADS_SERVER,
+                max_blocking_threads: MAX_BLOCKING_THREADS_SERVER,
+            }
+        );
+
+        let serve_cmd = Cli::try_parse_from(["iosmux", "serve", "sim-iphone"]).unwrap();
+        assert_eq!(
+            runtime_profile_for(&serve_cmd.command).worker_cap,
+            WORKER_THREADS_LIGHT
+        );
+
+        assert_eq!(resolve_worker_threads(2, None, 24), 2);
+        assert_eq!(resolve_worker_threads(4, None, 24), 4);
+        assert_eq!(resolve_worker_threads(4, None, 2), 2);
+        assert_eq!(resolve_worker_threads(4, None, 0), 1);
+        assert_eq!(resolve_worker_threads(2, Some("6"), 24), 6);
+        assert_eq!(resolve_worker_threads(2, Some(" 8 "), 24), 8);
+        assert_eq!(resolve_worker_threads(2, Some("0"), 24), 2);
+        assert_eq!(resolve_worker_threads(2, Some("not-a-num"), 24), 2);
     }
 }

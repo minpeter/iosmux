@@ -2529,10 +2529,19 @@ mod tests {
 
         // 3. `checkout(..., boot: true)` honors `host.serialize_cold_boots`, rolls back on lock
         //    contention, and releases the cold-boot lock unconditionally after boot succeeds.
+        struct ColdBootLockCleanup(PathBuf);
+        impl Drop for ColdBootLockCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         let unique_host = format!(
             "test-ephemeral-cb-{}-{}",
             std::process::id(),
             unique_nanos()
+        );
+        let _cb_lock_cleanup = ColdBootLockCleanup(
+            iosmux_core::default_lock_dir().join(format!("{unique_host}.coldboot.lock")),
         );
         let cb_host = HostConfig {
             serialize_cold_boots: true,

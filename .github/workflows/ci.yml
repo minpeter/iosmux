@@ -65,3 +65,29 @@ jobs:
           while IFS= read -r -d '' py_file; do
             python3 -m py_compile "$py_file"
           done < <(find infra -type f -name '*.py' -print0)
+
+  web-ui:
+    name: Mission Control Web UI (React + Vite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Typecheck & unit test web UI
+        working-directory: web
+        run: npm run typecheck && npm test
+
+      - name: Build single-file embedded bundle & verify up-to-date asset
+        run: |
+          (cd web && npm run build)
+          git diff --exit-code crates/iosmux-cli/assets/index.html

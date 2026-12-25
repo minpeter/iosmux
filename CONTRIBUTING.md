@@ -19,6 +19,9 @@ cargo build --release
 
 # Run hybrid Cloudflare DO fleet tests (Node 22+ built-in TS & node:sqlite)
 (cd infra/cf-do-fleet && npm test)
+
+# Develop or rebuild the embedded React Mission Control UI (crates/iosmux-cli/assets/index.html)
+(cd web && npm ci && npm run typecheck && npm test && npm run build)
 ```
 
 ## Pull Request Guidelines

@@ -725,6 +725,7 @@ version = "0.15.0"
 dependencies = [
  "anyhow",
  "clap",
+ "flate2",
  "image",
  "iosmux-core",
  "iosmux-driver-fleet",

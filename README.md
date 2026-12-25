@@ -124,6 +124,11 @@ iosmux mcp --http 127.0.0.1:8931 --bearer-token-env IOSMUX_MCP_TOKEN
 
 # Launch the embedded single-binary Mission Control UI
 iosmux ui --port 7777
+
+# Optional: develop the React/TypeScript UI with Vite HMR (proxies /api to :7777)
+# and rebuild the single-file embedded asset compiled into the Rust binary
+(cd web && npm ci && npm run dev)
+(cd web && npm run build)
 ```
 
 <p align="center">

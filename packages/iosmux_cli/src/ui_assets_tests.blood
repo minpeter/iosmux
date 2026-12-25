@@ -89,6 +89,10 @@ test "builds valid http responses, healthz, and sse frames" {
     let ev = iosmux.cli.ui_assets.format_sse_event(.Some("tick"), "a\nb", .Some("7"), .Some(2500u64))
     assert(ev == "id: 7\nevent: tick\nretry: 2500\ndata: a\ndata: b\n\n")
     assert(iosmux.cli.ui_assets.format_sse_comment("keepalive") == ": keepalive\n\n")
+
+    assert(iosmux.cli.ui_assets.extract_http_status("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") == 200u16)
+    assert(iosmux.cli.ui_assets.extract_http_status("HTTP/1.1 502 Bad Gateway\r\n\r\n") == 502u16)
+    assert(iosmux.cli.ui_assets.extract_http_status("malformed") == 0u16)
 }
 
 test "rejects cross-origin csrf, dns rebinding host, non-json post, and bad bearer auth" {

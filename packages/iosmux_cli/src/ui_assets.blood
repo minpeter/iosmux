@@ -335,6 +335,26 @@ pub fn build_healthz_response() -> Vec<u8> {
     json_response(200u16, "OK", b.finish())
 }
 
+/// Extract the 3-digit HTTP status code from the first response line (`HTTP/1.1 200 OK\r\n...`),
+/// returning `0` if malformed.
+pub fn extract_http_status(resp: [u8]) -> u16 {
+    let limit = if resp.len < 64u64 { resp.len } else { 64u64 }
+    let line_end = limit
+    let i: u64 = 0u64
+    while i + 1u64 < limit {
+        if resp[i] == 13u8 && resp[i + 1u64] == 10u8 {
+            line_end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let line = try { std.text.from_utf8_slice(resp[0u64..line_end])? } catch { std.Malformed { .. } => return 0u16 }
+    let toks = iosmux.core.split_whitespace(line)
+    if toks.len() < 2u64 { return 0u16 }
+    let parsed = try { std.num.parse_u64(toks[1u64])? } catch { _ => return 0u16 }
+    if parsed > 999u64 { 0u16 } else { parsed.to_u16() }
+}
+
 /// Build HTTP/1.1 response headers for a Server-Sent Events (`text/event-stream`) connection.
 pub fn build_sse_headers(extra_headers: Vec<(str, str)>) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(256u64)

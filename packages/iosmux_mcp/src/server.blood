@@ -314,6 +314,56 @@ pub struct McpServer {
     pub record_path: Option<str>,
     pub trajectory_dir: Option<str>,
     pub default_device_id: Option<str>,
+    pub cached_all_tool_defs: Option<Vec<std.json.Value>> = .None,
+    pub cached_all_tool_names: Option<Vec<str>> = .None,
+    pub cached_all_tool_input_schemas: Option<Map<str, std.json.Value>> = .None,
+    pub cached_tools_list_result_json: Option<str> = .None,
+}
+
+priv fn McpServer.invalidate_tool_cache(mut srv: McpServer) {
+    srv.cached_tools_list_result_json = .None
+}
+
+priv fn McpServer.ensure_all_tool_defs_cached(mut srv: McpServer) {
+    if srv.cached_all_tool_defs.is_some() {
+        return
+    }
+    let defs = iosmux.mcp.schema.all_tool_definitions()
+    let names: Vec<str> = Vec.with_capacity<str>(defs.len())
+    let schemas: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+    for def in defs {
+        if json_get_str(def, "name") is .Some(n) {
+            names.push(n.clone())
+            if json_get_val(def, "inputSchema") is .Some(is_val) {
+                schemas.insert(n, is_val)
+            }
+        }
+    }
+    srv.cached_all_tool_defs = .Some(move defs)
+    srv.cached_all_tool_names = .Some(move names)
+    srv.cached_all_tool_input_schemas = .Some(move schemas)
+}
+
+pub fn McpServer.cached_tools_list_result_encoded(mut srv: McpServer) -> str {
+    if srv.cached_tools_list_result_json is .Some(s) {
+        return s.clone()
+    }
+    srv.ensure_all_tool_defs_cached()
+    let out: Vec<std.json.Value> = []
+    if srv.cached_all_tool_defs is .Some(defs) {
+        for tool in defs {
+            if json_get_str(tool, "name") is .Some(name) {
+                if srv.is_tool_enabled(name) {
+                    out.push(tool.clone())
+                }
+            }
+        }
+    }
+    let res = std.json.object()
+    res.push("tools", iosmux.core.json_arr(out))
+    let encoded = res.finish().encode()
+    srv.cached_tools_list_result_json = .Some(encoded.clone())
+    encoded
 }
 
 pub fn McpServer.new(
@@ -349,6 +399,7 @@ pub fn McpServer.new(
 
 pub fn McpServer.with_profile(mut srv: McpServer, profile: McpProfile) -> McpServer {
     srv.profile = profile
+    srv.invalidate_tool_cache()
     srv.clone()
 }
 
@@ -361,6 +412,7 @@ pub fn McpServer.with_tool_groups(mut srv: McpServer, groups: Vec<str>) -> McpSe
         }
     }
     srv.enabled_groups = move normalized
+    srv.invalidate_tool_cache()
     srv.clone()
 }
 
@@ -552,7 +604,10 @@ priv fn McpServer.is_tool_enabled(srv: McpServer, name: str) -> bool {
 }
 
 pub fn McpServer.list_tools_for_profile(srv: McpServer) -> Vec<std.json.Value> {
-    let all = iosmux.mcp.schema.all_tool_definitions()
+    let all = match srv.cached_all_tool_defs {
+        .Some(defs) => defs.clone(),
+        .None => iosmux.mcp.schema.all_tool_definitions(),
+    }
     let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(all.len())
     for tool in all {
         if json_get_str(tool, "name") is .Some(name) {
@@ -755,19 +810,16 @@ priv fn McpServer.handle_tool_call(
 ) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
     let sid = srv.sessions.get_or_create_session(session_id)
 
-    let all_defs = iosmux.mcp.schema.all_tool_definitions()
-    let known_names: Vec<str> = Vec.with_capacity<str>(all_defs.len())
-    let matched_def: Option<std.json.Value> = .None
-    for def in all_defs {
-        if json_get_str(def, "name") is .Some(n) {
-            known_names.push(n.clone())
-            if n == name {
-                matched_def = .Some(def.clone())
-            }
-        }
+    srv.ensure_all_tool_defs_cached()
+    let is_known = match srv.cached_all_tool_names {
+        .Some(names) => names.contains(name),
+        .None => false,
     }
-
-    let .Some(tool_def) = matched_def else {
+    if !is_known {
+        let known_names = match srv.cached_all_tool_names {
+            .Some(names) => names.clone(),
+            .None => [],
+        }
         let err = iosmux.mcp.validator.ToolError.unknown_tool(name, known_names)
         return tool_error_result_envelope(err.to_mcp_json_string())
     }
@@ -777,7 +829,11 @@ priv fn McpServer.handle_tool_call(
         return tool_error_result_envelope(err.to_mcp_json_string())
     }
 
-    if json_get_val(tool_def, "inputSchema") is .Some(input_schema) {
+    let input_schema_opt: Option<std.json.Value> = match srv.cached_all_tool_input_schemas {
+        .Some(schemas) => schemas.lookup(name),
+        .None => .None,
+    }
+    if input_schema_opt is .Some(input_schema) {
         let val_err: Option<iosmux.mcp.validator.ToolError> = try {
             iosmux.mcp.validator.validate_tool_arguments(name, input_schema, args)?
             .None
@@ -920,6 +976,7 @@ pub fn McpServer.handle_jsonrpc_value(
             .Some(jsonrpc_ok_response(id, std.json.object().finish()))
         }
         "tools/list" => {
+            srv.ensure_all_tool_defs_cached()
             let tools = srv.list_tools_for_profile()
             let res = std.json.object()
             res.push("tools", iosmux.core.json_arr(tools))
@@ -1025,8 +1082,36 @@ priv fn extract_stdio_session_id(req: std.json.Value) -> str {
     iosmux.mcp.session.DEFAULT_SESSION_ID
 }
 
-priv fn write_jsonrpc_line_stdout(val: std.json.Value) needs { std.sys.Stdio } fails { iosmux.core.IosmuxError } {
-    let encoded = val.encode()
+/// Process a single decoded JSON-RPC 2.0 request and return the wire JSON string directly.
+/// Fast-paths `tools/list` using the pre-serialized catalog cache (`cached_tools_list_result_encoded`)
+/// to avoid cloning/re-encoding ~15–49 tool schemas on every call.
+pub fn McpServer.handle_jsonrpc_encoded(
+    mut srv: McpServer,
+    session_id: str,
+    req: std.json.Value,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    if req.is_object() {
+        if json_get_str(req, "jsonrpc") == .Some("2.0") && json_get_str(req, "method") == .Some("tools/list") {
+            if json_get_val(req, "id") is .Some(id) && is_valid_jsonrpc_id(id) {
+                let result_json = srv.cached_tools_list_result_encoded()
+                let id_json = id.encode()
+                let out: str = ""
+                out.push("{\"jsonrpc\":\"2.0\",\"id\":")
+                out.push(id_json)
+                out.push(",\"result\":")
+                out.push(result_json)
+                out.push("}")
+                return .Some(out)
+            }
+        }
+    }
+    match srv.handle_jsonrpc_value(session_id, req) {
+        .Some(resp) => .Some(resp.encode()),
+        .None => .None,
+    }
+}
+
+priv fn write_encoded_line_stdout(encoded: str) needs { std.sys.Stdio } fails { iosmux.core.IosmuxError } {
     let buf: Vec<u8> = Vec.with_capacity<u8>(encoded.len() + 1u64)
     buf.push_str(encoded)
     buf.push_byte(10u8)
@@ -1037,6 +1122,10 @@ priv fn write_jsonrpc_line_stdout(val: std.json.Value) needs { std.sys.Stdio } f
             msg: "failed to write MCP stdio response: $kind",
         }
     }
+}
+
+priv fn write_jsonrpc_line_stdout(val: std.json.Value) needs { std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    write_encoded_line_stdout(val.encode())?
 }
 
 priv fn process_stdio_line(
@@ -1052,9 +1141,9 @@ priv fn process_stdio_line(
         return
     }
     let sid = extract_stdio_session_id(req)
-    let resp_opt = srv.handle_jsonrpc_value(sid, req)
+    let resp_opt = srv.handle_jsonrpc_encoded(sid, req)
     if resp_opt is .Some(resp) {
-        write_jsonrpc_line_stdout(resp)?
+        write_encoded_line_stdout(resp)?
     }
 }
 

@@ -6,6 +6,8 @@ pub const DEFAULT_HOST_SHELL_TIMEOUT_SECS: u64 = 90u64
 pub const DEFAULT_PREPARE_SHELL_TIMEOUT_SECS: u64 = 240u64
 pub const DEFAULT_BUILD_SHELL_TIMEOUT_SECS: u64 = 600u64
 pub const DEFAULT_XCTEST_SHELL_TIMEOUT_SECS: u64 = 900u64
+pub const HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS: u64 = 5u64
+pub const HEALTH_CHECK_SHELL_TIMEOUT_SECS: u64 = 12u64
 
 pub fn scrub_secret_in_error(
     err: iosmux.core.IosmuxError,
@@ -160,6 +162,22 @@ pub fn run_host_shell_with_timeout(
     timeout_secs: u64,
     display_override: Option<str>,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_host_shell_with_ssh_timeout(
+        host,
+        script,
+        timeout_secs,
+        iosmux.core.shell.DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        display_override,
+    )?
+}
+
+pub fn run_host_shell_with_ssh_timeout(
+    host: iosmux.core.HostConfig,
+    script: str,
+    timeout_secs: u64,
+    ssh_connect_timeout_secs: u64,
+    display_override: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let display_cmd = match display_override {
         .Some(d) => d.clone(),
         .None => script.clone(),
@@ -175,7 +193,12 @@ pub fn run_host_shell_with_timeout(
             }
             let target = iosmux.core.shell.validate_ssh_host(raw_target)?
             let control_dir = ensure_ssh_control_dir()
-            let args = build_ssh_args(control_dir, target, script)
+            let args = iosmux.core.shell.build_ssh_multiplex_args(
+                control_dir,
+                target,
+                script,
+                ssh_connect_timeout_secs,
+            )
             let res: Result<str, iosmux.core.IosmuxError> = try {
                 .Ok(run_command_with_timeout("ssh", args, display_cmd, timeout_secs)?)
             } catch {
@@ -933,7 +956,30 @@ pub fn parse_sim_health_probe(
     host: iosmux.core.HostConfig,
 ) -> (iosmux.core.HealthStatus, str, Vec<str>) {
     let raw_parts = raw.split("---IOSMUX_SEP---")
-    let dev_line = if raw_parts.len() > 0u64 { raw_parts[0u64].trim() } else { "" }
+    let dev_section = if raw_parts.len() > 0u64 { raw_parts[0u64].trim() } else { "" }
+    let dev_line: str = if udid.is_empty() {
+        ""
+    } else {
+        let paren_udid = "($udid)"
+        let matched: str = ""
+        for line in dev_section.lines() {
+            let t = line.trim()
+            if t.contains(paren_udid) {
+                matched = t
+                break
+            }
+        }
+        if matched.is_empty() {
+            for line in dev_section.lines() {
+                let t = line.trim()
+                if t.contains(udid) {
+                    matched = t
+                    break
+                }
+            }
+        }
+        matched
+    }
     let simslim_line = if raw_parts.len() > 1u64 { raw_parts[1u64].trim() } else { "" }
     let disk_line = if raw_parts.len() > 2u64 { raw_parts[2u64].trim() } else { "" }
     let mem_section = if raw_parts.len() > 3u64 { raw_parts[3u64].trim() } else { "" }

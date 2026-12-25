@@ -91,13 +91,12 @@ pub fn HttpMcpResponse.encode_wire(r: HttpMcpResponse) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn make_json_response(
+priv fn make_raw_json_response(
     status: u16,
     reason: str,
-    val: std.json.Value,
+    encoded: str,
     extra_headers: Vec<(str, str)>,
 ) -> HttpMcpResponse {
-    let encoded = val.encode()
     let body: Vec<u8> = Vec.with_capacity<u8>(encoded.len())
     body.push_str(encoded)
     let hdrs: Vec<(str, str)> = [("Content-Type", "application/json")]
@@ -110,6 +109,15 @@ priv fn make_json_response(
         headers: move hdrs,
         body: move body,
     }
+}
+
+priv fn make_json_response(
+    status: u16,
+    reason: str,
+    val: std.json.Value,
+    extra_headers: Vec<(str, str)>,
+) -> HttpMcpResponse {
+    make_raw_json_response(status, reason, val.encode(), extra_headers)
 }
 
 priv fn make_error_response(
@@ -513,14 +521,14 @@ pub fn handle_http_request(
         if !(enter is .Entered) {
             return make_error_response(404u16, "Not Found", "unknown or expired MCP session", [])
         }
-        let resp_opt = srv.handle_jsonrpc_value(sid, req)
+        let resp_opt = srv.handle_jsonrpc_encoded(sid, req)
         srv.sessions.finish_request(sid)
 
         match resp_opt {
-            .Some(resp_val) => make_json_response(
+            .Some(resp_str) => make_raw_json_response(
                 200u16,
                 "OK",
-                resp_val,
+                resp_str,
                 [(HEADER_SESSION_ID, sid)],
             ),
             .None => make_empty_response(202u16, "Accepted", [(HEADER_SESSION_ID, sid)]),

@@ -8,6 +8,24 @@ pub const AX_TRANSIENT_RETRY_SECOND_MS: u64 = 350u64
 pub const APP_LABEL_CACHE_TTL_SECS: u64 = 30u64
 pub const REMOTE_PATH_PREFIX: str = "export PATH=\"$$HOME/.local/bin:$$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$$PATH\"; "
 pub const MAX_AXE_SERVE_STDERR_BYTES: u64 = 4096u64
+pub const SIM_HOST_HEALTH_CACHE_TTL_NS: i64 = 3_000_000_000i64
+
+pub fn sim_host_health_cache_key(host: iosmux.core.HostConfig) -> str {
+    match host.transport {
+        .Local => "sim_health:local:",
+        .Ssh => {
+            let tgt = match host.ssh_target {
+                .Some(t) => t.trim(),
+                .None => "",
+            }
+            "sim_health:ssh:$tgt"
+        }
+    }
+}
+
+pub fn invalidate_sim_host_health_cache(host: iosmux.core.HostConfig) needs { iosmux.sys.Native } {
+    iosmux.sys.cache_del(sim_host_health_cache_key(host))
+}
 
 pub struct AppLabelCache {
     pub fetched_at_ns: Option<i64>,
@@ -1074,15 +1092,36 @@ pub fn SimDriver.health_check(
         },
     }
 
-    let esc_u = iosmux.core.shell.shell_escape(udid)
     let mem_probe = iosmux.core.sim_guard.MACOS_MEMORY_PROBE_SHELL
     let dyld_probe = iosmux.core.sim_guard.MACOS_DYLD_CACHE_PROBE_SHELL
-    let probe = "${REMOTE_PATH_PREFIX}xcrun simctl list devices | grep -F $esc_u || true; echo '---IOSMUX_SEP---'; (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; df -h / | tail -n 1; echo '---IOSMUX_SEP---'; $mem_probe; echo '---IOSMUX_SEP---'; $dyld_probe"
+    let probe = "${REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; df -h / | tail -n 1; echo '---IOSMUX_SEP---'; $mem_probe; echo '---IOSMUX_SEP---'; $dyld_probe"
 
-    let run_res: Result<str, iosmux.core.IosmuxError> = try {
-        .Ok(d.run_host_shell(probe)?)
-    } catch {
-        e => .Err(e)
+    let cache_key = sim_host_health_cache_key(d.host)
+    let run_res: Result<str, iosmux.core.IosmuxError> = match iosmux.sys.cache_get_str(cache_key, SIM_HOST_HEALTH_CACHE_TTL_NS) {
+        .Some(cached) => .Ok(cached),
+        .None => {
+            let base_to = d.cmd_timeout_secs()
+            let health_to = if base_to < iosmux.driver.sim.commands.HEALTH_CHECK_SHELL_TIMEOUT_SECS {
+                base_to
+            } else {
+                iosmux.driver.sim.commands.HEALTH_CHECK_SHELL_TIMEOUT_SECS
+            }
+            let fresh: Result<str, iosmux.core.IosmuxError> = try {
+                .Ok(iosmux.driver.sim.commands.run_host_shell_with_ssh_timeout(
+                    d.host,
+                    probe,
+                    health_to,
+                    iosmux.driver.sim.commands.HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS,
+                    .Some("simctl health probe"),
+                )?)
+            } catch {
+                e => .Err(e)
+            }
+            if fresh is .Ok(out_s) {
+                iosmux.sys.cache_put_str(cache_key, out_s)
+            }
+            fresh
+        }
     }
     match run_res {
         .Ok(out) => {
@@ -1207,6 +1246,7 @@ pub fn SimDriver.prepare(
     }
 
     iosmux.driver.sim.commands.release_cold_boot_lock_opt(move cold_boot_permit)
+    invalidate_sim_host_health_cache(d.host)
     match boot_res {
         .Ok(_) => (),
         .Err(e) => fail e,
@@ -1695,6 +1735,7 @@ pub fn SimDriver.park(
     let udid = d.udid()?
     let script = "xcrun simctl shutdown ${iosmux.core.shell.shell_escape(udid)} 2>/dev/null || true"
     let _ = d.run_host_shell(script)?
+    invalidate_sim_host_health_cache(d.host)
 }
 
 pub fn SimDriver.force_stop(
@@ -1707,6 +1748,7 @@ pub fn SimDriver.force_stop(
     } catch {
         e => .Err(e)
     }
+    invalidate_sim_host_health_cache(d.host)
     match res {
         .Ok(_) => (),
         .Err(iosmux.core.IosmuxError.CommandFailed { stderr, .. }) if stderr.contains("current state: Shutdown") => (),

@@ -108,6 +108,13 @@ pub fn extract_phone_runtime_info(
 pub fn resolve_preferred_x86sim_binary(
     configured: Option<str>,
 ) -> str needs { std.sys.Env, std.sys.Fs } {
+    resolve_preferred_x86sim_binary_with_data_home(configured, xdg_data_home())
+}
+
+pub fn resolve_preferred_x86sim_binary_with_data_home(
+    configured: Option<str>,
+    data_home: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } {
     let raw: str = match configured {
         .Some(s) => {
             let t = s.trim()
@@ -122,8 +129,8 @@ pub fn resolve_preferred_x86sim_binary(
         raw.clone()
     }
 
-    if xdg_data_home() is .Some(data_home) {
-        if resolve_raw_launcher_from_paths(lookup_path, data_home) is .Some(launcher) {
+    if data_home is .Some(dh) {
+        if resolve_raw_launcher_from_paths(lookup_path, dh) is .Some(launcher) {
             return launcher
         }
     }
@@ -292,7 +299,7 @@ pub fn format_binary_detail(bin: str) -> str needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-priv fn xdg_data_home() -> Option<str> needs { std.sys.Env } {
+pub fn xdg_data_home() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
         if !xdg.is_empty() { return .Some(xdg) }
     }
@@ -345,13 +352,13 @@ priv fn find_executable_in_path(name: str) -> Option<str> needs { std.sys.Env, s
     .None
 }
 
-priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+pub fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
     let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
     if !(st.kind is std.sys.FileKind.File) { return false }
     (st.mode.to_u32() & 0o111u32) != 0u32
 }
 
-priv fn is_appimage_path(path: str) -> bool {
+pub fn is_appimage_path(path: str) -> bool {
     let name = try { std.path.file_name(path)? } catch { std.NotFound { .. } => return false }
     iosmux.core.ascii_lower(name).ends_with(".appimage")
 }

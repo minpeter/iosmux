@@ -66,6 +66,13 @@ pub extern service Native {
     fn http_resp_err_len(handle: u64) -> u64 = "iosmux_http_resp_err_len";
     fn http_resp_err_copy(handle: u64, mut dst: [u8]) -> u64 = "iosmux_http_resp_err_copy";
     fn http_resp_free(handle: u64) = "iosmux_http_resp_free";
+
+    fn stat_mtime_ns(path: std.ffi.CStr) -> i64 = "iosmux_stat_mtime_ns";
+    fn stat_size(path: std.ffi.CStr) -> i64 = "iosmux_stat_size";
+    fn cache_get_len(key: std.ffi.CStr, ttl_ns: i64) -> i64 = "iosmux_cache_get_len";
+    fn cache_get_copy(key: std.ffi.CStr, ttl_ns: i64, mut dst: [u8]) -> i64 = "iosmux_cache_get_copy";
+    fn cache_put(key: std.ffi.CStr, val: [u8]) -> i32 = "iosmux_cache_put";
+    fn cache_del(key: std.ffi.CStr) = "iosmux_cache_del";
 }
 
 /// Signal constants (POSIX Linux/macOS).
@@ -394,5 +401,81 @@ pub fn http_request(
         body: move rbody,
         raw_headers: move rhdrs,
         error: move rerr,
+    }
+}
+
+/// Return file/directory modification time in nanoseconds since UNIX epoch, or `.None` on error.
+pub fn stat_mtime_ns(path: str) -> Option<i64> needs { Native } {
+    let ns = provide { std.mem.Arena } {
+        try {
+            let cs = std.ffi.CStr.from_str(path)?
+            Native.stat_mtime_ns(cs)
+        } catch {
+            std.Malformed { .. } => -1i64
+        }
+    }
+    if ns < 0i64 { .None } else { .Some(ns) }
+}
+
+/// Return file size in bytes, or `.None` on error.
+pub fn stat_size(path: str) -> Option<u64> needs { Native } {
+    let sz = provide { std.mem.Arena } {
+        try {
+            let cs = std.ffi.CStr.from_str(path)?
+            Native.stat_size(cs)
+        } catch {
+            std.Malformed { .. } => -1i64
+        }
+    }
+    if sz < 0i64 { .None } else { .Some(sz.to_u64()) }
+}
+
+/// Read a process-wide cached string entry if present and younger than `ttl_ns` (`<= 0` means no expiry).
+pub fn cache_get_str(key: str, ttl_ns: i64) -> Option<str> needs { Native } {
+    provide { std.mem.Arena } {
+        try {
+            let cs = std.ffi.CStr.from_str(key)?
+            let n = Native.cache_get_len(cs, ttl_ns)
+            if n < 0i64 {
+                return .None
+            }
+            if n == 0i64 {
+                return .Some("")
+            }
+            let buf = zero_bytes(n.to_u64())
+            let got = Native.cache_get_copy(cs, ttl_ns, mut buf)
+            if got < 0i64 {
+                return .None
+            }
+            let s = try { std.text.from_utf8(buf)? } catch { std.Malformed { .. } => return .None }
+            .Some(s)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+    }
+}
+
+/// Store a process-wide cached string entry keyed by `key`.
+pub fn cache_put_str(key: str, val: str) needs { Native } {
+    let bs: [u8] = val
+    provide { std.mem.Arena } {
+        try {
+            let cs = std.ffi.CStr.from_str(key)?
+            let _ = Native.cache_put(cs, bs)
+        } catch {
+            std.Malformed { .. } => ()
+        }
+    }
+}
+
+/// Delete a process-wide cached entry by `key`.
+pub fn cache_del(key: str) needs { Native } {
+    provide { std.mem.Arena } {
+        try {
+            let cs = std.ffi.CStr.from_str(key)?
+            Native.cache_del(cs)
+        } catch {
+            std.Malformed { .. } => ()
+        }
     }
 }

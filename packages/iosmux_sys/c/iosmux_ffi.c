@@ -653,3 +653,130 @@ void iosmux_http_resp_free(uint64_t handle) {
     free(r->headers.data);
     free(r);
 }
+
+/* =========================================================================
+ * Lightweight Process-Wide In-Memory TTL KV Cache + File Stat Helper
+ * ========================================================================= */
+
+#define IOSMUX_CACHE_SLOTS 64
+
+typedef struct {
+    char *key;
+    char *val;
+    size_t val_len;
+    int64_t stored_ns;
+    int32_t in_use;
+} IosmuxCacheSlot;
+
+static IosmuxCacheSlot g_cache_slots[IOSMUX_CACHE_SLOTS];
+
+int64_t iosmux_stat_mtime_ns(const char *path) {
+    if (!path) return -1;
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+#ifdef __APPLE__
+    return (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    return (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+#endif
+}
+
+int64_t iosmux_stat_size(const char *path) {
+    if (!path) return -1;
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    return (int64_t)st.st_size;
+}
+
+static int find_cache_slot(const char *key) {
+    if (!key) return -1;
+    for (int i = 0; i < IOSMUX_CACHE_SLOTS; i++) {
+        if (g_cache_slots[i].in_use && g_cache_slots[i].key && strcmp(g_cache_slots[i].key, key) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int64_t iosmux_cache_get_len(const char *key, int64_t ttl_ns) {
+    int idx = find_cache_slot(key);
+    if (idx < 0) return -1;
+    if (ttl_ns > 0) {
+        int64_t now = iosmux_clock_monotonic_ns();
+        if (now < g_cache_slots[idx].stored_ns || (now - g_cache_slots[idx].stored_ns) >= ttl_ns) {
+            return -1;
+        }
+    }
+    return (int64_t)g_cache_slots[idx].val_len;
+}
+
+int64_t iosmux_cache_get_copy(const char *key, int64_t ttl_ns, uint8_t *dst, size_t dst_len) {
+    int idx = find_cache_slot(key);
+    if (idx < 0) return -1;
+    if (ttl_ns > 0) {
+        int64_t now = iosmux_clock_monotonic_ns();
+        if (now < g_cache_slots[idx].stored_ns || (now - g_cache_slots[idx].stored_ns) >= ttl_ns) {
+            return -1;
+        }
+    }
+    size_t n = g_cache_slots[idx].val_len;
+    if (n > dst_len) n = dst_len;
+    if (n > 0 && dst && g_cache_slots[idx].val) {
+        memcpy(dst, g_cache_slots[idx].val, n);
+    }
+    return (int64_t)n;
+}
+
+int32_t iosmux_cache_put(const char *key, const uint8_t *val, size_t val_len) {
+    if (!key) return -1;
+    int idx = find_cache_slot(key);
+    if (idx < 0) {
+        for (int i = 0; i < IOSMUX_CACHE_SLOTS; i++) {
+            if (!g_cache_slots[i].in_use) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx < 0) {
+        /* Evict oldest slot */
+        int oldest = 0;
+        for (int i = 1; i < IOSMUX_CACHE_SLOTS; i++) {
+            if (g_cache_slots[i].stored_ns < g_cache_slots[oldest].stored_ns) {
+                oldest = i;
+            }
+        }
+        idx = oldest;
+    }
+    char *kdup = strdup(key);
+    if (!kdup) return -1;
+    char *vdup = NULL;
+    if (val_len > 0) {
+        vdup = (char *)malloc(val_len);
+        if (!vdup) {
+            free(kdup);
+            return -1;
+        }
+        memcpy(vdup, val, val_len);
+    }
+    free(g_cache_slots[idx].key);
+    free(g_cache_slots[idx].val);
+    g_cache_slots[idx].key = kdup;
+    g_cache_slots[idx].val = vdup;
+    g_cache_slots[idx].val_len = val_len;
+    g_cache_slots[idx].stored_ns = iosmux_clock_monotonic_ns();
+    g_cache_slots[idx].in_use = 1;
+    return 0;
+}
+
+void iosmux_cache_del(const char *key) {
+    int idx = find_cache_slot(key);
+    if (idx < 0) return;
+    free(g_cache_slots[idx].key);
+    free(g_cache_slots[idx].val);
+    g_cache_slots[idx].key = NULL;
+    g_cache_slots[idx].val = NULL;
+    g_cache_slots[idx].val_len = 0;
+    g_cache_slots[idx].stored_ns = 0;
+    g_cache_slots[idx].in_use = 0;
+}

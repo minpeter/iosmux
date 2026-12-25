@@ -985,3 +985,39 @@ test "snapshot_ax retries transient single node and resolves custom app bundle" 
         assert calls == 2u64
     }
 }
+
+test "parse_sim_health_probe handles multi-device simctl list and overlapping udids" {
+    let raw_multi = "== Devices ==\n-- iOS 26.2 --\n    iPhone 17 Pro Max (UDID-10) (Shutdown)\n    iPhone 17 Pro (UDID-1) (Booted)\n    iPad Pro 13-inch (M5) (UDID-2) (Shutdown)\n---IOSMUX_SEP---\nsimslim 0.18.0\n---IOSMUX_SEP---\n/dev/disk3s1 228Gi 110Gi 100Gi 53% /\n---IOSMUX_SEP---\n17179869184\nMach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 50000.\nPages inactive: 150000.\nPages speculative: 9715.\n---IOSMUX_SEP---\nDYLD_CACHE_FILES=present\n"
+    let dcfg = default_device_cfg("sim-multi", "UDID-1", .Auto)
+    let host = iosmux.core.HostConfig {}
+
+    let (st1, sum1, _) = iosmux.driver.sim.commands.parse_sim_health_probe(raw_multi, "UDID-1", dcfg, host)
+    assert st1 == .Ready
+    assert sum1.contains("iPhone 17 Pro (UDID-1) (Booted)")
+
+    let (st10, sum10, _) = iosmux.driver.sim.commands.parse_sim_health_probe(raw_multi, "UDID-10", dcfg, host)
+    assert st10 == .Parked
+    assert sum10.contains("iPhone 17 Pro Max (UDID-10) (Shutdown)")
+
+    let (st2, sum2, _) = iosmux.driver.sim.commands.parse_sim_health_probe(raw_multi, "UDID-2", dcfg, host)
+    assert st2 == .Parked
+    assert sum2.contains("iPad Pro 13-inch (M5) (UDID-2) (Shutdown)")
+
+    let (st_missing, sum_missing, _) = iosmux.driver.sim.commands.parse_sim_health_probe(raw_multi, "UDID-MISSING", dcfg, host)
+    assert st_missing == .Unavailable
+    assert sum_missing.contains("UDID-MISSING")
+}
+
+test "sim host health cache key distinguishes hosts and invalidation clears entry" {
+    provide { iosmux.sys.Native } {
+        let local_h = iosmux.core.HostConfig { transport: .Local }
+        let ssh_h = iosmux.core.HostConfig { transport: .Ssh, ssh_target: .Some("macbox-cache-test") }
+        let k_local = iosmux.driver.sim.sim_host_health_cache_key(local_h)
+        let k_ssh = iosmux.driver.sim.sim_host_health_cache_key(ssh_h)
+        assert k_local != k_ssh
+        iosmux.sys.cache_put_str(k_ssh, "cached-probe")
+        assert iosmux.sys.cache_get_str(k_ssh, iosmux.driver.sim.SIM_HOST_HEALTH_CACHE_TTL_NS) == .Some("cached-probe")
+        iosmux.driver.sim.invalidate_sim_host_health_cache(ssh_h)
+        assert iosmux.sys.cache_get_str(k_ssh, iosmux.driver.sim.SIM_HOST_HEALTH_CACHE_TTL_NS) is .None
+    }
+}

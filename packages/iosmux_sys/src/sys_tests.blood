@@ -76,3 +76,23 @@ test "shm mmap atomic u32 and copy roundtrip" {
         assert std.text.from_utf8(out)? == "SIMFB-TEST"
     }
 }
+
+test "process-wide ttl cache and file stat helpers" {
+    provide { std.sys.Host, Native } {
+        let key = "test:cache:${getpid()}"
+        cache_del(key)
+        assert cache_get_str(key, 5_000_000_000i64) is .None
+        cache_put_str(key, "hello-cache")
+        assert cache_get_str(key, 5_000_000_000i64) == .Some("hello-cache")
+        assert cache_get_str(key, 0i64) == .Some("hello-cache")
+        cache_del(key)
+        assert cache_get_str(key, 0i64) is .None
+
+        let td = std.r#test.TempDir.with_prefix("iosmux-sys-stat-")?
+        defer std.r#test.TempDir.close(move td)?
+        let p = td.join("f.txt")?
+        std.sys.write_text(p, "abcdef")?
+        assert stat_size(p) == .Some(6u64)
+        assert stat_mtime_ns(p) is .Some(_)
+    }
+}

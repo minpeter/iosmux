@@ -712,3 +712,36 @@ test "http_tcp_loopback_socket_roundtrip_and_chunked_encoding" {
         assert(resp3.starts_with("HTTP/1.1 400 Bad Request\r\n"))
     }
 }
+
+test "mcp_tools_list_cached_encoded_matches_value_and_invalidates_on_profile_change" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let base_srv = make_mock_server()
+        let srv = base_srv.with_profile(.Agent)
+        let req1 = parse_json_must(r#"{"jsonrpc":"2.0","id":10,"method":"tools/list","params":{}}"#)
+        let .Some(enc1) = srv.handle_jsonrpc_encoded("default", req1) else { assert(false); return }
+        assert(srv.cached_tools_list_result_json.is_some())
+        let v1 = parse_json_must(enc1)
+        let .Some(res1) = iosmux.mcp.json_get_val(v1, "result") else { assert(false); return }
+        let .Some(tools1) = iosmux.mcp.json_get_val(res1, "tools") else { assert(false); return }
+        assert(tools1.is_array() && tools1.len() == 15u64)
+
+        // Second call with string id reuses cached result JSON verbatim while substituting id.
+        let req2 = parse_json_must(r#"{"jsonrpc":"2.0","id":"req-b","method":"tools/list","params":{}}"#)
+        let .Some(enc2) = srv.handle_jsonrpc_encoded("default", req2) else { assert(false); return }
+        let v2 = parse_json_must(enc2)
+        assert(iosmux.mcp.json_get_str(v2, "id") == .Some("req-b"))
+        let .Some(res2) = iosmux.mcp.json_get_val(v2, "result") else { assert(false); return }
+        let .Some(tools2) = iosmux.mcp.json_get_val(res2, "tools") else { assert(false); return }
+        assert(tools2.is_array() && tools2.len() == 15u64)
+
+        // Switching to Full profile invalidates cache and serves all 49 tools.
+        let srv_full = srv.with_profile(.Full)
+        assert(srv_full.cached_tools_list_result_json.is_none())
+        let req3 = parse_json_must(r#"{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{}}"#)
+        let .Some(enc3) = srv_full.handle_jsonrpc_encoded("default", req3) else { assert(false); return }
+        let v3 = parse_json_must(enc3)
+        let .Some(res3) = iosmux.mcp.json_get_val(v3, "result") else { assert(false); return }
+        let .Some(tools3) = iosmux.mcp.json_get_val(res3, "tools") else { assert(false); return }
+        assert(tools3.is_array() && tools3.len() == 49u64)
+    }
+}

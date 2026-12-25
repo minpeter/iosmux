@@ -5,12 +5,39 @@
 /// stays 100% MIT-licensed without statically linking GPL-3.0 code.
 namespace iosmux.driver.x86sim
 
+pub const X86SIM_CHECK_CACHE_TTL_NS: i64 = 2_000_000_000i64
+pub const X86SIM_HEALTH_CHECK_TIMEOUT_SECS: u64 = 30u64
+
 pub struct X86SimDriver {
     pub cfg: iosmux.core.DeviceConfig,
+    pub data_home_override: Option<str> = .None,
 }
 
 pub fn X86SimDriver.new(cfg: iosmux.core.DeviceConfig) -> X86SimDriver {
-    X86SimDriver { cfg: cfg.clone() }
+    X86SimDriver {
+        cfg: cfg.clone(),
+        data_home_override: .None,
+    }
+}
+
+pub fn X86SimDriver.with_data_home_override(d: X86SimDriver, data_home: str) -> X86SimDriver {
+    X86SimDriver {
+        cfg: d.cfg.clone(),
+        data_home_override: .Some(data_home.clone()),
+    }
+}
+
+priv fn x86sim_binary_cache_fingerprint(bin: str) -> str needs { iosmux.sys.Native } {
+    let sz = iosmux.sys.stat_size(bin) ?? 0u64
+    let mt = iosmux.sys.stat_mtime_ns(bin) ?? 0i64
+    "$bin:$sz:$mt"
+}
+
+priv fn x86sim_effective_data_home(d: X86SimDriver) -> Option<str> needs { std.sys.Env } {
+    match d.data_home_override {
+        .Some(dh) => .Some(dh.clone()),
+        .None => iosmux.driver.x86sim.pool.xdg_data_home(),
+    }
 }
 
 pub fn X86SimDriver.id(d: X86SimDriver) -> str {
@@ -40,7 +67,8 @@ pub fn X86SimDriver.capabilities(_d: X86SimDriver) -> iosmux.core.DriverCapabili
 }
 
 pub fn X86SimDriver.bin(d: X86SimDriver) -> str needs { std.sys.Env, std.sys.Fs } {
-    iosmux.driver.x86sim.pool.resolve_preferred_x86sim_binary(d.cfg.binary)
+    let dh = x86sim_effective_data_home(d)
+    iosmux.driver.x86sim.pool.resolve_preferred_x86sim_binary_with_data_home(d.cfg.binary, dh)
 }
 
 pub fn X86SimDriver.effective_pixel_scale(d: X86SimDriver) -> f32 {
@@ -55,6 +83,28 @@ pub fn X86SimDriver.effective_pixel_scale(d: X86SimDriver) -> f32 {
             clamped.to_f32()
         }
     }
+}
+
+/// Detect the installed `x86sim` version via `<bin> --version` (cached globally per
+/// binary path + size + mtime when `Native` is available, so sibling drivers share one
+/// probe and in-place upgrades auto-refresh).
+pub fn X86SimDriver.detected_version_cached(
+    d: X86SimDriver,
+) -> Option<iosmux.core.x86sim_version.X86SimVersion> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let bin = d.bin()
+    let key = "x86sim_ver:${x86sim_binary_cache_fingerprint(bin)}"
+    if iosmux.sys.cache_get_str(key, 0i64) is .Some(cached) {
+        if cached == "__NONE__" {
+            return .None
+        }
+        return iosmux.core.x86sim_version.parse_x86sim_version("x86sim $cached")
+    }
+    let detected = d.detected_version()
+    match detected {
+        .Some(v) => iosmux.sys.cache_put_str(key, std.text.show(v)),
+        .None => iosmux.sys.cache_put_str(key, "__NONE__"),
+    }
+    detected
 }
 
 /// Detect the installed `x86sim` version via `<bin> --version`.
@@ -393,10 +443,18 @@ pub fn X86SimDriver.run_cli_json_tolerant(
     d: X86SimDriver,
     args: Vec<str>,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    d.run_cli_json_tolerant_with_timeout(args, command_timeout_secs(d))?
+}
+
+priv fn X86SimDriver.run_cli_json_tolerant_with_timeout(
+    d: X86SimDriver,
+    args: Vec<str>,
+    timeout_secs: u64,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
     let bin = d.bin()
     let joined = std.text.join(args, " ")
     let cmd_desc = "$bin $joined"
-    let out = run_cli_raw(d, args, command_timeout_secs(d), .None, cmd_desc)?
+    let out = run_cli_raw(d, args, timeout_secs, .None, cmd_desc)?
     try {
         iosmux.driver.x86sim.commands.parse_json_tolerant(out.stdout, cmd_desc)?
     } catch {
@@ -413,6 +471,27 @@ pub fn X86SimDriver.run_cli_json_tolerant(
             }
         }
     }
+}
+
+priv fn X86SimDriver.run_check_json_coalesced(
+    d: X86SimDriver,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let bin = d.bin()
+    let cache_key = "x86sim_check:${x86sim_binary_cache_fingerprint(bin)}"
+    if iosmux.sys.cache_get_str(cache_key, X86SIM_CHECK_CACHE_TTL_NS) is .Some(cached) {
+        if iosmux.core.json_parse_opt(cached) is .Some(v) {
+            return v
+        }
+    }
+    let base_to = command_timeout_secs(d)
+    let health_to = if base_to < X86SIM_HEALTH_CHECK_TIMEOUT_SECS {
+        base_to
+    } else {
+        X86SIM_HEALTH_CHECK_TIMEOUT_SECS
+    }
+    let parsed = d.run_cli_json_tolerant_with_timeout(["check", "--json", "--no-aot"], health_to)?
+    iosmux.sys.cache_put_str(cache_key, parsed.encode())
+    parsed
 }
 
 priv fn query_phone_info(
@@ -826,16 +905,17 @@ pub fn X86SimDriver.health_check(
     let binary_detail = iosmux.driver.x86sim.pool.format_binary_detail(bin)
 
     let parsed = try {
-        d.run_cli_json_tolerant(["check", "--json", "--no-aot"])?
+        d.run_check_json_coalesced()?
     } catch {
         err => {
+            let cur_bin = d.bin()
             return iosmux.core.HealthReport {
                 device_id: d.cfg.id.clone(),
                 kind: d.cfg.kind,
                 status: .Unavailable,
-                summary: "`$bin` not found or check failed (Linux x86_64 VM-less iOS 27.x lane)",
+                summary: "`$cur_bin` not found or check failed (Linux x86_64 VM-less iOS 27.x lane)",
                 details: [
-                    binary_detail,
+                    iosmux.driver.x86sim.pool.format_binary_detail(cur_bin),
                     err.to_string(),
                     "install: https://github.com/x86sim/x86sim",
                 ],
@@ -852,7 +932,7 @@ pub fn X86SimDriver.health_check(
         let _ = iosmux.sys.close_raw(ufd)
     }
 
-    let detected_ver = d.detected_version()
+    let detected_ver = d.detected_version_cached()
     let jitcache_guard_on = iosmux.core.x86sim_version.should_disable_shared_jitcache_autosave(
         d.cfg.disable_shared_jitcache_autosave,
         detected_ver,
@@ -892,10 +972,15 @@ pub fn X86SimDriver.health_check(
         "tuning=fidelity:$fidelity_str, park:$park_str, inflight:${d.cfg.simfb_max_inflight}, rpc_spin:${d.cfg.darling_rpc_spin}, io_boot:${d.cfg.io_boot_max}, max_uptime:${d.cfg.max_uptime_secs}s, darling_max_mem:${d.cfg.darling_max_mem_mb}MiB, udmabuf_rw:$udmabuf_rw",
     ]
 
-    let limits_opt: Option<std.json.Value> = try {
-        .Some(d.run_cli_json_tolerant(["limits", "--json"])?)
-    } catch {
-        _ => obj_get(parsed, "limits")
+    // `x86sim check --json --no-aot` already embeds the full `limits` object in modern
+    // launchers; only spawn a fallback `x86sim limits --json` subprocess when absent.
+    let limits_opt: Option<std.json.Value> = match obj_get(parsed, "limits") {
+        .Some(v) if v.is_object() => .Some(v),
+        _ => try {
+            .Some(d.run_cli_json_tolerant(["limits", "--json"])?)
+        } catch {
+            _ => .None
+        },
     }
     if limits_opt is .Some(lim) {
         let devices: u64 = match lim.get_view("usage") {

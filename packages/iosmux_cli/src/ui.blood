@@ -6,8 +6,9 @@ namespace iosmux.cli.ui
 // SSE framing, Host/Origin/Content-Type/Bearer security middleware, and overview
 // JSON builders) to a live `std.sys.Net` TCP listener.
 
-const HEALTH_CACHE_TTL_NS: i64 = 8_000_000_000i64
+const HEALTH_CACHE_TTL_NS: i64 = 12_000_000_000i64
 const ECOSYSTEM_CACHE_TTL_NS: i64 = 60_000_000_000i64
+const SLOW_REQUEST_LOG_THRESHOLD_NS: i64 = 1_000_000_000i64
 const SCREEN_MAX_DIM: u32 = 720u32
 const SCREEN_JPEG_QUALITY: u32 = 78u32
 const RECV_CHUNK_BYTES: u64 = 8192u64
@@ -490,7 +491,7 @@ priv fn send_all_quiet(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } {
 priv fn handle_connection(
     fd: std.os.Fd,
     mut state: UiState,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, iosmux.sys.Native } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
     let raw = std.bytes.Bytes.with_capacity(4096u64)
     let started_ns = iosmux.sys.now_monotonic_ns()
     let timeout_ns = iosmux.cli.ui_assets.REQUEST_TOTAL_TIMEOUT_SECS.to_i64() * 1_000_000_000i64
@@ -583,6 +584,12 @@ priv fn handle_connection(
     }
 
     let response = route_http_request(req, mut state)
+    let status_code = iosmux.cli.ui_assets.extract_http_status(response.view_of())
+    let elapsed_ns = iosmux.sys.now_monotonic_ns() - started_ns
+    if status_code >= 500u16 || elapsed_ns >= SLOW_REQUEST_LOG_THRESHOLD_NS {
+        let elapsed_ms = if elapsed_ns > 0i64 { elapsed_ns / 1_000_000i64 } else { 0i64 }
+        std.sys.Stdio.eprintln("[iosmux-ui] ${req.method} ${req.path} -> $status_code (${elapsed_ms}ms)")
+    }
     send_all_quiet(fd, response.view_of())
     try { std.sys.Net.shutdown_write(fd)? } catch { _ => {} }
 }

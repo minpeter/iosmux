@@ -43,6 +43,15 @@ priv fn str_vec_contains(xs: Vec<str>, needle: str) -> bool {
     false
 }
 
+priv fn str_vec_any_contains(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn make_executable_file(path: str, content: str) needs { std.sys.Fs, iosmux.sys.Native } fails { std.sys.IoError } {
     let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
     if parent_opt is .Some(parent) {
@@ -1227,5 +1236,85 @@ test "driver health check surfaces resolved binary without overriding mock scrip
         let rep = drv.health_check()?
         assert(rep.status is .Ready)
         assert(str_vec_contains(rep.details, "binary=$mock"))
+    }
+}
+
+test "health check uses embedded limits and coalesces check calls across drivers" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let td = std.r#test.TempDir.with_prefix("iosmux-x86sim-coalesce-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let counter_path = td.join("check-count")?
+        let limits_marker = td.join("limits-called")?
+        let mock = td.join("mock-x86sim-coalesce.sh")?
+        let c_esc = iosmux.core.shell.shell_escape(counter_path)
+        let l_esc = iosmux.core.shell.shell_escape(limits_marker)
+        let script = "#!/bin/sh\nif [ \"$1\" = \"check\" ]; then\n  printf 'x\\n' >> $c_esc\n  printf '{\"ready\":true,\"phones\":[{\"name\":\"phone-a\",\"model\":\"iPhone 17 Pro\",\"os\":\"iOS 27.2\",\"state\":\"booted\"},{\"name\":\"phone-b\",\"model\":\"Apple Watch\",\"os\":\"watchOS 27.2\",\"state\":\"off\"}],\"limits\":{\"can_boot\":true,\"usage\":{\"devices\":1,\"mem_available_mb\":32000},\"limits\":{\"device_swap\":true,\"device_swap_why\":\"auto: zram only\"}}}\\n'\n  exit 0\nfi\nif [ \"$1\" = \"limits\" ]; then\n  printf 'called\\n' >> $l_esc\n  exit 1\nfi\nexit 0\n"
+        make_executable_file(mock, script)?
+
+        let cfg_a = test_device_config(mock)
+        cfg_a.id = "x86sim-a"
+        cfg_a.udid = .Some("phone-a")
+        let cfg_b = test_device_config(mock)
+        cfg_b.id = "x86sim-b"
+        cfg_b.udid = .Some("phone-b")
+
+        let drv_a = iosmux.driver.x86sim.X86SimDriver.new(cfg_a)
+        let drv_b = iosmux.driver.x86sim.X86SimDriver.new(cfg_b)
+
+        let rep_a = drv_a.health_check()?
+        let rep_b = drv_b.health_check()?
+
+        assert(rep_a.status is .Ready)
+        assert(rep_b.status is .Parked)
+        assert(str_vec_any_contains(rep_a.details, "host_density=devices=1, mem_available_mb=32000"))
+        assert(str_vec_any_contains(rep_b.details, "host_density=devices=1, mem_available_mb=32000"))
+
+        let count_raw = std.sys.Fs.read_text(counter_path)?
+        let calls: u64 = 0u64
+        for l in count_raw.lines() {
+            if !l.trim().is_empty() { calls = calls + 1u64 }
+        }
+        assert(calls == 1u64)
+        assert(!(std.sys.Fs.exists(limits_marker) ?? false))
+    }
+}
+
+test "raw launcher upgrade auto refreshes binary path and detected version" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let td = std.r#test.TempDir.with_prefix("iosmux-x86sim-upgrade-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let data_home = td.join("share")?
+        let v1_bin = std.path.join(data_home, "x86sim/app/0.19.1/tools/launcher/target/release/x86sim")
+        let v1_script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'x86sim 0.19.1'; exit 0; fi\nif [ \"$1\" = \"check\" ]; then printf '{\"ready\":true,\"phones\":[{\"name\":\"upgrade-phone\",\"model\":\"iPhone 17 Pro\",\"os\":\"iOS 27.2\",\"state\":\"booted\"}],\"limits\":{\"can_boot\":true,\"usage\":{\"devices\":1,\"mem_available_mb\":32000}}}\\n'; exit 0; fi\nexit 0\n"
+        make_executable_file(v1_bin, v1_script)?
+
+        let cfg = test_device_config("x86sim")
+        cfg.udid = .Some("upgrade-phone")
+        let drv = iosmux.driver.x86sim.X86SimDriver.new(cfg).with_data_home_override(data_home)
+
+        assert(drv.bin() == v1_bin)
+        let ver1 = drv.detected_version_cached()
+        assert(ver1 is .Some(_))
+        if ver1 is .Some(v) {
+            assert(std.text.show(v) == "0.19.1")
+        }
+        let rep1 = drv.health_check()?
+        assert(rep1.status is .Ready)
+
+        // Simulate in-place upgrade from 0.19.1 -> 0.20.0.
+        std.sys.Fs.remove(v1_bin)?
+        let v2_bin = std.path.join(data_home, "x86sim/app/0.20.0/tools/launcher/target/release/x86sim")
+        let v2_script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'x86sim 0.20.0'; exit 0; fi\nif [ \"$1\" = \"check\" ]; then printf '{\"ready\":true,\"phones\":[{\"name\":\"upgrade-phone\",\"model\":\"iPhone 17 Pro\",\"os\":\"iOS 27.2\",\"state\":\"booted\"}],\"limits\":{\"can_boot\":true,\"usage\":{\"devices\":1,\"mem_available_mb\":32000}}}\\n'; exit 0; fi\nexit 0\n"
+        make_executable_file(v2_bin, v2_script)?
+
+        assert(drv.bin() == v2_bin)
+        let ver2 = drv.detected_version_cached()
+        assert(ver2 is .Some(_))
+        if ver2 is .Some(v) {
+            assert(std.text.show(v) == "0.20.0")
+        }
+        let rep2 = drv.health_check()?
+        assert(rep2.status is .Ready)
+        assert(str_vec_any_contains(rep2.details, "0.20.0"))
     }
 }

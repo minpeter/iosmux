@@ -8,6 +8,52 @@ use iosmux_core::{DeviceConfig, IosmuxError, Result};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// Check that a configured UDID is a single safe path segment before probing
+/// `<runtime_dir>/agent-iphone-*/devices/<udid>` on disk.
+fn is_safe_udid_path_segment(udid: &str) -> bool {
+    !udid.is_empty()
+        && udid != "."
+        && udid != ".."
+        && !udid.contains('/')
+        && !udid.contains('\\')
+        && !udid.contains('\0')
+}
+
+/// Discover per-instance `agent-iphone-*/daemon.sock` sockets under `base_dir` that
+/// explicitly own `udid` (verified via `<instance>/devices/<udid>`). Never matches
+/// another device's instance directory.
+fn discover_udid_instance_sockets(base_dir: &Path, udid: &str) -> Vec<PathBuf> {
+    if !is_safe_udid_path_segment(udid) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
+        return Vec::new();
+    };
+    let mut matched: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("agent-iphone-") || name.len() <= "agent-iphone-".len() {
+            continue;
+        }
+        let dir_path = entry.path();
+        let sock_path = dir_path.join("daemon.sock");
+        if std::fs::symlink_metadata(&sock_path).is_err() {
+            continue;
+        }
+        let dev_marker = dir_path.join("devices").join(udid);
+        let Ok(dev_meta) = std::fs::symlink_metadata(&dev_marker) else {
+            continue;
+        };
+        matched.push((dev_meta.modified().ok(), sock_path));
+    }
+    // Prefer the most recently active matching instance, with deterministic path tie-breaker.
+    matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    matched.into_iter().map(|(_, p)| p).collect()
+}
+
 /// Resolve candidate local `agent-iphone` JSON-RPC 2.0 Unix domain socket paths in priority order.
 ///
 /// Priority:
@@ -15,12 +61,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// 2. Per-device `agent_iphone_runtime_dir` + `/daemon.sock` (strict)
 /// 3. `AGENT_IPHONE_SOCKET` env var (strict)
 /// 4. `AGENT_IPHONE_RUNTIME_DIR` env var + `/daemon.sock` (strict)
-/// 5. `$XDG_RUNTIME_DIR/agent-iphone/daemon.sock` (modern `agent-iphone v0.4.x` default)
-/// 6. `$XDG_CACHE_HOME/agent-iphone/daemon.sock` (legacy fallback)
-/// 7. `$HOME/.cache/agent-iphone/daemon.sock` (legacy fallback)
+/// 5. Per-device `$XDG_RUNTIME_DIR/agent-iphone-*/daemon.sock` matching `devices/<udid>`
+/// 6. `$XDG_RUNTIME_DIR/agent-iphone/daemon.sock` (modern `agent-iphone v0.4.x` default)
+/// 7. `$XDG_CACHE_HOME/agent-iphone-*/daemon.sock` (UDID-matched) & `/agent-iphone/daemon.sock`
+/// 8. `$HOME/.cache/agent-iphone-*/daemon.sock` (UDID-matched) & `/agent-iphone/daemon.sock`
+#[allow(clippy::too_many_arguments)]
 fn resolve_agent_iphone_socket_candidates(
     cfg_socket: Option<&str>,
     cfg_runtime_dir: Option<&str>,
+    udid: Option<&str>,
     env_socket: Option<&str>,
     env_runtime_dir: Option<&str>,
     xdg_runtime_dir: Option<&str>,
@@ -44,17 +93,105 @@ fn resolve_agent_iphone_socket_candidates(
         return vec![PathBuf::from(dir).join("daemon.sock")];
     }
 
-    let mut candidates = Vec::with_capacity(3);
+    let clean_udid = clean_opt(udid);
+    let mut candidates = Vec::with_capacity(6);
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+
     if let Some(xdg_runtime) = clean_opt(xdg_runtime_dir) {
-        candidates.push(PathBuf::from(xdg_runtime).join("agent-iphone/daemon.sock"));
+        let base = Path::new(xdg_runtime);
+        if let Some(u) = clean_udid {
+            for sock in discover_udid_instance_sockets(base, u) {
+                push_unique(sock);
+            }
+        }
+        push_unique(base.join("agent-iphone/daemon.sock"));
     }
     if let Some(xdg_cache) = clean_opt(xdg_cache_home) {
-        candidates.push(PathBuf::from(xdg_cache).join("agent-iphone/daemon.sock"));
+        let base = Path::new(xdg_cache);
+        if let Some(u) = clean_udid {
+            for sock in discover_udid_instance_sockets(base, u) {
+                push_unique(sock);
+            }
+        }
+        push_unique(base.join("agent-iphone/daemon.sock"));
     }
     if let Some(h) = clean_opt(home) {
-        candidates.push(PathBuf::from(h).join(".cache/agent-iphone/daemon.sock"));
+        let base = Path::new(h).join(".cache");
+        if let Some(u) = clean_udid {
+            for sock in discover_udid_instance_sockets(&base, u) {
+                push_unique(sock);
+            }
+        }
+        push_unique(base.join("agent-iphone/daemon.sock"));
     }
     candidates
+}
+
+/// Resolve candidate `usbmuxd` Unix domain socket paths in priority order:
+/// 1. `USBMUXD_SOCKET_ADDRESS` (when pointing to a local path or `UNIX:<path>`)
+/// 2. `<daemon_socket parent>/usbmuxd.sock` (co-located instance usbmuxd bridge)
+/// 3. `$XDG_RUNTIME_DIR/agent-iphone/usbmuxd.sock` (userspace `agent-iphone` usbmuxd)
+/// 4. `/var/run/usbmuxd` (system default)
+/// 5. `/run/usbmuxd` (systemd runtime path)
+pub(crate) fn resolve_usbmuxd_socket_candidates(
+    env_usbmuxd_addr: Option<&str>,
+    daemon_socket: Option<&Path>,
+    xdg_runtime_dir: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(5);
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+
+    if let Some(raw) = env_usbmuxd_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        let stripped = raw
+            .strip_prefix("UNIX:")
+            .or_else(|| raw.strip_prefix("unix:"))
+            .map(str::trim);
+        if let Some(path) = stripped.filter(|p| !p.is_empty()) {
+            push_unique(PathBuf::from(path));
+        } else if raw.starts_with('/') {
+            push_unique(PathBuf::from(raw));
+        }
+    }
+
+    if let Some(parent) = daemon_socket.and_then(Path::parent)
+        && !parent.as_os_str().is_empty()
+    {
+        push_unique(parent.join("usbmuxd.sock"));
+    }
+
+    if let Some(xdg_runtime) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(PathBuf::from(xdg_runtime).join("agent-iphone/usbmuxd.sock"));
+    }
+
+    push_unique(PathBuf::from("/var/run/usbmuxd"));
+    push_unique(PathBuf::from("/run/usbmuxd"));
+    candidates
+}
+
+/// Probe for an active local `usbmuxd` Unix domain socket (system or user-scoped
+/// `agent-iphone` userspace bridge) and return the first existing path.
+pub(crate) async fn probe_usbmuxd_socket(daemon_socket: Option<&Path>) -> Option<PathBuf> {
+    let env_addr = std::env::var("USBMUXD_SOCKET_ADDRESS").ok();
+    let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+    let candidates = resolve_usbmuxd_socket_candidates(
+        env_addr.as_deref(),
+        daemon_socket,
+        xdg_runtime.as_deref(),
+    );
+    for path in candidates {
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            return Some(path);
+        }
+    }
+    None
 }
 
 fn pick_agent_iphone_socket(candidates: &[PathBuf]) -> Option<PathBuf> {
@@ -79,6 +216,7 @@ pub fn resolve_agent_iphone_socket() -> Option<PathBuf> {
     let candidates = resolve_agent_iphone_socket_candidates(
         None,
         None,
+        None,
         env_socket.as_deref(),
         env_runtime.as_deref(),
         xdg_runtime.as_deref(),
@@ -90,7 +228,8 @@ pub fn resolve_agent_iphone_socket() -> Option<PathBuf> {
 
 /// Resolve the `agent-iphone` daemon socket for a specific configured USB device,
 /// honoring per-device `agent_iphone_socket` / `agent_iphone_runtime_dir` overrides
-/// before global env vars and XDG runtime/cache defaults.
+/// before global env vars, UDID-matched multi-instance `$XDG_RUNTIME_DIR/agent-iphone-*`
+/// daemons, and XDG runtime/cache defaults.
 pub fn resolve_agent_iphone_socket_for_device(cfg: &DeviceConfig) -> Option<PathBuf> {
     let env_socket = std::env::var("AGENT_IPHONE_SOCKET").ok();
     let env_runtime = std::env::var("AGENT_IPHONE_RUNTIME_DIR").ok();
@@ -100,6 +239,7 @@ pub fn resolve_agent_iphone_socket_for_device(cfg: &DeviceConfig) -> Option<Path
     let candidates = resolve_agent_iphone_socket_candidates(
         cfg.agent_iphone_socket.as_deref(),
         cfg.agent_iphone_runtime_dir.as_deref(),
+        cfg.udid.as_deref(),
         env_socket.as_deref(),
         env_runtime.as_deref(),
         xdg_runtime.as_deref(),
@@ -410,6 +550,7 @@ mod tests {
         let c1 = resolve_agent_iphone_socket_candidates(
             Some("/run/user/1000/agent-iphone-ipad/daemon.sock"),
             Some("/run/user/1000/ignored"),
+            Some("00008140-000E49383A30801C"),
             Some("/tmp/env.sock"),
             Some("/tmp/env-rt"),
             Some("/run/user/1000"),
@@ -427,6 +568,7 @@ mod tests {
         let c2 = resolve_agent_iphone_socket_candidates(
             None,
             Some("/run/user/1000/agent-iphone-ipad"),
+            Some("00008140-000E49383A30801C"),
             Some("/tmp/env.sock"),
             None,
             Some("/run/user/1000"),
@@ -444,6 +586,7 @@ mod tests {
         let c3 = resolve_agent_iphone_socket_candidates(
             None,
             None,
+            Some("00008140-000E49383A30801C"),
             None,
             Some("/run/user/1000/custom-rt"),
             Some("/run/user/1000"),
@@ -456,7 +599,9 @@ mod tests {
         );
 
         // 4. Default order prioritizes XDG_RUNTIME_DIR ahead of legacy XDG_CACHE_HOME / HOME/.cache
+        //    and deduplicates identical paths.
         let c4 = resolve_agent_iphone_socket_candidates(
+            None,
             None,
             None,
             None,
@@ -470,7 +615,129 @@ mod tests {
             vec![
                 PathBuf::from("/run/user/1000/agent-iphone/daemon.sock"),
                 PathBuf::from("/home/u/.cache/agent-iphone/daemon.sock"),
-                PathBuf::from("/home/u/.cache/agent-iphone/daemon.sock"),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_instance_socket_discovery_matches_udid_and_isolates_other_devices() {
+        let root = std::env::temp_dir().join(format!(
+            "iosmux-multi-inst-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let iphone_dir = root.join("agent-iphone-iphone");
+        let ipad_dir = root.join("agent-iphone-ipad");
+        std::fs::create_dir_all(iphone_dir.join("devices/00008140-IPHONE")).unwrap();
+        std::fs::create_dir_all(ipad_dir.join("devices/00008101-IPAD")).unwrap();
+        std::fs::write(iphone_dir.join("daemon.sock"), b"").unwrap();
+        std::fs::write(ipad_dir.join("daemon.sock"), b"").unwrap();
+
+        let root_str = root.to_str().unwrap();
+
+        // Matching iPhone UDID discovers agent-iphone-iphone/daemon.sock first, never iPad's socket.
+        let c_iphone = resolve_agent_iphone_socket_candidates(
+            None,
+            None,
+            Some("00008140-IPHONE"),
+            None,
+            None,
+            Some(root_str),
+            None,
+            None,
+        );
+        assert_eq!(
+            c_iphone,
+            vec![
+                iphone_dir.join("daemon.sock"),
+                root.join("agent-iphone/daemon.sock"),
+            ]
+        );
+        assert_eq!(
+            pick_agent_iphone_socket(&c_iphone),
+            Some(iphone_dir.join("daemon.sock"))
+        );
+
+        // Matching iPad UDID discovers agent-iphone-ipad/daemon.sock only.
+        let c_ipad = resolve_agent_iphone_socket_candidates(
+            None,
+            None,
+            Some("00008101-IPAD"),
+            None,
+            None,
+            Some(root_str),
+            None,
+            None,
+        );
+        assert_eq!(
+            pick_agent_iphone_socket(&c_ipad),
+            Some(ipad_dir.join("daemon.sock"))
+        );
+
+        // Unmatched UDID never crosses over to another device's socket.
+        let c_other = resolve_agent_iphone_socket_candidates(
+            None,
+            None,
+            Some("00009999-OTHER"),
+            None,
+            None,
+            Some(root_str),
+            None,
+            None,
+        );
+        assert_eq!(c_other, vec![root.join("agent-iphone/daemon.sock")]);
+
+        // Path traversal UDID is safely ignored.
+        let c_traversal = resolve_agent_iphone_socket_candidates(
+            None,
+            None,
+            Some("../agent-iphone-iphone"),
+            None,
+            None,
+            Some(root_str),
+            None,
+            None,
+        );
+        assert_eq!(c_traversal, vec![root.join("agent-iphone/daemon.sock")]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usbmuxd_socket_candidates_cover_env_instance_xdg_and_system_paths() {
+        let c1 = resolve_usbmuxd_socket_candidates(
+            Some("UNIX:/tmp/custom-usbmuxd.sock"),
+            Some(Path::new("/run/user/1000/agent-iphone-iphone/daemon.sock")),
+            Some("/run/user/1000"),
+        );
+        assert_eq!(
+            c1,
+            vec![
+                PathBuf::from("/tmp/custom-usbmuxd.sock"),
+                PathBuf::from("/run/user/1000/agent-iphone-iphone/usbmuxd.sock"),
+                PathBuf::from("/run/user/1000/agent-iphone/usbmuxd.sock"),
+                PathBuf::from("/var/run/usbmuxd"),
+                PathBuf::from("/run/usbmuxd"),
+            ]
+        );
+
+        // TCP USBMUXD_SOCKET_ADDRESS is ignored as a filesystem path; duplicates are removed.
+        let c2 = resolve_usbmuxd_socket_candidates(
+            Some("127.0.0.1:27015"),
+            Some(Path::new("/run/user/1000/agent-iphone/daemon.sock")),
+            Some("/run/user/1000"),
+        );
+        assert_eq!(
+            c2,
+            vec![
+                PathBuf::from("/run/user/1000/agent-iphone/usbmuxd.sock"),
+                PathBuf::from("/var/run/usbmuxd"),
+                PathBuf::from("/run/usbmuxd"),
             ]
         );
     }

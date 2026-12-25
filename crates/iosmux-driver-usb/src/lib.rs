@@ -35,7 +35,7 @@ use commands::{
     parse_go_ios_device_list, parse_json_or_raw, scroll_duration_secs, select_device_from_list,
     unique_capture_filename, unique_screenshot_filename, zero_wda_diagnostic,
 };
-use daemon::{DaemonCallOutcome, call_daemon_rpc, classify_cli_error};
+use daemon::{DaemonCallOutcome, call_daemon_rpc, classify_cli_error, probe_usbmuxd_socket};
 
 /// Minimum consecutive low-byte HEVC P-frames (or identical AX `rev` polls) required
 /// before declaring a live screen visually settled (`iospilot` heuristic).
@@ -246,7 +246,7 @@ impl UsbDriver {
         let Some(sock) = self.resolved_socket() else {
             return "cli_fallback";
         };
-        match call_daemon_rpc(&sock, "ping", json!({}), Duration::from_millis(300)).await {
+        match call_daemon_rpc(&sock, "ping", json!({}), Duration::from_millis(500)).await {
             DaemonCallOutcome::Response(Ok(_)) => "connected",
             _ => "cli_fallback",
         }
@@ -613,9 +613,13 @@ impl IosDriver for UsbDriver {
     }
 
     async fn health_check(&self) -> Result<HealthReport> {
-        let usbmux_exists = tokio::fs::try_exists("/var/run/usbmuxd")
-            .await
-            .unwrap_or(false);
+        let resolved_sock = self.resolved_socket();
+        let usbmux_socket = probe_usbmuxd_socket(resolved_sock.as_deref()).await;
+        let usbmux_exists = usbmux_socket.is_some();
+        let usbmux_path_detail = usbmux_socket
+            .as_deref()
+            .filter(|p| *p != Path::new("/var/run/usbmuxd"))
+            .map(|p| format!("usbmuxd_socket_path={}", p.display()));
         let devices_args = vec!["devices".to_string()];
 
         // If a specific host (Tailscale/Wi-Fi) is configured, allow a slightly wider 3.5s
@@ -635,7 +639,7 @@ impl IosDriver for UsbDriver {
         let status_budget = if configured_host.is_some() {
             Duration::from_millis(3500)
         } else {
-            Duration::from_millis(1200)
+            Duration::from_millis(2500)
         };
 
         // Fast-path: if the local `agent-iphone daemon` socket answers `status` directly,
@@ -658,7 +662,10 @@ impl IosDriver for UsbDriver {
                             "daemon_ipc=connected".to_string(),
                             format!("prefer_zero_wda_ios27={}", self.cfg.prefer_zero_wda_ios27),
                         ];
-                        if let Some(sock) = self.resolved_socket() {
+                        if let Some(ref up) = usbmux_path_detail {
+                            details.push(up.clone());
+                        }
+                        if let Some(ref sock) = resolved_sock {
                             details.push(format!("daemon_socket={}", sock.display()));
                         }
                         let udid = caps.udid.as_deref().or(configured_udid).unwrap_or("?");
@@ -677,7 +684,10 @@ impl IosDriver for UsbDriver {
                         format!("prefer_zero_wda_ios27={}", self.cfg.prefer_zero_wda_ios27),
                         format!("daemon_status_error={err}"),
                     ];
-                    if let Some(sock) = self.resolved_socket() {
+                    if let Some(ref up) = usbmux_path_detail {
+                        details.push(up.clone());
+                    }
+                    if let Some(ref sock) = resolved_sock {
                         details.push(format!("daemon_socket={}", sock.display()));
                     }
                     if let Some(u) = configured_udid {
@@ -711,6 +721,9 @@ impl IosDriver for UsbDriver {
                 format!("prefer_zero_wda_ios27={}", self.cfg.prefer_zero_wda_ios27),
                 format!("endpoint={host}"),
             ];
+            if let Some(ref up) = usbmux_path_detail {
+                details.push(up.clone());
+            }
             if let Some(u) = configured_udid {
                 details.push(format!("udid={u}"));
             }
@@ -768,6 +781,9 @@ impl IosDriver for UsbDriver {
                     format!("daemon_ipc={daemon_ipc_state}"),
                     format!("prefer_zero_wda_ios27={}", self.cfg.prefer_zero_wda_ios27),
                 ];
+                if let Some(ref up) = usbmux_path_detail {
+                    details.push(up.clone());
+                }
 
                 let d = match select_device_from_list(devices, self.cfg.udid.as_deref()) {
                     DeviceSelection::Matched(dev) => dev,
@@ -817,12 +833,12 @@ impl IosDriver for UsbDriver {
                     || dev_transport.is_some_and(|t| t.eq_ignore_ascii_case("usb"));
                 let udid_opt = (udid != "?").then_some(udid);
                 let status_args = self.build_cli_args(false, udid_opt, &["status"]);
-                // Bound unreachable saved Wi-Fi probes to 1.2s; allow 4s for cabled USB
-                // CoreDevice tunnel setup so `iosmux doctor` reliably reports Ready.
+                // Allow 4s for cabled USB CoreDevice tunnel setup and 2.5s for saved Wi-Fi
+                // CLI fallback probes (Wi-Fi cold status RTT is ~1.4s on iOS 27).
                 let budget = if is_usb_attached {
                     Duration::from_millis(4000)
                 } else {
-                    Duration::from_millis(1200)
+                    Duration::from_millis(2500)
                 };
                 let status_res = self
                     .run_cli_with_options(&status_args, None, None, Some(budget))
@@ -877,6 +893,15 @@ impl IosDriver for UsbDriver {
                 {
                     return Ok(report);
                 }
+                let mut details = vec![
+                    format!("usbmuxd_socket={usbmux_exists}"),
+                    format!("daemon_ipc={daemon_ipc_state}"),
+                    format!("prefer_zero_wda_ios27={}", self.cfg.prefer_zero_wda_ios27),
+                    format!("devices_error={err}"),
+                ];
+                if let Some(ref up) = usbmux_path_detail {
+                    details.push(up.clone());
+                }
                 Ok(HealthReport {
                     device_id: self.cfg.id.clone(),
                     kind: self.cfg.kind,
@@ -885,12 +910,7 @@ impl IosDriver for UsbDriver {
                         "`{}` device probe failed (usbmuxd={usbmux_exists}): {err}",
                         self.bin()
                     ),
-                    details: vec![
-                        format!("usbmuxd_socket={usbmux_exists}"),
-                        format!("daemon_ipc={daemon_ipc_state}"),
-                        format!("prefer_zero_wda_ios27={}", self.cfg.prefer_zero_wda_ios27),
-                        format!("devices_error={err}"),
-                    ],
+                    details,
                     checked_at: Utc::now(),
                 })
             }

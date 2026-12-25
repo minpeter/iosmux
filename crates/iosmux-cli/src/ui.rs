@@ -3144,10 +3144,17 @@ mod tests {
         );
         assert_eq!(stale_resp[0].summary, "probe #1");
 
-        // Wait briefly for background refresh to complete and verify cache updated to probe #2.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Wait for background refresh to finish updating the cache (bounded poll so heavy host
+        // CPU load never races between `calls` increment and `health_cache` writeback).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let refreshed = loop {
+            let cur = get_health_reports(&state, false).await;
+            if cur[0].summary == "probe #2" || Instant::now() >= deadline {
+                break cur;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        let refreshed = get_health_reports(&state, false).await;
         assert_eq!(refreshed[0].summary, "probe #2");
 
         // 3. Explicit force=true bypasses fresh cache and probes synchronously.

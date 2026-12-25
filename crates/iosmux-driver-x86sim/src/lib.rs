@@ -155,11 +155,13 @@ use commands::{
     parse_x86sim_listapps, resolve_safe_file_pull_path, validate_remote_pull_path,
     validate_x86sim_bundle_id,
 };
+#[cfg(target_os = "linux")]
+use pool::read_linux_inotify_max_user_instances;
 use pool::{
     PhoneRuntimeInfo, default_x86sim_scratch_dir, extract_phone_runtime_info, find_matched_phone,
     format_binary_detail, inspect_mtlvk_state_files, is_appimage_path, is_executable_file,
-    prepend_dir_to_path, raw_launcher_context, read_linux_inotify_max_user_instances,
-    resolve_preferred_x86sim_binary_with_data_home, resolve_x86sim_scratch_dir, xdg_data_home,
+    prepend_dir_to_path, raw_launcher_context, resolve_preferred_x86sim_binary_with_data_home,
+    resolve_x86sim_scratch_dir, xdg_data_home,
 };
 
 /// Process-isolated adapter for Linux x86_64 VM-less `x86sim` iOS 27.x Simulators

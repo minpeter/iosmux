@@ -132,8 +132,14 @@ impl CachedSimHostProbeError {
     }
 }
 
-type SimHostHealthCacheEntry =
-    Arc<Mutex<Option<(Instant, std::result::Result<String, CachedSimHostProbeError>)>>>;
+type SimHostHealthCacheEntry = Arc<
+    Mutex<
+        Option<(
+            Instant,
+            std::result::Result<String, CachedSimHostProbeError>,
+        )>,
+    >,
+>;
 
 fn sim_host_health_cache_key(host: &HostConfig) -> SimHostHealthCacheKey {
     match host.transport {
@@ -192,7 +198,10 @@ where
         }
         Err(err) => {
             if !err_ttl.is_zero() {
-                *guard = Some((Instant::now(), Err(CachedSimHostProbeError::from_error(&err))));
+                *guard = Some((
+                    Instant::now(),
+                    Err(CachedSimHostProbeError::from_error(&err)),
+                ));
             } else {
                 *guard = None;
             }
@@ -2560,30 +2569,52 @@ DYLD_CACHE_FILES=present
         let ec2 = Arc::clone(&err_calls);
         let neg_ttl = Duration::from_millis(80);
         let (e1, e2) = tokio::join!(
-            run_sim_host_health_probe_coalesced(&es1, Duration::from_secs(3), neg_ttl, || async move {
-                ec1.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                Err(IosmuxError::Timeout {
-                    cmd: "simctl health probe".into(),
-                    timeout_secs: 12,
-                })
-            }),
-            run_sim_host_health_probe_coalesced(&es2, Duration::from_secs(3), neg_ttl, || async move {
-                ec2.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                Err(IosmuxError::Timeout {
-                    cmd: "simctl health probe".into(),
-                    timeout_secs: 12,
-                })
-            })
+            run_sim_host_health_probe_coalesced(
+                &es1,
+                Duration::from_secs(3),
+                neg_ttl,
+                || async move {
+                    ec1.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Err(IosmuxError::Timeout {
+                        cmd: "simctl health probe".into(),
+                        timeout_secs: 12,
+                    })
+                }
+            ),
+            run_sim_host_health_probe_coalesced(
+                &es2,
+                Duration::from_secs(3),
+                neg_ttl,
+                || async move {
+                    ec2.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Err(IosmuxError::Timeout {
+                        cmd: "simctl health probe".into(),
+                        timeout_secs: 12,
+                    })
+                }
+            )
         );
         assert_eq!(
             err_calls.load(Ordering::SeqCst),
             1,
             "concurrent failing probes must share short negative cache instead of cascading timeouts"
         );
-        assert!(matches!(e1, Err(IosmuxError::Timeout { timeout_secs: 12, .. })));
-        assert!(matches!(e2, Err(IosmuxError::Timeout { timeout_secs: 12, .. })));
+        assert!(matches!(
+            e1,
+            Err(IosmuxError::Timeout {
+                timeout_secs: 12,
+                ..
+            })
+        ));
+        assert!(matches!(
+            e2,
+            Err(IosmuxError::Timeout {
+                timeout_secs: 12,
+                ..
+            })
+        ));
 
         // Once the short negative TTL expires, the next probe retries cleanly (no permanent poisoning).
         tokio::time::sleep(Duration::from_millis(100)).await;

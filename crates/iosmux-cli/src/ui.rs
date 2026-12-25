@@ -2565,7 +2565,11 @@ mod tests {
         assert!(plain_head.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(plain_head.lines().any(|l| l == "Vary: Accept-Encoding"));
         assert!(plain_head.lines().any(|l| l == "Cache-Control: no-cache"));
-        assert!(plain_head.lines().any(|l| l == format!("ETag: {}", *INDEX_HTML_ETAG)));
+        assert!(
+            plain_head
+                .lines()
+                .any(|l| l == format!("ETag: {}", *INDEX_HTML_ETAG))
+        );
         assert!(!plain_head.contains("Cache-Control: no-store"));
         assert!(!plain_head.contains("Content-Encoding: gzip"));
         assert_eq!(&plain_resp[split + 4..], INDEX_HTML.as_bytes());
@@ -2722,14 +2726,18 @@ mod tests {
             fn capabilities(&self) -> DriverCapabilities {
                 DriverCapabilities::default()
             }
-            fn prepare<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            fn prepare<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
             where
                 'life0: 'async_trait,
                 Self: 'async_trait,
             {
                 Box::pin(async { Ok(()) })
             }
-            fn health_check<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, iosmux_core::Result<HealthReport>>
+            fn health_check<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<HealthReport>>
             where
                 'life0: 'async_trait,
                 Self: 'async_trait,
@@ -2749,7 +2757,12 @@ mod tests {
                 'life1: 'async_trait,
                 Self: 'async_trait,
             {
-                Box::pin(async { Err(IosmuxError::Unsupported { driver: "sim".into(), op: "install".into() }) })
+                Box::pin(async {
+                    Err(IosmuxError::Unsupported {
+                        driver: "sim".into(),
+                        op: "install".into(),
+                    })
+                })
             }
             fn open<'life0, 'life1, 'async_trait>(
                 &'life0 self,
@@ -2773,7 +2786,9 @@ mod tests {
             {
                 Box::pin(async { Ok(()) })
             }
-            fn snapshot_ax<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, iosmux_core::Result<AxSnapshot>>
+            fn snapshot_ax<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<AxSnapshot>>
             where
                 'life0: 'async_trait,
                 Self: 'async_trait,
@@ -2802,7 +2817,12 @@ mod tests {
                 'life1: 'async_trait,
                 Self: 'async_trait,
             {
-                Box::pin(async { Err(IosmuxError::Unsupported { driver: "sim".into(), op: "screenshot".into() }) })
+                Box::pin(async {
+                    Err(IosmuxError::Unsupported {
+                        driver: "sim".into(),
+                        op: "screenshot".into(),
+                    })
+                })
             }
             fn screenshot_rgb<'life0, 'async_trait>(
                 &'life0 self,
@@ -2819,7 +2839,11 @@ mod tests {
                     }))
                 })
             }
-            fn tap<'life0, 'async_trait>(&'life0 self, _: f32, _: f32) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            fn tap<'life0, 'async_trait>(
+                &'life0 self,
+                _: f32,
+                _: f32,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
             where
                 'life0: 'async_trait,
                 Self: 'async_trait,
@@ -2847,7 +2871,9 @@ mod tests {
             {
                 Box::pin(async { Ok(()) })
             }
-            fn park<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            fn park<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
             where
                 'life0: 'async_trait,
                 Self: 'async_trait,
@@ -2884,10 +2910,9 @@ mod tests {
         let started = Instant::now();
         let resp = handle_request(Arc::clone(&state), req.clone()).await;
         let elapsed = started.elapsed();
-        let head = std::str::from_utf8(
-            &resp[..resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap()],
-        )
-        .unwrap();
+        let head =
+            std::str::from_utf8(&resp[..resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap()])
+                .unwrap();
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(
             elapsed < Duration::from_millis(180),
@@ -2899,7 +2924,12 @@ mod tests {
         let _ = handle_request(Arc::clone(&state), req.clone()).await;
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while state.point_dims_cache.lock().await.get("sim-fast").is_none()
+        while state
+            .point_dims_cache
+            .lock()
+            .await
+            .get("sim-fast")
+            .is_none()
             && Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2952,14 +2982,18 @@ mod tests {
             fn capabilities(&self) -> DriverCapabilities {
                 DriverCapabilities::default()
             }
-            fn prepare<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            fn prepare<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
             where
                 'life0: 'async_trait,
                 Self: 'async_trait,
             {
                 Box::pin(async { Ok(()) })
             }
-            fn health_check<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, iosmux_core::Result<HealthReport>>
+            fn health_check<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<HealthReport>>
             where
                 'life0: 'async_trait,
                 Self: 'async_trait,
@@ -2977,7 +3011,12 @@ mod tests {
                 'life1: 'async_trait,
                 Self: 'async_trait,
             {
-                Box::pin(async { Err(IosmuxError::Unsupported { driver: "usb".into(), op: "install".into() }) })
+                Box::pin(async {
+                    Err(IosmuxError::Unsupported {
+                        driver: "usb".into(),
+                        op: "install".into(),
+                    })
+                })
             }
             fn open<'life0, 'life1, 'async_trait>(
                 &'life0 self,
@@ -3001,7 +3040,9 @@ mod tests {
             {
                 Box::pin(async { Ok(()) })
             }
-            fn snapshot_ax<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, iosmux_core::Result<AxSnapshot>>
+            fn snapshot_ax<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<AxSnapshot>>
             where
                 'life0: 'async_trait,
                 Self: 'async_trait,
@@ -3052,7 +3093,11 @@ mod tests {
                     })
                 })
             }
-            fn tap<'life0, 'async_trait>(&'life0 self, _: f32, _: f32) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            fn tap<'life0, 'async_trait>(
+                &'life0 self,
+                _: f32,
+                _: f32,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
             where
                 'life0: 'async_trait,
                 Self: 'async_trait,
@@ -3088,7 +3133,9 @@ mod tests {
             {
                 Box::pin(async { Ok(()) })
             }
-            fn park<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            fn park<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
             where
                 'life0: 'async_trait,
                 Self: 'async_trait,
@@ -3150,7 +3197,8 @@ mod tests {
             b"GET /api/devices/usb-locked/screen.jpg HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n",
         )
         .unwrap();
-        let usb_resp = String::from_utf8(handle_request(Arc::clone(&state), usb_req).await).unwrap();
+        let usb_resp =
+            String::from_utf8(handle_request(Arc::clone(&state), usb_req).await).unwrap();
         assert!(
             usb_resp.starts_with("HTTP/1.1 409 Conflict\r\n"),
             "expected 409, got: {usb_resp}"

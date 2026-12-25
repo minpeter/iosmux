@@ -85,6 +85,8 @@ pub shareable extern service Native {
     fn img_buf_len(handle: u64) -> u64 = "iosmux_img_buf_len";
     fn img_buf_copy(handle: u64, mut dst: [u8]) -> u64 = "iosmux_img_buf_copy";
     fn img_buf_free(handle: u64) = "iosmux_img_buf_free";
+    fn gzip_compress(src: [u8]) -> u64 = "iosmux_gzip_compress";
+    fn gzip_decompress(src: [u8]) -> u64 = "iosmux_gzip_decompress";
 
     fn compare_rgb(
         base_rgb: [u8],
@@ -671,4 +673,33 @@ pub fn key_unlock(slot: i32) needs { Native } {
 /// Poll raw socket `fd` for up to `timeout_ms`; returns `true` if the peer disconnected.
 pub fn fd_poll_disconnect(fd: i32, timeout_ms: i32) -> bool needs { Native } {
     Native.fd_poll_disconnect(fd, timeout_ms) != 0i32
+}
+
+/// Compress `data` into an RFC 1952 gzip payload via system `zlib`.
+pub fn gzip_compress(data: [u8]) -> Option<Vec<u8>> needs { Native } {
+    let handle = Native.gzip_compress(data)
+    if handle == 0u64 { return .None }
+    defer Native.img_buf_free(handle)
+    let n = Native.img_buf_len(handle)
+    if n == 0u64 { return .None }
+    let out = zero_bytes(n)
+    let copied = Native.img_buf_copy(handle, mut out)
+    if copied != n { return .None }
+    .Some(move out)
+}
+
+/// Decompress an RFC 1952 gzip payload via system `zlib`.
+pub fn gzip_decompress(data: [u8]) -> Option<Vec<u8>> needs { Native } {
+    let handle = Native.gzip_decompress(data)
+    if handle == 0u64 { return .None }
+    defer Native.img_buf_free(handle)
+    let n = Native.img_buf_len(handle)
+    if n == 0u64 {
+        let empty: Vec<u8> = []
+        return .Some(move empty)
+    }
+    let out = zero_bytes(n)
+    let copied = Native.img_buf_copy(handle, mut out)
+    if copied != n { return .None }
+    .Some(move out)
 }

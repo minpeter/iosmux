@@ -133,3 +133,36 @@ test "fast zlib rgb24 png encode and streaming decode round-trip" {
         assert png_decode_rgb_fast(bad) is .None
     }
 }
+
+test "zlib gzip compress and decompress round-trip" {
+    provide { Native } {
+        let sample = "<!doctype html><html><body>iosmux gzip round-trip test payload repeated repeated repeated</body></html>"
+        let .Some(gz) = gzip_compress(sample) else {
+            assert false
+            return
+        }
+        assert gz.len() >= 18u64
+        assert gz[0u64] == 0x1fu8
+        assert gz[1u64] == 0x8bu8
+        let .Some(plain) = gzip_decompress(gz.view_of()) else {
+            assert false
+            return
+        }
+        let decoded = try { std.text.from_utf8(plain)? } catch { std.Malformed { .. } => "" }
+        assert decoded == sample
+
+        // Empty payload round-trip
+        let .Some(gz_empty) = gzip_compress("") else {
+            assert false
+            return
+        }
+        let .Some(dec_empty) = gzip_decompress(gz_empty.view_of()) else {
+            assert false
+            return
+        }
+        assert dec_empty.len() == 0u64
+
+        // Invalid gzip returns .None
+        assert gzip_decompress("not-gzip") is .None
+    }
+}

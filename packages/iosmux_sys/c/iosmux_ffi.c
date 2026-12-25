@@ -1597,3 +1597,128 @@ int32_t iosmux_compare_rgb_inplace(
         out_stats_bytes, out_stats_len
     );
 }
+
+/* =========================================================================
+ * RFC 1952 Gzip Compress & Decompress (zlib, reusing IosmuxImgBuf handles)
+ * ========================================================================= */
+
+uint64_t iosmux_gzip_compress(const uint8_t *src, size_t src_len) {
+    if (!src && src_len > 0) return 0;
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        return 0;
+    }
+
+    IosmuxBuf out = {NULL, 0, 0};
+    size_t init_cap = (src_len / 2) + 256;
+    if (init_cap < 256) init_cap = 256;
+    out.data = (uint8_t *)malloc(init_cap);
+    if (!out.data) {
+        deflateEnd(&zs);
+        return 0;
+    }
+    out.cap = init_cap;
+
+    zs.next_in = (Bytef *)(src ? src : (const uint8_t *)"");
+    size_t remaining_in = src_len;
+    for (;;) {
+        uInt chunk_in = remaining_in > 0x40000000ULL ? (uInt)0x40000000U : (uInt)remaining_in;
+        zs.avail_in = chunk_in;
+        remaining_in -= (size_t)chunk_in;
+        int flush = (remaining_in == 0) ? Z_FINISH : Z_NO_FLUSH;
+
+        for (;;) {
+            if (imgbuf_ensure(&out, 16384) != 0) goto fail;
+            zs.next_out = out.data + out.len;
+            size_t avail = out.cap - out.len;
+            if (avail > 0x40000000ULL) avail = 0x40000000ULL;
+            zs.avail_out = (uInt)avail;
+            int rc = deflate(&zs, flush);
+            if (rc == Z_STREAM_ERROR) goto fail;
+            out.len += avail - (size_t)zs.avail_out;
+            if (flush == Z_FINISH) {
+                if (rc == Z_STREAM_END) break;
+            } else {
+                if (zs.avail_in == 0 && zs.avail_out > 0) break;
+            }
+        }
+        if (flush == Z_FINISH) break;
+    }
+
+    deflateEnd(&zs);
+    IosmuxImgBuf *res = (IosmuxImgBuf *)malloc(sizeof(IosmuxImgBuf));
+    if (!res) { free(out.data); return 0; }
+    res->w = 0;
+    res->h = 0;
+    res->data = out.data;
+    res->len = out.len;
+    return (uint64_t)(uintptr_t)res;
+
+fail:
+    deflateEnd(&zs);
+    free(out.data);
+    return 0;
+}
+
+uint64_t iosmux_gzip_decompress(const uint8_t *src, size_t src_len) {
+    if (!src || src_len == 0) return 0;
+    const size_t MAX_DECOMPRESSED = 32ULL * 1024ULL * 1024ULL;
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (inflateInit2(&zs, 15 + 16) != Z_OK) {
+        return 0;
+    }
+
+    IosmuxBuf out = {NULL, 0, 0};
+    size_t init_cap = src_len * 4;
+    if (init_cap < 1024) init_cap = 1024;
+    if (init_cap > 4ULL * 1024ULL * 1024ULL) init_cap = 4ULL * 1024ULL * 1024ULL;
+    out.data = (uint8_t *)malloc(init_cap);
+    if (!out.data) {
+        inflateEnd(&zs);
+        return 0;
+    }
+    out.cap = init_cap;
+
+    zs.next_in = (Bytef *)src;
+    size_t remaining_in = src_len;
+    int done = 0;
+
+    while (!done) {
+        if (zs.avail_in == 0 && remaining_in > 0) {
+            uInt chunk_in = remaining_in > 0x40000000ULL ? (uInt)0x40000000U : (uInt)remaining_in;
+            zs.avail_in = chunk_in;
+            remaining_in -= (size_t)chunk_in;
+        }
+        if (out.len >= MAX_DECOMPRESSED) goto fail;
+        if (imgbuf_ensure(&out, 16384) != 0) goto fail;
+        zs.next_out = out.data + out.len;
+        size_t avail = out.cap - out.len;
+        if (avail > MAX_DECOMPRESSED - out.len) avail = MAX_DECOMPRESSED - out.len;
+        if (avail > 0x40000000ULL) avail = 0x40000000ULL;
+        zs.avail_out = (uInt)avail;
+        int rc = inflate(&zs, Z_NO_FLUSH);
+        out.len += avail - (size_t)zs.avail_out;
+        if (rc == Z_STREAM_END) {
+            done = 1;
+            break;
+        }
+        if (rc != Z_OK && rc != Z_BUF_ERROR) goto fail;
+        if (rc == Z_BUF_ERROR && zs.avail_in == 0 && remaining_in == 0) goto fail;
+    }
+
+    inflateEnd(&zs);
+    IosmuxImgBuf *res = (IosmuxImgBuf *)malloc(sizeof(IosmuxImgBuf));
+    if (!res) { free(out.data); return 0; }
+    res->w = 0;
+    res->h = 0;
+    res->data = out.data;
+    res->len = out.len;
+    return (uint64_t)(uintptr_t)res;
+
+fail:
+    inflateEnd(&zs);
+    free(out.data);
+    return 0;
+}

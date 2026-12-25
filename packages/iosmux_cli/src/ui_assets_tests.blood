@@ -403,3 +403,103 @@ test "ecosystem cache uses 300s fresh and 3600s stale SWR windows" {
     )
     assert forced is .Miss
 }
+
+test "serves embedded ui plain and gzip with rfc9110 q=0 and favicon 204" {
+    provide { iosmux.sys.Native } {
+        let html = iosmux.cli.ui_assets.index_html()
+        assert(html.len() == iosmux.cli.ui_assets.INDEX_HTML_LEN)
+        assert(iosmux.sys.sha256_hex(html) == iosmux.cli.ui_assets.INDEX_HTML_SHA256)
+
+        let .Some(gz_bundle) = iosmux.sys.gzip_compress(html) else {
+            assert(false)
+            return
+        }
+        assert(gz_bundle.len() < html.len())
+
+        let sep: [u8; 4] = b"\r\n\r\n"
+
+        // 1. Plain GET / -> 200 OK, Vary: Accept-Encoding, no Content-Encoding: gzip, exact HTML body
+        let .Some(plain_req) = iosmux.cli.ui_assets.parse_http_request(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n",
+        ) else { assert(false); return }
+        assert(!iosmux.cli.ui_assets.accepts_gzip(plain_req.headers))
+        let plain_resp = iosmux.cli.ui_assets.build_index_html_response_for_headers(
+            plain_req.headers,
+            gz_bundle.view_of(),
+        )
+        let psplit = std.bytes.find(plain_resp.view_of(), 0u64, plain_resp.len(), sep)
+        assert(psplit < plain_resp.len())
+        let plain_head = try {
+            std.text.from_utf8_slice(plain_resp.view_of()[0u64..psplit])?
+        } catch { std.Malformed { .. } => "" }
+        assert(plain_head.starts_with("HTTP/1.1 200 OK\r\n"))
+        assert(plain_head.contains("Vary: Accept-Encoding"))
+        assert(!plain_head.contains("Content-Encoding: gzip"))
+        let plain_body = try {
+            std.text.from_utf8_slice(plain_resp.view_of()[(psplit + 4u64)..plain_resp.len()])?
+        } catch { std.Malformed { .. } => "" }
+        assert(plain_body == html)
+
+        // 2. Gzip GET / -> 200 OK, Content-Encoding: gzip, Vary: Accept-Encoding, round-trip matches HTML
+        let .Some(gzip_req) = iosmux.cli.ui_assets.parse_http_request(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAccept-Encoding: gzip, deflate, br\r\n\r\n",
+        ) else { assert(false); return }
+        assert(iosmux.cli.ui_assets.accepts_gzip(gzip_req.headers))
+        let gzip_resp = iosmux.cli.ui_assets.build_index_html_response_for_headers(
+            gzip_req.headers,
+            gz_bundle.view_of(),
+        )
+        let gsplit = std.bytes.find(gzip_resp.view_of(), 0u64, gzip_resp.len(), sep)
+        assert(gsplit < gzip_resp.len())
+        let gzip_head = try {
+            std.text.from_utf8_slice(gzip_resp.view_of()[0u64..gsplit])?
+        } catch { std.Malformed { .. } => "" }
+        assert(gzip_head.starts_with("HTTP/1.1 200 OK\r\n"))
+        assert(gzip_head.contains("Content-Encoding: gzip"))
+        assert(gzip_head.contains("Vary: Accept-Encoding"))
+        let compressed_body = gzip_resp.view_of()[(gsplit + 4u64)..gzip_resp.len()]
+        assert(compressed_body.len < html.len())
+        let .Some(decompressed_bytes) = iosmux.sys.gzip_decompress(compressed_body) else {
+            assert(false)
+            return
+        }
+        let decompressed_html = try {
+            std.text.from_utf8(decompressed_bytes)?
+        } catch { std.Malformed { .. } => "" }
+        assert(decompressed_html == html)
+
+        // 3. RFC 9110 q=0 / Q=0.0 rejects gzip and falls back to plain HTML
+        let .Some(q0_req) = iosmux.cli.ui_assets.parse_http_request(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAccept-Encoding: gzip;q=0\r\n\r\n",
+        ) else { assert(false); return }
+        assert(!iosmux.cli.ui_assets.accepts_gzip(q0_req.headers))
+        let q0_resp = iosmux.cli.ui_assets.build_index_html_response_for_headers(
+            q0_req.headers,
+            gz_bundle.view_of(),
+        )
+        let qsplit = std.bytes.find(q0_resp.view_of(), 0u64, q0_resp.len(), sep)
+        let q0_head = try {
+            std.text.from_utf8_slice(q0_resp.view_of()[0u64..qsplit])?
+        } catch { std.Malformed { .. } => "" }
+        assert(!q0_head.contains("Content-Encoding: gzip"))
+        assert(q0_head.contains("Vary: Accept-Encoding"))
+
+        let .Some(q0_upper_req) = iosmux.cli.ui_assets.parse_http_request(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAccept-Encoding: br, GZIP; Q=0.0\r\n\r\n",
+        ) else { assert(false); return }
+        assert(!iosmux.cli.ui_assets.accepts_gzip(q0_upper_req.headers))
+
+        let .Some(q_pos_req) = iosmux.cli.ui_assets.parse_http_request(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAccept-Encoding: br;q=1.0, gzip;q=0.5\r\n\r\n",
+        ) else { assert(false); return }
+        assert(iosmux.cli.ui_assets.accepts_gzip(q_pos_req.headers))
+
+        // 4. GET /favicon.ico -> 204 No Content, Content-Type: image/x-icon, empty body
+        let fav_resp = iosmux.cli.ui_assets.build_favicon_response()
+        let fav_text = try { std.text.from_utf8(fav_resp)? } catch { std.Malformed { .. } => "" }
+        assert(fav_text.starts_with("HTTP/1.1 204 No Content\r\n"))
+        assert(fav_text.contains("Content-Type: image/x-icon\r\n"))
+        assert(fav_text.contains("Content-Length: 0\r\n"))
+        assert(fav_text.ends_with("\r\n\r\n"))
+    }
+}

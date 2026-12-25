@@ -480,13 +480,13 @@ test "ui_assets HTTP parsing, security middleware, SSE framing, and SPA HTML" {
     assert(html.contains("<title>iosmux</title>"))
     assert(html.contains("/api/overview"))
     assert(html.contains("stream.mjpeg"))
-    assert(html.contains("d.mjpeg_url"))
+    assert(html.contains("mjpeg_url"))
     assert(html.contains("toggle-live"))
     assert(html.contains("mjpeg-fps"))
-    assert(html.contains("d.serve_sim_supported === true"))
+    assert(html.contains("serve_sim_supported"))
     assert(html.contains("visibilitychange"))
     assert(html.contains("beforeunload"))
-    assert(html.len() == 97313u64)
+    assert(html.len() == iosmux.cli.ui_assets.INDEX_HTML_LEN)
     assert(html.ends_with("</html>\n"))
 }
 

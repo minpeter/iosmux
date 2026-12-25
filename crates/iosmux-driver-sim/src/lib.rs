@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -68,6 +68,66 @@ const APP_LABEL_CACHE_TTL_SECS: u64 = 30;
 const REMOTE_PATH_PREFIX: &str =
     "export PATH=\"$HOME/.local/bin:$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; ";
 const MAX_AXE_SERVE_STDERR_BYTES: usize = 4096;
+const SIM_HOST_HEALTH_CACHE_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SimHostHealthCacheKey {
+    transport: &'static str,
+    target: String,
+}
+
+type SimHostHealthCacheEntry = Arc<Mutex<Option<(Instant, String)>>>;
+
+fn sim_host_health_cache_key(host: &HostConfig) -> SimHostHealthCacheKey {
+    match host.transport {
+        HostTransport::Local => SimHostHealthCacheKey {
+            transport: "local",
+            target: String::new(),
+        },
+        HostTransport::Ssh => SimHostHealthCacheKey {
+            transport: "ssh",
+            target: host.ssh_target.as_deref().unwrap_or("").trim().to_string(),
+        },
+    }
+}
+
+fn sim_host_health_cache_slot(key: SimHostHealthCacheKey) -> SimHostHealthCacheEntry {
+    static CACHE: OnceLock<StdMutex<HashMap<SimHostHealthCacheKey, SimHostHealthCacheEntry>>> =
+        OnceLock::new();
+    let map = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(None))),
+    )
+}
+
+async fn invalidate_sim_host_health_cache(host: &HostConfig) {
+    let slot = sim_host_health_cache_slot(sim_host_health_cache_key(host));
+    let mut guard = slot.lock().await;
+    *guard = None;
+}
+
+async fn run_sim_host_health_probe_coalesced<F, Fut>(
+    slot: &SimHostHealthCacheEntry,
+    ttl: Duration,
+    probe_fn: F,
+) -> Result<String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let mut guard = slot.lock().await;
+    if let Some((ts, ref cached)) = *guard
+        && ts.elapsed() < ttl
+    {
+        return Ok(cached.clone());
+    }
+    let out = probe_fn().await?;
+    *guard = Some((Instant::now(), out.clone()));
+    Ok(out)
+}
 
 #[derive(Default)]
 struct AppLabelCache {
@@ -1028,25 +1088,27 @@ impl IosDriver for SimDriver {
         };
 
         let probe = format!(
-            "{REMOTE_PATH_PREFIX}xcrun simctl list devices | grep -F {u} || true; echo '---IOSMUX_SEP---'; \
+            "{REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; \
              (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; \
              df -h / | tail -n 1; echo '---IOSMUX_SEP---'; \
              {mem_probe}; echo '---IOSMUX_SEP---'; \
              {dyld_probe}",
-            u = shell_escape(udid),
             mem_probe = MACOS_MEMORY_PROBE_SHELL,
             dyld_probe = MACOS_DYLD_CACHE_PROBE_SHELL,
         );
         let health_timeout = self
             .cmd_timeout()
             .min(Duration::from_secs(HEALTH_CHECK_SHELL_TIMEOUT_SECS));
-        match run_host_shell_with_ssh_timeout(
-            &self.host,
-            &probe,
-            health_timeout,
-            HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS,
-            Some("simctl health probe"),
-        )
+        let slot = sim_host_health_cache_slot(sim_host_health_cache_key(&self.host));
+        match run_sim_host_health_probe_coalesced(&slot, SIM_HOST_HEALTH_CACHE_TTL, || {
+            run_host_shell_with_ssh_timeout(
+                &self.host,
+                &probe,
+                health_timeout,
+                HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS,
+                Some("simctl health probe"),
+            )
+        })
         .await
         {
             Ok(out) => {
@@ -1185,6 +1247,7 @@ impl IosDriver for SimDriver {
         if let Some(permit) = cold_boot_permit {
             let _ = permit.release().await;
         }
+        invalidate_sim_host_health_cache(&self.host).await;
         boot_result
     }
 
@@ -1632,6 +1695,7 @@ impl IosDriver for SimDriver {
             shell_escape(udid)
         );
         self.run_host_shell(&script).await?;
+        invalidate_sim_host_health_cache(&self.host).await;
         Ok(())
     }
 
@@ -1639,7 +1703,7 @@ impl IosDriver for SimDriver {
         self.close_axe_serve().await;
         let udid = self.udid()?;
         let script = format!("xcrun simctl shutdown {}", shell_escape(udid));
-        match self.run_host_shell(&script).await {
+        let res = match self.run_host_shell(&script).await {
             Ok(_) => Ok(()),
             Err(IosmuxError::CommandFailed { stderr, .. })
                 if stderr.contains("current state: Shutdown") =>
@@ -1647,7 +1711,9 @@ impl IosDriver for SimDriver {
                 Ok(())
             }
             Err(err) => Err(err),
-        }
+        };
+        invalidate_sim_host_health_cache(&self.host).await;
+        res
     }
 
     async fn long_press(&self, target: &TapTarget, duration_ms: u64) -> Result<()> {
@@ -2248,5 +2314,101 @@ fi
         assert_eq!(calls, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn host_health_probe_coalesces_concurrent_simulators_and_does_not_cache_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let slot: SimHostHealthCacheEntry = Arc::new(Mutex::new(None));
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let sample_raw = "\
+== Devices ==
+    iPhone 17 Pro (UDID-IPHONE) (Booted)
+    iPad Pro 13-inch (M5) (UDID-IPAD) (Shutdown)
+---IOSMUX_SEP---
+simslim 0.18.0
+---IOSMUX_SEP---
+/dev/disk1s4s1 160Gi 12Gi 21Gi 36% /
+---IOSMUX_SEP---
+17179869184
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free: 200000.
+Pages inactive: 200000.
+Pages speculative: 10000.
+---IOSMUX_SEP---
+DYLD_CACHE_FILES=present
+";
+
+        let s1 = Arc::clone(&slot);
+        let c1 = Arc::clone(&invocations);
+        let s2 = Arc::clone(&slot);
+        let c2 = Arc::clone(&invocations);
+
+        let (r1, r2) = tokio::join!(
+            run_sim_host_health_probe_coalesced(&s1, Duration::from_secs(3), || async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(sample_raw.to_string())
+            }),
+            run_sim_host_health_probe_coalesced(&s2, Duration::from_secs(3), || async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(sample_raw.to_string())
+            })
+        );
+
+        let raw1 = r1.unwrap();
+        let raw2 = r2.unwrap();
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            1,
+            "concurrent health probes for the same host must coalesce into a single SSH probe"
+        );
+
+        let iphone_cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "sim-iphone",
+            "driver": "sim",
+            "kind": "iphone_sim",
+            "udid": "UDID-IPHONE"
+        }))
+        .unwrap();
+        let ipad_cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "sim-ipad",
+            "driver": "sim",
+            "kind": "ipad_sim",
+            "udid": "UDID-IPAD"
+        }))
+        .unwrap();
+        let host = HostConfig::default();
+
+        let (st_iphone, _, _) = parse_sim_health_probe(&raw1, "UDID-IPHONE", &iphone_cfg, &host);
+        let (st_ipad, _, _) = parse_sim_health_probe(&raw2, "UDID-IPAD", &ipad_cfg, &host);
+        assert_eq!(st_iphone, HealthStatus::Ready);
+        assert_eq!(st_ipad, HealthStatus::Parked);
+
+        // Errors must not poison the cache.
+        let err_slot: SimHostHealthCacheEntry = Arc::new(Mutex::new(None));
+        let err_calls = Arc::new(AtomicUsize::new(0));
+        let ec1 = Arc::clone(&err_calls);
+        let first = run_sim_host_health_probe_coalesced(&err_slot, Duration::from_secs(3), || async move {
+            ec1.fetch_add(1, Ordering::SeqCst);
+            Err(IosmuxError::Timeout {
+                cmd: "simctl health probe".into(),
+                timeout_secs: 12,
+            })
+        })
+        .await;
+        assert!(first.is_err());
+
+        let ec2 = Arc::clone(&err_calls);
+        let second =
+            run_sim_host_health_probe_coalesced(&err_slot, Duration::from_secs(3), || async move {
+                ec2.fetch_add(1, Ordering::SeqCst);
+                Ok(sample_raw.to_string())
+            })
+            .await;
+        assert!(second.is_ok());
+        assert_eq!(err_calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -751,7 +751,23 @@ pub(crate) fn parse_sim_health_probe(
     host: &HostConfig,
 ) -> (HealthStatus, String, Vec<String>) {
     let parts: Vec<&str> = raw.split("---IOSMUX_SEP---").map(str::trim).collect();
-    let dev_line = parts.first().copied().unwrap_or("");
+    let dev_section = parts.first().copied().unwrap_or("");
+    let dev_line = if udid.is_empty() {
+        ""
+    } else {
+        let paren_udid = format!("({udid})");
+        dev_section
+            .lines()
+            .map(str::trim)
+            .find(|line| line.contains(&paren_udid))
+            .or_else(|| {
+                dev_section
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| line.contains(udid))
+            })
+            .unwrap_or("")
+    };
     let simslim_line = parts.get(1).copied().unwrap_or("");
     let disk_line = parts.get(2).copied().unwrap_or("");
     let mem_section = parts.get(3).copied().unwrap_or("");
@@ -1313,6 +1329,44 @@ DYLD_CACHE_FILES=missing
         let (status_ok, _, details_ok) = parse_sim_health_probe(&raw_ok, "UDID-1", &dcfg, &host);
         assert_eq!(status_ok, HealthStatus::Ready);
         assert!(details_ok.iter().any(|d| d == "dyld_shared_cache=present"));
+
+        // Case 3: Multi-device full `xcrun simctl list devices` output distinguishes
+        // overlapping prefixes (UDID-1 vs UDID-10), Booted vs Shutdown, and missing UDIDs.
+        let raw_multi = "\
+== Devices ==
+-- iOS 26.2 --
+    iPhone 17 Pro Max (UDID-10) (Shutdown)
+    iPhone 17 Pro (UDID-1) (Booted)
+    iPad Pro 13-inch (M5) (UDID-2) (Shutdown)
+---IOSMUX_SEP---
+simslim 0.18.0
+---IOSMUX_SEP---
+/dev/disk3s1 228Gi 110Gi 100Gi 53% /
+---IOSMUX_SEP---
+17179869184
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free: 50000.
+Pages inactive: 150000.
+Pages speculative: 9715.
+---IOSMUX_SEP---
+DYLD_CACHE_FILES=present
+";
+        let (st1, sum1, _) = parse_sim_health_probe(raw_multi, "UDID-1", &dcfg, &host);
+        assert_eq!(st1, HealthStatus::Ready);
+        assert!(sum1.contains("iPhone 17 Pro (UDID-1) (Booted)"));
+
+        let (st10, sum10, _) = parse_sim_health_probe(raw_multi, "UDID-10", &dcfg, &host);
+        assert_eq!(st10, HealthStatus::Parked);
+        assert!(sum10.contains("iPhone 17 Pro Max (UDID-10) (Shutdown)"));
+
+        let (st2, sum2, _) = parse_sim_health_probe(raw_multi, "UDID-2", &dcfg, &host);
+        assert_eq!(st2, HealthStatus::Parked);
+        assert!(sum2.contains("iPad Pro 13-inch (M5) (UDID-2) (Shutdown)"));
+
+        let (st_missing, sum_missing, _) =
+            parse_sim_health_probe(raw_multi, "UDID-MISSING", &dcfg, &host);
+        assert_eq!(st_missing, HealthStatus::Unavailable);
+        assert!(sum_missing.contains("UDID-MISSING"));
     }
 
     #[test]

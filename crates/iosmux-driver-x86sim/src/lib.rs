@@ -501,6 +501,27 @@ impl X86SimDriver {
         classify_x86sim_parked_error(&self.cfg.id, self.phone_name(), err)
     }
 
+    fn uses_standard_x86sim_binary(&self) -> bool {
+        let bin = self.bin();
+        let path = Path::new(&bin);
+        raw_launcher_context(path).is_some()
+            || is_appimage_path(path)
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name == "x86sim")
+    }
+
+    fn parked_missing_ring_error(&self) -> IosmuxError {
+        let target = self.phone_name().unwrap_or(&self.cfg.id);
+        IosmuxError::PhaseViolation {
+            host: self.cfg.id.clone(),
+            detail: format!(
+                "DEVICE_PARKED: x86sim device `{target}` is off/parked; boot or acquire it before live capture or interaction (SIMFB ring file missing)"
+            ),
+        }
+    }
+
     async fn run_phone_cli(&self, args: &[&str]) -> Result<String> {
         self.run_phone_cli_with_timeout(args, self.command_timeout())
             .await
@@ -1332,12 +1353,24 @@ impl IosDriver for X86SimDriver {
 
     async fn screenshot(&self, out_path: &Path) -> Result<FrameMeta> {
         // Fast zero-subprocess path (~15ms) directly from SIMFB v1/v2/v3 SHM ring.
+        // When using the standard `x86sim` binary without a custom `SIMFB_RING` override,
+        // a missing ring file means `fb2png` would deterministically fail with ENOENT; fail
+        // fast with `DEVICE_PARKED` instead of spawning `x86sim` -> `fb2png` (~20-50ms).
         let phone = self.phone_name().unwrap_or("").to_string();
         let out_buf = out_path.to_path_buf();
-        if let Ok(Some(meta)) =
-            tokio::task::spawn_blocking(move || simfb::capture_png(&phone, &out_buf)).await
-        {
-            return Ok(meta);
+        let standard_bin = self.uses_standard_x86sim_binary();
+        let has_custom_ring_env = std::env::var_os("SIMFB_RING").is_some_and(|v| !v.is_empty());
+        let shm_res = tokio::task::spawn_blocking(move || {
+            let ring_path = simfb::locate_ring_file(&phone)?;
+            Some(simfb::capture_png_from_path(&ring_path, &out_buf))
+        })
+        .await;
+        match shm_res {
+            Ok(Some(Some(meta))) => return Ok(meta),
+            Ok(None) if standard_bin && !has_custom_ring_env => {
+                return Err(self.parked_missing_ring_error());
+            }
+            _ => {}
         }
 
         // Fallback to CLI screenshot + real PNG dimension inspection.
@@ -1356,8 +1389,20 @@ impl IosDriver for X86SimDriver {
 
     async fn screenshot_rgb(&self) -> Result<Option<RgbFrame>> {
         let phone = self.phone_name().unwrap_or("").to_string();
-        let res = tokio::task::spawn_blocking(move || simfb::capture_rgb(&phone)).await;
-        Ok(res.ok().flatten())
+        let standard_bin = self.uses_standard_x86sim_binary();
+        let has_custom_ring_env = std::env::var_os("SIMFB_RING").is_some_and(|v| !v.is_empty());
+        let res = tokio::task::spawn_blocking(move || {
+            let ring_path = simfb::locate_ring_file(&phone)?;
+            Some(simfb::capture_rgb_from_path(&ring_path))
+        })
+        .await;
+        match res {
+            Ok(Some(frame)) => Ok(frame),
+            Ok(None) if standard_bin && !has_custom_ring_env => {
+                Err(self.parked_missing_ring_error())
+            }
+            _ => Ok(None),
+        }
     }
 
     async fn tap(&self, x: f32, y: f32) -> Result<()> {
@@ -3205,5 +3250,43 @@ exit 0
             },
         );
         assert!(matches!(other_err, IosmuxError::CommandFailed { .. }));
+    }
+
+    #[tokio::test]
+    async fn screenshot_rgb_and_png_fail_fast_with_device_parked_when_ring_missing() {
+        let mut cfg = test_device_config("x86sim");
+        cfg.udid = Some("nonexistent-parked-phone-999999".into());
+        let drv = X86SimDriver::new(cfg);
+
+        let err_rgb = drv
+            .screenshot_rgb()
+            .await
+            .expect_err("missing SIMFB ring on standard x86sim must fast-fail as DEVICE_PARKED");
+        assert!(matches!(
+            err_rgb,
+            IosmuxError::PhaseViolation { ref host, ref detail }
+                if host == "x86sim-local" && detail.contains("DEVICE_PARKED")
+        ));
+
+        let out_png = std::env::temp_dir().join(format!(
+            "iosmux-x86sim-parked-fastfail-{}.png",
+            std::process::id()
+        ));
+        let err_png = drv
+            .screenshot(&out_png)
+            .await
+            .expect_err("screenshot() must also fast-fail without spawning x86sim/fb2png");
+        assert!(matches!(
+            err_png,
+            IosmuxError::PhaseViolation { ref host, ref detail }
+                if host == "x86sim-local" && detail.contains("DEVICE_PARKED")
+        ));
+        assert!(!out_png.exists());
+
+        // Custom mock scripts keep CLI fallback (`Ok(None)` from `screenshot_rgb`).
+        let mut mock_cfg = test_device_config("/bin/false");
+        mock_cfg.udid = Some("nonexistent-parked-phone-999999".into());
+        let mock_drv = X86SimDriver::new(mock_cfg);
+        assert!(mock_drv.screenshot_rgb().await.unwrap().is_none());
     }
 }

@@ -58,8 +58,8 @@ use backend::{
 };
 use commands::{
     HEALTH_CHECK_SHELL_TIMEOUT_SECS, HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS,
-    append_daemon_diagnosis_to_error, build_a11y_settings_cmd, build_biometric_cmd,
-    build_crashes_cmd, build_defaults_delete_cmd, build_defaults_read_cmd,
+    SCREENSHOT_SHELL_TIMEOUT_SECS, append_daemon_diagnosis_to_error, build_a11y_settings_cmd,
+    build_biometric_cmd, build_crashes_cmd, build_defaults_delete_cmd, build_defaults_read_cmd,
     build_defaults_write_cmd, build_launch_cmd, build_location_cmd, build_logs_script,
     build_prepare_boot_and_slim_script, build_privacy_cmd, build_ssh_args, build_status_bar_cmd,
     ensure_ssh_control_dir, parse_launchctl_app_state, parse_listapps_json, parse_sim_health_probe,
@@ -683,6 +683,11 @@ impl SimDriver {
 
     fn cmd_timeout(&self) -> Duration {
         Duration::from_secs(self.cfg.timeout_secs.max(MIN_CMD_TIMEOUT_SECS))
+    }
+
+    fn screenshot_timeout(&self) -> Duration {
+        self.cmd_timeout()
+            .min(Duration::from_secs(SCREENSHOT_SHELL_TIMEOUT_SECS))
     }
 
     fn ad_cmd(&self) -> &str {
@@ -1520,14 +1525,16 @@ impl IosDriver for SimDriver {
                 HostTransport::Local => {
                     if let Ok(udid) = self.udid() {
                         let out_str = out_path.to_string_lossy();
-                        let script = format!(
-                            "xcrun simctl io {} screenshot {}",
-                            shell_escape(udid),
-                            shell_escape(&out_str),
-                        );
-                        self.run_host_shell(&script)
-                            .await
-                            .map_err(|e| classify_sim_parked_error(&self.cfg.id, e))?;
+                        let script = build_local_screenshot_png_script(udid, &out_str);
+                        let display = format!("{}:screenshot", self.cfg.id);
+                        run_host_shell_with_timeout(
+                            &self.host,
+                            &script,
+                            self.screenshot_timeout(),
+                            Some(&display),
+                        )
+                        .await
+                        .map_err(|e| classify_sim_parked_error(&self.cfg.id, e))?;
                     } else {
                         let out_str = out_path.to_string_lossy();
                         self.run_ui_op(UiOp::Screenshot(&out_str), None).await?;
@@ -1541,13 +1548,18 @@ impl IosDriver for SimDriver {
                         unique_nanos()
                     );
                     let script = build_ssh_screenshot_png_script(udid, &remote_tmp);
-                    let png_bytes = self
-                        .run_host_shell_bytes(&script)
-                        .await
-                        .map_err(|e| classify_sim_parked_error(&self.cfg.id, e))?;
+                    let display = format!("{}:screenshot", self.cfg.id);
+                    let png_bytes = run_host_shell_bytes_with_timeout(
+                        &self.host,
+                        &script,
+                        self.screenshot_timeout(),
+                        Some(&display),
+                    )
+                    .await
+                    .map_err(|e| classify_sim_parked_error(&self.cfg.id, e))?;
                     if png_bytes.is_empty() {
                         return Err(IosmuxError::CommandFailed {
-                            cmd: format!("{}:screenshot", self.cfg.id),
+                            cmd: display,
                             stderr: "remote screenshot returned 0 bytes".into(),
                         });
                     }
@@ -1588,15 +1600,16 @@ impl IosDriver for SimDriver {
                     unique_nanos()
                 ));
                 let tmp_str = local_tmp.to_string_lossy();
-                let cmd = format!(
-                    "xcrun simctl io {} screenshot --type=jpeg {} >/dev/null",
-                    shell_escape(udid),
-                    shell_escape(&tmp_str),
-                );
-                let run_res = self
-                    .run_host_shell(&cmd)
-                    .await
-                    .map_err(|e| classify_sim_parked_error(&self.cfg.id, e));
+                let cmd = build_local_screenshot_rgb_script(udid, &tmp_str);
+                let display = format!("{}:screenshot_rgb", self.cfg.id);
+                let run_res = run_host_shell_with_timeout(
+                    &self.host,
+                    &cmd,
+                    self.screenshot_timeout(),
+                    Some(&display),
+                )
+                .await
+                .map_err(|e| classify_sim_parked_error(&self.cfg.id, e));
                 if let Err(e) = run_res {
                     let _ = tokio::fs::remove_file(&local_tmp).await;
                     return Err(e);
@@ -1612,9 +1625,15 @@ impl IosDriver for SimDriver {
                     unique_nanos()
                 );
                 let cmd = build_ssh_screenshot_rgb_script(udid, &remote_tmp);
-                self.run_host_shell_bytes(&cmd)
-                    .await
-                    .map_err(|e| classify_sim_parked_error(&self.cfg.id, e))?
+                let display = format!("{}:screenshot_rgb", self.cfg.id);
+                run_host_shell_bytes_with_timeout(
+                    &self.host,
+                    &cmd,
+                    self.screenshot_timeout(),
+                    Some(&display),
+                )
+                .await
+                .map_err(|e| classify_sim_parked_error(&self.cfg.id, e))?
             }
         };
         if jpeg_bytes.len() < 4 || jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
@@ -2338,10 +2357,58 @@ impl IosDriver for SimDriver {
 /// Reclassify `simctl` / simulator UI failures caused by a shut-down (parked) simulator as
 /// [`IosmuxError::PhaseViolation`] with a `DEVICE_PARKED` marker so HTTP/MCP callers return
 /// `409 Conflict` immediately without retry loops or `502 Bad Gateway` noise.
+/// Fast (~10ms) `device.plist` `SimDeviceState` pre-check (`3` == `Booted`).
+///
+/// On iOS 26.5+ CoreSimulator, `xcrun simctl io <UDID> screenshot` against a `Shutdown`
+/// simulator prints `Defaulting to display: ...` and hangs indefinitely instead of exiting
+/// with error 405, leaving orphan remote `simctl` processes after SSH timeout. Checking
+/// `device.plist` inside the same shell avoids any extra SSH RTT while failing fast when
+/// the simulator is not booted (and falls through safely if `device.plist` is absent, e.g.
+/// for `"booted"` aliases or custom device sets).
+fn build_sim_booted_precheck_fragment(udid: &str) -> String {
+    if udid.is_empty()
+        || udid.eq_ignore_ascii_case("booted")
+        || !udid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return String::new();
+    }
+    format!(
+        "p=\"$HOME/Library/Developer/CoreSimulator/Devices/{udid}/device.plist\"; \
+         if [ -f \"$p\" ]; then \
+           st=$(plutil -extract state raw \"$p\" 2>/dev/null || true); \
+           if [ -n \"$st\" ] && [ \"$st\" != \"3\" ]; then \
+             echo \"Unable to run command 'screenshot' because device is not booted (state=$st)\" >&2; \
+             exit 1; \
+           fi; \
+         fi; "
+    )
+}
+
+fn build_local_screenshot_png_script(udid: &str, out_str: &str) -> String {
+    format!(
+        "{pre}xcrun simctl io {u} screenshot {out}",
+        pre = build_sim_booted_precheck_fragment(udid),
+        u = shell_escape(udid),
+        out = shell_escape(out_str),
+    )
+}
+
+fn build_local_screenshot_rgb_script(udid: &str, tmp_str: &str) -> String {
+    format!(
+        "{pre}xcrun simctl io {u} screenshot --type=jpeg {tmp} >/dev/null",
+        pre = build_sim_booted_precheck_fragment(udid),
+        u = shell_escape(udid),
+        tmp = shell_escape(tmp_str),
+    )
+}
+
 fn build_ssh_screenshot_png_script(udid: &str, remote_tmp: &str) -> String {
     format!(
-        "trap 'rm -f {r}' EXIT; \
+        "{pre}trap 'rm -f {r}' EXIT; \
          xcrun simctl io {u} screenshot {r} >/dev/null && cat {r}",
+        pre = build_sim_booted_precheck_fragment(udid),
         u = shell_escape(udid),
         r = shell_escape(remote_tmp),
     )
@@ -2349,8 +2416,9 @@ fn build_ssh_screenshot_png_script(udid: &str, remote_tmp: &str) -> String {
 
 fn build_ssh_screenshot_rgb_script(udid: &str, remote_tmp: &str) -> String {
     format!(
-        "trap 'rm -f {r}' EXIT; \
+        "{pre}trap 'rm -f {r}' EXIT; \
          xcrun simctl io {u} screenshot --type=jpeg {r} >/dev/null && cat {r}",
+        pre = build_sim_booted_precheck_fragment(udid),
         u = shell_escape(udid),
         r = shell_escape(remote_tmp),
     )
@@ -2852,13 +2920,37 @@ DYLD_CACHE_FILES=present
         let rgb = build_ssh_screenshot_rgb_script("SIM-UDID-1", "/tmp/iosmux-rgb-42-99.jpg");
         assert!(rgb.contains("--type=jpeg"));
         assert!(rgb.contains("cat /tmp/iosmux-rgb-42-99.jpg"));
+        assert!(rgb.contains("CoreSimulator/Devices/SIM-UDID-1/device.plist"));
+        assert!(rgb.contains("plutil -extract state raw"));
+        assert!(rgb.contains("\"$st\" != \"3\""));
         assert!(!rgb.contains("base64"));
         assert!(!rgb.contains("XXXXXX."));
 
         let png = build_ssh_screenshot_png_script("SIM-UDID-1", "/tmp/iosmux-shot-42-100.png");
         assert!(png.contains("cat /tmp/iosmux-shot-42-100.png"));
+        assert!(png.contains("CoreSimulator/Devices/SIM-UDID-1/device.plist"));
         assert!(!png.contains("base64"));
         assert!(!png.contains("XXXXXX."));
+
+        // `"booted"` alias and unsafe UDIDs skip the `device.plist` path precheck cleanly.
+        assert!(build_sim_booted_precheck_fragment("booted").is_empty());
+        assert!(build_sim_booted_precheck_fragment("BOOTED").is_empty());
+        assert!(build_sim_booted_precheck_fragment("../escape").is_empty());
+        assert!(build_sim_booted_precheck_fragment("bad udid").is_empty());
+
+        // Precheck stderr message maps cleanly into `DEVICE_PARKED` PhaseViolation.
+        let err = classify_sim_parked_error(
+            "sim-iphone",
+            IosmuxError::CommandFailed {
+                cmd: "sim-iphone:screenshot_rgb".into(),
+                stderr: "Unable to run command 'screenshot' because device is not booted (state=1)"
+                    .into(),
+            },
+        );
+        assert!(matches!(
+            err,
+            IosmuxError::PhaseViolation { ref detail, .. } if detail.contains("DEVICE_PARKED")
+        ));
 
         let cert = build_ssh_trust_cert_script("SIM-UDID-1", "Zm9v");
         assert!(cert.contains("mktemp -d /tmp/iosmux-cert-XXXXXX"));

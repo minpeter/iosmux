@@ -462,6 +462,15 @@ pub fn SimDriver.cmd_timeout_secs(d: SimDriver) -> u64 {
     }
 }
 
+pub fn SimDriver.screenshot_timeout_secs(d: SimDriver) -> u64 {
+    let cmd_to = d.cmd_timeout_secs()
+    if cmd_to < iosmux.driver.sim.commands.SCREENSHOT_SHELL_TIMEOUT_SECS {
+        cmd_to
+    } else {
+        iosmux.driver.sim.commands.SCREENSHOT_SHELL_TIMEOUT_SECS
+    }
+}
+
 pub fn SimDriver.ad_cmd(d: SimDriver) -> str {
     match d.cfg.agent_device_cmd {
         .Some(raw) => {
@@ -1582,9 +1591,15 @@ pub fn SimDriver.screenshot(
             .Local => {
                 let udid_opt: Option<str> = try { .Some(d.udid()?) } catch { _ => .None }
                 if udid_opt is .Some(udid) {
-                    let script = "xcrun simctl io ${iosmux.core.shell.shell_escape(udid)} screenshot ${iosmux.core.shell.shell_escape(out_path)}"
+                    let script = build_local_screenshot_png_script(udid, out_path)
+                    let display = "${d.cfg.id}:screenshot"
                     let _ = try {
-                        d.run_host_shell(script)?
+                        iosmux.driver.sim.commands.run_host_shell_with_timeout(
+                            d.host,
+                            script,
+                            d.screenshot_timeout_secs(),
+                            .Some(display),
+                        )?
                     } catch {
                         e => fail classify_sim_parked_error(d.cfg.id, e)
                     }
@@ -1596,14 +1611,20 @@ pub fn SimDriver.screenshot(
                 let udid = d.udid()?
                 let remote_tmp = "/tmp/iosmux-shot-${iosmux.sys.getpid()}-${iosmux.driver.sim.commands.unique_nanos()}.png"
                 let script = build_ssh_screenshot_png_script(udid, remote_tmp)
+                let display = "${d.cfg.id}:screenshot"
                 let png_bytes = try {
-                    d.run_host_shell_bytes(script)?
+                    iosmux.driver.sim.commands.run_host_shell_bytes_with_timeout(
+                        d.host,
+                        script,
+                        d.screenshot_timeout_secs(),
+                        .Some(display.clone()),
+                    )?
                 } catch {
                     e => fail classify_sim_parked_error(d.cfg.id, e)
                 }
                 if png_bytes.is_empty() {
                     fail iosmux.core.IosmuxError.CommandFailed {
-                        cmd: "${d.cfg.id}:screenshot",
+                        cmd: display,
                         stderr: "remote screenshot returned 0 bytes",
                     }
                 }
@@ -1651,9 +1672,15 @@ pub fn SimDriver.screenshot_rgb(
                 tmp_dir,
                 "iosmux-rgb-${iosmux.sys.getpid()}-${iosmux.driver.sim.commands.unique_nanos()}.jpg",
             )
-            let cmd = "xcrun simctl io ${iosmux.core.shell.shell_escape(udid)} screenshot --type=jpeg ${iosmux.core.shell.shell_escape(local_tmp)} >/dev/null"
+            let cmd = build_local_screenshot_rgb_script(udid, local_tmp)
+            let display = "${d.cfg.id}:screenshot_rgb"
             let run_err: Option<iosmux.core.IosmuxError> = try {
-                let _ = d.run_host_shell(cmd)?
+                let _ = iosmux.driver.sim.commands.run_host_shell_with_timeout(
+                    d.host,
+                    cmd,
+                    d.screenshot_timeout_secs(),
+                    .Some(display),
+                )?
                 .None
             } catch {
                 e => .Some(classify_sim_parked_error(d.cfg.id, e))
@@ -1676,8 +1703,14 @@ pub fn SimDriver.screenshot_rgb(
         .Ssh => {
             let remote_tmp = "/tmp/iosmux-rgb-${iosmux.sys.getpid()}-${iosmux.driver.sim.commands.unique_nanos()}.jpg"
             let cmd = build_ssh_screenshot_rgb_script(udid, remote_tmp)
+            let display = "${d.cfg.id}:screenshot_rgb"
             try {
-                d.run_host_shell_bytes(cmd)?
+                iosmux.driver.sim.commands.run_host_shell_bytes_with_timeout(
+                    d.host,
+                    cmd,
+                    d.screenshot_timeout_secs(),
+                    .Some(display),
+                )?
             } catch {
                 e => fail classify_sim_parked_error(d.cfg.id, e)
             }
@@ -2889,16 +2922,54 @@ pub fn SimDriver.sensor_ctl(
     fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "sensor_ctl" }
 }
 
+/// Fast (~10ms) `device.plist` `SimDeviceState` pre-check (`3` == `Booted`).
+///
+/// On iOS 26.5+ CoreSimulator, `xcrun simctl io <UDID> screenshot` against a `Shutdown`
+/// simulator prints `Defaulting to display: ...` and hangs indefinitely instead of exiting
+/// with error 405, leaving orphan remote `simctl` processes after SSH timeout. Checking
+/// `device.plist` inside the same shell avoids any extra SSH RTT while failing fast when
+/// the simulator is not booted (and falls through safely if `device.plist` is absent, e.g.
+/// for `"booted"` aliases or custom device sets).
+pub fn build_sim_booted_precheck_fragment(udid: str) -> str {
+    if udid.is_empty() || iosmux.core.eq_ignore_ascii_case(udid, "booted") {
+        return ""
+    }
+    let bs: [u8] = udid
+    for b in bs {
+        let ok = iosmux.core.is_ascii_alnum(b) || b == 45u8 || b == 95u8
+        if !ok {
+            return ""
+        }
+    }
+    "p=\"$$HOME/Library/Developer/CoreSimulator/Devices/$udid/device.plist\"; if [ -f \"$$p\" ]; then st=$(plutil -extract state raw \"$$p\" 2>/dev/null || true); if [ -n \"$$st\" ] && [ \"$$st\" != \"3\" ]; then echo \"Unable to run command 'screenshot' because device is not booted (state=$$st)\" >&2; exit 1; fi; fi; "
+}
+
+pub fn build_local_screenshot_png_script(udid: str, out_str: str) -> str {
+    let pre = build_sim_booted_precheck_fragment(udid)
+    let u = iosmux.core.shell.shell_escape(udid)
+    let out = iosmux.core.shell.shell_escape(out_str)
+    "${pre}xcrun simctl io $u screenshot $out"
+}
+
+pub fn build_local_screenshot_rgb_script(udid: str, tmp_str: str) -> str {
+    let pre = build_sim_booted_precheck_fragment(udid)
+    let u = iosmux.core.shell.shell_escape(udid)
+    let tmp = iosmux.core.shell.shell_escape(tmp_str)
+    "${pre}xcrun simctl io $u screenshot --type=jpeg $tmp >/dev/null"
+}
+
 pub fn build_ssh_screenshot_png_script(udid: str, remote_tmp: str) -> str {
+    let pre = build_sim_booted_precheck_fragment(udid)
     let u = iosmux.core.shell.shell_escape(udid)
     let r = iosmux.core.shell.shell_escape(remote_tmp)
-    "trap 'rm -f $r' EXIT; xcrun simctl io $u screenshot $r >/dev/null && cat $r"
+    "${pre}trap 'rm -f $r' EXIT; xcrun simctl io $u screenshot $r >/dev/null && cat $r"
 }
 
 pub fn build_ssh_screenshot_rgb_script(udid: str, remote_tmp: str) -> str {
+    let pre = build_sim_booted_precheck_fragment(udid)
     let u = iosmux.core.shell.shell_escape(udid)
     let r = iosmux.core.shell.shell_escape(remote_tmp)
-    "trap 'rm -f $r' EXIT; xcrun simctl io $u screenshot --type=jpeg $r >/dev/null && cat $r"
+    "${pre}trap 'rm -f $r' EXIT; xcrun simctl io $u screenshot --type=jpeg $r >/dev/null && cat $r"
 }
 
 pub fn build_ssh_trust_cert_script(udid: str, cert_b64: str) -> str {

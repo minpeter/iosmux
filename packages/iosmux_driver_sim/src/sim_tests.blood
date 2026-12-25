@@ -1810,13 +1810,46 @@ test "ssh screenshot and cert scripts avoid bsd mktemp suffix bug and base64 ove
     let rgb = iosmux.driver.sim.build_ssh_screenshot_rgb_script("SIM-UDID-1", "/tmp/iosmux-rgb-42-99.jpg")
     assert rgb.contains("--type=jpeg")
     assert rgb.contains("cat /tmp/iosmux-rgb-42-99.jpg")
+    assert rgb.contains("CoreSimulator/Devices/SIM-UDID-1/device.plist")
+    assert rgb.contains("plutil -extract state raw")
+    assert rgb.contains("\"$$st\" != \"3\"")
     assert !rgb.contains("base64")
     assert !rgb.contains("XXXXXX.")
 
     let png = iosmux.driver.sim.build_ssh_screenshot_png_script("SIM-UDID-1", "/tmp/iosmux-shot-42-100.png")
     assert png.contains("cat /tmp/iosmux-shot-42-100.png")
+    assert png.contains("CoreSimulator/Devices/SIM-UDID-1/device.plist")
     assert !png.contains("base64")
     assert !png.contains("XXXXXX.")
+
+    let local_png = iosmux.driver.sim.build_local_screenshot_png_script("SIM-UDID-1", "/tmp/out.png")
+    assert local_png.contains("CoreSimulator/Devices/SIM-UDID-1/device.plist")
+    assert local_png.contains("xcrun simctl io SIM-UDID-1 screenshot /tmp/out.png")
+
+    let local_rgb = iosmux.driver.sim.build_local_screenshot_rgb_script("SIM-UDID-1", "/tmp/out.jpg")
+    assert local_rgb.contains("CoreSimulator/Devices/SIM-UDID-1/device.plist")
+    assert local_rgb.contains("--type=jpeg /tmp/out.jpg")
+
+    // `"booted"` alias and unsafe UDIDs skip the `device.plist` path precheck cleanly.
+    assert iosmux.driver.sim.build_sim_booted_precheck_fragment("booted").is_empty()
+    assert iosmux.driver.sim.build_sim_booted_precheck_fragment("BOOTED").is_empty()
+    assert iosmux.driver.sim.build_sim_booted_precheck_fragment("../escape").is_empty()
+    assert iosmux.driver.sim.build_sim_booted_precheck_fragment("bad udid").is_empty()
+
+    // Precheck stderr message maps cleanly into `DEVICE_PARKED` PhaseViolation.
+    let precheck_err = iosmux.driver.sim.classify_sim_parked_error(
+        "sim-iphone",
+        iosmux.core.IosmuxError.CommandFailed {
+            cmd: "sim-iphone:screenshot_rgb",
+            stderr: "Unable to run command 'screenshot' because device is not booted (state=1)",
+        },
+    )
+    let is_parked = match precheck_err {
+        .PhaseViolation { detail, .. } => detail.contains("DEVICE_PARKED"),
+        _ => false,
+    }
+    assert is_parked
+    assert iosmux.driver.sim.commands.SCREENSHOT_SHELL_TIMEOUT_SECS == 20u64
 
     let cert = iosmux.driver.sim.build_ssh_trust_cert_script("SIM-UDID-1", "Zm9v")
     assert cert.contains("mktemp -d /tmp/iosmux-cert-XXXXXX")

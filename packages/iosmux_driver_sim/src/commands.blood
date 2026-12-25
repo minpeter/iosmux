@@ -9,6 +9,7 @@ pub const DEFAULT_XCTEST_SHELL_TIMEOUT_SECS: u64 = 900u64
 pub const DEFAULT_SIMSLIM_BOOT_TIMEOUT_SECS: u64 = 180u64
 pub const HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS: u64 = 5u64
 pub const HEALTH_CHECK_SHELL_TIMEOUT_SECS: u64 = 12u64
+pub const SCREENSHOT_SHELL_TIMEOUT_SECS: u64 = 20u64
 
 pub fn scrub_secret_in_error(
     err: iosmux.core.IosmuxError,

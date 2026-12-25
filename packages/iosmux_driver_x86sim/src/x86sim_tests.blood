@@ -1543,3 +1543,41 @@ test "classifies parked x86sim cli errors as phase violation" {
     )
     assert(other_err is .CommandFailed { .. })
 }
+
+test "screenshot rgb and png fail fast with device parked when ring missing" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let cfg = test_device_config("x86sim")
+        cfg.udid = .Some("nonexistent-parked-phone-999999")
+        let drv = iosmux.driver.x86sim.X86SimDriver.new(cfg)
+
+        let rgb_parked = try {
+            let _ = drv.screenshot_rgb()?
+            false
+        } catch {
+            iosmux.core.IosmuxError.PhaseViolation { host, detail } => {
+                host == "x86sim-local" && detail.contains("DEVICE_PARKED")
+            }
+            _ => false,
+        }
+        assert(rgb_parked)
+
+        let out_png = "/tmp/iosmux-x86sim-parked-fastfail-${iosmux.sys.getpid()}.png"
+        let png_parked = try {
+            let _ = drv.screenshot(out_png)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.PhaseViolation { host, detail } => {
+                host == "x86sim-local" && detail.contains("DEVICE_PARKED")
+            }
+            _ => false,
+        }
+        assert(png_parked)
+        assert(!(std.sys.Fs.exists(out_png) ?? false))
+
+        // Custom mock scripts keep CLI fallback (`.None` from `screenshot_rgb`).
+        let mock_cfg = test_device_config("/bin/false")
+        mock_cfg.udid = .Some("nonexistent-parked-phone-999999")
+        let mock_drv = iosmux.driver.x86sim.X86SimDriver.new(mock_cfg)
+        assert(mock_drv.screenshot_rgb()? is .None)
+    }
+}

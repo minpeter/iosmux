@@ -149,6 +149,26 @@ priv fn phone_name(d: X86SimDriver) -> Option<str> {
     }
 }
 
+priv fn uses_standard_x86sim_binary(d: X86SimDriver) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let bin = d.bin()
+    if iosmux.driver.x86sim.pool.raw_launcher_context(bin) is .Some(_) {
+        return true
+    }
+    if iosmux.driver.x86sim.pool.is_appimage_path(bin) {
+        return true
+    }
+    let fname = try { std.path.file_name(bin)? } catch { std.NotFound { .. } => "" }
+    fname == "x86sim"
+}
+
+priv fn parked_missing_ring_error(d: X86SimDriver) -> iosmux.core.IosmuxError {
+    let target = phone_name(d) ?? d.cfg.id.clone()
+    iosmux.core.IosmuxError.PhaseViolation {
+        host: d.cfg.id.clone(),
+        detail: "DEVICE_PARKED: x86sim device `$target` is off/parked; boot or acquire it before live capture or interaction (SIMFB ring file missing)",
+    }
+}
+
 priv fn command_timeout_secs(d: X86SimDriver) -> u64 {
     if d.cfg.timeout_secs < 10u64 { 10u64 } else { d.cfg.timeout_secs }
 }
@@ -1385,9 +1405,27 @@ pub fn X86SimDriver.screenshot(
     d: X86SimDriver,
     out_path: str,
 ) -> iosmux.core.FrameMeta needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    // Fast zero-subprocess path (~15ms) directly from SIMFB v1/v2/v3 SHM ring.
+    // When using the standard `x86sim` binary without a custom `SIMFB_RING` override,
+    // a missing ring file means `fb2png` would deterministically fail with ENOENT; fail
+    // fast with `DEVICE_PARKED` instead of spawning `x86sim` -> `fb2png` (~20-50ms).
     let phone = phone_name(d) ?? ""
-    if iosmux.driver.x86sim.simfb.capture_png(phone, out_path) is .Some(meta) {
-        return meta
+    let standard_bin = uses_standard_x86sim_binary(d)
+    let has_custom_ring_env = match std.sys.Env.var("SIMFB_RING") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    match iosmux.driver.x86sim.simfb.locate_ring_file(phone) {
+        .Some(ring_path) => {
+            if iosmux.driver.x86sim.simfb.capture_png_from_path(ring_path, out_path) is .Some(meta) {
+                return meta
+            }
+        }
+        .None => {
+            if standard_bin && !has_custom_ring_env {
+                fail parked_missing_ring_error(d)
+            }
+        }
     }
 
     let _ = run_phone_cli(d, ["screenshot", out_path.clone()])?
@@ -1415,7 +1453,20 @@ pub fn X86SimDriver.screenshot_rgb(
     d: X86SimDriver,
 ) -> Option<iosmux.core.RgbFrame> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let phone = phone_name(d) ?? ""
-    iosmux.driver.x86sim.simfb.capture_rgb(phone)
+    let standard_bin = uses_standard_x86sim_binary(d)
+    let has_custom_ring_env = match std.sys.Env.var("SIMFB_RING") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    match iosmux.driver.x86sim.simfb.locate_ring_file(phone) {
+        .Some(ring_path) => iosmux.driver.x86sim.simfb.capture_rgb_from_path(ring_path),
+        .None => {
+            if standard_bin && !has_custom_ring_env {
+                fail parked_missing_ring_error(d)
+            }
+            .None
+        }
+    }
 }
 
 pub fn X86SimDriver.tap(

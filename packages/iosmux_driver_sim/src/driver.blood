@@ -560,6 +560,19 @@ pub fn SimDriver.run_host_shell(
     )?
 }
 
+/// Run a shell command on the simulator's host and return raw binary stdout without UTF-8 loss.
+pub fn SimDriver.run_host_shell_bytes(
+    d: SimDriver,
+    script: str,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    iosmux.driver.sim.commands.run_host_shell_bytes_with_timeout(
+        d.host,
+        script,
+        d.cmd_timeout_secs(),
+        .None,
+    )?
+}
+
 priv fn SimDriver.run_host_shell_redacted(
     d: SimDriver,
     script: str,
@@ -1582,22 +1595,11 @@ pub fn SimDriver.screenshot(
             .Ssh => {
                 let udid = d.udid()?
                 let remote_tmp = "/tmp/iosmux-shot-${iosmux.sys.getpid()}-${iosmux.driver.sim.commands.unique_nanos()}.png"
-                let u = iosmux.core.shell.shell_escape(udid)
-                let r = iosmux.core.shell.shell_escape(remote_tmp)
-                let script = "trap 'rm -f $r' EXIT; xcrun simctl io $u screenshot $r >/dev/null && base64 < $r"
-                let encoded = try {
-                    d.run_host_shell(script)?
+                let script = build_ssh_screenshot_png_script(udid, remote_tmp)
+                let png_bytes = try {
+                    d.run_host_shell_bytes(script)?
                 } catch {
                     e => fail classify_sim_parked_error(d.cfg.id, e)
-                }
-                let png_bytes = try {
-                    iosmux.core.base64.decode(encoded)?
-                } catch {
-                    iosmux.core.IosmuxError.Parse { detail, .. } => fail iosmux.core.IosmuxError.Parse {
-                        context: "ssh screenshot base64",
-                        detail,
-                    }
-                    e => fail e
                 }
                 if png_bytes.is_empty() {
                     fail iosmux.core.IosmuxError.CommandFailed {
@@ -1638,20 +1640,48 @@ pub fn SimDriver.screenshot_rgb(
         return .None
     }
     let udid = d.udid()?
-    let cmd = "tmp=$(mktemp /tmp/iosmux-rgb-XXXXXX.jpg); trap 'rm -f \"$$tmp\"' EXIT; xcrun simctl io ${iosmux.core.shell.shell_escape(udid)} screenshot --type=jpeg \"$$tmp\" >/dev/null && base64 < \"$$tmp\""
-    let b64 = try {
-        d.run_host_shell(cmd)?
-    } catch {
-        e => fail classify_sim_parked_error(d.cfg.id, e)
-    }
-    let jpeg_bytes = try {
-        iosmux.core.base64.decode(b64)?
-    } catch {
-        iosmux.core.IosmuxError.Parse { detail, .. } => fail iosmux.core.IosmuxError.Parse {
-            context: "simctl rgb screenshot base64",
-            detail,
+    // Capture to a unique self-cleaning temp JPEG (macOS BSD `mktemp` does NOT substitute
+    // `XXXXXX` when followed by a `.jpg` suffix, so using a unique PID+nanos path avoids
+    // concurrent/cross-device collisions) and stream raw binary JPEG over multiplexed SSH
+    // (avoiding ~33% base64 transfer overhead and remote/local base64 CPU work).
+    let jpeg_bytes = match d.host.transport {
+        .Local => {
+            let tmp_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let local_tmp = std.path.join(
+                tmp_dir,
+                "iosmux-rgb-${iosmux.sys.getpid()}-${iosmux.driver.sim.commands.unique_nanos()}.jpg",
+            )
+            let cmd = "xcrun simctl io ${iosmux.core.shell.shell_escape(udid)} screenshot --type=jpeg ${iosmux.core.shell.shell_escape(local_tmp)} >/dev/null"
+            let run_err: Option<iosmux.core.IosmuxError> = try {
+                let _ = d.run_host_shell(cmd)?
+                .None
+            } catch {
+                e => .Some(classify_sim_parked_error(d.cfg.id, e))
+            }
+            if run_err is .Some(err) {
+                try { std.sys.Fs.remove(local_tmp)? } catch { _ => {} }
+                fail err
+            }
+            let read_res: Result<Vec<u8>, iosmux.core.IosmuxError> = try {
+                .Ok(std.sys.Fs.read(local_tmp)?)
+            } catch {
+                e => .Err(iosmux.core.IosmuxError.Io { msg: "failed to read rgb screenshot `$local_tmp`: $e" })
+            }
+            try { std.sys.Fs.remove(local_tmp)? } catch { _ => {} }
+            match read_res {
+                .Ok(bs) => bs,
+                .Err(err) => fail err,
+            }
         }
-        e => fail e
+        .Ssh => {
+            let remote_tmp = "/tmp/iosmux-rgb-${iosmux.sys.getpid()}-${iosmux.driver.sim.commands.unique_nanos()}.jpg"
+            let cmd = build_ssh_screenshot_rgb_script(udid, remote_tmp)
+            try {
+                d.run_host_shell_bytes(cmd)?
+            } catch {
+                e => fail classify_sim_parked_error(d.cfg.id, e)
+            }
+        }
     }
     if jpeg_bytes.len() < 4u64 || jpeg_bytes[0u64] != 0xffu8 || jpeg_bytes[1u64] != 0xd8u8 {
         return .None
@@ -2328,7 +2358,7 @@ pub fn SimDriver.trust_cert(
                 e => fail iosmux.core.IosmuxError.Io { msg: "failed to read cert `$cert_path`: $e" }
             }
             let b64 = iosmux.core.base64.encode(bytes)
-            let script = "f=$(mktemp /tmp/iosmux-cert-XXXXXX.pem) && trap 'rm -f \"$$f\"' EXIT && printf '%s' ${iosmux.core.shell.shell_escape(b64)} | base64 -d > \"$$f\" && xcrun simctl keychain $u add-root-cert \"$$f\""
+            let script = build_ssh_trust_cert_script(udid, b64)
             let display = "xcrun simctl keychain $udid add-root-cert $cert_path"
             let _ = d.run_host_shell_redacted(script, display, .None)?
         }
@@ -2857,6 +2887,24 @@ pub fn SimDriver.sensor_ctl(
     _action: iosmux.core.SensorAction,
 ) -> std.json.Value fails { iosmux.core.IosmuxError } {
     fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "sensor_ctl" }
+}
+
+pub fn build_ssh_screenshot_png_script(udid: str, remote_tmp: str) -> str {
+    let u = iosmux.core.shell.shell_escape(udid)
+    let r = iosmux.core.shell.shell_escape(remote_tmp)
+    "trap 'rm -f $r' EXIT; xcrun simctl io $u screenshot $r >/dev/null && cat $r"
+}
+
+pub fn build_ssh_screenshot_rgb_script(udid: str, remote_tmp: str) -> str {
+    let u = iosmux.core.shell.shell_escape(udid)
+    let r = iosmux.core.shell.shell_escape(remote_tmp)
+    "trap 'rm -f $r' EXIT; xcrun simctl io $u screenshot --type=jpeg $r >/dev/null && cat $r"
+}
+
+pub fn build_ssh_trust_cert_script(udid: str, cert_b64: str) -> str {
+    let b64 = iosmux.core.shell.shell_escape(cert_b64)
+    let u = iosmux.core.shell.shell_escape(udid)
+    "d=$(mktemp -d /tmp/iosmux-cert-XXXXXX) && trap 'rm -rf \"$$d\"' EXIT && f=\"$$d/cert.pem\" && printf '%s' $b64 | base64 -d > \"$$f\" && xcrun simctl keychain $u add-root-cert \"$$f\""
 }
 
 /// Reclassify `simctl` / simulator UI failures caused by a shut-down (parked) simulator as

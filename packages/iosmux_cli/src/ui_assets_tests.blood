@@ -353,7 +353,7 @@ test "host locks json surfaces phase slots, upload, coldboot, and holders" {
     }
 }
 
-test "ecosystem cache uses 300s fresh and 3600s stale SWR windows" {
+test "ecosystem and health caches use unbounded SWR after long idle" {
     let seeded = iosmux.core.ecosystem.EcosystemReport {
         total: 1u64,
         installed_count: 1u64,
@@ -385,16 +385,16 @@ test "ecosystem cache uses 300s fresh and 3600s stale SWR windows" {
     }
     assert stale_has_seeded
 
-    // 3. Past 3600s -> Miss
-    let expired = iosmux.cli.ui.classify_ecosystem_cache_age(
+    // 3. Even after 2 hours idle (7200s) -> still Stale (unbounded SWR, never blocks foreground)
+    let long_idle = iosmux.cli.ui.classify_ecosystem_cache_age(
         .Some(t0),
         .Some(seeded.clone()),
-        t0 + 3_600_000_000_000i64,
+        t0 + 7_200_000_000_000i64,
         false,
     )
-    assert expired is .Miss
+    assert long_idle is .Stale { .. }
 
-    // 4. force_refresh bypasses Fresh and returns Miss
+    // 4. force_refresh bypasses Fresh/Stale and returns Miss
     let forced = iosmux.cli.ui.classify_ecosystem_cache_age(
         .Some(t0),
         .Some(seeded),
@@ -402,6 +402,37 @@ test "ecosystem cache uses 300s fresh and 3600s stale SWR windows" {
         true,
     )
     assert forced is .Miss
+
+    // 5. Health cache also uses 12s Fresh and unbounded Stale after long idle
+    let h_seeded: Vec<iosmux.core.HealthReport> = [iosmux.core.HealthReport {
+        device_id: "sim-idle",
+        kind: .IphoneSim,
+        status: .Ready,
+        summary: "stale 2h",
+        details: [],
+        checked_at: "2026-12-26T00:00:00Z",
+    }]
+    let h_fresh = iosmux.cli.ui.classify_health_cache_age(
+        .Some(t0),
+        h_seeded.clone(),
+        t0 + 11_000_000_000i64,
+        false,
+    )
+    assert h_fresh is .Fresh { .. }
+    let h_long_idle = iosmux.cli.ui.classify_health_cache_age(
+        .Some(t0),
+        h_seeded.clone(),
+        t0 + 7_200_000_000_000i64,
+        false,
+    )
+    assert h_long_idle is .Stale { .. }
+    let h_forced = iosmux.cli.ui.classify_health_cache_age(
+        .Some(t0),
+        h_seeded,
+        t0 + 1_000_000_000i64,
+        true,
+    )
+    assert h_forced is .Miss
 }
 
 test "serves embedded ui plain and gzip with rfc9110 q=0 and favicon 204" {
@@ -534,7 +565,7 @@ test "serves embedded ui plain and gzip with rfc9110 q=0 and favicon 204" {
 
 test "transient health timeout preserves prior ready until threshold" {
     provide { iosmux.sys.Native } {
-        assert(iosmux.cli.ui.HEALTH_CACHE_STALE_TTL_NS == 600_000_000_000i64)
+        assert(iosmux.cli.ui.HEALTH_CACHE_FRESH_TTL_NS == 12_000_000_000i64)
         assert(iosmux.cli.ui.HEALTH_TRANSIENT_FAILURE_GRACE == 2u8)
         assert(iosmux.cli.ui.HEALTH_TRANSIENT_PRESERVE_MAX_AGE_NS == 1_200_000_000_000i64)
 
@@ -712,4 +743,86 @@ test "driver error mapping, parked 409 conflict short-circuit, and point_dims wa
     assert(!iosmux.cli.ui.should_attempt_point_dims_warmup(false, .Some(t0), t0 + 30_000_000_000i64))
     assert(iosmux.cli.ui.should_attempt_point_dims_warmup(false, .Some(t0), t0 + 60_000_000_000i64))
     assert(!iosmux.cli.ui.should_attempt_point_dims_warmup(true, .None, t0))
+}
+
+priv fn screen_sf_worker(
+    move inflight: std.sync.Shared<std.sync.Mutex<iosmux.cli.ui.ScreenInflightState>>,
+    move calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    dev_id: str,
+) -> Vec<u8> needs { iosmux.sys.Native } {
+    defer std.sync.Shared.release_mutex(move inflight)
+    defer std.sync.Shared.release_atomic(move calls)
+    let out = iosmux.cli.ui.run_screen_singleflight_with(inflight, dev_id, { =>
+        let seq = std.sync.Shared.with(calls, { a => std.sync.Atomic.fetch_add(a, 1u64, .SeqCst) }) + 1u64
+        iosmux.sys.sleep_ms(120u64)
+        iosmux.cli.ui.ScreenCaptureOutcome.Image {
+            content_type: "image/jpeg",
+            bytes: [0xffu8, 0xd8u8, seq.to_u8(), 0xffu8, 0xd9u8],
+            point_width: 393.0f32,
+            point_height: 852.0f32,
+        }
+    })
+    iosmux.cli.ui.render_screen_outcome(out)
+}
+
+test "screen singleflight coalesces concurrent captures without caching sequential retakes" {
+    provide { iosmux.sys.Native, std.tasks.PoolTasks } {
+        let inflight = std.sync.Shared.new_mutex<iosmux.cli.ui.ScreenInflightState>(
+            iosmux.cli.ui.ScreenInflightState {},
+        )
+        let calls = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move calls)
+        defer std.sync.Shared.release_mutex(move inflight)
+
+        // 1. Three concurrent requests share a single capture and get identical HTTP responses.
+        let (r1, r2, r3) = scope {
+            let t1 = fork {
+                screen_sf_worker(
+                    std.sync.Shared.share(inflight),
+                    std.sync.Shared.share(calls),
+                    "sim-sf-unit",
+                )
+            }
+            let t2 = fork {
+                screen_sf_worker(
+                    std.sync.Shared.share(inflight),
+                    std.sync.Shared.share(calls),
+                    "sim-sf-unit",
+                )
+            }
+            let t3 = fork {
+                screen_sf_worker(
+                    std.sync.Shared.share(inflight),
+                    std.sync.Shared.share(calls),
+                    "sim-sf-unit",
+                )
+            }
+            (
+                std.tasks.Task.join_ok(move t1),
+                std.tasks.Task.join_ok(move t2),
+                std.tasks.Task.join_ok(move t3),
+            )
+        }
+        let count_after_concurrent = std.sync.Shared.with(calls, { a => std.sync.Atomic.load(a, .SeqCst) })
+        assert(count_after_concurrent == 1u64)
+        assert(r1 == r2)
+        assert(r2 == r3)
+        assert(iosmux.cli.ui_assets.extract_http_status(r1.view_of()) == 200u16)
+
+        let cleaned = std.sync.Shared.with_mutex(inflight, { mut st =>
+            st.active.is_empty() && st.outcomes.is_empty()
+        })
+        assert(cleaned)
+
+        // 2. Subsequent sequential request performs a fresh capture (no stale frame caching).
+        let r4 = screen_sf_worker(
+            std.sync.Shared.share(inflight),
+            std.sync.Shared.share(calls),
+            "sim-sf-unit",
+        )
+        let count_after_seq = std.sync.Shared.with(calls, { a => std.sync.Atomic.load(a, .SeqCst) })
+        assert(count_after_seq == 2u64)
+        assert(iosmux.cli.ui_assets.extract_http_status(r4.view_of()) == 200u16)
+        assert(r4 != r1)
+    }
 }

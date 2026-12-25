@@ -9,19 +9,18 @@ namespace iosmux.cli.ui
 // background SWR cache refreshes never block one another.
 
 pub const HEALTH_CACHE_FRESH_TTL_NS: i64 = 12_000_000_000i64
-pub const HEALTH_CACHE_STALE_TTL_NS: i64 = 600_000_000_000i64
 /// Number of consecutive transient timeout/unreachable probe failures required before
 /// replacing a recently-known healthy (`Ready`/`Degraded`/`Parked`) status with `Unavailable`.
 pub const HEALTH_TRANSIENT_FAILURE_GRACE: u8 = 2u8
 /// Maximum age of a prior healthy report that may be preserved across a single transient blip.
 pub const HEALTH_TRANSIENT_PRESERVE_MAX_AGE_NS: i64 = 1_200_000_000_000i64
 pub const ECOSYSTEM_CACHE_FRESH_TTL_NS: i64 = 300_000_000_000i64
-pub const ECOSYSTEM_CACHE_STALE_TTL_NS: i64 = 3_600_000_000_000i64
 pub const POINT_DIMS_WARMUP_COOLDOWN_NS: i64 = 60_000_000_000i64
 const SLOW_REQUEST_LOG_THRESHOLD_NS: i64 = 1_000_000_000i64
 const SCREEN_MAX_DIM: u32 = 720u32
 const SCREEN_JPEG_QUALITY: u32 = 78u32
 const RECV_CHUNK_BYTES: u64 = 8192u64
+const SCREEN_SINGLEFLIGHT_SLOTS: u64 = 16u64
 
 /// Concurrent HTTP/MJPEG connection worker pool size (accommodates 8 simultaneous
 /// MJPEG streams plus 24 concurrent API/overview/tap/ax/SSE requests without blocking).
@@ -32,6 +31,29 @@ const HEALTH_FANOUT_MAX_CONCURRENCY: u64 = 8u64
 const BG_CMD_WARMUP: u8 = 1u8
 const BG_CMD_ECO_REFRESH: u8 = 2u8
 const BG_CMD_HEALTH_REFRESH: u8 = 3u8
+const BG_CMD_HEALTH_AND_ECO_REFRESH: u8 = 4u8
+
+pub enum ScreenCaptureOutcome {
+    Image {
+        content_type: str,
+        bytes: Vec<u8>,
+        point_width: f32,
+        point_height: f32,
+    },
+    ErrorResponse {
+        response: Vec<u8>,
+    },
+}
+
+pub struct ScreenOutcomeSlot {
+    pub waiters: u64 = 0u64,
+    pub outcome: Option<ScreenCaptureOutcome> = .None,
+}
+
+pub struct ScreenInflightState {
+    pub active: Map<str, (u64, u64)> = Map.new<str, (u64, u64)>(),
+    pub outcomes: Map<u64, ScreenOutcomeSlot> = Map.new<u64, ScreenOutcomeSlot>(),
+}
 
 pub enum CachedEcosystem {
     Fresh { report: iosmux.core.ecosystem.EcosystemReport },
@@ -39,7 +61,7 @@ pub enum CachedEcosystem {
     Miss,
 }
 
-priv enum CachedHealth {
+pub enum CachedHealth {
     Fresh { reports: Vec<iosmux.core.HealthReport> },
     Stale { reports: Vec<iosmux.core.HealthReport> },
     Miss,
@@ -68,6 +90,7 @@ priv struct UiWorkerCtx {
     point_dims_cache: std.sync.Shared<std.sync.Mutex<Map<str, (f32, f32)>>>,
     point_dims_warmup_attempts: std.sync.Shared<std.sync.Mutex<Map<str, i64>>>,
     point_dims_warmup_queue: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    screen_inflight: std.sync.Shared<std.sync.Mutex<ScreenInflightState>>,
     index_html_gzip: std.sync.Shared<Vec<u8>>,
     mjpeg_stream_slots: std.sync.Shared<std.sync.Semaphore>,
     conn_slots: std.sync.Shared<std.sync.Semaphore>,
@@ -85,6 +108,7 @@ priv fn release_ui_worker_ctx(move ctx: UiWorkerCtx) {
     std.sync.Shared.release_mutex(move ctx.point_dims_cache)
     std.sync.Shared.release_mutex(move ctx.point_dims_warmup_attempts)
     std.sync.Shared.release_mutex(move ctx.point_dims_warmup_queue)
+    std.sync.Shared.release_mutex(move ctx.screen_inflight)
     std.sync.Shared.release(move ctx.index_html_gzip)
     std.sync.Shared.release(move ctx.mjpeg_stream_slots)
     std.sync.Shared.release(move ctx.conn_slots)
@@ -248,6 +272,27 @@ priv fn run_health_probes_parallel(
     out
 }
 
+pub fn classify_health_cache_age(
+    cached_ts_ns: Option<i64>,
+    cached_reports: Vec<iosmux.core.HealthReport>,
+    now_ns: i64,
+    force_refresh: bool,
+) -> CachedHealth {
+    if force_refresh || cached_reports.is_empty() {
+        return .Miss
+    }
+    let .Some(ts) = cached_ts_ns else {
+        return .Miss
+    }
+    if (now_ns - ts) < HEALTH_CACHE_FRESH_TTL_NS {
+        .Fresh { reports: cached_reports.clone() }
+    } else {
+        // Once warmed, serve stale snapshot immediately regardless of idle duration
+        // and let background SWR refresh update the cache without blocking requests.
+        .Stale { reports: cached_reports.clone() }
+    }
+}
+
 priv fn peek_health_cache(
     health_cache: std.sync.Shared<std.sync.Mutex<HealthCacheSlot>>,
     now_ns: i64,
@@ -257,20 +302,7 @@ priv fn peek_health_cache(
         return .Miss
     }
     std.sync.Shared.with_mutex(health_cache, { mut slot =>
-        if slot.reports.is_empty() {
-            return .Miss
-        }
-        let .Some(ts) = slot.ts_ns else {
-            return .Miss
-        }
-        let age = now_ns - ts
-        if age < HEALTH_CACHE_FRESH_TTL_NS {
-            .Fresh { reports: slot.reports.clone() }
-        } else if age < HEALTH_CACHE_STALE_TTL_NS {
-            .Stale { reports: slot.reports.clone() }
-        } else {
-            .Miss
-        }
+        classify_health_cache_age(slot.ts_ns, slot.reports.clone(), now_ns, false)
     })
 }
 
@@ -416,13 +448,10 @@ pub fn classify_ecosystem_cache_age(
     let .Some(rep) = cached_report else {
         return .Miss
     }
-    let age = now_ns - ts
-    if age < ECOSYSTEM_CACHE_FRESH_TTL_NS {
+    if (now_ns - ts) < ECOSYSTEM_CACHE_FRESH_TTL_NS {
         .Fresh { report: rep.clone() }
-    } else if age < ECOSYSTEM_CACHE_STALE_TTL_NS {
-        .Stale { report: rep.clone() }
     } else {
-        .Miss
+        .Stale { report: rep.clone() }
     }
 }
 
@@ -471,24 +500,43 @@ priv fn get_overview_health_and_ecosystem(
     }
 
     // Avoid firing SSH health probes and SSH ecosystem probes simultaneously against the
-    // same remote host (e.g. cold ControlMaster after idle timeout). Serve fresh/SWR
-    // ecosystem snapshots immediately and run any ecosystem refresh *after* health_check
-    // finishes (on the dedicated background worker for SWR) so it reuses the warm ControlMaster.
+    // same remote host (e.g. cold ControlMaster after idle timeout). Serve warm/SWR
+    // snapshots immediately and chain ecosystem refresh *after* health_check finishes so it
+    // reuses the warm ControlMaster without causing 12s health timeouts.
     let now = iosmux.sys.now_monotonic_ns()
-    match peek_ecosystem_cache(ctx.ecosystem_cache, now, force_refresh) {
-        .Fresh { report } => {
-            let health = cached_health_reports(ctx, force_refresh)
-            (health, .Some(report))
-        }
-        .Stale { report } => {
-            let health = cached_health_reports(ctx, force_refresh)
+    let health_state = peek_health_cache(ctx.health_cache, now, force_refresh)
+    let eco_state = peek_ecosystem_cache(ctx.ecosystem_cache, now, force_refresh)
+    match (health_state, eco_state) {
+        (.Fresh { reports: h }, .Fresh { report: e }) => (h, .Some(e)),
+        (.Fresh { reports: h }, .Stale { report: e }) => {
             let _ = std.sync.Sink.try_send(ctx.bg_sink, BG_CMD_ECO_REFRESH)
-            (health, .Some(report))
+            (h, .Some(e))
         }
-        .Miss => {
-            let health = cached_health_reports(ctx, force_refresh)
-            let eco = refresh_ecosystem_report_locked(ctx, force_refresh)
-            (health, .Some(eco))
+        (.Stale { reports: h }, .Fresh { report: e }) => {
+            let _ = std.sync.Sink.try_send(ctx.bg_sink, BG_CMD_HEALTH_REFRESH)
+            (h, .Some(e))
+        }
+        (.Stale { reports: h }, .Stale { report: e }) => {
+            let _ = std.sync.Sink.try_send(ctx.bg_sink, BG_CMD_HEALTH_AND_ECO_REFRESH)
+            (h, .Some(e))
+        }
+        (.Miss, .Fresh { report: e }) => {
+            let h = refresh_health_reports_locked(ctx, force_refresh)
+            (h, .Some(e))
+        }
+        (.Miss, .Stale { report: e }) => {
+            let h = refresh_health_reports_locked(ctx, force_refresh)
+            let _ = std.sync.Sink.try_send(ctx.bg_sink, BG_CMD_ECO_REFRESH)
+            (h, .Some(e))
+        }
+        (.Fresh { reports: h }, .Miss) => {
+            let e = refresh_ecosystem_report_locked(ctx, force_refresh)
+            (h, .Some(e))
+        }
+        (.Stale { .. }, .Miss) | (.Miss, .Miss) => {
+            let h = refresh_health_reports_locked(ctx, force_refresh)
+            let e = refresh_ecosystem_report_locked(ctx, force_refresh)
+            (h, .Some(e))
         }
     }
 }
@@ -754,23 +802,205 @@ priv fn capture_jpeg_frame(
     }
 }
 
-priv fn handle_device_screen(
-    ctx: UiWorkerCtx,
+priv fn clone_screen_outcome(outcome: ScreenCaptureOutcome) -> ScreenCaptureOutcome {
+    match outcome {
+        .Image { content_type, bytes, point_width, point_height } => .Image {
+            content_type: content_type.clone(),
+            bytes: bytes.clone(),
+            point_width,
+            point_height,
+        },
+        .ErrorResponse { response } => .ErrorResponse {
+            response: response.clone(),
+        },
+    }
+}
+
+pub fn render_screen_outcome(outcome: ScreenCaptureOutcome) -> Vec<u8> {
+    match outcome {
+        .Image { content_type, bytes, point_width, point_height } => {
+            let hdrs = iosmux.cli.ui_assets.screen_point_headers(point_width, point_height)
+            iosmux.cli.ui_assets.build_http_response_with_headers(
+                200u16,
+                "OK",
+                content_type,
+                hdrs,
+                bytes.view_of(),
+            )
+        }
+        .ErrorResponse { response } => response.clone(),
+    }
+}
+
+priv fn screen_singleflight_wait(
+    inflight: std.sync.Shared<std.sync.Mutex<ScreenInflightState>>,
+    gen: u64,
+    slot: u64,
+) -> Option<ScreenCaptureOutcome> needs { iosmux.sys.Native } {
+    let lock_handle = iosmux.sys.key_lock("screen_sf_$slot")
+    iosmux.sys.key_unlock(lock_handle)
+    std.sync.Shared.with_mutex(inflight, { mut st =>
+        let entry_opt: Option<ScreenOutcomeSlot> = try {
+            .Some(st.outcomes.get(gen)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        match entry_opt {
+            .Some(entry) => {
+                let res = match entry.outcome {
+                    .Some(o) => .Some(clone_screen_outcome(o)),
+                    .None => .None,
+                }
+                if entry.waiters <= 1u64 {
+                    let _ = st.outcomes.remove(gen)
+                } else {
+                    st.outcomes.insert(
+                        gen,
+                        ScreenOutcomeSlot {
+                            waiters: entry.waiters - 1u64,
+                            outcome: entry.outcome,
+                        },
+                    )
+                }
+                res
+            }
+            .None => .None,
+        }
+    })
+}
+
+/// Coalesce concurrent in-flight captures for the same `dev_id` into a single invocation
+/// without caching across sequential requests (so post-tap retakes always capture fresh
+/// frames while concurrent tabs/polls never fan out duplicate SSH captures).
+pub fn run_screen_singleflight_with(
+    inflight: std.sync.Shared<std.sync.Mutex<ScreenInflightState>>,
     dev_id: str,
-) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
-    let .Some(drv) = clone_driver_by_id(ctx.drivers, dev_id) else {
-        return iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", "device `$dev_id` not found")
+    capture_fn: () -> ScreenCaptureOutcome from { capture_fn },
+) -> ScreenCaptureOutcome needs { iosmux.sys.Native } {
+    let existing_opt: Option<(u64, u64)> = std.sync.Shared.with_mutex(inflight, { mut st =>
+        let active_opt: Option<(u64, u64)> = try {
+            .Some(st.active.get(dev_id)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        match active_opt {
+            .Some(pair) => {
+                let gen = pair.0
+                let slot = pair.1
+                let cur_slot = try {
+                    st.outcomes.get(gen)?
+                } catch {
+                    std.NotFound { .. } => ScreenOutcomeSlot {}
+                }
+                st.outcomes.insert(
+                    gen,
+                    ScreenOutcomeSlot {
+                        waiters: cur_slot.waiters + 1u64,
+                        outcome: cur_slot.outcome,
+                    },
+                )
+                .Some((gen, slot))
+            }
+            .None => .None,
+        }
+    })
+    if existing_opt is .Some(pair) {
+        if screen_singleflight_wait(inflight, pair.0, pair.1) is .Some(out) {
+            return out
+        }
+        return capture_fn()
     }
-    if cached_parked_conflict_response(ctx, dev_id) is .Some(resp) {
-        return resp
+
+    let my_gen = std.sync.next_unique_id()
+    let my_slot = my_gen % SCREEN_SINGLEFLIGHT_SLOTS
+    let my_lock_handle = iosmux.sys.key_lock("screen_sf_$my_slot")
+
+    let beaten_opt: Option<(u64, u64)> = std.sync.Shared.with_mutex(inflight, { mut st =>
+        let active_opt: Option<(u64, u64)> = try {
+            .Some(st.active.get(dev_id)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        match active_opt {
+            .Some(pair) => {
+                let gen = pair.0
+                let slot = pair.1
+                let cur_slot = try {
+                    st.outcomes.get(gen)?
+                } catch {
+                    std.NotFound { .. } => ScreenOutcomeSlot {}
+                }
+                st.outcomes.insert(
+                    gen,
+                    ScreenOutcomeSlot {
+                        waiters: cur_slot.waiters + 1u64,
+                        outcome: cur_slot.outcome,
+                    },
+                )
+                .Some((gen, slot))
+            }
+            .None => {
+                st.active.insert(dev_id.clone(), (my_gen, my_slot))
+                st.outcomes.insert(my_gen, ScreenOutcomeSlot {})
+                .None
+            }
+        }
+    })
+    if beaten_opt is .Some(pair) {
+        iosmux.sys.key_unlock(my_lock_handle)
+        if screen_singleflight_wait(inflight, pair.0, pair.1) is .Some(out) {
+            return out
+        }
+        return capture_fn()
     }
+
+    let out = capture_fn()
+    std.sync.Shared.with_mutex(inflight, { mut st =>
+        let cur_active: Option<(u64, u64)> = try {
+            .Some(st.active.get(dev_id)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if cur_active is .Some(p) {
+            if p.0 == my_gen {
+                let _ = st.active.remove(dev_id)
+            }
+        }
+        let cur_slot_opt: Option<ScreenOutcomeSlot> = try {
+            .Some(st.outcomes.get(my_gen)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        match cur_slot_opt {
+            .Some(cur_slot) if cur_slot.waiters > 0u64 => {
+                st.outcomes.insert(
+                    my_gen,
+                    ScreenOutcomeSlot {
+                        waiters: cur_slot.waiters,
+                        outcome: .Some(clone_screen_outcome(out)),
+                    },
+                )
+            }
+            _ => {
+                let _ = st.outcomes.remove(my_gen)
+            }
+        }
+    })
+    iosmux.sys.key_unlock(my_lock_handle)
+    out
+}
+
+priv fn capture_screen_once(
+    ctx: UiWorkerCtx,
+    mut drv: iosmux.drivers.Driver,
+    dev_id: str,
+) -> ScreenCaptureOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
     let kind = drv.kind()
     let cached_dims = lookup_cached_point_dims(ctx.point_dims_cache, dev_id)
     let (pw, ph) = match cached_dims {
         .Some(pt) => pt,
         .None => iosmux.cli.ui_assets.default_point_size_for_kind(kind),
     }
-    let hdrs = iosmux.cli.ui_assets.screen_point_headers(pw, ph)
 
     let rgb_res: Result<Option<iosmux.core.RgbFrame>, iosmux.core.IosmuxError> = try {
         .Ok(drv.screenshot_rgb()?)
@@ -783,19 +1013,20 @@ priv fn handle_device_screen(
                 if cached_dims is .None {
                     maybe_spawn_point_dims_warmup(ctx, dev_id)
                 }
-                return iosmux.cli.ui_assets.build_http_response_with_headers(
-                    200u16,
-                    "OK",
-                    "image/jpeg",
-                    hdrs,
-                    jpg_bytes.view_of(),
-                )
+                return .Image {
+                    content_type: "image/jpeg",
+                    bytes: jpg_bytes,
+                    point_width: pw,
+                    point_height: ph,
+                }
             }
         }
         .Ok(.None) => {}
         .Err(e) => match e {
             .PhaseViolation { .. } | .Unsupported { .. } | .Timeout { .. } => {
-                return iosmux.cli.ui_assets.driver_error_response(e)
+                return .ErrorResponse {
+                    response: iosmux.cli.ui_assets.driver_error_response(e),
+                }
             }
             _ => {}
         },
@@ -814,7 +1045,9 @@ priv fn handle_device_screen(
     }
     if shot_err is .Some(e) {
         try { std.sys.Fs.remove(tmp_path)? } catch { _ => {} }
-        return iosmux.cli.ui_assets.driver_error_response(e)
+        return .ErrorResponse {
+            response: iosmux.cli.ui_assets.driver_error_response(e),
+        }
     }
     let png_bytes: Option<Vec<u8>> = try {
         .Some(std.sys.Fs.read(tmp_path)?)
@@ -827,20 +1060,37 @@ priv fn handle_device_screen(
             if cached_dims is .None {
                 maybe_spawn_point_dims_warmup(ctx, dev_id)
             }
-            iosmux.cli.ui_assets.build_http_response_with_headers(
-                200u16,
-                "OK",
-                "image/png",
-                hdrs,
-                bytes.view_of(),
-            )
+            .Image {
+                content_type: "image/png",
+                bytes,
+                point_width: pw,
+                point_height: ph,
+            }
         }
-        .None => iosmux.cli.ui_assets.json_error_response(
-            502u16,
-            "Bad Gateway",
-            "failed to read captured screenshot for `$dev_id`",
-        ),
+        .None => .ErrorResponse {
+            response: iosmux.cli.ui_assets.json_error_response(
+                502u16,
+                "Bad Gateway",
+                "failed to read captured screenshot for `$dev_id`",
+            ),
+        },
     }
+}
+
+priv fn handle_device_screen(
+    ctx: UiWorkerCtx,
+    dev_id: str,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let .Some(drv) = clone_driver_by_id(ctx.drivers, dev_id) else {
+        return iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", "device `$dev_id` not found")
+    }
+    if cached_parked_conflict_response(ctx, dev_id) is .Some(resp) {
+        return resp
+    }
+    let outcome = run_screen_singleflight_with(ctx.screen_inflight, dev_id, { =>
+        capture_screen_once(ctx, mut drv, dev_id)
+    })
+    render_screen_outcome(outcome)
 }
 
 priv fn handle_device_ax(
@@ -1297,6 +1547,36 @@ priv fn ui_conn_worker_loop(
     }
 }
 
+priv fn bg_refresh_health_if_stale(
+    ctx: UiWorkerCtx,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native, std.tasks.Tasks } {
+    let _ = std.sync.Shared.try_with_mutex(ctx.health_refresh_lock, { mut _guard =>
+        let now_check = iosmux.sys.now_monotonic_ns()
+        let still_stale = !(peek_health_cache(ctx.health_cache, now_check, false) is .Fresh { .. })
+        if still_stale {
+            let fresh = run_health_probes_parallel(ctx.drivers)
+            let _ = store_health_reports_with_grace(ctx, fresh, false)
+        }
+    })
+}
+
+priv fn bg_refresh_ecosystem_if_stale(
+    ctx: UiWorkerCtx,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let _ = std.sync.Shared.try_with_mutex(ctx.ecosystem_refresh_lock, { mut _guard =>
+        let now_check = iosmux.sys.now_monotonic_ns()
+        let still_stale = !(peek_ecosystem_cache(ctx.ecosystem_cache, now_check, false) is .Fresh { .. })
+        if still_stale {
+            let fresh = iosmux.core.ecosystem.probe_ecosystem_multi_host(ctx.config.hosts)
+            let now_done = iosmux.sys.now_monotonic_ns()
+            std.sync.Shared.with_mutex(ctx.ecosystem_cache, { mut slot =>
+                slot.report = .Some(fresh)
+                slot.ts_ns = .Some(now_done)
+            })
+        }
+    })
+}
+
 priv fn ui_bg_refresh_worker_loop(
     move bg_rx: std.sync.Receiver<u8>,
     move ctx: UiWorkerCtx,
@@ -1319,27 +1599,14 @@ priv fn ui_bg_refresh_worker_loop(
             let elapsed_ms = (iosmux.sys.now_monotonic_ns() - started) / 1_000_000i64
             std.sys.Stdio.eprintln("[iosmux-ui] initial cache warmup complete (${elapsed_ms}ms)")
         } else if cmd == BG_CMD_ECO_REFRESH {
-            let _ = std.sync.Shared.try_with_mutex(ctx.ecosystem_refresh_lock, { mut _guard =>
-                let now_check = iosmux.sys.now_monotonic_ns()
-                let still_stale = !(peek_ecosystem_cache(ctx.ecosystem_cache, now_check, false) is .Fresh { .. })
-                if still_stale {
-                    let fresh = iosmux.core.ecosystem.probe_ecosystem_multi_host(ctx.config.hosts)
-                    let now_done = iosmux.sys.now_monotonic_ns()
-                    std.sync.Shared.with_mutex(ctx.ecosystem_cache, { mut slot =>
-                        slot.report = .Some(fresh)
-                        slot.ts_ns = .Some(now_done)
-                    })
-                }
-            })
+            bg_refresh_ecosystem_if_stale(ctx)
         } else if cmd == BG_CMD_HEALTH_REFRESH {
-            let _ = std.sync.Shared.try_with_mutex(ctx.health_refresh_lock, { mut _guard =>
-                let now_check = iosmux.sys.now_monotonic_ns()
-                let still_stale = !(peek_health_cache(ctx.health_cache, now_check, false) is .Fresh { .. })
-                if still_stale {
-                    let fresh = run_health_probes_parallel(ctx.drivers)
-                    let _ = store_health_reports_with_grace(ctx, fresh, false)
-                }
-            })
+            bg_refresh_health_if_stale(ctx)
+        } else if cmd == BG_CMD_HEALTH_AND_ECO_REFRESH {
+            // Run ecosystem refresh *after* health probes finish so both share the warm
+            // SSH ControlMaster sequentially instead of racing cold handshakes after idle.
+            bg_refresh_health_if_stale(ctx)
+            bg_refresh_ecosystem_if_stale(ctx)
         }
     }
 }
@@ -1415,6 +1682,7 @@ priv fn run_ui_accept_pool(
     point_dims_cache: std.sync.Shared<std.sync.Mutex<Map<str, (f32, f32)>>>,
     point_dims_warmup_attempts: std.sync.Shared<std.sync.Mutex<Map<str, i64>>>,
     point_dims_warmup_queue: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    screen_inflight: std.sync.Shared<std.sync.Mutex<ScreenInflightState>>,
     index_html_gzip: std.sync.Shared<Vec<u8>>,
     mjpeg_stream_slots: std.sync.Shared<std.sync.Semaphore>,
     conn_slots: std.sync.Shared<std.sync.Semaphore>,
@@ -1441,6 +1709,7 @@ priv fn run_ui_accept_pool(
                 point_dims_cache: std.sync.Shared.share(point_dims_cache),
                 point_dims_warmup_attempts: std.sync.Shared.share(point_dims_warmup_attempts),
                 point_dims_warmup_queue: std.sync.Shared.share(point_dims_warmup_queue),
+                screen_inflight: std.sync.Shared.share(screen_inflight),
                 index_html_gzip: std.sync.Shared.share(index_html_gzip),
                 mjpeg_stream_slots: std.sync.Shared.share(mjpeg_stream_slots),
                 conn_slots: std.sync.Shared.share(conn_slots),
@@ -1465,6 +1734,7 @@ priv fn run_ui_accept_pool(
                 point_dims_cache: std.sync.Shared.share(point_dims_cache),
                 point_dims_warmup_attempts: std.sync.Shared.share(point_dims_warmup_attempts),
                 point_dims_warmup_queue: std.sync.Shared.share(point_dims_warmup_queue),
+                screen_inflight: std.sync.Shared.share(screen_inflight),
                 index_html_gzip: std.sync.Shared.share(index_html_gzip),
                 mjpeg_stream_slots: std.sync.Shared.share(mjpeg_stream_slots),
                 conn_slots: std.sync.Shared.share(conn_slots),
@@ -1494,6 +1764,7 @@ priv fn run_ui_accept_pool(
                     point_dims_cache: std.sync.Shared.share(point_dims_cache),
                     point_dims_warmup_attempts: std.sync.Shared.share(point_dims_warmup_attempts),
                     point_dims_warmup_queue: std.sync.Shared.share(point_dims_warmup_queue),
+                    screen_inflight: std.sync.Shared.share(screen_inflight),
                     index_html_gzip: std.sync.Shared.share(index_html_gzip),
                     mjpeg_stream_slots: std.sync.Shared.share(mjpeg_stream_slots),
                     conn_slots: std.sync.Shared.share(conn_slots),
@@ -1606,6 +1877,7 @@ pub fn serve_mission_control_ui(
     let point_dims_cache = std.sync.Shared.new_mutex<Map<str, (f32, f32)>>(Map.new<str, (f32, f32)>())
     let point_dims_warmup_attempts = std.sync.Shared.new_mutex<Map<str, i64>>(Map.new<str, i64>())
     let point_dims_warmup_queue = std.sync.Shared.new_mutex<Vec<str>>([])
+    let screen_inflight = std.sync.Shared.new_mutex<ScreenInflightState>(ScreenInflightState {})
     let precompressed_html: Vec<u8> = match iosmux.sys.gzip_compress(iosmux.cli.ui_assets.index_html()) {
         .Some(gz) => move gz,
         .None => [],
@@ -1627,6 +1899,7 @@ pub fn serve_mission_control_ui(
     defer std.sync.Shared.release(move conn_slots)
     defer std.sync.Shared.release(move mjpeg_stream_slots)
     defer std.sync.Shared.release(move index_html_gzip)
+    defer std.sync.Shared.release_mutex(move screen_inflight)
     defer std.sync.Shared.release_mutex(move point_dims_warmup_queue)
     defer std.sync.Shared.release_mutex(move point_dims_warmup_attempts)
     defer std.sync.Shared.release_mutex(move point_dims_cache)
@@ -1654,6 +1927,7 @@ pub fn serve_mission_control_ui(
                     point_dims_cache,
                     point_dims_warmup_attempts,
                     point_dims_warmup_queue,
+                    screen_inflight,
                     index_html_gzip,
                     mjpeg_stream_slots,
                     conn_slots,

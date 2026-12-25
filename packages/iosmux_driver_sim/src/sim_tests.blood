@@ -1805,3 +1805,41 @@ test "classifies shutdown simctl error as device parked phase violation" {
     )
     assert unrelated is .CommandFailed { .. }
 }
+
+test "ssh screenshot and cert scripts avoid bsd mktemp suffix bug and base64 overhead" {
+    let rgb = iosmux.driver.sim.build_ssh_screenshot_rgb_script("SIM-UDID-1", "/tmp/iosmux-rgb-42-99.jpg")
+    assert rgb.contains("--type=jpeg")
+    assert rgb.contains("cat /tmp/iosmux-rgb-42-99.jpg")
+    assert !rgb.contains("base64")
+    assert !rgb.contains("XXXXXX.")
+
+    let png = iosmux.driver.sim.build_ssh_screenshot_png_script("SIM-UDID-1", "/tmp/iosmux-shot-42-100.png")
+    assert png.contains("cat /tmp/iosmux-shot-42-100.png")
+    assert !png.contains("base64")
+    assert !png.contains("XXXXXX.")
+
+    let cert = iosmux.driver.sim.build_ssh_trust_cert_script("SIM-UDID-1", "Zm9v")
+    assert cert.contains("mktemp -d /tmp/iosmux-cert-XXXXXX")
+    assert !cert.contains("XXXXXX.pem")
+    assert cert.contains("add-root-cert \"$$f\"")
+}
+
+test "run_command_bytes_with_timeout preserves arbitrary non-utf8 binary stdout" {
+    provide { std.sys.Host } {
+        let out = iosmux.driver.sim.commands.run_command_bytes_with_timeout(
+            "sh",
+            ["-c", "printf '\\377\\330\\377\\340\\000\\020JFIF'"],
+            "binary-jpeg-magic",
+            5u64,
+        )?
+        assert out.len() == 10u64
+        assert out[0u64] == 0xffu8
+        assert out[1u64] == 0xd8u8
+        assert out[2u64] == 0xffu8
+        assert out[3u64] == 0xe0u8
+        assert out[4u64] == 0x00u8
+        assert out[5u64] == 0x10u8
+        assert out[6u64] == 74u8
+        assert out[9u64] == 70u8
+    }
+}

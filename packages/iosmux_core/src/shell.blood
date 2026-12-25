@@ -170,6 +170,34 @@ pub struct CmdOutput {
     pub stderr: str,
 }
 
+/// Captured binary command execution result (stdout preserved losslessly as raw bytes).
+pub struct CmdBytesOutput {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: str,
+}
+
+/// Maximum raw binary stdout capture size (64 MiB).
+const RUN_BYTES_MAX_CAPTURE: u64 = 64u64 * 1024u64 * 1024u64
+
+pub fn bytes_to_utf8_lossy(bytes: Vec<u8>) -> str {
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        _ => {
+            let s: str = ""
+            for b in bytes {
+                if (b >= 32u8 && b < 127u8) || b == 10u8 || b == 13u8 || b == 9u8 {
+                    s.push_byte(b)
+                } else {
+                    s.push_byte(63u8)
+                }
+            }
+            s
+        }
+    }
+}
+
 /// Run an external command with optional env vars, working dir, and timeout (seconds).
 pub fn run_cmd_timeout(
     program: str,
@@ -218,6 +246,66 @@ pub fn run_cmd_timeout(
         .Unknown => 1i32,
     }
     CmdOutput { exit_code: code, stdout: out.stdout, stderr: out.stderr }
+}
+
+/// Run an external command and return raw binary stdout without UTF-8 conversion.
+pub fn run_cmd_bytes_timeout(
+    program: str,
+    args: Vec<str>,
+    env_pairs: Vec<(str, str)>,
+    cwd: Option<str>,
+    timeout_secs: u64,
+) -> CmdBytesOutput needs { std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let cmd = if env_pairs.is_empty() {
+        let c = std.sys.command(program)
+        for a in args {
+            std.sys.arg(mut c, a)
+        }
+        c
+    } else {
+        let c = std.sys.command("env")
+        for kv in env_pairs {
+            std.sys.arg(mut c, "${kv.0}=${kv.1}")
+        }
+        std.sys.arg(mut c, program)
+        for a in args {
+            std.sys.arg(mut c, a)
+        }
+        c
+    }
+    if cwd is .Some(dir) {
+        std.sys.in_dir(mut cmd, dir)
+    }
+    let eff_secs = if timeout_secs == 0u64 { 60u64 } else { timeout_secs }
+    std.sys.timeout(mut cmd, eff_secs * 1_000_000_000u64)
+
+    let out = try {
+        std.sys.run_bytes(cmd, RUN_BYTES_MAX_CAPTURE)?
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => {
+            fail iosmux.core.IosmuxError.Timeout { cmd: program.clone(), timeout_secs: eff_secs }
+        }
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "failed to spawn `$program`: $kind" }
+    }
+    if out.spawn is .Some(io_err) {
+        if io_err.kind is .TimedOut {
+            fail iosmux.core.IosmuxError.Timeout { cmd: program.clone(), timeout_secs: eff_secs }
+        }
+        fail iosmux.core.IosmuxError.Io { msg: "failed to spawn `$program`: ${io_err.kind}" }
+    }
+    if out.timed_out {
+        fail iosmux.core.IosmuxError.Timeout { cmd: program.clone(), timeout_secs: eff_secs }
+    }
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128i32 + number.to_i32(),
+        .Unknown => 1i32,
+    }
+    CmdBytesOutput {
+        exit_code: code,
+        stdout: out.stdout,
+        stderr: bytes_to_utf8_lossy(out.stderr),
+    }
 }
 
 /// Best-effort teardown of a potentially stale SSH ControlMaster connection.

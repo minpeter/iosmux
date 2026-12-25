@@ -100,6 +100,32 @@ pub fn run_command_with_timeout(
     out.stdout
 }
 
+pub fn run_command_bytes_with_timeout(
+    bin: str,
+    args: Vec<str>,
+    display_cmd: str,
+    timeout_secs: u64,
+) -> Vec<u8> needs { std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let eff = clamp_host_shell_timeout_secs(timeout_secs)
+    let out = try {
+        iosmux.core.shell.run_cmd_bytes_timeout(bin, args, [], .None, eff)?
+    } catch {
+        iosmux.core.IosmuxError.Timeout { timeout_secs: ts, .. } => {
+            fail iosmux.core.IosmuxError.Timeout { cmd: display_cmd.clone(), timeout_secs: ts }
+        }
+        e => fail e
+    }
+    if out.exit_code != 0i32 {
+        fail iosmux.core.IosmuxError.command_failed_with_output(
+            display_cmd,
+            "exit status ${out.exit_code}",
+            iosmux.core.shell.bytes_to_utf8_lossy(out.stdout),
+            out.stderr,
+        )
+    }
+    out.stdout
+}
+
 pub fn run_command_with_stdin_timeout(
     bin: str,
     args: Vec<str>,
@@ -172,6 +198,21 @@ pub fn run_host_shell_with_timeout(
     )?
 }
 
+pub fn run_host_shell_bytes_with_timeout(
+    host: iosmux.core.HostConfig,
+    script: str,
+    timeout_secs: u64,
+    display_override: Option<str>,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_host_shell_bytes_with_ssh_timeout(
+        host,
+        script,
+        timeout_secs,
+        iosmux.core.shell.DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        display_override,
+    )?
+}
+
 pub fn run_host_shell_with_ssh_timeout(
     host: iosmux.core.HostConfig,
     script: str,
@@ -207,6 +248,54 @@ pub fn run_host_shell_with_ssh_timeout(
             }
             match res {
                 .Ok(s) => s,
+                .Err(err) => {
+                    if err is iosmux.core.IosmuxError.CommandFailed { stderr, .. } {
+                        if iosmux.core.shell.is_ssh_mux_error_stderr(stderr) {
+                            iosmux.core.shell.reset_ssh_control_master(target)
+                        }
+                    }
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+pub fn run_host_shell_bytes_with_ssh_timeout(
+    host: iosmux.core.HostConfig,
+    script: str,
+    timeout_secs: u64,
+    ssh_connect_timeout_secs: u64,
+    display_override: Option<str>,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let display_cmd = match display_override {
+        .Some(d) => d.clone(),
+        .None => script.clone(),
+    }
+    match host.transport {
+        .Local => {
+            let args: Vec<str> = ["-lc", script.clone()]
+            run_command_bytes_with_timeout("sh", args, display_cmd, timeout_secs)?
+        }
+        .Ssh => {
+            let .Some(raw_target) = host.ssh_target else {
+                fail iosmux.core.IosmuxError.Config { msg: "ssh host missing ssh_target" }
+            }
+            let target = iosmux.core.shell.validate_ssh_host(raw_target)?
+            let control_dir = ensure_ssh_control_dir()
+            let args = iosmux.core.shell.build_ssh_multiplex_args(
+                control_dir,
+                target,
+                script,
+                ssh_connect_timeout_secs,
+            )
+            let res: Result<Vec<u8>, iosmux.core.IosmuxError> = try {
+                .Ok(run_command_bytes_with_timeout("ssh", args, display_cmd, timeout_secs)?)
+            } catch {
+                e => .Err(e)
+            }
+            match res {
+                .Ok(bs) => bs,
                 .Err(err) => {
                     if err is iosmux.core.IosmuxError.CommandFailed { stderr, .. } {
                         if iosmux.core.shell.is_ssh_mux_error_stderr(stderr) {

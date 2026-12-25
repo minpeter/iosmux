@@ -352,3 +352,54 @@ test "host locks json surfaces phase slots, upload, coldboot, and holders" {
         iosmux.core.phase_lock.CrawlPermit.release(move crawl)
     }
 }
+
+test "ecosystem cache uses 300s fresh and 3600s stale SWR windows" {
+    let seeded = iosmux.core.ecosystem.EcosystemReport {
+        total: 1u64,
+        installed_count: 1u64,
+        available_anywhere_count: 1u64,
+        probed_hosts: ["local", "seeded"],
+        tools: [],
+    }
+    let t0: i64 = 10_000_000_000_000i64
+
+    // 1. Within 300s -> Fresh
+    let fresh = iosmux.cli.ui.classify_ecosystem_cache_age(
+        .Some(t0),
+        .Some(seeded.clone()),
+        t0 + 299_000_000_000i64,
+        false,
+    )
+    assert fresh is .Fresh { .. }
+
+    // 2. 15-minute idle gap (900s) -> Stale (SWR serves immediately without blocking)
+    let stale = iosmux.cli.ui.classify_ecosystem_cache_age(
+        .Some(t0),
+        .Some(seeded.clone()),
+        t0 + 900_000_000_000i64,
+        false,
+    )
+    let stale_has_seeded = match stale {
+        .Stale { report } => report.probed_hosts.len() == 2u64 && report.probed_hosts[1u64] == "seeded",
+        _ => false,
+    }
+    assert stale_has_seeded
+
+    // 3. Past 3600s -> Miss
+    let expired = iosmux.cli.ui.classify_ecosystem_cache_age(
+        .Some(t0),
+        .Some(seeded.clone()),
+        t0 + 3_600_000_000_000i64,
+        false,
+    )
+    assert expired is .Miss
+
+    // 4. force_refresh bypasses Fresh and returns Miss
+    let forced = iosmux.cli.ui.classify_ecosystem_cache_age(
+        .Some(t0),
+        .Some(seeded),
+        t0 + 5_000_000_000i64,
+        true,
+    )
+    assert forced is .Miss
+}

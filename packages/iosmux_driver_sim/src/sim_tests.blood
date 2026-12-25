@@ -1617,3 +1617,60 @@ test "sim host health cache key distinguishes hosts and invalidation clears entr
         assert iosmux.sys.cache_get_str(k_ssh, iosmux.driver.sim.SIM_HOST_HEALTH_CACHE_TTL_NS) is .None
     }
 }
+
+test "sim host health negative cache coalesces timeout errors and recovers after ttl" {
+    provide { iosmux.sys.Native } {
+        let host = iosmux.core.HostConfig {
+            transport: .Ssh,
+            ssh_target: .Some("macbox-neg-cache-test"),
+        }
+        let key = iosmux.driver.sim.sim_host_health_cache_key(host)
+        iosmux.driver.sim.invalidate_sim_host_health_cache(host)
+
+        let neg_ttl_ns: i64 = 80_000_000i64
+        let timeout_err: Result<str, iosmux.core.IosmuxError> = .Err(
+            iosmux.core.IosmuxError.Timeout {
+                cmd: "simctl health probe",
+                timeout_secs: 12u64,
+            },
+        )
+        iosmux.driver.sim.store_sim_host_health_cache(key, neg_ttl_ns, timeout_err)
+
+        // Sibling simulator probe within short negative TTL reuses cached Timeout variant.
+        let hit = iosmux.driver.sim.lookup_sim_host_health_cache(
+            key,
+            iosmux.driver.sim.SIM_HOST_HEALTH_CACHE_TTL_NS,
+            neg_ttl_ns,
+        )
+        let preserved_timeout = match hit {
+            .Some(.Err(.Timeout { cmd, timeout_secs })) => cmd == "simctl health probe" && timeout_secs == 12u64,
+            _ => false,
+        }
+        assert preserved_timeout
+
+        // Once the short negative TTL expires, lookup misses so the next probe recovers cleanly.
+        iosmux.sys.sleep_ms(110u64)
+        let expired = iosmux.driver.sim.lookup_sim_host_health_cache(
+            key,
+            iosmux.driver.sim.SIM_HOST_HEALTH_CACHE_TTL_NS,
+            neg_ttl_ns,
+        )
+        assert expired is .None
+
+        // Storing a fresh success clears any negative cache and serves Ok.
+        let ok_res: Result<str, iosmux.core.IosmuxError> = .Ok("simctl-ok")
+        iosmux.driver.sim.store_sim_host_health_cache(key, neg_ttl_ns, ok_res)
+        let recovered = iosmux.driver.sim.lookup_sim_host_health_cache(
+            key,
+            iosmux.driver.sim.SIM_HOST_HEALTH_CACHE_TTL_NS,
+            neg_ttl_ns,
+        )
+        let got_ok = match recovered {
+            .Some(.Ok(v)) => v == "simctl-ok",
+            _ => false,
+        }
+        assert got_ok
+
+        iosmux.driver.sim.invalidate_sim_host_health_cache(host)
+    }
+}

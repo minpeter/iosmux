@@ -9,6 +9,88 @@ pub const APP_LABEL_CACHE_TTL_SECS: u64 = 30u64
 pub const REMOTE_PATH_PREFIX: str = "export PATH=\"$$HOME/.local/bin:$$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$$PATH\"; "
 pub const MAX_AXE_SERVE_STDERR_BYTES: u64 = 4096u64
 pub const SIM_HOST_HEALTH_CACHE_TTL_NS: i64 = 3_000_000_000i64
+/// Short negative cache TTL for failed/timed-out host health probes so sibling
+/// simulators on the same host share a failure immediately instead of cascading
+/// `N * 12s` SSH timeouts, while still auto-recovering cleanly after 2 seconds.
+pub const SIM_HOST_HEALTH_ERR_CACHE_TTL_NS: i64 = 2_000_000_000i64
+
+pub enum CachedSimHostProbeError {
+    Timeout { cmd: str, timeout_secs: u64 },
+    CommandFailed { cmd: str, stderr: str },
+    Other { msg: str },
+}
+
+pub fn CachedSimHostProbeError.from_error(err: iosmux.core.IosmuxError) -> CachedSimHostProbeError {
+    match err {
+        .Timeout { cmd, timeout_secs } => .Timeout {
+            cmd: cmd.clone(),
+            timeout_secs,
+        },
+        .CommandFailed { cmd, stderr } => .CommandFailed {
+            cmd: cmd.clone(),
+            stderr: stderr.clone(),
+        },
+        other => .Other { msg: other.to_string() },
+    }
+}
+
+pub fn CachedSimHostProbeError.to_error(e: CachedSimHostProbeError) -> iosmux.core.IosmuxError {
+    match e {
+        .Timeout { cmd, timeout_secs } => .Timeout {
+            cmd: cmd.clone(),
+            timeout_secs,
+        },
+        .CommandFailed { cmd, stderr } => .CommandFailed {
+            cmd: cmd.clone(),
+            stderr: stderr.clone(),
+        },
+        .Other { msg } => .CommandFailed {
+            cmd: "simctl health probe",
+            stderr: msg.clone(),
+        },
+    }
+}
+
+pub fn CachedSimHostProbeError.encode_json(e: CachedSimHostProbeError) -> str {
+    let b = std.json.object()
+    match e {
+        .Timeout { cmd, timeout_secs } => {
+            b.push("kind", iosmux.core.json_str("timeout"))
+            b.push("cmd", iosmux.core.json_str(cmd))
+            b.push("timeout_secs", std.json.Value.from_u64(timeout_secs))
+        }
+        .CommandFailed { cmd, stderr } => {
+            b.push("kind", iosmux.core.json_str("command_failed"))
+            b.push("cmd", iosmux.core.json_str(cmd))
+            b.push("stderr", iosmux.core.json_str(stderr))
+        }
+        .Other { msg } => {
+            b.push("kind", iosmux.core.json_str("other"))
+            b.push("msg", iosmux.core.json_str(msg))
+        }
+    }
+    b.finish().encode()
+}
+
+pub fn CachedSimHostProbeError.decode_json(raw: str) -> CachedSimHostProbeError {
+    let .Some(val) = iosmux.core.json_parse_opt(raw) else {
+        return .Other { msg: raw.clone() }
+    }
+    let kind = iosmux.core.json_get_str(val, "kind") ?? ""
+    if kind == "timeout" {
+        return .Timeout {
+            cmd: iosmux.core.json_get_str(val, "cmd") ?? "simctl health probe",
+            timeout_secs: iosmux.core.json_get_u64(val, "timeout_secs") ?? 12u64,
+        }
+    }
+    if kind == "command_failed" {
+        return .CommandFailed {
+            cmd: iosmux.core.json_get_str(val, "cmd") ?? "simctl health probe",
+            stderr: iosmux.core.json_get_str(val, "stderr") ?? "",
+        }
+    }
+    .Other { msg: iosmux.core.json_get_str(val, "msg") ?? raw.clone() }
+}
 
 pub fn sim_host_health_cache_key(host: iosmux.core.HostConfig) -> str {
     match host.transport {
@@ -23,8 +105,57 @@ pub fn sim_host_health_cache_key(host: iosmux.core.HostConfig) -> str {
     }
 }
 
+pub fn sim_host_health_err_cache_key(cache_key: str) -> str {
+    "${cache_key}:err"
+}
+
 pub fn invalidate_sim_host_health_cache(host: iosmux.core.HostConfig) needs { iosmux.sys.Native } {
-    iosmux.sys.cache_del(sim_host_health_cache_key(host))
+    let key = sim_host_health_cache_key(host)
+    iosmux.sys.cache_del(key)
+    iosmux.sys.cache_del(sim_host_health_err_cache_key(key))
+}
+
+pub fn lookup_sim_host_health_cache(
+    cache_key: str,
+    ttl_ns: i64,
+    err_ttl_ns: i64,
+) -> Option<Result<str, iosmux.core.IosmuxError>> needs { iosmux.sys.Native } {
+    if ttl_ns > 0i64 {
+        if iosmux.sys.cache_get_str(cache_key, ttl_ns) is .Some(cached) {
+            return .Some(.Ok(cached))
+        }
+    }
+    if err_ttl_ns > 0i64 {
+        let err_key = sim_host_health_err_cache_key(cache_key)
+        if iosmux.sys.cache_get_str(err_key, err_ttl_ns) is .Some(raw_err) {
+            let parsed = CachedSimHostProbeError.decode_json(raw_err)
+            return .Some(.Err(parsed.to_error()))
+        }
+    }
+    .None
+}
+
+pub fn store_sim_host_health_cache(
+    cache_key: str,
+    err_ttl_ns: i64,
+    res: Result<str, iosmux.core.IosmuxError>,
+) needs { iosmux.sys.Native } {
+    let err_key = sim_host_health_err_cache_key(cache_key)
+    match res {
+        .Ok(out_s) => {
+            iosmux.sys.cache_del(err_key)
+            iosmux.sys.cache_put_str(cache_key, out_s)
+        }
+        .Err(err) => {
+            iosmux.sys.cache_del(cache_key)
+            if err_ttl_ns > 0i64 {
+                let encoded = CachedSimHostProbeError.from_error(err).encode_json()
+                iosmux.sys.cache_put_str(err_key, encoded)
+            } else {
+                iosmux.sys.cache_del(err_key)
+            }
+        }
+    }
 }
 
 pub struct AppLabelCache {
@@ -1127,8 +1258,12 @@ pub fn SimDriver.health_check(
     let probe = "${REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; df -h / | tail -n 1; echo '---IOSMUX_SEP---'; $mem_probe; echo '---IOSMUX_SEP---'; $dyld_probe"
 
     let cache_key = sim_host_health_cache_key(d.host)
-    let run_res: Result<str, iosmux.core.IosmuxError> = match iosmux.sys.cache_get_str(cache_key, SIM_HOST_HEALTH_CACHE_TTL_NS) {
-        .Some(cached) => .Ok(cached),
+    let run_res: Result<str, iosmux.core.IosmuxError> = match lookup_sim_host_health_cache(
+        cache_key,
+        SIM_HOST_HEALTH_CACHE_TTL_NS,
+        SIM_HOST_HEALTH_ERR_CACHE_TTL_NS,
+    ) {
+        .Some(cached) => cached,
         .None => {
             let base_to = d.cmd_timeout_secs()
             let health_to = if base_to < iosmux.driver.sim.commands.HEALTH_CHECK_SHELL_TIMEOUT_SECS {
@@ -1147,9 +1282,7 @@ pub fn SimDriver.health_check(
             } catch {
                 e => .Err(e)
             }
-            if fresh is .Ok(out_s) {
-                iosmux.sys.cache_put_str(cache_key, out_s)
-            }
+            store_sim_host_health_cache(cache_key, SIM_HOST_HEALTH_ERR_CACHE_TTL_NS, fresh)
             fresh
         }
     }

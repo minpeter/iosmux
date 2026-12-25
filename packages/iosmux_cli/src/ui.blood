@@ -6,12 +6,20 @@ namespace iosmux.cli.ui
 // SSE framing, Host/Origin/Content-Type/Bearer security middleware, and overview
 // JSON builders) to a live `std.sys.Net` TCP listener.
 
-const HEALTH_CACHE_TTL_NS: i64 = 12_000_000_000i64
-const ECOSYSTEM_CACHE_TTL_NS: i64 = 60_000_000_000i64
+pub const HEALTH_CACHE_FRESH_TTL_NS: i64 = 12_000_000_000i64
+pub const HEALTH_CACHE_STALE_TTL_NS: i64 = 60_000_000_000i64
+pub const ECOSYSTEM_CACHE_FRESH_TTL_NS: i64 = 300_000_000_000i64
+pub const ECOSYSTEM_CACHE_STALE_TTL_NS: i64 = 3_600_000_000_000i64
 const SLOW_REQUEST_LOG_THRESHOLD_NS: i64 = 1_000_000_000i64
 const SCREEN_MAX_DIM: u32 = 720u32
 const SCREEN_JPEG_QUALITY: u32 = 78u32
 const RECV_CHUNK_BYTES: u64 = 8192u64
+
+pub enum CachedEcosystem {
+    Fresh { report: iosmux.core.ecosystem.EcosystemReport },
+    Stale { report: iosmux.core.ecosystem.EcosystemReport },
+    Miss,
+}
 
 priv struct UiState {
     config: iosmux.core.IosmuxConfig,
@@ -22,6 +30,7 @@ priv struct UiState {
     health_cache: Vec<iosmux.core.HealthReport> = [],
     ecosystem_cache_ns: Option<i64> = .None,
     ecosystem_cache: Option<iosmux.core.ecosystem.EcosystemReport> = .None,
+    ecosystem_refresh_pending: bool = false,
     point_dims_cache: Map<str, (f32, f32)> = Map.new<str, (f32, f32)>(),
 }
 
@@ -95,6 +104,16 @@ priv fn query_flag_true(query: Map<str, str>, key: str) -> bool {
     }
 }
 
+priv fn query_flag_default_true(query: Map<str, str>, key: str) -> bool {
+    match query.get_view(key) {
+        .Some(v) => {
+            let low = iosmux.core.ascii_lower(v.trim())
+            low == "1" || low == "true" || low == "yes"
+        }
+        .None => true,
+    }
+}
+
 priv fn find_driver_index(drivers: Vec<iosmux.drivers.Driver>, dev_id: str) -> Option<u64> {
     for i in 0u64..drivers.len() {
         if drivers[i].id() == dev_id {
@@ -111,7 +130,7 @@ priv fn cached_health_reports(
     let now = iosmux.sys.now_monotonic_ns()
     if !force_refresh {
         if state.health_cache_ns is .Some(ts) {
-            if now - ts < HEALTH_CACHE_TTL_NS && !state.health_cache.is_empty() {
+            if now - ts < HEALTH_CACHE_FRESH_TTL_NS && !state.health_cache.is_empty() {
                 return state.health_cache.clone()
             }
         }
@@ -124,31 +143,72 @@ priv fn cached_health_reports(
     reports
 }
 
-priv fn cached_ecosystem_report(
-    mut state: UiState,
-    include_ecosystem: bool,
+pub fn classify_ecosystem_cache_age(
+    cached_ts_ns: Option<i64>,
+    cached_report: Option<iosmux.core.ecosystem.EcosystemReport>,
+    now_ns: i64,
     force_refresh: bool,
-) -> Option<iosmux.core.ecosystem.EcosystemReport> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
-    let now = iosmux.sys.now_monotonic_ns()
-    if !include_ecosystem {
-        return match state.ecosystem_cache {
-            .Some(r) => .Some(r.clone()),
-            .None => .None,
-        }
+) -> CachedEcosystem {
+    if force_refresh {
+        return .Miss
     }
-    if !force_refresh {
-        if state.ecosystem_cache_ns is .Some(ts) {
-            if now - ts < ECOSYSTEM_CACHE_TTL_NS {
-                if state.ecosystem_cache is .Some(r) {
-                    return .Some(r.clone())
-                }
-            }
-        }
+    let .Some(ts) = cached_ts_ns else {
+        return .Miss
     }
+    let .Some(rep) = cached_report else {
+        return .Miss
+    }
+    let age = now_ns - ts
+    if age < ECOSYSTEM_CACHE_FRESH_TTL_NS {
+        .Fresh { report: rep.clone() }
+    } else if age < ECOSYSTEM_CACHE_STALE_TTL_NS {
+        .Stale { report: rep.clone() }
+    } else {
+        .Miss
+    }
+}
+
+priv fn refresh_ecosystem_cache_now(
+    mut state: UiState,
+) -> iosmux.core.ecosystem.EcosystemReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
     let probed = iosmux.core.ecosystem.probe_ecosystem_multi_host(state.config.hosts)
     state.ecosystem_cache = .Some(probed.clone())
-    state.ecosystem_cache_ns = .Some(now)
-    .Some(probed)
+    state.ecosystem_cache_ns = .Some(iosmux.sys.now_monotonic_ns())
+    state.ecosystem_refresh_pending = false
+    probed
+}
+
+priv fn get_overview_health_and_ecosystem(
+    mut state: UiState,
+    force_refresh: bool,
+    include_ecosystem: bool,
+) -> (Vec<iosmux.core.HealthReport>, Option<iosmux.core.ecosystem.EcosystemReport>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    if !include_ecosystem {
+        let health = cached_health_reports(mut state, force_refresh)
+        return (health, .None)
+    }
+
+    // Avoid firing SSH health probes and SSH ecosystem probes simultaneously against the
+    // same remote host (e.g. cold ControlMaster after idle timeout). Serve fresh/SWR
+    // ecosystem snapshots immediately and run any ecosystem refresh *after* health_check
+    // finishes (or after flushing the HTTP response on SWR) so it reuses the warm ControlMaster.
+    let now = iosmux.sys.now_monotonic_ns()
+    match classify_ecosystem_cache_age(state.ecosystem_cache_ns, state.ecosystem_cache, now, force_refresh) {
+        .Fresh { report } => {
+            let health = cached_health_reports(mut state, force_refresh)
+            (health, .Some(report))
+        }
+        .Stale { report } => {
+            let health = cached_health_reports(mut state, force_refresh)
+            state.ecosystem_refresh_pending = true
+            (health, .Some(report))
+        }
+        .Miss => {
+            let health = cached_health_reports(mut state, force_refresh)
+            let eco = refresh_ecosystem_cache_now(mut state)
+            (health, .Some(eco))
+        }
+    }
 }
 
 priv fn build_live_overview_value(
@@ -156,7 +216,7 @@ priv fn build_live_overview_value(
     force_refresh: bool,
     include_ecosystem: bool,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
-    let health = cached_health_reports(mut state, force_refresh)
+    let (health, ecosystem) = get_overview_health_and_ecosystem(mut state, force_refresh, include_ecosystem)
     let devices_json = iosmux.cli.ui_assets.build_devices_overview_json(
         state.config,
         health,
@@ -177,7 +237,6 @@ priv fn build_live_overview_value(
     } catch {
         _ => []
     }
-    let ecosystem = cached_ecosystem_report(mut state, include_ecosystem, force_refresh)
     iosmux.cli.ui_assets.build_overview_json(
         devices_json,
         host_locks_json,
@@ -515,7 +574,7 @@ priv fn route_http_request(
     }
     if req.method == "GET" && req.path == "/api/overview" {
         let refresh = query_flag_true(req.query, "refresh")
-        let include_eco = query_flag_true(req.query, "ecosystem")
+        let include_eco = query_flag_default_true(req.query, "ecosystem")
         let overview = build_live_overview_value(mut state, refresh, include_eco)
         return iosmux.cli.ui_assets.json_response(200u16, "OK", overview)
     }
@@ -776,6 +835,18 @@ pub fn serve_mission_control_ui(
             let conn = std.sys.Net.accept(listener)?
             handle_connection(conn, mut state)
             std.sys.Net.close_quiet(move conn)
+            if state.ecosystem_refresh_pending {
+                let now_post = iosmux.sys.now_monotonic_ns()
+                let still_stale = match state.ecosystem_cache_ns {
+                    .Some(ts) => now_post - ts >= ECOSYSTEM_CACHE_FRESH_TTL_NS,
+                    .None => true,
+                }
+                if still_stale {
+                    let _ = refresh_ecosystem_cache_now(mut state)
+                } else {
+                    state.ecosystem_refresh_pending = false
+                }
+            }
         } catch {
             _ => {
                 iosmux.sys.sleep_ms(50u64)

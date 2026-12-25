@@ -63,8 +63,8 @@ use commands::{
     build_defaults_write_cmd, build_launch_cmd, build_location_cmd, build_logs_script,
     build_prepare_boot_and_slim_script, build_privacy_cmd, build_ssh_args, build_status_bar_cmd,
     ensure_ssh_control_dir, parse_launchctl_app_state, parse_listapps_json, parse_sim_health_probe,
-    run_command_with_stdin_timeout, run_command_with_timeout, run_host_shell_with_ssh_timeout,
-    run_host_shell_with_timeout,
+    run_command_with_stdin_timeout, run_command_with_timeout, run_host_shell_bytes_with_timeout,
+    run_host_shell_with_ssh_timeout, run_host_shell_with_timeout,
 };
 
 const MIN_CMD_TIMEOUT_SECS: u64 = 15;
@@ -729,6 +729,11 @@ impl SimDriver {
     /// Run a shell command on the simulator's host (local macOS or SSH `macbox`).
     pub async fn run_host_shell(&self, script: &str) -> Result<String> {
         run_host_shell_with_timeout(&self.host, script, self.cmd_timeout(), None).await
+    }
+
+    /// Run a shell command on the simulator's host and return raw binary stdout without UTF-8 loss.
+    pub async fn run_host_shell_bytes(&self, script: &str) -> Result<Vec<u8>> {
+        run_host_shell_bytes_with_timeout(&self.host, script, self.cmd_timeout(), None).await
     }
 
     fn host_lock_key(&self) -> &str {
@@ -1535,22 +1540,11 @@ impl IosDriver for SimDriver {
                         std::process::id(),
                         unique_nanos()
                     );
-                    let script = format!(
-                        "trap 'rm -f {r}' EXIT; \
-                         xcrun simctl io {u} screenshot {r} >/dev/null && base64 < {r}",
-                        u = shell_escape(udid),
-                        r = shell_escape(&remote_tmp),
-                    );
-                    let encoded = self
-                        .run_host_shell(&script)
+                    let script = build_ssh_screenshot_png_script(udid, &remote_tmp);
+                    let png_bytes = self
+                        .run_host_shell_bytes(&script)
                         .await
                         .map_err(|e| classify_sim_parked_error(&self.cfg.id, e))?;
-                    let png_bytes = iosmux_core::base64::decode(&encoded).map_err(|detail| {
-                        IosmuxError::Parse {
-                            context: "ssh screenshot base64".into(),
-                            detail,
-                        }
-                    })?;
                     if png_bytes.is_empty() {
                         return Err(IosmuxError::CommandFailed {
                             cmd: format!("{}:screenshot", self.cfg.id),
@@ -1582,21 +1576,47 @@ impl IosDriver for SimDriver {
             return Ok(None);
         }
         let udid = self.udid()?;
-        // Capture to a self-cleaning temp JPEG on the macOS host (`simctl io screenshot` treats `-`
-        // as a literal filename on macOS 26), stream base64 over multiplexed SSH, and decode directly
-        // in memory (~4x smaller transfer payload than PNG, zero local disk writes).
-        let cmd = format!(
-            "tmp=$(mktemp /tmp/iosmux-rgb-XXXXXX.jpg); trap 'rm -f \"$tmp\"' EXIT; xcrun simctl io {} screenshot --type=jpeg \"$tmp\" >/dev/null && base64 < \"$tmp\"",
-            shell_escape(udid)
-        );
-        let b64 = self
-            .run_host_shell(&cmd)
-            .await
-            .map_err(|e| classify_sim_parked_error(&self.cfg.id, e))?;
-        let jpeg_bytes = iosmux_core::base64::decode(&b64).map_err(|e| IosmuxError::Parse {
-            context: "simctl rgb screenshot base64".into(),
-            detail: e,
-        })?;
+        // Capture to a unique self-cleaning temp JPEG (macOS BSD `mktemp` does NOT substitute
+        // `XXXXXX` when followed by a `.jpg` suffix, so using a unique PID+nanos path avoids
+        // concurrent/cross-device collisions) and stream raw binary JPEG over multiplexed SSH
+        // (avoiding ~33% base64 transfer overhead and remote/local base64 CPU work).
+        let jpeg_bytes = match self.host.transport {
+            HostTransport::Local => {
+                let local_tmp = std::env::temp_dir().join(format!(
+                    "iosmux-rgb-{}-{}.jpg",
+                    std::process::id(),
+                    unique_nanos()
+                ));
+                let tmp_str = local_tmp.to_string_lossy();
+                let cmd = format!(
+                    "xcrun simctl io {} screenshot --type=jpeg {} >/dev/null",
+                    shell_escape(udid),
+                    shell_escape(&tmp_str),
+                );
+                let run_res = self
+                    .run_host_shell(&cmd)
+                    .await
+                    .map_err(|e| classify_sim_parked_error(&self.cfg.id, e));
+                if let Err(e) = run_res {
+                    let _ = tokio::fs::remove_file(&local_tmp).await;
+                    return Err(e);
+                }
+                let read_res = tokio::fs::read(&local_tmp).await;
+                let _ = tokio::fs::remove_file(&local_tmp).await;
+                read_res?
+            }
+            HostTransport::Ssh => {
+                let remote_tmp = format!(
+                    "/tmp/iosmux-rgb-{}-{}.jpg",
+                    std::process::id(),
+                    unique_nanos()
+                );
+                let cmd = build_ssh_screenshot_rgb_script(udid, &remote_tmp);
+                self.run_host_shell_bytes(&cmd)
+                    .await
+                    .map_err(|e| classify_sim_parked_error(&self.cfg.id, e))?
+            }
+        };
         if jpeg_bytes.len() < 4 || jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
             return Ok(None);
         }
@@ -2260,12 +2280,7 @@ impl IosDriver for SimDriver {
             HostTransport::Ssh => {
                 let bytes = tokio::fs::read(cert_path).await?;
                 let b64 = iosmux_core::base64::encode(&bytes);
-                let script = format!(
-                    "f=$(mktemp /tmp/iosmux-cert-XXXXXX.pem) && trap 'rm -f \"$f\"' EXIT && \
-                     printf '%s' {} | base64 -d > \"$f\" && \
-                     xcrun simctl keychain {u} add-root-cert \"$f\"",
-                    shell_escape(&b64)
-                );
+                let script = build_ssh_trust_cert_script(udid, &b64);
                 let display = format!(
                     "xcrun simctl keychain {udid} add-root-cert {}",
                     cert_path.display()
@@ -2323,6 +2338,34 @@ impl IosDriver for SimDriver {
 /// Reclassify `simctl` / simulator UI failures caused by a shut-down (parked) simulator as
 /// [`IosmuxError::PhaseViolation`] with a `DEVICE_PARKED` marker so HTTP/MCP callers return
 /// `409 Conflict` immediately without retry loops or `502 Bad Gateway` noise.
+fn build_ssh_screenshot_png_script(udid: &str, remote_tmp: &str) -> String {
+    format!(
+        "trap 'rm -f {r}' EXIT; \
+         xcrun simctl io {u} screenshot {r} >/dev/null && cat {r}",
+        u = shell_escape(udid),
+        r = shell_escape(remote_tmp),
+    )
+}
+
+fn build_ssh_screenshot_rgb_script(udid: &str, remote_tmp: &str) -> String {
+    format!(
+        "trap 'rm -f {r}' EXIT; \
+         xcrun simctl io {u} screenshot --type=jpeg {r} >/dev/null && cat {r}",
+        u = shell_escape(udid),
+        r = shell_escape(remote_tmp),
+    )
+}
+
+fn build_ssh_trust_cert_script(udid: &str, cert_b64: &str) -> String {
+    format!(
+        "d=$(mktemp -d /tmp/iosmux-cert-XXXXXX) && trap 'rm -rf \"$d\"' EXIT && \
+         f=\"$d/cert.pem\" && printf '%s' {b64} | base64 -d > \"$f\" && \
+         xcrun simctl keychain {u} add-root-cert \"$f\"",
+        b64 = shell_escape(cert_b64),
+        u = shell_escape(udid),
+    )
+}
+
 fn classify_sim_parked_error(device_id: &str, err: IosmuxError) -> IosmuxError {
     match &err {
         IosmuxError::CommandFailed { stderr, .. } if is_sim_parked_stderr(stderr) => {
@@ -2802,5 +2845,24 @@ DYLD_CACHE_FILES=present
             },
         );
         assert!(matches!(unrelated, IosmuxError::CommandFailed { .. }));
+    }
+
+    #[test]
+    fn ssh_screenshot_and_cert_scripts_avoid_bsd_mktemp_suffix_bug_and_base64_overhead() {
+        let rgb = build_ssh_screenshot_rgb_script("SIM-UDID-1", "/tmp/iosmux-rgb-42-99.jpg");
+        assert!(rgb.contains("--type=jpeg"));
+        assert!(rgb.contains("cat /tmp/iosmux-rgb-42-99.jpg"));
+        assert!(!rgb.contains("base64"));
+        assert!(!rgb.contains("XXXXXX."));
+
+        let png = build_ssh_screenshot_png_script("SIM-UDID-1", "/tmp/iosmux-shot-42-100.png");
+        assert!(png.contains("cat /tmp/iosmux-shot-42-100.png"));
+        assert!(!png.contains("base64"));
+        assert!(!png.contains("XXXXXX."));
+
+        let cert = build_ssh_trust_cert_script("SIM-UDID-1", "Zm9v");
+        assert!(cert.contains("mktemp -d /tmp/iosmux-cert-XXXXXX"));
+        assert!(!cert.contains("XXXXXX.pem"));
+        assert!(cert.contains("add-root-cert \"$f\""));
     }
 }

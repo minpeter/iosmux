@@ -68,6 +68,22 @@ pub(crate) async fn run_host_shell_with_timeout(
     .await
 }
 
+pub(crate) async fn run_host_shell_bytes_with_timeout(
+    host: &HostConfig,
+    script: &str,
+    timeout: Duration,
+    display_override: Option<&str>,
+) -> Result<Vec<u8>> {
+    run_host_shell_bytes_with_ssh_timeout(
+        host,
+        script,
+        timeout,
+        DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        display_override,
+    )
+    .await
+}
+
 pub(crate) async fn run_host_shell_with_ssh_timeout(
     host: &HostConfig,
     script: &str,
@@ -75,11 +91,29 @@ pub(crate) async fn run_host_shell_with_ssh_timeout(
     ssh_connect_timeout_secs: u64,
     display_override: Option<&str>,
 ) -> Result<String> {
+    let bytes = run_host_shell_bytes_with_ssh_timeout(
+        host,
+        script,
+        timeout,
+        ssh_connect_timeout_secs,
+        display_override,
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) async fn run_host_shell_bytes_with_ssh_timeout(
+    host: &HostConfig,
+    script: &str,
+    timeout: Duration,
+    ssh_connect_timeout_secs: u64,
+    display_override: Option<&str>,
+) -> Result<Vec<u8>> {
     let display_cmd = display_override.unwrap_or(script);
     match host.transport {
         HostTransport::Local => {
             let args = vec!["-lc".to_string(), script.to_string()];
-            run_command_with_timeout("sh", &args, display_cmd, timeout).await
+            run_command_bytes_with_timeout("sh", &args, display_cmd, timeout).await
         }
         HostTransport::Ssh => {
             let raw_target = host
@@ -90,7 +124,7 @@ pub(crate) async fn run_host_shell_with_ssh_timeout(
             let control_dir = ensure_ssh_control_dir();
             let args =
                 build_ssh_multiplex_args(&control_dir, target, script, ssh_connect_timeout_secs);
-            let res = run_command_with_timeout("ssh", &args, display_cmd, timeout).await;
+            let res = run_command_bytes_with_timeout("ssh", &args, display_cmd, timeout).await;
             if let Err(IosmuxError::CommandFailed { ref stderr, .. }) = res
                 && is_ssh_mux_error_stderr(stderr)
             {
@@ -107,6 +141,16 @@ pub(crate) async fn run_command_with_timeout(
     display_cmd: &str,
     timeout: Duration,
 ) -> Result<String> {
+    let bytes = run_command_bytes_with_timeout(bin, args, display_cmd, timeout).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) async fn run_command_bytes_with_timeout(
+    bin: &str,
+    args: &[String],
+    display_cmd: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let out = iosmux_core::ecosystem::run_process_capture_with_timeout(
         bin,
         args,
@@ -117,9 +161,9 @@ pub(crate) async fn run_command_with_timeout(
         timeout.as_secs(),
     )
     .await?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     if !out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(IosmuxError::command_failed_with_output(
             display_cmd,
             out.status,
@@ -127,7 +171,7 @@ pub(crate) async fn run_command_with_timeout(
             &stderr,
         ));
     }
-    Ok(stdout)
+    Ok(out.stdout)
 }
 
 pub(crate) async fn run_command_with_stdin_timeout(

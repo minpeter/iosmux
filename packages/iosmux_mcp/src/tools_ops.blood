@@ -1216,6 +1216,8 @@ priv fn ops_proxy_tool(
                 }
                 .None => [],
             }
+            let hardump_path: Option<str> = ops_non_blank(json_get_str(args, "hardump_path"))
+            let http3: Option<bool> = json_get_bool(args, "http3")
             let spec = iosmux.core.proxy.ProxyStartSpec {
                 lane,
                 port: port_u64.to_u16(),
@@ -1223,6 +1225,8 @@ priv fn ops_proxy_tool(
                 rules,
                 record_flows_path: ops_non_blank(json_get_str(args, "record_flows_path")),
                 mitmdump_bin: .None,
+                hardump_path,
+                http3,
             }
             let res: Result<iosmux.core.proxy.ProxySession, iosmux.core.IosmuxError> = try {
                 .Ok(iosmux.core.proxy.start_proxy_sidecar(spec)?)
@@ -2157,6 +2161,9 @@ priv fn ops_runtime_tool(
         kind: .X86Sim,
         binary: x86_bin,
         ignore_load_limit: true,
+        vphone_transport: .None,
+        vphone_socket: .None,
+        bridge_control_lock: .Some(false),
     })
 
     let res: Result<std.json.Value, iosmux.core.IosmuxError> = match action {
@@ -2260,6 +2267,8 @@ priv fn ops_pool_tool(
         spec.max_clones = max_clones
         spec.boot = boot
         spec.reconcile_orphans = reconcile_orphans
+        spec.app_affinity = ops_non_blank(json_get_str(args, "app_affinity"))
+        spec.warm_idle_secs = json_get_u64(args, "warm_idle_secs")
 
         let pool = iosmux.driver.sim.ephemeral.EphemeralSimPool.default_store()
         let res: Result<(iosmux.driver.sim.ephemeral.EphemeralSimRecord, iosmux.core.DeviceConfig), iosmux.core.IosmuxError> = try {
@@ -2297,14 +2306,40 @@ priv fn ops_pool_tool(
         }
         let force = json_get_bool(args, "force") ?? false
         let default_owner = srv.sessions.lease_owner_for(session_id)
+        let explicit_owner: Option<str> = ops_non_blank(json_get_str(args, "owner"))
+        let using_default_owner: bool = match explicit_owner {
+            .Some(o) => o == default_owner,
+            .None => true,
+        }
+        if !force && using_default_owner && !srv.sessions.has_active_session(session_id) {
+            return ToolOutcome.Err { msg: "session `$session_id` is closed or expired" }
+        }
         let eff_owner: Option<str> = if force {
             .None
         } else {
-            .Some(ops_non_blank(json_get_str(args, "owner")) ?? default_owner)
+            match explicit_owner {
+                .Some(o) => .Some(o.clone()),
+                .None => .Some(default_owner.clone()),
+            }
         }
+        let raw_apps = json_get_str_list(args, "installed_apps")
+        let installed_apps: Vec<str> = []
+        for a in raw_apps {
+            let trimmed = a.trim()
+            if !trimmed.is_empty() {
+                installed_apps.push(trimmed)
+            }
+        }
+        let warm_idle_secs: Option<u64> = json_get_u64(args, "warm_idle_secs")
         let pool = iosmux.driver.sim.ephemeral.EphemeralSimPool.default_store()
         let res: Result<bool, iosmux.core.IosmuxError> = try {
-            .Ok(pool.checkin(hcfg, clone_udid, eff_owner)?)
+            .Ok(pool.checkin_with_options(
+                hcfg,
+                clone_udid,
+                eff_owner,
+                installed_apps,
+                warm_idle_secs,
+            )?)
         } catch {
             e => .Err(e)
         }
@@ -2325,6 +2360,32 @@ priv fn ops_pool_tool(
                 }
                 return ToolOutcome.Err { msg: err.to_string() }
             }
+        }
+    }
+
+    if action == "ephemeral_evict_warm" {
+        let .Some(host) = ops_non_blank(json_get_str(args, "host")) else {
+            return ToolOutcome.Err { msg: "missing required argument `host` for `ephemeral_evict_warm`" }
+        }
+        let .Some(hcfg) = srv.cfg.hosts.lookup(host) else {
+            return ToolOutcome.Err { msg: "unknown host `$host`" }
+        }
+        let max_evict: Option<u64> = json_get_u64(args, "max_evict")
+        let pool = iosmux.driver.sim.ephemeral.EphemeralSimPool.default_store()
+        let res: Result<Vec<str>, iosmux.core.IosmuxError> = try {
+            .Ok(pool.evict_warm_idle(host, hcfg, max_evict)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(evicted) => {
+                let out = std.json.object()
+                out.push("ok", std.json.Value.Bool { value: true })
+                out.push("host", iosmux.core.json_str(host))
+                out.push("evicted", ops_str_vec_to_json(evicted))
+                return ToolOutcome.Ok { out: ToolOutput.json_val(out.finish()) }
+            }
+            .Err(e) => return ToolOutcome.Err { msg: e.to_string() },
         }
     }
 

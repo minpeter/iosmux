@@ -145,6 +145,12 @@ pub struct HostPreflightProbe {
     pub x86sim_installed_version: Option<iosmux.core.x86sim_version.X86SimVersion> = .None,
     pub running_x86sim_processes: Vec<RunningX86SimProcess> = [],
     pub x86sim_scopes: Vec<X86SimScopeInspection> = [],
+    /// Optional macOS `/Library/Developer/CoreSimulator` `(uid, group_name, mode)` stat snapshot.
+    pub macos_coresimulator_stat: Option<(u32, str, u32)> = .None,
+    /// Optional installed `xtool --version` output string.
+    pub xtool_version: Option<str> = .None,
+    /// Optional installed `mitmdump --version` output string.
+    pub mitmdump_version_output: Option<str> = .None,
     pub binaries: Map<str, Option<str>> = Map.new<str, Option<str>>(),
 }
 
@@ -670,6 +676,8 @@ priv fn collect_config_binaries(cfg: iosmux.core.IosmuxConfig, include_disabled:
         "ios_webkit_debug_proxy",
         "vphone-cli",
         "codesign",
+        "rsvg-convert",
+        "rxc",
     ]
     for dev in cfg.devices {
         if !include_disabled && !dev.enabled {
@@ -752,8 +760,200 @@ pub fn collect_local_preflight_probe(
         x86sim_installed_version,
         running_x86sim_processes: if is_linux { scan_running_x86sim_processes() } else { [] },
         x86sim_scopes: if is_linux { scan_x86sim_systemd_scopes() } else { [] },
+        macos_coresimulator_stat: .None,
+        xtool_version: .None,
+        mitmdump_version_output: .None,
         binaries,
     }
+}
+
+priv fn fmt_octal_4(v: u32) -> str {
+    let digits: [u8] = "01234567"
+    let d0 = ((v >> 9u32) & 7u32).to_u64()
+    let d1 = ((v >> 6u32) & 7u32).to_u64()
+    let d2 = ((v >> 3u32) & 7u32).to_u64()
+    let d3 = (v & 7u32).to_u64()
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_byte(digits[d0])
+    b.push_byte(digits[d1])
+    b.push_byte(digits[d2])
+    b.push_byte(digits[d3])
+    try { b.to_str()? } catch { std.Malformed { .. } => "0000" }
+}
+
+/// Whether stale jetsam marks should still emit a warning on this `x86sim` version.
+///
+/// Suppressed on `x86sim >= 0.20.0` where upstream basic jetsam pruning (`#859`) landed.
+pub fn should_warn_stale_jetsam_marks(
+    x86sim_version: Option<iosmux.core.x86sim_version.X86SimVersion>,
+    stale_mark_count: u64,
+) -> bool {
+    if stale_mark_count == 0u64 {
+        return false
+    }
+    match x86sim_version {
+        .Some(v) => !v.has_basic_jetsam_pruning(),
+        .None => true,
+    }
+}
+
+/// Format an optional stale jetsam mark diagnostic, returning `.None` when suppressed on `x86sim >= 0.20.0`.
+pub fn format_stale_jetsam_mark_diagnostic(
+    x86sim_version: Option<iosmux.core.x86sim_version.X86SimVersion>,
+    stale_mark_count: u64,
+) -> Option<str> {
+    if !should_warn_stale_jetsam_marks(x86sim_version, stale_mark_count) {
+        return .None
+    }
+    .Some("${stale_mark_count} stale jetsam mark(s) detected on x86sim < 0.20.0; upgrade to x86sim >= 0.20.0 for automatic basic jetsam pruning (#859)")
+}
+
+/// Check macOS Xcode 27.3 CoreSimulator authenticity permissions on `/Library/Developer/CoreSimulator`.
+///
+/// Xcode 27.3 RC enforces `root:wheel` (`uid=0`, `group=wheel`, never `daemon`) and mode `0755`.
+pub fn check_macos_coresimulator_permissions(
+    owner_uid: u32,
+    group_name: str,
+    mode: u32,
+) -> PreflightCheck {
+    let perms = mode & 0o777u32
+    let group_trimmed = group_name.trim()
+    let ok = owner_uid == 0u32 && group_trimmed == "wheel" && perms == 0o755u32
+    let daemon_note: str = if iosmux.core.eq_ignore_ascii_case(group_trimmed, "daemon") {
+        " (group `daemon` triggers Xcode 27.3 CoreSimulator authenticity failure)"
+    } else {
+        ""
+    }
+    let perms_oct = fmt_octal_4(perms)
+    let impact_opt: Option<str> = if !ok {
+        .Some("Xcode 27.3 CoreSimulator rejects /Library/Developer/CoreSimulator when owned by `daemon` or not `root:wheel 0755`")
+    } else {
+        .None
+    }
+    let rem_opt: Option<str> = if !ok {
+        .Some("sudo chown root:wheel /Library/Developer/CoreSimulator && sudo chmod 755 /Library/Developer/CoreSimulator")
+    } else {
+        .None
+    }
+    PreflightCheck {
+        id: "host.macos_coresimulator_perms",
+        category: .HostKernel,
+        severity: .Required,
+        status: if ok { .Ok } else { .Warn },
+        current: "uid=${owner_uid} group=${group_trimmed} mode=${perms_oct}${daemon_note}",
+        requirement: "root:wheel 0755 on /Library/Developer/CoreSimulator (Xcode 27.3+)",
+        impact: impact_opt,
+        remediation: rem_opt,
+        fix_tool_id: .None,
+    }
+}
+
+/// Check whether `rsvg-convert` (`librsvg2-tools`) is installed when using `xtool >= 2.0`
+/// (required by `AssetKit` `.xcassets` -> `Assets.car` compilation on Linux).
+pub fn check_xtool_rsvg_convert(
+    xtool_version: Option<str>,
+    rsvg_convert_path: Option<str>,
+) -> Option<PreflightCheck> {
+    let .Some(raw_ver) = xtool_version else { return .None }
+    let ver_str = raw_ver.trim()
+    let bs: [u8] = ver_str
+    let is_v2_or_newer = false
+    let i: u64 = 0u64
+    while i < bs.len {
+        while i < bs.len && !(iosmux.core.is_ascii_alnum(bs[i]) || bs[i] == 46u8 || bs[i] == 45u8) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < bs.len && (iosmux.core.is_ascii_alnum(bs[i]) || bs[i] == 46u8 || bs[i] == 45u8) {
+            i = i + 1u64
+        }
+        if i > start {
+            let tok = iosmux.core.slice_str(ver_str, start, i)
+            let clean: str = if iosmux.core.strip_prefix_str(tok, "v") is .Some(r) {
+                r
+            } else if iosmux.core.strip_prefix_str(tok, "V") is .Some(r) {
+                r
+            } else {
+                tok
+            }
+            let parts = clean.split(".")
+            if parts.len() >= 2u64 {
+                let maj_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[0u64])?) } catch { _ => .None }
+                let min_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[1u64])?) } catch { _ => .None }
+                if maj_opt is .Some(major) {
+                    if min_opt is .Some(_) {
+                        if major >= 2u64 {
+                            is_v2_or_newer = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !is_v2_or_newer {
+        return .None
+    }
+    let resolved_path: Option<str> = match rsvg_convert_path {
+        .Some(p) => {
+            let t = p.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+    match resolved_path {
+        .Some(path) => .Some(PreflightCheck {
+            id: "tool.xtool_rsvg_convert",
+            category: .Toolchain,
+            severity: .Recommended,
+            status: .Ok,
+            current: path,
+            requirement: "`rsvg-convert` on PATH for xtool >= 2.0 AssetKit",
+            impact: .None,
+            remediation: .None,
+            fix_tool_id: .None,
+        }),
+        .None => .Some(PreflightCheck {
+            id: "tool.xtool_rsvg_convert",
+            category: .Toolchain,
+            severity: .Recommended,
+            status: .Missing,
+            current: "`rsvg-convert` not found in PATH",
+            requirement: "`rsvg-convert` (`librsvg2-tools`) for xtool >= 2.0 AssetKit",
+            impact: .Some("xtool >= 2.0 AssetKit SVG/vector `.xcassets` compilation into `Assets.car` fails without `rsvg-convert`"),
+            remediation: .Some("Install librsvg2-tools (e.g. `sudo apt install librsvg2-tools` or `brew install librsvg`)"),
+            fix_tool_id: .None,
+        }),
+    }
+}
+
+/// Check installed `mitmdump` version against `>= 12.3.1` (Brotli CVE-2026-111497 + HTTP/3 QUIC).
+pub fn check_mitmdump_version(mitmdump_version_output: str) -> Option<PreflightCheck> {
+    let .Some(ver) = iosmux.core.ecosystem.parse_mitmproxy_version(mitmdump_version_output) else {
+        return .None
+    }
+    let min_maj = iosmux.core.ecosystem.MIN_SAFE_MITMPROXY_MAJOR
+    let min_min = iosmux.core.ecosystem.MIN_SAFE_MITMPROXY_MINOR
+    let min_pat = iosmux.core.ecosystem.MIN_SAFE_MITMPROXY_PATCH
+    let warning: Option<str> = iosmux.core.ecosystem.mitmproxy_version_warning(mitmdump_version_output)
+    let below = iosmux.core.ecosystem.mitmproxy_version_lt(ver, iosmux.core.ecosystem.min_safe_mitmproxy_version())
+    let rem: Option<str> = if below {
+        .Some("uv tool install \"mitmproxy>=12.3.2\" (avoid old OS apt mitmproxy 8.x)")
+    } else {
+        .None
+    }
+    let fix_id: Option<str> = if below { .Some("mitmdump") } else { .None }
+    .Some(PreflightCheck {
+        id: "tool.mitmdump_version",
+        category: .Toolchain,
+        severity: .Recommended,
+        status: if warning is .Some(_) { .Warn } else { .Ok },
+        current: "${ver.0}.${ver.1}.${ver.2}",
+        requirement: "mitmdump >= ${min_maj}.${min_min}.${min_pat} (CVE-2026-111497 + HTTP/3)",
+        impact: warning,
+        remediation: rem,
+        fix_tool_id: fix_id,
+    })
 }
 
 priv fn check_binary(
@@ -1012,23 +1212,50 @@ pub fn evaluate_host_preflight(
                 })
             },
             (.Some(_), .Some(ver)) => {
-                let ok = ver.has_pidns_jitcache_tmp_fix()
                 let ver_str = std.text.show(ver)
-                checks.push(PreflightCheck {
-                    id: "runtime.x86sim_version",
-                    category: .Runtime,
-                    severity: .Recommended,
-                    status: if ok { .Ok } else { .Warn },
-                    current: ver_str.clone(),
-                    requirement: "x86sim >= 0.19.1",
-                    impact: if !ok {
-                        .Some("x86sim < 0.19.1 lacks #844 multi-sim JIT/AOT cache fix (autosave guard forced) and 5x faster PNG capture")
-                    } else { .None },
-                    remediation: if !ok {
-                        .Some("Upgrade x86sim AppImage to >= 0.19.1 from https://github.com/x86sim/x86sim/releases")
-                    } else { .None },
-                    fix_tool_id: .None,
-                })
+                if !ver.has_pidns_jitcache_tmp_fix() {
+                    checks.push(PreflightCheck {
+                        id: "runtime.x86sim_version",
+                        category: .Runtime,
+                        severity: .Recommended,
+                        status: .Warn,
+                        current: ver_str.clone(),
+                        requirement: "x86sim >= 0.20.0 (floor 0.19.1)",
+                        impact: .Some("x86sim < 0.19.1 lacks #844 multi-sim JIT/AOT cache fix (autosave guard forced) and 5x faster PNG capture"),
+                        remediation: .Some("Upgrade x86sim AppImage to >= 0.20.0 from https://github.com/x86sim/x86sim/releases"),
+                        fix_tool_id: .None,
+                    })
+                } else {
+                    let adv_opt: Option<str> = ver.upgrade_advisory()
+                    match adv_opt {
+                        .Some(advisory) => {
+                            checks.push(PreflightCheck {
+                                id: "runtime.x86sim_version",
+                                category: .Runtime,
+                                severity: .Optional,
+                                status: .Warn,
+                                current: ver_str.clone(),
+                                requirement: "x86sim >= 0.20.0 recommended (0.19.1 floor met)",
+                                impact: .Some(advisory),
+                                remediation: .Some("Upgrade x86sim AppImage to >= 0.20.0 from https://github.com/x86sim/x86sim/releases"),
+                                fix_tool_id: .None,
+                            })
+                        }
+                        .None => {
+                            checks.push(PreflightCheck {
+                                id: "runtime.x86sim_version",
+                                category: .Runtime,
+                                severity: .Recommended,
+                                status: .Ok,
+                                current: ver_str.clone(),
+                                requirement: "x86sim >= 0.20.0",
+                                impact: .None,
+                                remediation: .None,
+                                fix_tool_id: .None,
+                            })
+                        }
+                    }
+                }
 
                 // Compare running `x86sim` processes against installed version.
                 if !probe.running_x86sim_processes.is_empty() {
@@ -1336,6 +1563,25 @@ pub fn evaluate_host_preflight(
         "Install ios-webkit-debug-proxy (https://github.com/google/ios-webkit-debug-proxy)",
         .None,
     ))
+
+    if is_macos {
+        if probe.macos_coresimulator_stat is .Some(stat_tuple) {
+            checks.push(check_macos_coresimulator_permissions(stat_tuple.0, stat_tuple.1, stat_tuple.2))
+        }
+    }
+    let rsvg_path: Option<str> = lookup_binary(probe, "rsvg-convert")
+    let rsvg_check: Option<PreflightCheck> = check_xtool_rsvg_convert(probe.xtool_version.clone(), rsvg_path)
+    match rsvg_check {
+        .Some(chk) => checks.push(chk),
+        .None => (),
+    }
+    if probe.mitmdump_version_output is .Some(mitm_out) {
+        let mitm_check: Option<PreflightCheck> = check_mitmdump_version(mitm_out)
+        match mitm_check {
+            .Some(chk) => checks.push(chk),
+            .None => (),
+        }
+    }
 
     let ok_count: u64 = 0u64
     let warn_count: u64 = 0u64

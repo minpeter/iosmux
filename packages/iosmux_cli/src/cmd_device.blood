@@ -264,6 +264,191 @@ pub fn cmd_devices(
     }
 }
 
+priv fn probe_local_tool_version(binary_path: str) -> Option<str> needs { std.sys.Process } {
+    let out_opt: Option<iosmux.core.shell.CmdOutput> = try {
+        .Some(iosmux.core.shell.run_cmd_timeout(binary_path, ["--version"], [], .None, 3u64)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(out) = out_opt else { return .None }
+    let combined = "${out.stdout}\n${out.stderr}"
+    let trimmed = combined.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+priv fn parse_octal_u32(raw: str) -> Option<u32> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let bs: [u8] = trimmed
+    if bs.len > 10u64 {
+        return .None
+    }
+    let val: u32 = 0u32
+    for b in bs {
+        if b < 48u8 || b > 55u8 {
+            return .None
+        }
+        val = val * 8u32 + (b - 48u8).to_u32()
+    }
+    .Some(val)
+}
+
+priv fn stat_macos_coresimulator() -> Option<(u32, str, u32)> needs { std.sys.Process } {
+    if !std.os.macos() {
+        return .None
+    }
+    let out_opt: Option<iosmux.core.shell.CmdOutput> = try {
+        .Some(iosmux.core.shell.run_cmd_timeout(
+            "stat",
+            ["-f", "%u %Sg %Lp", "/Library/Developer/CoreSimulator"],
+            [],
+            .None,
+            3u64,
+        )?)
+    } catch {
+        _ => .None
+    }
+    let .Some(out) = out_opt else { return .None }
+    if out.exit_code != 0i32 {
+        return .None
+    }
+    let parts = iosmux.core.split_whitespace(out.stdout.trim())
+    if parts.len() < 3u64 {
+        return .None
+    }
+    let uid_opt: Option<u32> = try {
+        .Some(std.num.parse_u32(parts[0u64])?)
+    } catch {
+        _ => .None
+    }
+    let .Some(uid) = uid_opt else { return .None }
+    let raw_group = parts[1u64].trim()
+    let group_name = if raw_group == "0" { "wheel" } else { raw_group.clone() }
+    let mode_opt: Option<u32> = parse_octal_u32(parts[2u64])
+    let .Some(raw_mode) = mode_opt else { return .None }
+    .Some((uid, group_name, raw_mode & 0o7777u32))
+}
+
+priv fn collect_and_evaluate_preflight(
+    cfg: iosmux.core.IosmuxConfig,
+    all: bool,
+) -> iosmux.core.preflight.HostPreflightReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let probe = iosmux.core.preflight.collect_local_preflight_probe(cfg, all)
+
+    let mitmdump_bin: Option<str> = match probe.binaries.lookup("mitmdump") {
+        .Some(opt_path) => match opt_path {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let xtool_bin: Option<str> = match probe.binaries.lookup("xtool") {
+        .Some(opt_path) => match opt_path {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    let mitmdump_ver: Option<str> = match mitmdump_bin {
+        .Some(path) => probe_local_tool_version(path),
+        .None => .None,
+    }
+    let xtool_ver: Option<str> = match xtool_bin {
+        .Some(path) => probe_local_tool_version(path),
+        .None => .None,
+    }
+
+    if probe.mitmdump_version_output is .None {
+        probe.mitmdump_version_output = mitmdump_ver
+    }
+    if probe.xtool_version is .None {
+        probe.xtool_version = xtool_ver
+    }
+    if probe.macos_coresimulator_stat is .None {
+        probe.macos_coresimulator_stat = stat_macos_coresimulator()
+    }
+
+    iosmux.core.preflight.evaluate_host_preflight(cfg, all, probe)
+}
+
+priv struct SimslimReportEntry {
+    device_id: str,
+    udid: str,
+    report: iosmux.core.sim_guard.SimslimAutoReport,
+}
+
+priv fn collect_simslim_auto_reports(
+    cfg: iosmux.core.IosmuxConfig,
+    reports: Vec<iosmux.core.HealthReport>,
+    all: bool,
+) -> Vec<SimslimReportEntry> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let out: Vec<SimslimReportEntry> = []
+    for dev in cfg.devices {
+        if dev.driver != "sim" || (!all && !dev.enabled) {
+            continue
+        }
+        let is_ready = false
+        for r in reports {
+            if r.device_id == dev.id && r.status == .Ready {
+                is_ready = true
+                break
+            }
+        }
+        if !is_ready {
+            continue
+        }
+        let udid_opt: Option<str> = match dev.udid {
+            .Some(u) => {
+                let t = u.trim()
+                if t.is_empty() { .None } else { .Some(t) }
+            }
+            .None => .None,
+        }
+        let .Some(udid) = udid_opt else { continue }
+        let ssh_target: Option<str> = match dev.host {
+            .Some(h) => match cfg.hosts.lookup(h) {
+                .Some(hc) => if hc.transport == .Ssh {
+                    hc.ssh_target.clone()
+                } else {
+                    .None
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let cmd = iosmux.core.sim_guard.build_simslim_auto_report_command(udid, 120u64)
+        let res_opt: Option<iosmux.core.ecosystem.ExternalToolOutput> = try {
+            .Some(iosmux.core.ecosystem.run_command_vec(cmd, .None, ssh_target, 5u64)?)
+        } catch {
+            _ => .None
+        }
+        if res_opt is .Some(res) {
+            if res.ok {
+                let parsed_opt: Option<iosmux.core.sim_guard.SimslimAutoReport> = try {
+                    .Some(iosmux.core.sim_guard.parse_simslim_auto_report(res.stdout)?)
+                } catch {
+                    _ => .None
+                }
+                if parsed_opt is .Some(parsed) {
+                    out.push(SimslimReportEntry {
+                        device_id: dev.id.clone(),
+                        udid: udid.clone(),
+                        report: parsed,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn cmd_doctor(
     cfg: iosmux.core.IosmuxConfig,
     cfg_path: Option<str>,
@@ -274,7 +459,7 @@ pub fn cmd_doctor(
     // 1. Remediation mode (`--fix`, optionally `--apply` / `--tools ...`)
     if args.fix {
         let eco = iosmux.core.ecosystem.probe_ecosystem_multi_host(cfg.hosts)
-        let preflight = iosmux.core.preflight.probe_host_preflight(cfg, args.all)
+        let preflight = collect_and_evaluate_preflight(cfg, args.all)
         let host_remediations = preflight.host_remediation_actions()
         let planned = iosmux.core.ecosystem.plan_ecosystem_installs(
             eco,
@@ -341,7 +526,7 @@ pub fn cmd_doctor(
     }
 
     // 2. Local preflight-only mode (`--preflight`)
-    let preflight = iosmux.core.preflight.probe_host_preflight(cfg, args.all)
+    let preflight = collect_and_evaluate_preflight(cfg, args.all)
     if args.preflight {
         if json_mode {
             iosmux.cli.drivers.print_json<iosmux.core.preflight.HostPreflightReport>(preflight)?
@@ -357,9 +542,10 @@ pub fn cmd_doctor(
         return
     }
 
-    // 3. Full doctor: preflight + driver health + host lock probes + optional log diagnosis
+    // 3. Full doctor: preflight + driver health + simslim auto reports + host lock probes + optional log diagnosis
     let drivers = iosmux.cli.drivers.build_drivers(cfg, args.all)?
     let reports = iosmux.cli.drivers.run_doctor_reports(mut drivers)
+    let simslim_reports = collect_simslim_auto_reports(cfg, reports.clone(), args.all)
 
     let host_locks: Vec<std.json.Value> = []
     let host_names = sorted_host_names(cfg)
@@ -426,11 +612,20 @@ pub fn cmd_doctor(
         for r in reports {
             rep_vals.push(iosmux.cli.drivers.to_json_value<iosmux.core.HealthReport>(r))
         }
+        let simslim_vals: Vec<std.json.Value> = []
+        for entry in simslim_reports {
+            simslim_vals.push(iosmux.core.json_obj([
+                ("device_id", iosmux.core.json_str(entry.device_id)),
+                ("udid", iosmux.core.json_str(entry.udid)),
+                ("report", iosmux.cli.drivers.to_json_value<iosmux.core.sim_guard.SimslimAutoReport>(entry.report)),
+            ]))
+        }
         let pairs: Vec<(str, std.json.Value)> = [
             ("config", iosmux.cli.drivers.json_opt_str(cfg_path)),
             ("preflight", iosmux.cli.drivers.to_json_value<iosmux.core.preflight.HostPreflightReport>(preflight)),
             ("drivers", iosmux.core.json_arr(rep_vals)),
             ("host_locks", iosmux.core.json_arr(host_locks)),
+            ("simslim_reports", iosmux.core.json_arr(simslim_vals)),
         ]
         if args.diagnose_logs {
             pairs.push(("log_diagnoses", iosmux.core.json_arr(log_diags)))
@@ -459,6 +654,20 @@ pub fn cmd_doctor(
                 iosmux.cli.drivers.println_out(
                     "  ${iosmux.cli.drivers.pad_right(hname, 16u64)} phase=${plock.state} upload=${ulock.state} cold_boot=${clock.state}",
                 )?
+            }
+        }
+        if !simslim_reports.is_empty() {
+            iosmux.cli.drivers.println_out("\nsimslim Auto Wakeup Reports (last 120s):")?
+            for entry in simslim_reports {
+                let total = entry.report.total_wakeups
+                let rec = std.text.join(entry.report.recommended_simslim_except, ",")
+                if rec.is_empty() {
+                    iosmux.cli.drivers.println_out("  - ${entry.device_id}: $total wakeup(s)")?
+                } else {
+                    iosmux.cli.drivers.println_out(
+                        "  - ${entry.device_id}: $total wakeup(s) · recommended simslim_except=[$rec]",
+                    )?
+                }
             }
         }
         if args.diagnose_logs && !log_diag_summaries.is_empty() {
@@ -1697,6 +1906,162 @@ pub fn cmd_x86sim(
     }
 }
 
+pub const XCODE_MCP_EXIT3_HINT: str = "Xcode MCP bridge returned exit code 3 (authorization required or denied). Open Xcode with the target project loaded, enable Xcode Tools MCP access, and approve the `xcrun mcpbridge` authorization dialog before re-running."
+
+pub fn discover_xcode_project_in_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(entries) = entries_opt else { return .None }
+    let workspaces: Vec<str> = []
+    let projects: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".xcworkspace") {
+            workspaces.push(std.path.join(dir, entry.name))
+        } else if entry.name.ends_with(".xcodeproj") {
+            projects.push(std.path.join(dir, entry.name))
+        }
+    }
+    iosmux.core.sort_strings(mut workspaces)
+    iosmux.core.sort_strings(mut projects)
+    if !workspaces.is_empty() {
+        return .Some(workspaces[0u64].clone())
+    }
+    if !projects.is_empty() {
+        return .Some(projects[0u64].clone())
+    }
+    .None
+}
+
+pub fn build_xcode_mcp_preview_cli_command(
+    action: str,
+    project: Option<str>,
+    file: Option<str>,
+    device: Option<str>,
+    variant: Option<str>,
+    out: Option<str>,
+    backend: str,
+    bin: Option<str>,
+    dir: Option<str>,
+    extra_args: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let norm_action = iosmux.core.ascii_lower(action.trim())
+    if norm_action != "render" && norm_action != "status" && norm_action != "info" {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid --action `$action` for `iosmux preview xcode-mcp` (use render|status|info)",
+        }
+    }
+    let norm_backend = iosmux.core.ascii_lower(backend.trim())
+    if norm_backend != "mcpbridge" && norm_backend != "xcode-mcp-kit" {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid --backend `$backend` for `iosmux preview xcode-mcp` (use mcpbridge|xcode-mcp-kit)",
+        }
+    }
+
+    let explicit_project: Option<str> = match project {
+        .Some(p) => {
+            let t = p.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+    let resolved_project: Option<str> = match explicit_project {
+        .Some(p) => .Some(p.clone()),
+        .None => {
+            let search_root: Option<str> = match dir {
+                .Some(d) => {
+                    let td = d.trim()
+                    if td.is_empty() {
+                        try { .Some(std.sys.Fs.resolve(".")?) } catch { _ => .None }
+                    } else {
+                        .Some(td)
+                    }
+                }
+                .None => try { .Some(std.sys.Fs.resolve(".")?) } catch { _ => .None },
+            }
+            match search_root {
+                .Some(root) => discover_xcode_project_in_dir(root),
+                .None => .None,
+            }
+        }
+    }
+
+    let explicit_bin: Option<str> = match bin {
+        .Some(b) => {
+            let t = b.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+    let effective_bin: Option<str> = match explicit_bin {
+        .Some(b) => .Some(b.clone()),
+        .None => if norm_backend == "xcode-mcp-kit" {
+            .Some("xcode-mcp-kit")
+        } else {
+            .None
+        },
+    }
+
+    let raw_mcpbridge = match effective_bin {
+        .Some(b) => b == "mcpbridge" || b == "xcrun" || b.ends_with("/mcpbridge"),
+        .None => false,
+    }
+    if norm_action == "render" && file is .None && !raw_mcpbridge {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "`iosmux preview xcode-mcp --action render` requires `--file <path/to/View.swift>` (use `--action status` or `--action info` without `--file`)",
+        }
+    }
+
+    let cmd = iosmux.core.ecosystem.build_xcode_mcp_preview_command_v2(
+        resolved_project,
+        file.clone(),
+        device.clone(),
+        variant.clone(),
+        out.clone(),
+        effective_bin,
+        extra_args.clone(),
+    )
+    if !raw_mcpbridge && norm_action != "render" && cmd.len() >= 2u64 && cmd[1u64] == "render" {
+        cmd[1u64] = norm_action
+    }
+    cmd
+}
+
+pub fn preview_failure_hint(backend: str, exit_code: i32) -> Option<str> {
+    if backend == "xcode-mcp" && exit_code == 3i32 {
+        .Some(XCODE_MCP_EXIT3_HINT)
+    } else {
+        .None
+    }
+}
+
+priv fn json_obj_with_str(v: std.json.Value, key: str, value: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let b = std.json.object()
+            let replaced = false
+            for i in 0u64..n {
+                if keys[i] == key {
+                    if !replaced {
+                        b.push(key.clone(), iosmux.core.json_str(value))
+                        replaced = true
+                    }
+                } else {
+                    b.push(keys[i].clone(), values[i].clone())
+                }
+            }
+            if !replaced {
+                b.push(key.clone(), iosmux.core.json_str(value))
+            }
+            b.finish()
+        }
+        _ => v.clone(),
+    }
+}
+
 pub fn cmd_preview(
     run: bool,
     background: bool,
@@ -1718,7 +2083,6 @@ pub fn cmd_preview(
             args,
         } => {
             backend = "peek"
-            cwd = dir.clone().clone()
             cmd = iosmux.core.ecosystem.build_peek_command(act, dir, args)
         }
         .Simless {
@@ -1731,17 +2095,31 @@ pub fn cmd_preview(
             cmd = iosmux.core.ecosystem.build_simless_command(act, args)
         }
         .XcodeMcp {
+            action: mcp_action,
+            project,
             file,
             device,
             variant,
             out,
+            backend: mcp_backend,
             bin,
             dir,
             args,
         } => {
             backend = "xcode-mcp"
             cwd = dir.clone()
-            cmd = iosmux.core.ecosystem.build_xcode_mcp_preview_command(file, device, variant, out, bin, args)
+            cmd = build_xcode_mcp_preview_cli_command(
+                mcp_action,
+                project,
+                file,
+                device,
+                variant,
+                out,
+                mcp_backend,
+                bin,
+                cwd.clone(),
+                args,
+            )?
         }
         .Prefire {
             action: act,
@@ -1763,9 +2141,9 @@ pub fn cmd_preview(
             url = .Some("http://127.0.0.1:$port")
         }
         .Hub { port } => {
-            backend = "hub"
-            cmd = ["iosmux", "ui", "--port", "$port"]
-            url = .Some("http://127.0.0.1:$port")
+            backend = "x86sim-hub"
+            cmd = ["x86sim", "serve", "run", "--listen", "127.0.0.1:$port"]
+            url = .Some("http://127.0.0.1:$port/")
         }
     }
 
@@ -1795,8 +2173,18 @@ pub fn cmd_preview(
 
     if run {
         let out = iosmux.core.ecosystem.run_command_vec(cmd, cwd, ssh, timeout)?
+        let hint: Option<str> = if out.ok {
+            .None
+        } else {
+            preview_failure_hint(backend, out.exit_code)
+        }
         if json_mode {
-            iosmux.cli.drivers.print_json<iosmux.core.ecosystem.ExternalToolOutput>(out)?
+            let val = iosmux.cli.drivers.to_json_value<iosmux.core.ecosystem.ExternalToolOutput>(out)
+            let payload = match hint {
+                .Some(h) => json_obj_with_str(val, "hint", h),
+                .None => val,
+            }
+            iosmux.cli.drivers.print_json_value(payload)?
         } else {
             if !out.stdout.is_empty() {
                 iosmux.cli.drivers.write_out(out.stdout)?
@@ -1809,6 +2197,9 @@ pub fn cmd_preview(
                 if !out.stderr.ends_with("\n") {
                     iosmux.cli.drivers.eprint_err("\n")
                 }
+            }
+            if hint is .Some(h) {
+                iosmux.cli.drivers.eprintln_err("Hint: $h")
             }
         }
         if !out.ok {
@@ -2165,5 +2556,111 @@ pub fn cmd_bench(
         iosmux.cli.drivers.println_out(
             "  min=${iosmux.cli.drivers.fmt_f64_fixed(min_ms, 1u8)}ms p50=${iosmux.cli.drivers.fmt_f64_fixed(p50_ms, 1u8)}ms avg=${iosmux.cli.drivers.fmt_f64_fixed(avg_ms, 1u8)}ms max=${iosmux.cli.drivers.fmt_f64_fixed(max_ms, 1u8)}ms (${iosmux.cli.drivers.fmt_f64_fixed(fps, 1u8)} fps)",
         )?
+    }
+}
+
+test "xcode_mcp cli command supports actions backends and project autodiscovery" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let pid = iosmux.sys.getpid()
+        let seq = std.sync.next_unique_id()
+        let dir = std.path.join(
+            iosmux.cli.drivers.default_temp_dir(),
+            "iosmux-cli-xcode-mcp-$pid-$seq",
+        )
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+
+        std.sys.Fs.make_dir_all(std.path.join(dir, "Demo.xcodeproj"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "Demo.xcworkspace"))?
+
+        // Auto-discovers .xcworkspace ahead of .xcodeproj.
+        let discovered_opt: Option<str> = discover_xcode_project_in_dir(dir)
+        match discovered_opt {
+            .Some(discovered) => assert(discovered.ends_with("Demo.xcworkspace")),
+            .None => assert(false),
+        }
+
+        // `render` requires `--file`.
+        let err_msg: Option<str> = try {
+            let _ = build_xcode_mcp_preview_cli_command(
+                "render",
+                .None,
+                .None,
+                .None,
+                .None,
+                .None,
+                "mcpbridge",
+                .None,
+                .Some(dir.clone()),
+                [],
+            )?
+            .None
+        } catch {
+            e => .Some(e.to_string())
+        }
+        match err_msg {
+            .Some(msg) => assert(msg.contains("--file")),
+            .None => assert(false),
+        }
+
+        // `render` with `--file` includes auto-discovered `--project`.
+        let render_cmd = build_xcode_mcp_preview_cli_command(
+            "render",
+            .None,
+            .Some("Sources/HomeView.swift"),
+            .Some("iPhone 16 Pro"),
+            .Some("dark"),
+            .Some("/tmp/out.png"),
+            "mcpbridge",
+            .None,
+            .Some(dir.clone()),
+            [],
+        )?
+        assert(render_cmd.len() >= 2u64)
+        assert(render_cmd[0u64] == "swiftui-preview-cli")
+        assert(render_cmd[1u64] == "render")
+        let has_project_flag = false
+        let has_workspace = false
+        let has_file = false
+        for a in render_cmd {
+            if a == "--project" { has_project_flag = true }
+            if a.ends_with("Demo.xcworkspace") { has_workspace = true }
+            if a == "Sources/HomeView.swift" { has_file = true }
+        }
+        assert(has_project_flag)
+        assert(has_workspace)
+        assert(has_file)
+
+        // `status` works without `--file` and respects `--backend xcode-mcp-kit`.
+        let status_cmd = build_xcode_mcp_preview_cli_command(
+            "status",
+            .Some("/tmp/App.xcodeproj"),
+            .None,
+            .None,
+            .None,
+            .None,
+            "xcode-mcp-kit",
+            .None,
+            .None,
+            [],
+        )?
+        assert(status_cmd.len() >= 2u64)
+        assert(status_cmd[0u64] == "xcode-mcp-kit")
+        assert(status_cmd[1u64] == "status")
+        let has_app_proj = false
+        for a in status_cmd {
+            if a == "/tmp/App.xcodeproj" { has_app_proj = true }
+        }
+        assert(has_app_proj)
+
+        // Exit code 3 yields an actionable Xcode MCP authorization hint.
+        assert(preview_failure_hint("xcode-mcp", 3i32) is .Some(_))
+        assert(preview_failure_hint("xcode-mcp", 1i32) is .None)
+        assert(preview_failure_hint("peek", 3i32) is .None)
+
+        // Octal permission parser used by macOS CoreSimulator preflight probe.
+        assert(parse_octal_u32("755") == .Some(0o755u32))
+        assert(parse_octal_u32("0775") == .Some(0o775u32))
+        assert(parse_octal_u32("89") == .None)
+        assert(parse_octal_u32("") == .None)
     }
 }

@@ -6,6 +6,13 @@ pub const PIDNS_JITCACHE_FIX_MAJOR: u64 = 0u64
 pub const PIDNS_JITCACHE_FIX_MINOR: u64 = 19u64
 pub const PIDNS_JITCACHE_FIX_PATCH: u64 = 1u64
 
+/// Recommended minimum `x86sim` release (`v0.20.0`) shipping LLVM-23 bundled lavapipe (`#910`),
+/// `darlingserver#17` OOM fix, iOS 27.3 (`#909`) full-speed support, `-27%` boot CPU, and basic
+/// jetsam mark pruning (`#859`).
+pub const RECOMMENDED_MIN_MAJOR: u64 = 0u64
+pub const RECOMMENDED_MIN_MINOR: u64 = 20u64
+pub const RECOMMENDED_MIN_PATCH: u64 = 0u64
+
 @derive(std.Eq)
 pub struct X86SimVersion {
     pub major: u64,
@@ -28,16 +35,42 @@ impl std.Show for X86SimVersion {
     }
 }
 
-pub fn X86SimVersion.has_pidns_jitcache_tmp_fix(v: X86SimVersion) -> bool {
-    if v.major > PIDNS_JITCACHE_FIX_MAJOR { return true }
-    if v.major < PIDNS_JITCACHE_FIX_MAJOR { return false }
-    if v.minor > PIDNS_JITCACHE_FIX_MINOR { return true }
-    if v.minor < PIDNS_JITCACHE_FIX_MINOR { return false }
-    if v.patch > PIDNS_JITCACHE_FIX_PATCH { return true }
-    if v.patch < PIDNS_JITCACHE_FIX_PATCH { return false }
+priv fn X86SimVersion.meets_floor(v: X86SimVersion, major: u64, minor: u64, patch: u64) -> bool {
+    if v.major > major { return true }
+    if v.major < major { return false }
+    if v.minor > minor { return true }
+    if v.minor < minor { return false }
+    if v.patch > patch { return true }
+    if v.patch < patch { return false }
     match v.prerelease {
         .None => true,
         .Some(pre) => iosmux.core.eq_ignore_ascii_case(pre, "dirty"),
+    }
+}
+
+pub fn X86SimVersion.has_pidns_jitcache_tmp_fix(v: X86SimVersion) -> bool {
+    v.meets_floor(PIDNS_JITCACHE_FIX_MAJOR, PIDNS_JITCACHE_FIX_MINOR, PIDNS_JITCACHE_FIX_PATCH)
+}
+
+/// Returns `true` when this `x86sim` version meets `RECOMMENDED_MIN` (`>= 0.20.0`),
+/// which ships LLVM-23 lavapipe (`#910`), `darlingserver#17` OOM fix, iOS 27.3 (`#909`),
+/// `-27%` boot CPU, and basic jetsam pruning (`#859`).
+pub fn X86SimVersion.meets_recommended_min(v: X86SimVersion) -> bool {
+    v.meets_floor(RECOMMENDED_MIN_MAJOR, RECOMMENDED_MIN_MINOR, RECOMMENDED_MIN_PATCH)
+}
+
+/// Returns `true` when basic jetsam mark pruning (`x86sim#859`, landed in `v0.20.0`) is present.
+pub fn X86SimVersion.has_basic_jetsam_pruning(v: X86SimVersion) -> bool {
+    v.meets_recommended_min()
+}
+
+/// Returns a gentle upgrade advisory when `0.19.1 <= self < 0.20.0`.
+pub fn X86SimVersion.upgrade_advisory(v: X86SimVersion) -> Option<str> {
+    if v.has_pidns_jitcache_tmp_fix() && !v.meets_recommended_min() {
+        let ver_str = std.text.show(v)
+        .Some("x86sim $ver_str meets the 0.19.1 safety floor, but upgrading to >= 0.20.0 adds LLVM-23 lavapipe SwiftUI rendering fix (#910), darlingserver#17 OOM fix, iOS 27.3 support (#909), basic jetsam pruning (#859), and -27% boot CPU")
+    } else {
+        .None
     }
 }
 

@@ -1038,3 +1038,411 @@ test "archive and ship release remote locks synchronously on error paths" {
         assert(after_ship.is_empty())
     }
 }
+
+// =============================================================================
+// 6. v0.15.0 Parity Tests: rxc Signing, USB Chain, Proxy Chaos/CVE, Simbox v0.5.0
+// =============================================================================
+
+priv fn has_flag_pair(args: Vec<str>, a: str, b: str) -> bool {
+    if args.len() < 2u64 { return false }
+    for i in 0u64..(args.len() - 1u64) {
+        if args[i] == a && args[i + 1u64] == b {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_env_pair(env: Vec<(str, str)>, k: str, v: str) -> bool {
+    for kv in env {
+        if kv.0 == k && kv.1 == v { return true }
+    }
+    false
+}
+
+priv fn has_env_key(env: Vec<(str, str)>, k: str) -> bool {
+    for kv in env {
+        if kv.0 == k { return true }
+    }
+    false
+}
+
+test "rxc sign app backend builds args and redacts p12 password" {
+    assert(iosmux.core.artifact.SignBackend.default() == .Auto)
+    assert(iosmux.core.artifact.SignBackend.parse_str("rxc") == .Some(.Rxc))
+    assert(iosmux.core.artifact.SignBackend.parse_str("CODESIGN") == .Some(.Codesign))
+    assert(iosmux.core.artifact.SignBackend.parse_str("zsign") == .Some(.Zsign))
+    assert(iosmux.core.artifact.SignBackend.parse_str("auto") == .Some(.Auto))
+    assert(iosmux.core.artifact.SignBackend.parse_str("unknown") == .None)
+    assert(iosmux.core.artifact.SignBackend.as_str(.Rxc) == "rxc")
+
+    let opts = iosmux.core.artifact.ResignOptions {
+        input_path: "/tmp/in.ipa",
+        output_path: "/tmp/out.ipa",
+        p12_path: .Some("/tmp/cert.p12"),
+        p12_password: .Some("ULTRA_SECRET_P12_PW"),
+        mobileprovision_path: .Some("/tmp/dev.mobileprovision"),
+        bundle_id_override: .Some("com.example.resigned"),
+        bundle_name_override: .Some("ResignedApp"),
+        codesign_identity: .None,
+        zsign_bin: .None,
+    }
+    let expected_args: Vec<str> = [
+        "sign",
+        "app",
+        "--p12",
+        "/tmp/cert.p12",
+        "--p12-password",
+        "ULTRA_SECRET_P12_PW",
+        "--provisioning-profile",
+        "/tmp/dev.mobileprovision",
+        "--bundle-id",
+        "com.example.resigned",
+        "--bundle-name",
+        "ResignedApp",
+        "--output",
+        "/tmp/out.ipa",
+        "/tmp/in.ipa",
+    ]
+    assert(iosmux.core.artifact.build_rxc_sign_args(opts) == expected_args)
+
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let tmp = std.test.TempDir.with_prefix("iosmux-rxc-sign-test")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let fake_rxc = tmp.join("rxc")?
+        let ok_script = r#"#!/bin/sh
+echo "signed with $6"
+"#
+        write_text_file(fake_rxc, ok_script)?
+        let _ = iosmux.sys.chmod_path(fake_rxc, 0o755u32)
+
+        let res = iosmux.core.artifact.resign_artifact_with_backend(
+            opts,
+            .Rxc,
+            .Some(fake_rxc.clone()),
+        )?
+        assert(res.output_path == "/tmp/out.ipa")
+        assert(!iosmux.core.contains_str(res.detail, "ULTRA_SECRET_P12_PW"))
+        assert(iosmux.core.contains_str(res.detail, "[REDACTED]"))
+
+        // Auto backend detects explicit `zsign_bin` ending in `rxc`.
+        let auto_rxc_opts = iosmux.core.artifact.ResignOptions {
+            input_path: "/tmp/in.ipa",
+            output_path: "/tmp/out.ipa",
+            p12_path: .Some("/tmp/cert.p12"),
+            p12_password: .Some("ULTRA_SECRET_P12_PW"),
+            mobileprovision_path: .None,
+            bundle_id_override: .None,
+            bundle_name_override: .None,
+            codesign_identity: .None,
+            zsign_bin: .Some(fake_rxc.clone()),
+        }
+        let auto_res = iosmux.core.artifact.resign_artifact(auto_rxc_opts)?
+        assert(auto_res.tool == fake_rxc)
+        assert(!iosmux.core.contains_str(auto_res.detail, "ULTRA_SECRET_P12_PW"))
+
+        // Verify password is also scrubbed on non-zero failure.
+        let fail_rxc = tmp.join("rxc-fail")?
+        let fail_script = r#"#!/bin/sh
+echo "bad password ULTRA_SECRET_P12_PW" >&2
+exit 1
+"#
+        write_text_file(fail_rxc, fail_script)?
+        let _ = iosmux.sys.chmod_path(fail_rxc, 0o755u32)
+
+        let err_msg: Option<str> = try {
+            let _ = iosmux.core.artifact.resign_artifact_with_backend(
+                opts,
+                .Rxc,
+                .Some(fail_rxc),
+            )?
+            .None
+        } catch {
+            e => .Some(e.to_string())
+        }
+        assert(err_msg is .Some(_))
+        if err_msg is .Some(msg) {
+            assert(!iosmux.core.contains_str(msg, "ULTRA_SECRET_P12_PW"))
+            assert(iosmux.core.contains_str(msg, "[REDACTED]"))
+        }
+
+        // Codesign backend without `codesign_identity` fails cleanly with Config error.
+        let codesign_cfg_err = try {
+            let _ = iosmux.core.artifact.resign_artifact_with_backend(opts, .Codesign, .None)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.Config { .. } => true
+            _ => false
+        }
+        assert(codesign_cfg_err)
+    }
+}
+
+test "usb install command follows xtool rxc go ios agent iphone chain" {
+    let ipa = "/tmp/Demo.ipa"
+    let udid: Option<str> = .Some("00008140-TEST")
+
+    // 1. xtool wins when present
+    let r1 = iosmux.core.ship.build_usb_install_command_with_lookup(ipa, udid, { b =>
+        .Some("/usr/bin/$b")
+    })
+    assert(r1 is .Some(_))
+    if r1 is .Some(pair) {
+        assert(pair.0 == "xtool")
+        assert(pair.1 == ["xtool", "install", "/tmp/Demo.ipa", "--udid", "00008140-TEST"])
+    }
+
+    // 2. rxc devicectl next when xtool absent
+    let r2 = iosmux.core.ship.build_usb_install_command_with_lookup(ipa, udid, { b =>
+        if b != "xtool" { .Some("/usr/bin/$b") } else { .None }
+    })
+    assert(r2 is .Some(_))
+    if r2 is .Some(pair) {
+        assert(pair.0 == "rxc")
+        assert(pair.1 == [
+            "rxc",
+            "devicectl",
+            "device",
+            "install",
+            "app",
+            "--device",
+            "00008140-TEST",
+            "/tmp/Demo.ipa",
+        ])
+    }
+
+    // 2b. rxc devicectl without udid omits --device
+    let r2_no_udid = iosmux.core.ship.build_usb_install_command_with_lookup(ipa, .None, { b =>
+        if b == "rxc" { .Some("/usr/bin/rxc") } else { .None }
+    })
+    assert(r2_no_udid is .Some(_))
+    if r2_no_udid is .Some(pair) {
+        assert(pair.0 == "rxc")
+        assert(pair.1 == ["rxc", "devicectl", "device", "install", "app", "/tmp/Demo.ipa"])
+    }
+
+    // 3. go-ios (`ios`) next when xtool & rxc absent
+    let r3 = iosmux.core.ship.build_usb_install_command_with_lookup(ipa, udid, { b =>
+        if b == "ios" || b == "agent-iphone" { .Some("/usr/bin/$b") } else { .None }
+    })
+    assert(r3 is .Some(_))
+    if r3 is .Some(pair) {
+        assert(pair.0 == "go-ios")
+        assert(pair.1 == ["ios", "install", "--path=/tmp/Demo.ipa", "--udid=00008140-TEST"])
+    }
+
+    // 4. agent-iphone fallback
+    let r4 = iosmux.core.ship.build_usb_install_command_with_lookup(ipa, udid, { b =>
+        if b == "agent-iphone" { .Some("/usr/bin/$b") } else { .None }
+    })
+    assert(r4 is .Some(_))
+    if r4 is .Some(pair) {
+        assert(pair.0 == "agent-iphone")
+        assert(pair.1 == ["agent-iphone", "--udid", "00008140-TEST", "install", "/tmp/Demo.ipa"])
+    }
+
+    // 5. None when none installed
+    assert(iosmux.core.ship.build_usb_install_command_with_lookup(ipa, udid, { _ => .None }) is .None)
+}
+
+test "proxy chaos addon generation hardump http3 args and mitmproxy cve warning" {
+    let hdrs = Map.new<str, str>()
+    hdrs.insert("x-test", "1")
+    let rule = iosmux.core.proxy.ProxyMockRule {
+        url_pattern: "/api/v1/feed",
+        method: .Some("GET"),
+        status: 503u16,
+        headers: move hdrs,
+        body: "{\"error\":\"maintenance\"}",
+        delay_ms: 250u64,
+        jitter_ms: .Some(120u64),
+        drop_probability: .Some(0.25),
+        reset_connection: false,
+    }
+    let py = iosmux.core.proxy.generate_mitm_addon_py([rule.clone()])
+    assert(py.contains("from mitmproxy import http"))
+    assert(py.contains("import asyncio"))
+    assert(py.contains("import random"))
+    assert(py.contains("async def request(flow: http.HTTPFlow)"))
+    assert(py.contains("await asyncio.sleep"))
+    assert(py.contains("random.uniform"))
+    assert(py.contains("drop_probability"))
+    assert(py.contains("reset_connection"))
+    assert(py.contains("flow.kill()"))
+    assert(py.contains("except re.error:"))
+    assert(py.contains("/api/v1/feed"))
+    assert(py.contains("503"))
+    assert(py.contains("x-iosmux-mocked"))
+    assert(!py.contains("def response("))
+
+    // When HTTP/3 downgrade is active, addon also strips Alt-Svc.
+    let downgraded = iosmux.core.proxy.generate_mitm_addon_py_with_options([rule], true)
+    assert(downgraded.contains("def response(flow: http.HTTPFlow)"))
+    assert(downgraded.contains("alt-svc"))
+    assert(downgraded.contains("Alt-Svc"))
+
+    let spec = iosmux.core.proxy.ProxyStartSpec {
+        lane: "qa-lane",
+        port: 8899u16,
+        listen_host: .Some("127.0.0.1"),
+        rules: [],
+        record_flows_path: .Some("/tmp/flows.mitm"),
+        mitmdump_bin: .None,
+        hardump_path: .Some("/tmp/session.har"),
+        http3: .Some(false),
+    }
+    let args = iosmux.core.proxy.build_mitmdump_args(spec, "/tmp/qa-lane.addon.py")
+    assert(has_flag_pair(args, "-w", "/tmp/flows.mitm"))
+    assert(has_flag_pair(args, "--set", "hardump=/tmp/session.har"))
+    assert(has_flag_pair(args, "--set", "http3=false"))
+
+    let spec_h3_on = iosmux.core.proxy.ProxyStartSpec {
+        lane: "qa-lane",
+        port: 8899u16,
+        http3: .Some(true),
+    }
+    let args_h3_on = iosmux.core.proxy.build_mitmdump_args(spec_h3_on, "/tmp/qa-lane.addon.py")
+    assert(has_flag_pair(args_h3_on, "--set", "http3=true"))
+
+    // Legacy JSON deserialization of rules without chaos fields stays compatible.
+    let legacy = std.json.decode<iosmux.core.proxy.ProxyMockRule>("{\"url_pattern\":\"/v1/ping\"}")?
+    assert(legacy.status == 200u16)
+    assert(legacy.jitter_ms == .None)
+    assert(legacy.drop_probability == .None)
+    assert(!legacy.reset_connection)
+
+    // mitmproxy >= 12.3.1 CVE-2026-111497 version parsing and warning checks.
+    let v_811 = iosmux.core.proxy.parse_mitmproxy_version("Mitmproxy: 8.1.1\nPython: 3.12.1")
+    assert(v_811 is .Some(_))
+    if v_811 is .Some(v) {
+        assert(v.0 == 8u64 && v.1 == 1u64 && v.2 == 1u64)
+    }
+    let v_1232 = iosmux.core.proxy.parse_mitmproxy_version("Mitmproxy: 12.3.2")
+    assert(v_1232 is .Some(_))
+    if v_1232 is .Some(v) {
+        assert(v.0 == 12u64 && v.1 == 3u64 && v.2 == 2u64)
+    }
+    let w_old = iosmux.core.proxy.mitmproxy_version_warning("Mitmproxy: 8.1.1")
+    assert(w_old is .Some(_))
+    if w_old is .Some(msg) {
+        assert(iosmux.core.contains_str(msg, "CVE-2026-111497"))
+    }
+    assert(iosmux.core.proxy.mitmproxy_version_warning("Mitmproxy: 12.3.0") is .Some(_))
+    assert(iosmux.core.proxy.mitmproxy_version_warning("Mitmproxy: 12.3.1") is .None)
+    assert(iosmux.core.proxy.mitmproxy_version_warning("Mitmproxy: 12.3.2") is .None)
+    assert(iosmux.core.proxy.mitmproxy_version_warning("mitmdump 11.0.2\nPython: 3.12.0") is .Some(_))
+}
+
+test "simbox v050 env x86sim tag injection and command builders without out" {
+    provide { std.sys.Host } {
+        let v18 = iosmux.core.x86sim_version.X86SimVersion { major: 0u64, minor: 18u64, patch: 0u64 }
+        let v19_0 = iosmux.core.x86sim_version.X86SimVersion { major: 0u64, minor: 19u64, patch: 0u64 }
+        let v19_1 = iosmux.core.x86sim_version.X86SimVersion { major: 0u64, minor: 19u64, patch: 1u64 }
+        let v20 = iosmux.core.x86sim_version.X86SimVersion { major: 0u64, minor: 20u64, patch: 0u64 }
+
+        let env_none = iosmux.core.simbox.build_simbox_env_for_version(true, .None)
+        assert(has_env_pair(env_none, "X86SIM_MAX_LOAD", "0"))
+        assert(has_env_pair(env_none, "X86SIM_A64_JITCACHE_AUTOSAVE", "0"))
+        assert(has_env_pair(env_none, "X86SIM_A64_AOT_LIVE", "0"))
+        assert(!has_env_key(env_none, "SIMBOX_X86SIM_TAG"))
+
+        let env_18 = iosmux.core.simbox.build_simbox_env_for_version(true, .Some(v18))
+        assert(has_env_pair(env_18, "X86SIM_MAX_LOAD", "0"))
+        assert(has_env_pair(env_18, "X86SIM_A64_JITCACHE_AUTOSAVE", "0"))
+        assert(has_env_pair(env_18, "X86SIM_A64_AOT_LIVE", "0"))
+        assert(!has_env_key(env_18, "SIMBOX_X86SIM_TAG"))
+
+        let env_19_0 = iosmux.core.simbox.build_simbox_env_for_version(true, .Some(v19_0))
+        assert(has_env_pair(env_19_0, "X86SIM_MAX_LOAD", "0"))
+        assert(has_env_pair(env_19_0, "X86SIM_A64_JITCACHE_AUTOSAVE", "0"))
+        assert(has_env_pair(env_19_0, "X86SIM_A64_AOT_LIVE", "0"))
+        assert(!has_env_key(env_19_0, "SIMBOX_X86SIM_TAG"))
+
+        let env_19_1 = iosmux.core.simbox.build_simbox_env_for_version(false, .Some(v19_1))
+        assert(!has_env_key(env_19_1, "X86SIM_MAX_LOAD"))
+        assert(!has_env_key(env_19_1, "X86SIM_A64_JITCACHE_AUTOSAVE"))
+        assert(!has_env_key(env_19_1, "X86SIM_A64_AOT_LIVE"))
+        assert(has_env_pair(env_19_1, "SIMBOX_X86SIM_TAG", "v0.19.1"))
+
+        let env_20 = iosmux.core.simbox.build_simbox_env_for_version(false, .Some(v20))
+        assert(!has_env_key(env_20, "X86SIM_A64_JITCACHE_AUTOSAVE"))
+        assert(!has_env_key(env_20, "X86SIM_A64_AOT_LIVE"))
+        assert(has_env_pair(env_20, "SIMBOX_X86SIM_TAG", "v0.20.0"))
+    }
+
+    assert(iosmux.core.simbox.build_snap_args("/tmp/state", .None) == ["snap", "/tmp/state", "--json"])
+    assert(
+        iosmux.core.simbox.build_snap_args("/tmp/state", .Some(1_700_000_000_000u64))
+            == ["snap", "/tmp/state", "--epoch-ms", "1700000000000", "--json"]
+    )
+    assert(
+        iosmux.core.simbox.build_fork_args("sha256:abcd", .Some("branch-1"))
+            == ["fork", "sha256:abcd", "--label", "branch-1", "--json"]
+    )
+    assert(iosmux.core.simbox.build_fork_args("sha256:abcd", .None) == ["fork", "sha256:abcd", "--json"])
+    assert(
+        iosmux.core.simbox.build_verify_args(
+            "checks.simspec",
+            "sha256:after",
+            .Some("sha256:before"),
+            .Some("deadbeef"),
+        ) == [
+            "verify",
+            "--spec",
+            "checks.simspec",
+            "--world",
+            "sha256:after",
+            "--before",
+            "sha256:before",
+            "--spec-sha256",
+            "deadbeef",
+            "--json",
+        ]
+    )
+    assert(
+        iosmux.core.simbox.build_chaos_args("sha256:w1", .Some("flaky-net"), ["--seed", "7"])
+            == ["chaos", "sha256:w1", "--profile", "flaky-net", "--seed", "7", "--json"]
+    )
+    assert(
+        iosmux.core.simbox.build_equiv_args("sha256:a", "sha256:b", .Some("eq.simspec"), [])
+            == ["equiv", "sha256:a", "sha256:b", "--spec", "eq.simspec", "--json"]
+    )
+    assert(
+        iosmux.core.simbox.build_shrink_args("fail.simspec", "sha256:bad", .Some("run.simtrace"), [])
+            == ["shrink", "--spec", "fail.simspec", "--world", "sha256:bad", "--trace", "run.simtrace", "--json"]
+    )
+    assert(
+        iosmux.core.simbox.build_bisect_args("reg.simspec", "sha256:good", "sha256:bad", [])
+            == ["bisect", "--spec", "reg.simspec", "--good", "sha256:good", "--bad", "sha256:bad", "--json"]
+    )
+    assert(
+        iosmux.core.simbox.build_recover_staging_args(true, [])
+            == ["recover-staging", "--dry-run", "--json"]
+    )
+    assert(
+        iosmux.core.simbox.build_recover_staging_args(false, ["--json"])
+            == ["recover-staging", "--json"]
+    )
+    assert(
+        iosmux.core.simbox.build_play_args("motion.json", .Some("iphone-1"), [])
+            == ["play", "motion.json", "--device", "iphone-1", "--json"]
+    )
+    assert(
+        iosmux.core.simbox.build_driver_args("reconcile", ["--all"])?
+            == ["driver", "reconcile", "--all", "--json"]
+    )
+    assert(iosmux.core.simbox.build_driver_args("PROBE", [])? == ["driver", "probe", "--json"])
+    assert(iosmux.core.simbox.build_driver_args("devices", [])? == ["driver", "devices", "--json"])
+    assert(iosmux.core.simbox.build_driver_args("capture", [])? == ["driver", "capture", "--json"])
+    assert(iosmux.core.simbox.build_driver_args("restore", [])? == ["driver", "restore", "--json"])
+
+    let bogus_err = try {
+        let _ = iosmux.core.simbox.build_driver_args("bogus", [])?
+        false
+    } catch {
+        iosmux.core.IosmuxError.Config { .. } => true
+        _ => false
+    }
+    assert(bogus_err)
+}

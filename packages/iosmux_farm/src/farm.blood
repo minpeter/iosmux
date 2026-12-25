@@ -4,13 +4,18 @@ namespace iosmux.farm
 // - `usbip`: remote USB-over-IP device listing, bind, attach, detach, and port status
 // - `netmuxd`: remote TCP/Tailscale `usbmuxd` multiplexing command helpers
 // - `uhubctl`: smart USB hub port power cycling for unattended 24/7 physical farms
-// - `pymobiledevice3`: USB/RSD device listing, DDI mounting, recovery/DFU detection, crash pull
+// - `pymobiledevice3` (`v11.83.2+`): USB/RSD device listing, DDI mounting (`--replace`),
+//   federated `tunneld --upstream` (circuit-breaker + CSRF/Origin hardening),
+//   rootless `--remotepairing-host` (VPN/Tailscale), on-device `screen-capture record`
+//   (+ `dtscreencaptured` orphan cleanup), thermal/StandBy probes, and `webinspector cdp`
 // - `devicectl`: Apple official CoreDevice CLI over macOS host (SSH or local)
 // - `wda`: audited libcurl HTTP WebDriverAgent client (iOS 15-18 legacy fallback)
 // - `idb`: Facebook `idb` CLI bridge (`list-targets`, `ui tap`)
-// - `go-ios`: cross-platform Go iOS bridge
-// - `maestro-runner`: OSS Maestro runner
-// - `Reloc`: on-device iOS virtual GPS URL-scheme helper
+// - `go-ios`: cross-platform Go iOS bridge (`list`, `launch`, `setlocation`, `tunnel`)
+// - `maestro-runner`: OSS Maestro runner with `--launch-env NAME=value` support
+// - Virtual GPS: DVT/CoreDevice simulation (`agent-iphone env-sim location`, `go-ios setlocation`,
+//   `pymobiledevice3 developer dvt simulate-location`), `GeoPort` (`geoport://`, active iOS 16–27+
+//   successor), and legacy `Reloc` (`reloc://`, **discontinued & incompatible with iOS 27.4 beta**)
 
 const FARM_TIMEOUT_SECS: u64 = 45u64
 const WDA_TIMEOUT_SECS: u64 = 15u64
@@ -108,6 +113,328 @@ pub fn validate_busid(busid: str) fails { iosmux.core.IosmuxError } {
             msg: "invalid usbip busid `$busid`",
         }
     }
+}
+
+/// Format an argv list into a POSIX shell-safe command string by quoting every token.
+pub fn format_shell_command(argv: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for arg in argv {
+        quoted.push(iosmux.core.shell.shell_escape(arg))
+    }
+    std.text.join(quoted, " ")
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn has_ascii_ws(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if iosmux.core.is_ascii_ws(b) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_byte(s: str, needle: u8) -> u64 {
+    let bs: [u8] = s
+    let n: u64 = 0u64
+    for b in bs {
+        if b == needle {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+priv fn all_alnum_dash_underscore(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if !iosmux.core.is_ascii_alnum(b) && b != 45u8 && b != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn all_host_label_bytes(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if !iosmux.core.is_ascii_alnum(b) && b != 46u8 && b != 45u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn all_ipv6_bytes(s: str, allow_dot: bool) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if !is_ascii_hexdigit(b) && b != 58u8 && !(allow_dot && b == 46u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_unsafe_upstream_byte(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if iosmux.core.is_ascii_ws(b)
+            || b == 59u8
+            || b == 38u8
+            || b == 124u8
+            || b == 36u8
+            || b == 96u8
+            || b == 40u8
+            || b == 41u8
+            || b == 60u8
+            || b == 62u8
+            || b == 34u8
+            || b == 39u8
+            || b == 92u8
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_nonzero_port(label: str, host_port: str, port_str: str) fails { iosmux.core.IosmuxError } {
+    let port = try { std.num.parse_u16(port_str)? } catch {
+        _ => fail iosmux.core.IosmuxError.Config {
+            msg: "invalid port in $label `$host_port`",
+        }
+    }
+    if port == 0u16 {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "port must be > 0 in $label `$host_port`",
+        }
+    }
+}
+
+priv fn validate_no_control_chars(label: str, value: str) fails { iosmux.core.IosmuxError } {
+    let bs: [u8] = value
+    for b in bs {
+        if iosmux.core.is_ascii_control(b) {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "$label contains control characters",
+            }
+        }
+    }
+}
+
+priv fn validate_udid(udid: str) -> str fails { iosmux.core.IosmuxError } {
+    let trimmed = udid.trim()
+    if trimmed.is_empty()
+        || trimmed.len() > 128u64
+        || trimmed.starts_with("-")
+        || !all_alnum_dash_underscore(trimmed)
+    {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid iOS device UDID `$udid`",
+        }
+    }
+    trimmed
+}
+
+priv fn validate_host_addr(label: str, host: str) -> str fails { iosmux.core.IosmuxError } {
+    let trimmed = host.trim()
+    let ok = !trimmed.is_empty() && trimmed.len() <= 253u64 && !trimmed.starts_with("-")
+    if ok {
+        let bs: [u8] = trimmed
+        for b in bs {
+            if !iosmux.core.is_ascii_alnum(b)
+                && b != 46u8
+                && b != 45u8
+                && b != 58u8
+                && b != 91u8
+                && b != 93u8
+            {
+                ok = false
+                break
+            }
+        }
+    }
+    if !ok {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid $label `$host`",
+        }
+    }
+    trimmed
+}
+
+priv fn validate_host_port(label: str, host_port: str) -> str fails { iosmux.core.IosmuxError } {
+    let trimmed = host_port.trim()
+    if trimmed.is_empty() || trimmed.len() > 260u64 || trimmed.starts_with("-") {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid $label `$host_port`",
+        }
+    }
+    validate_no_control_chars(label, trimmed)?
+    if has_ascii_ws(trimmed) {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "$label must not contain whitespace: `$host_port`",
+        }
+    }
+
+    if iosmux.core.strip_prefix_str(trimmed, "[") is .Some(rest) {
+        let .Some(pair) = iosmux.core.split_once_str(rest, "]") else {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid bracketed IPv6 $label `$host_port`",
+            }
+        }
+        let ipv6 = pair.0.clone()
+        let suffix = pair.1.clone()
+        if ipv6.is_empty() || !all_ipv6_bytes(ipv6, false) {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid IPv6 address in $label `$host_port`",
+            }
+        }
+        if !suffix.is_empty() {
+            let .Some(port_str) = iosmux.core.strip_prefix_str(suffix, ":") else {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "invalid port suffix in $label `$host_port`",
+                }
+            }
+            parse_nonzero_port(label, host_port, port_str)?
+        }
+        return trimmed
+    }
+
+    let colon_count = count_byte(trimmed, 58u8)
+    if colon_count == 1u64 {
+        let host: str = ""
+        let port_str: str = ""
+        if iosmux.core.split_once_str(trimmed, ":") is .Some(pair) {
+            host = pair.0.clone()
+            port_str = pair.1.clone()
+        }
+        if host.is_empty() || !all_host_label_bytes(host) {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid host in $label `$host_port`",
+            }
+        }
+        parse_nonzero_port(label, host_port, port_str)?
+        trimmed
+    } else if colon_count > 1u64 {
+        // Bare IPv6 address without port.
+        if !all_ipv6_bytes(trimmed, true) {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid IPv6 $label `$host_port`",
+            }
+        }
+        trimmed
+    } else {
+        if !all_host_label_bytes(trimmed) {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid host in $label `$host_port`",
+            }
+        }
+        trimmed
+    }
+}
+
+priv fn validate_upstream_spec(upstream: str) -> str fails { iosmux.core.IosmuxError } {
+    let trimmed = upstream.trim()
+    if trimmed.is_empty() || trimmed.len() > 512u64 || trimmed.starts_with("-") {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid tunneld upstream `$upstream`",
+        }
+    }
+    validate_no_control_chars("tunneld upstream", trimmed)?
+    if has_unsafe_upstream_byte(trimmed) {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "tunneld upstream contains unsafe characters: `$upstream`",
+        }
+    }
+    let without_scheme = match iosmux.core.strip_prefix_str(trimmed, "http://") {
+        .Some(rest) => rest,
+        .None => match iosmux.core.strip_prefix_str(trimmed, "https://") {
+            .Some(rest) => rest,
+            .None => trimmed.clone(),
+        },
+    }
+    let authority = match iosmux.core.split_once_str(without_scheme, "/") {
+        .Some(pair) => pair.0.clone(),
+        .None => without_scheme,
+    }
+    let _ = validate_host_port("tunneld upstream", authority)?
+    trimmed
+}
+
+priv fn validate_output_path(label: str, path: str) -> str fails { iosmux.core.IosmuxError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed.starts_with("-") {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid $label `$path`",
+        }
+    }
+    validate_no_control_chars(label, trimmed)?
+    trimmed
+}
+
+priv fn validate_codec(codec: str) -> str fails { iosmux.core.IosmuxError } {
+    let trimmed = codec.trim()
+    if trimmed.is_empty()
+        || trimmed.len() > 32u64
+        || trimmed.starts_with("-")
+        || !all_alnum_dash_underscore(trimmed)
+    {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid screen-capture codec `$codec`",
+        }
+    }
+    trimmed
+}
+
+priv fn validate_lat_lon(lat: f64, lon: f64) fails { iosmux.core.IosmuxError } {
+    if !std.f64.is_finite(lat) || lat < -90.0 || lat > 90.0 {
+        let la_s = fmt_f64_shortest(lat)
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid latitude `$la_s` (must be finite within -90.0..=90.0)",
+        }
+    }
+    if !std.f64.is_finite(lon) || lon < -180.0 || lon > 180.0 {
+        let lo_s = fmt_f64_shortest(lon)
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid longitude `$lo_s` (must be finite within -180.0..=180.0)",
+        }
+    }
+}
+
+priv fn validate_env_pair(name: str, value: str) fails { iosmux.core.IosmuxError } {
+    if name.is_empty() || name.len() > 128u64 {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid launch-env variable name `$name`",
+        }
+    }
+    let ok = true
+    let bs: [u8] = name
+    let first = bs[0u64]
+    if !is_ascii_alpha(first) && first != 95u8 {
+        ok = false
+    } else {
+        for i in 1u64..bs.len {
+            let b = bs[i]
+            if !iosmux.core.is_ascii_alnum(b) && b != 95u8 {
+                ok = false
+                break
+            }
+        }
+    }
+    if !ok {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid launch-env variable name `$name` (must match [A-Za-z_][A-Za-z0-9_]*)",
+        }
+    }
+    validate_no_control_chars("launch-env value", value)?
 }
 
 // ============================================================================
@@ -213,8 +540,30 @@ pub fn uhubctl_power_action(
 }
 
 // ============================================================================
-// 4. pymobiledevice3 (USB/RSD inventory, DDI mount, recovery/DFU, crash logs)
+// 4. pymobiledevice3 v11.83.2+ (USB/RSD inventory, federated tunneld, DDI mount,
+//    remotepairing-host, screen-capture, thermal/StandBy, webinspector CDP)
 // ============================================================================
+
+/// Minimum recommended `pymobiledevice3` version providing:
+/// - **GHSA-37x3-57cr-78rg** CDP WebSocket origin/DNS-rebinding hardening (`v11.77.4+`)
+/// - `tunneld --upstream` dead-host circuit-breaker + CSRF/Origin hardening (`v11.83.2+`)
+/// - `mounter auto-mount --replace` for Xcode 27.3 (`27C47`) & multi-platform DDIs (`v11.79.0+`/`v11.83.0+`)
+/// - On-device `developer core-device screen-capture record` MP4 capture (`v11.79.0+`)
+/// - `developer core-device monitor-standby-state` (`v11.74.0+`) & thermal recipes (`v11.80.0+`)
+pub const PMD3_RECOMMENDED_MIN_VERSION: str = "11.83.2"
+
+/// Thermal & StandBy health-probe commands for `pymobiledevice3 v11.74.0`–`v11.80.0+`.
+@derive(std.Eq, std.Json)
+pub struct Pmd3ThermalStandbyCommands {
+    /// Single-shot IORegistry battery snapshot (`Temperature` is reported in hundredths of °C,
+    /// e.g. `3519` = `35.19 °C`; `v11.80.0` device-operator hot-device recipe).
+    pub battery_temperature: Vec<str>,
+    /// Continuous 1 Hz JSON-line stream of battery `Temperature`, `InstantAmperage`, `Voltage`,
+    /// `IsCharging`, and `CurrentCapacity`.
+    pub battery_monitor: Vec<str>,
+    /// CoreDevice StandBy & lock-screen state JSON-line stream (`v11.74.0+`).
+    pub monitor_standby_state: Vec<str>,
+}
 
 pub fn pmd3_list_devices(
     bin: Option<str>,
@@ -227,13 +576,282 @@ pub fn pmd3_mount_ddi(
     bin: Option<str>,
     udid: Option<str>,
 ) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    let b = match bin { .Some(s) => s.clone(), .None => "pymobiledevice3" }
-    let args: Vec<str> = ["mounter", "auto-mount"]
-    if non_blank(udid) is .Some(u) {
-        args.push("--udid")
-        args.push(u)
+    pmd3_mount_ddi_replace(bin, udid, false)?
+}
+
+/// Execute `pymobiledevice3 mounter auto-mount` with optional `--replace` for upgrading already-mounted
+/// DeveloperDiskImages to Xcode 27.3 (`27C47`) and multi-platform DDIs.
+pub fn pmd3_mount_ddi_replace(
+    bin: Option<str>,
+    udid: Option<str>,
+    replace: bool,
+) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let b = match non_blank(bin) { .Some(s) => s, .None => "pymobiledevice3" }
+    let full = pmd3_mount_ddi_with_options(udid, replace)?
+    let args: Vec<str> = []
+    for i in 1u64..full.len() {
+        args.push(full[i].clone())
     }
     run_local(b, args, FARM_TIMEOUT_SECS)?
+}
+
+/// Build `pymobiledevice3 remote tunneld --host <host> --port <port> [--upstream <u1> ...]`.
+///
+/// Leverages `pymobiledevice3 v11.83.2` multi-host federation with the dead-host circuit-breaker
+/// (skips unresponsive upstreams after 2 failures and auto-recovers once healthy) and CSRF/Origin
+/// hardening on `tunneld`.
+pub fn pmd3_tunneld_federated_command(
+    host: str,
+    port: u16,
+    upstreams: Vec<str>,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let valid_host = validate_host_addr("tunneld host", host)?
+    if port == 0u16 {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "tunneld port must be > 0",
+        }
+    }
+    let cmd: Vec<str> = [
+        "pymobiledevice3",
+        "remote",
+        "tunneld",
+        "--host",
+        valid_host,
+        "--port",
+        "$port",
+    ]
+    for upstream in upstreams {
+        let valid = validate_upstream_spec(upstream)?
+        cmd.push("--upstream")
+        cmd.push(valid)
+    }
+    cmd
+}
+
+/// Build `pymobiledevice3 mounter auto-mount [--udid <udid>] [--replace]`.
+///
+/// Pass `replace = true` when upgrading an already-mounted DDI to Xcode 27.3 (`27C47`) or
+/// multi-platform DDIs (`pymobiledevice3 >= 11.79.0`; `v11.83.0+` also verifies an image is
+/// available before unmounting the existing one).
+pub fn pmd3_mount_ddi_with_options(
+    udid: Option<str>,
+    replace: bool,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let cmd: Vec<str> = [
+        "pymobiledevice3",
+        "mounter",
+        "auto-mount",
+    ]
+    if non_blank(udid) is .Some(u) {
+        let valid = validate_udid(u)?
+        cmd.push("--udid")
+        cmd.push(valid)
+    }
+    if replace {
+        cmd.push("--replace")
+    }
+    cmd
+}
+
+/// Build rootless `--remotepairing-host <ip[:port]>` arguments for direct VPN/Tailscale
+/// CoreDevice access without local mDNS/Bonjour discovery (`pymobiledevice3 v11.83.2+`).
+pub fn pmd3_remotepairing_host_args(
+    host_port: str,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let valid = validate_host_port("remotepairing-host", host_port)?
+    ["--remotepairing-host", valid]
+}
+
+/// Build `pymobiledevice3 developer core-device screen-capture record <out_path> [...]`.
+///
+/// Encodes MP4 directly on the device (`v11.79.0+`, requires Xcode 27.3 `27C47` DDI mounted via
+/// `mounter auto-mount --replace`) with zero network frame drops. Stop with `SIGINT` (Ctrl+C),
+/// never `SIGKILL`; if a recording is orphaned, call `pmd3_cleanup_screen_record_command`.
+pub fn pmd3_screen_record_command(
+    udid: Option<str>,
+    out_path: str,
+    duration_secs: Option<u64>,
+    codec: Option<str>,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let out = validate_output_path("screen-capture out_path", out_path)?
+    let cmd: Vec<str> = [
+        "pymobiledevice3",
+        "developer",
+        "core-device",
+        "screen-capture",
+        "record",
+        out,
+    ]
+    if non_blank(udid) is .Some(u) {
+        let valid = validate_udid(u)?
+        cmd.push("--udid")
+        cmd.push(valid)
+    }
+    if duration_secs is .Some(secs) {
+        if secs == 0u64 {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "screen-capture duration_secs must be > 0",
+            }
+        }
+        cmd.push("--duration")
+        cmd.push("$secs")
+    }
+    if non_blank(codec) is .Some(c) {
+        let valid = validate_codec(c)?
+        cmd.push("--codec")
+        cmd.push(valid)
+    }
+    cmd
+}
+
+/// Build `pymobiledevice3 developer dvt pkill [--udid <udid>] dtscreencaptured` to release an
+/// orphaned on-device screen recording left behind if `screen-capture record` was killed.
+pub fn pmd3_cleanup_screen_record_command(
+    udid: Option<str>,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let cmd: Vec<str> = [
+        "pymobiledevice3",
+        "developer",
+        "dvt",
+        "pkill",
+    ]
+    if non_blank(udid) is .Some(u) {
+        let valid = validate_udid(u)?
+        cmd.push("--udid")
+        cmd.push(valid)
+    }
+    cmd.push("dtscreencaptured")
+    cmd
+}
+
+/// Build `pymobiledevice3` thermal & StandBy monitoring commands (`v11.74.0`/`v11.80.0+`).
+///
+/// - `battery_temperature`: `diagnostics battery single` (IORegistry `Temperature` in hundredths of °C)
+/// - `battery_monitor`: `diagnostics battery monitor` (1 Hz JSON-line telemetry)
+/// - `monitor_standby_state`: `developer core-device monitor-standby-state` (StandBy & lock-screen stream)
+pub fn pmd3_thermal_standby_commands(
+    udid: Option<str>,
+) -> Pmd3ThermalStandbyCommands fails { iosmux.core.IosmuxError } {
+    let validated_udid: Option<str> = match non_blank(udid) {
+        .Some(u) => .Some(validate_udid(u)?),
+        .None => .None,
+    }
+
+    let battery_temperature: Vec<str> = [
+        "pymobiledevice3",
+        "diagnostics",
+        "battery",
+        "single",
+    ]
+    let battery_monitor: Vec<str> = [
+        "pymobiledevice3",
+        "diagnostics",
+        "battery",
+        "monitor",
+    ]
+    let monitor_standby_state: Vec<str> = [
+        "pymobiledevice3",
+        "developer",
+        "core-device",
+        "monitor-standby-state",
+    ]
+    if validated_udid is .Some(u) {
+        battery_temperature.push("--udid")
+        battery_temperature.push(u.clone())
+        battery_monitor.push("--udid")
+        battery_monitor.push(u.clone())
+        monitor_standby_state.push("--udid")
+        monitor_standby_state.push(u.clone())
+    }
+
+    Pmd3ThermalStandbyCommands {
+        battery_temperature,
+        battery_monitor,
+        monitor_standby_state,
+    }
+}
+
+/// Build `pymobiledevice3 webinspector cdp [--udid <udid>] [--host <host>] [--port <port>]`.
+///
+/// Modern peer to `ios-webkit-debug-proxy`. In `pymobiledevice3 >= 11.77.4` (post-**GHSA-37x3-57cr-78rg**),
+/// the CDP bridge rejects foreign WebSocket `Origin` headers and non-`localhost`/non-IP DNS-rebinding
+/// `Host` headers; address the bridge by IP (e.g. `127.0.0.1` or LAN IP) or `localhost`.
+pub fn pmd3_webinspector_cdp_command(
+    udid: Option<str>,
+    host: Option<str>,
+    port: Option<u16>,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let cmd: Vec<str> = [
+        "pymobiledevice3",
+        "webinspector",
+        "cdp",
+    ]
+    if non_blank(udid) is .Some(u) {
+        let valid = validate_udid(u)?
+        cmd.push("--udid")
+        cmd.push(valid)
+    }
+    if non_blank(host) is .Some(h) {
+        let valid = validate_host_addr("webinspector cdp host", h)?
+        cmd.push("--host")
+        cmd.push(valid)
+    }
+    if port is .Some(p) {
+        if p == 0u16 {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "webinspector cdp port must be > 0",
+            }
+        }
+        cmd.push("--port")
+        cmd.push("$p")
+    }
+    cmd
+}
+
+/// Build `pymobiledevice3 developer dvt simulate-location set [--udid <udid>] -- <lat> <lon>`.
+///
+/// Uses `--` before coordinates so negative latitudes/longitudes are never parsed as CLI flags.
+pub fn pmd3_simulate_location_command(
+    udid: Option<str>,
+    lat: f64,
+    lon: f64,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    validate_lat_lon(lat, lon)?
+    let cmd: Vec<str> = [
+        "pymobiledevice3",
+        "developer",
+        "dvt",
+        "simulate-location",
+        "set",
+    ]
+    if non_blank(udid) is .Some(u) {
+        let valid = validate_udid(u)?
+        cmd.push("--udid")
+        cmd.push(valid)
+    }
+    cmd.push("--")
+    cmd.push(fmt_f64_shortest(lat))
+    cmd.push(fmt_f64_shortest(lon))
+    cmd
+}
+
+/// Build `pymobiledevice3 developer dvt simulate-location clear [--udid <udid>]`.
+pub fn pmd3_clear_location_command(
+    udid: Option<str>,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let cmd: Vec<str> = [
+        "pymobiledevice3",
+        "developer",
+        "dvt",
+        "simulate-location",
+        "clear",
+    ]
+    if non_blank(udid) is .Some(u) {
+        let valid = validate_udid(u)?
+        cmd.push("--udid")
+        cmd.push(valid)
+    }
+    cmd
 }
 
 pub fn pmd3_pull_crashes(
@@ -604,6 +1222,74 @@ pub fn maestro_runner_args(
     args
 }
 
+/// Build validated `maestro-runner` argument list (without binary name) including repeatable
+/// `--launch-env NAME=value` global flags.
+///
+/// `maestro-runner` (`urfave/cli`) defines `--platform`, `--device`, and `--launch-env` as global
+/// flags that MUST appear before the `test` subcommand. Values are passed verbatim (commas and
+/// embedded `=` signs are preserved by `maestro-runner`'s `strings.Cut(v, "=")` parser).
+///
+/// Post-`v1.1.31` breaking YAML notice: `devicelab-dev/maestro-runner` requires `suite: true` for
+/// multi-flow suite hooks and revised `runFlow` hook invocation rules.
+pub fn maestro_runner_args_with_env(
+    flow_path: str,
+    udid: Option<str>,
+    platform: Option<str>,
+    launch_env: Vec<(str, str)>,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let flow = validate_output_path("maestro flow_path", flow_path)?
+    let args: Vec<str> = []
+    if non_blank(platform) is .Some(p) {
+        let p_trim = p.trim()
+        if p_trim.starts_with("-") || !all_alnum_dash_underscore(p_trim) {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid maestro-runner platform `$p`",
+            }
+        }
+        args.push("--platform")
+        args.push(p_trim)
+    }
+    if non_blank(udid) is .Some(u) {
+        let valid = validate_udid(u)?
+        args.push("--device")
+        args.push(valid)
+    }
+    for kv in launch_env {
+        validate_env_pair(kv.0, kv.1)?
+        args.push("--launch-env")
+        args.push("${kv.0}=${kv.1}")
+    }
+    args.push("test")
+    args.push(flow)
+    args
+}
+
+/// Build a full `maestro-runner` command (`[bin, ...global flags..., "test", flow_path]`) with
+/// repeatable `--launch-env NAME=value` pairs for WDA/iOS session & `launchApp` launches.
+///
+/// `maestro-runner` post-`v1.1.31` breaking change note: multi-flow suite config requires
+/// `suite: true` and `runFlow` hook ordering/scoping changed; review existing flow suites when
+/// upgrading past `v1.1.31`.
+pub fn maestro_runner_command_with_env(
+    bin: Option<str>,
+    flow_path: str,
+    udid: Option<str>,
+    platform: Option<str>,
+    launch_env: Vec<(str, str)>,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let prog = match non_blank(bin) { .Some(s) => s, .None => "maestro-runner" }
+    validate_no_control_chars("maestro-runner binary", prog)?
+    let cmd: Vec<str> = [prog.trim()]
+    let tail = maestro_runner_args_with_env(flow_path, udid, platform, launch_env)?
+    for a in tail {
+        cmd.push(a.clone())
+    }
+    cmd
+}
+
+/// Execute a Maestro flow with `maestro-runner` locally or over SSH.
+///
+/// See `maestro_runner_exec_with_env` to pass repeatable `--launch-env NAME=value` pairs.
 pub fn maestro_runner_exec_on(
     ssh_host: Option<str>,
     bin: Option<str>,
@@ -616,6 +1302,28 @@ pub fn maestro_runner_exec_on(
     run_maybe_ssh(ssh_host, prog, args, 300u64)?
 }
 
+/// Execute a Maestro flow with `maestro-runner` and repeatable `--launch-env NAME=value` pairs.
+///
+/// Post-`v1.1.31` note: `devicelab-dev/maestro-runner` introduced breaking YAML semantics around
+/// `suite: true` and `runFlow` lifecycle hooks; ensure flow suites opt in explicitly when upgrading.
+pub fn maestro_runner_exec_with_env(
+    ssh_host: Option<str>,
+    bin: Option<str>,
+    flow_path: str,
+    udid: Option<str>,
+    platform: Option<str>,
+    launch_env: Vec<(str, str)>,
+) -> FarmCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let prog = match non_blank(bin) { .Some(s) => s, .None => "maestro-runner" }
+    let args = maestro_runner_args_with_env(flow_path, udid, platform, launch_env)?
+    run_maybe_ssh(ssh_host, prog, args, 300u64)?
+}
+
+/// Execute a Maestro flow with `maestro-runner` locally.
+///
+/// Note on `devicelab-dev/maestro-runner` post-`v1.1.31` YAML breaking changes:
+/// multi-flow suite execution now requires explicit `suite: true` in suite config/YAML,
+/// and `runFlow` lifecycle hooks (`onFlowStart`/`onFlowComplete`) semantics changed.
 pub fn maestro_runner_exec(
     bin: Option<str>,
     flow_path: str,
@@ -626,10 +1334,164 @@ pub fn maestro_runner_exec(
 }
 
 // ============================================================================
-// 10. `Reloc` (`Reukix/Reloc`) on-device iOS virtual GPS URL-scheme helper
+// 10. Virtual GPS simulation: DVT/CoreDevice (preferred), GeoPort (active
+//     iOS 16–27+ successor), and legacy Reloc (DISCONTINUED / iOS 27.4 broken)
 // ============================================================================
 
-/// Build a `reloc://` deep-link URL for the on-device Reloc iOS app (`start` / `stop` / `route` / `favorite`).
+/// Diagnostic notice for legacy `Reloc` (`Reukix/Reloc`).
+pub const RELOC_DEPRECATION_NOTICE: str = "Reloc (Reukix/Reloc) is DISCONTINUED and incompatible with iOS 27.4 beta (iAP2/MFi-v3 GPS spoofing broken). Prefer DVT/CoreDevice simulation (`agent-iphone env-sim location`, `go-ios setlocation`, or `pymobiledevice3 developer dvt simulate-location`) or `GeoPort` (`GeoPortApp/geoport-desktop`, `geoport://`, active iOS 16-27+ successor)."
+
+/// Supported physical-device virtual GPS backends in priority order.
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum VirtualGpsBackend {
+    /// Preferred: DVT/CoreDevice simulation via `agent-iphone env-sim location`.
+    AgentIphoneEnvSim,
+    /// Preferred: DVT/CoreDevice simulation via `go-ios setlocation`.
+    GoIosSetLocation,
+    /// Preferred: DVT/CoreDevice simulation via `pymobiledevice3 developer dvt simulate-location`.
+    Pmd3SimulateLocation,
+    /// Active iOS 16–27+ on-device/desktop successor (`GeoPortApp/geoport-desktop`, `geoport://`).
+    GeoPort,
+    /// Legacy `Reukix/Reloc` (`reloc://`): **Discontinued & incompatible with iOS 27.4 beta**.
+    Reloc,
+}
+
+/// Structured status and diagnostics for a virtual GPS backend.
+@derive(std.Eq, std.Json)
+pub struct VirtualGpsBackendInfo {
+    pub backend: VirtualGpsBackend,
+    /// Lower number = higher preference (`1` is highest).
+    pub priority: u8,
+    /// Whether the backend is actively maintained and supported on iOS 27.4+.
+    pub active: bool,
+    pub ios_support: str,
+    pub transport: str,
+    pub diagnostic: str,
+}
+
+/// Return all virtual GPS backends ordered by preference:
+/// DVT/CoreDevice simulation first (`agent-iphone env-sim location`, `go-ios setlocation`,
+/// `pymobiledevice3`), then active `GeoPort` (`GeoPortApp/geoport-desktop`), with discontinued
+/// `Reloc` (`Reukix/Reloc`, incompatible with iOS 27.4 beta) listed last.
+pub fn virtual_gps_backends() -> Vec<VirtualGpsBackendInfo> {
+    [
+        VirtualGpsBackendInfo {
+            backend: .AgentIphoneEnvSim,
+            priority: 1u8,
+            active: true,
+            ios_support: "iOS 17-27.4+",
+            transport: "DVT/CoreDevice (agent-iphone env-sim location)",
+            diagnostic: "Preferred: native CoreDevice/DVT location simulation via `agent-iphone env-sim location`.",
+        },
+        VirtualGpsBackendInfo {
+            backend: .GoIosSetLocation,
+            priority: 2u8,
+            active: true,
+            ios_support: "iOS 15-27.4+",
+            transport: "DVT/CoreDevice (go-ios setlocation)",
+            diagnostic: "Preferred: cross-platform DVT location simulation via `go-ios setlocation`.",
+        },
+        VirtualGpsBackendInfo {
+            backend: .Pmd3SimulateLocation,
+            priority: 3u8,
+            active: true,
+            ios_support: "iOS 15-27.4+",
+            transport: "DVT/CoreDevice (pymobiledevice3 developer dvt simulate-location)",
+            diagnostic: "Preferred: DVT location simulation via `pymobiledevice3 developer dvt simulate-location`.",
+        },
+        VirtualGpsBackendInfo {
+            backend: .GeoPort,
+            priority: 4u8,
+            active: true,
+            ios_support: "iOS 16-27+",
+            transport: "GeoPort (GeoPortApp/geoport-desktop + geoport://)",
+            diagnostic: "Active successor to Reloc for desktop/deep-link GPS simulation across iOS 16-27+.",
+        },
+        VirtualGpsBackendInfo {
+            backend: .Reloc,
+            priority: 5u8,
+            active: false,
+            ios_support: "Discontinued (broken on iOS 27.4 beta)",
+            transport: "Legacy iAP2/MFi-v3 (Reukix/Reloc + reloc://)",
+            diagnostic: RELOC_DEPRECATION_NOTICE,
+        },
+    ]
+}
+
+/// Return the diagnostic message for a specific `VirtualGpsBackend`.
+pub fn virtual_gps_diagnostic(backend: VirtualGpsBackend) -> str {
+    match backend {
+        .AgentIphoneEnvSim => "Preferred: DVT/CoreDevice simulation via `agent-iphone env-sim location`.",
+        .GoIosSetLocation => "Preferred: DVT/CoreDevice simulation via `go-ios setlocation`.",
+        .Pmd3SimulateLocation => "Preferred: DVT/CoreDevice simulation via `pymobiledevice3 developer dvt simulate-location`.",
+        .GeoPort => "Active iOS 16-27+ successor (`GeoPortApp/geoport-desktop`, `geoport://`).",
+        .Reloc => RELOC_DEPRECATION_NOTICE,
+    }
+}
+
+/// Build a `geoport://` deep-link URL for `GeoPort` (`GeoPortApp/geoport-desktop`), the active
+/// iOS 16–27+ successor to discontinued `Reloc`.
+///
+/// For automated CI and physical device farms, prefer DVT/CoreDevice simulation
+/// (`agent-iphone env-sim location`, `go-ios setlocation`, or `pmd3_simulate_location_command`)
+/// before falling back to deep-link schemes.
+pub fn geoport_url_scheme(
+    action: str,
+    lat: Option<f64>,
+    lon: Option<f64>,
+) -> str fails { iosmux.core.IosmuxError } {
+    if lat is .Some(la) {
+        if !std.f64.is_finite(la) || la < -90.0 || la > 90.0 {
+            let la_s = fmt_f64_shortest(la)
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid GeoPort latitude `$la_s` (must be finite within -90.0..=90.0)",
+            }
+        }
+    }
+    if lon is .Some(lo) {
+        if !std.f64.is_finite(lo) || lo < -180.0 || lo > 180.0 {
+            let lo_s = fmt_f64_shortest(lo)
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid GeoPort longitude `$lo_s` (must be finite within -180.0..=180.0)",
+            }
+        }
+    }
+    let act = iosmux.core.ascii_lower(action.trim())
+    match act {
+        "stop" | "clear" => "geoport://stop",
+        "route" => "geoport://route",
+        "favorite" => "geoport://favorite",
+        "" | "start" | "set" | "location" => match lat {
+            .Some(la) => match lon {
+                .Some(lo) => {
+                    let la_s = fmt_f64_shortest(la)
+                    let lo_s = fmt_f64_shortest(lo)
+                    "geoport://set?lat=$la_s&lon=$lo_s"
+                }
+                .None => fail iosmux.core.IosmuxError.Config {
+                    msg: "geoport_url_scheme requires both lat and lon when setting coordinates",
+                },
+            },
+            .None => match lon {
+                .None => "geoport://start",
+                .Some(_) => fail iosmux.core.IosmuxError.Config {
+                    msg: "geoport_url_scheme requires both lat and lon when setting coordinates",
+                },
+            },
+        },
+        _ => fail iosmux.core.IosmuxError.Config {
+            msg: "unsupported GeoPort action `$act` (use start|set|stop|clear|route|favorite)",
+        },
+    }
+}
+
+/// Build a legacy `reloc://` deep-link URL for `Reukix/Reloc` (`start` / `stop` / `route` / `favorite`).
+///
+/// **WARNING — Discontinued & incompatible with iOS 27.4 beta:** `Reukix/Reloc` is no longer
+/// maintained and its iAP2/MFi-v3 GPS spoofing fails on iOS 27.4 beta. Prefer DVT/CoreDevice
+/// simulation (`agent-iphone env-sim location`, `go-ios setlocation`, or
+/// `pmd3_simulate_location_command`) or `geoport_url_scheme` (`GeoPortApp/geoport-desktop`).
 pub fn reloc_url_scheme(action: str, lat: Option<f64>, lon: Option<f64>) -> str {
     match iosmux.core.ascii_lower(action.trim()) {
         "stop" => "reloc://stop",

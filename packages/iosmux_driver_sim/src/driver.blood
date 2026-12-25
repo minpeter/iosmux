@@ -436,6 +436,18 @@ priv fn SimDriver.run_host_shell_redacted(
     }
 }
 
+/// Run `simslim auto report <udid> --since <N>s --json` on the simulator's host
+/// and parse ground-truth XPC daemon wakeups (`simslim v0.19.0+`).
+pub fn SimDriver.simslim_auto_report(
+    d: SimDriver,
+    since_secs: u64,
+) -> iosmux.core.sim_guard.SimslimAutoReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let udid = d.udid()?
+    let cmd = iosmux.driver.sim.commands.build_simslim_auto_report_script(udid, since_secs)
+    let raw = d.run_host_shell("${REMOTE_PATH_PREFIX}$cmd")?
+    iosmux.core.sim_guard.parse_simslim_auto_report(raw)?
+}
+
 /// Inspect recent simulator error/fault logs for disabled-daemon failure signatures
 /// (`SimPilot`-style post-failure diagnosis) and suggest `simslim_except` updates.
 pub fn SimDriver.diagnose_disabled_daemons(
@@ -729,7 +741,7 @@ priv fn SimDriver.run_ui_op_with_backend(
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let viewport = d.default_point_size()
 
-    if backend is .Axe | .SimUse {
+    if backend is .Axe | .SimUse | .Baguette {
         match op {
             .PressRef { ref_id } if iosmux.driver.sim.backend.is_synthesized_ref(ref_id) => {
                 let snap = d.snapshot_ax()?
@@ -821,8 +833,8 @@ priv fn SimDriver.run_ui_op_with_backend(
     let run_local = d.host.transport == iosmux.core.HostTransport.Local
         || (backend == iosmux.core.SimBackend.AgentDevice && (std.sys.Fs.exists(bin) ?? false))
 
-    if run_local {
-        let res: Result<str, iosmux.core.IosmuxError> = try {
+    let raw_res: Result<str, iosmux.core.IosmuxError> = if run_local {
+        try {
             .Ok(iosmux.driver.sim.commands.run_command_with_timeout(
                 bin,
                 args,
@@ -832,25 +844,43 @@ priv fn SimDriver.run_ui_op_with_backend(
         } catch {
             e => .Err(e)
         }
-        return match res {
-            .Ok(out) => out,
-            .Err(err) => match secret {
-                .Some(sec) if !sec.is_empty() => fail iosmux.driver.sim.commands.scrub_secret_in_error(err, sec),
-                _ => fail err,
-            },
+    } else {
+        let esc_args: Vec<str> = Vec.with_capacity<str>(args.len())
+        for a in args {
+            esc_args.push(iosmux.core.shell.shell_escape(a))
+        }
+        let script = if esc_args.is_empty() {
+            "${REMOTE_PATH_PREFIX}${iosmux.core.shell.shell_escape(bin)}"
+        } else {
+            "${REMOTE_PATH_PREFIX}${iosmux.core.shell.shell_escape(bin)} ${std.text.join(esc_args, " ")}"
+        }
+        try {
+            .Ok(d.run_host_shell_redacted(script, display_cmd, secret)?)
+        } catch {
+            e => .Err(e)
         }
     }
 
-    let esc_args: Vec<str> = Vec.with_capacity<str>(args.len())
-    for a in args {
-        esc_args.push(iosmux.core.shell.shell_escape(a))
-    }
-    let script = if esc_args.is_empty() {
-        "${REMOTE_PATH_PREFIX}${iosmux.core.shell.shell_escape(bin)}"
+    let res: Result<str, iosmux.core.IosmuxError> = if backend == iosmux.core.SimBackend.Baguette {
+        match raw_res {
+            .Ok(out) => try {
+                .Ok(iosmux.driver.sim.backend.parse_baguette_result(out, display_cmd)?)
+            } catch {
+                e => .Err(e)
+            },
+            .Err(err) => .Err(iosmux.driver.sim.backend.enrich_baguette_command_error(err, display_cmd)),
+        }
     } else {
-        "${REMOTE_PATH_PREFIX}${iosmux.core.shell.shell_escape(bin)} ${std.text.join(esc_args, " ")}"
+        raw_res
     }
-    d.run_host_shell_redacted(script, display_cmd, secret)?
+
+    match res {
+        .Ok(out) => out,
+        .Err(err) => match secret {
+            .Some(sec) if !sec.is_empty() => fail iosmux.driver.sim.commands.scrub_secret_in_error(err, sec),
+            _ => fail err,
+        },
+    }
 }
 
 priv fn SimDriver.snapshot_ax_once(
@@ -1093,7 +1123,7 @@ pub fn SimDriver.health_check(
     }
 
     let mem_probe = iosmux.core.sim_guard.MACOS_MEMORY_PROBE_SHELL
-    let dyld_probe = iosmux.core.sim_guard.MACOS_DYLD_CACHE_PROBE_SHELL
+    let dyld_probe = iosmux.core.sim_guard.build_macos_dyld_cache_probe_shell(.Some(udid.clone()))
     let probe = "${REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; df -h / | tail -n 1; echo '---IOSMUX_SEP---'; $mem_probe; echo '---IOSMUX_SEP---'; $dyld_probe"
 
     let cache_key = sim_host_health_cache_key(d.host)
@@ -1191,34 +1221,11 @@ pub fn SimDriver.prepare(
             }
         }
 
-        let simslim_cmd = iosmux.driver.sim.commands.build_simslim_cmd(
+        let boot_and_slim = iosmux.driver.sim.commands.build_prepare_boot_and_slim_script(
             udid,
-            d.host.simslim_mode,
-            d.host.simslim_except,
-        )
-        let boot_and_slim = match d.host.simslim_mode {
-            .Auto => {
-                let cleaned: Vec<str> = []
-                for s in d.host.simslim_except {
-                    let t = s.trim()
-                    if !t.is_empty() {
-                        cleaned.push(t)
-                    }
-                }
-                let csv = std.text.join(cleaned, ",")
-                let except_flag = if csv.is_empty() {
-                    ""
-                } else {
-                    " --except ${iosmux.core.shell.shell_escape(csv)}"
-                }
-                if already_booted {
-                    "(command -v simslim >/dev/null 2>&1 && simslim status --json $u 2>/dev/null | grep -q '\"auto\"[[:space:]]*:[[:space:]]*true') || (command -v simslim >/dev/null 2>&1 && simslim auto $u$except_flag 2>/dev/null) || { xcrun simctl boot $u 2>/dev/null || true; xcrun simctl bootstatus $u -b; $simslim_cmd; }; xcrun simctl boot $u 2>/dev/null || true; xcrun simctl bootstatus $u -b"
-                } else {
-                    "(command -v simslim >/dev/null 2>&1 && simslim auto $u$except_flag 2>/dev/null) || { xcrun simctl boot $u 2>/dev/null || true; xcrun simctl bootstatus $u -b; $simslim_cmd; }; xcrun simctl boot $u 2>/dev/null || true; xcrun simctl bootstatus $u -b"
-                }
-            }
-            .Manual | .Off => "xcrun simctl boot $u 2>/dev/null || true; xcrun simctl bootstatus $u -b; $simslim_cmd",
-        }
+            d.host,
+            already_booted,
+        )?
         let drag = fmt_f64_2(d.host.animation_drag_coefficient.to_f64())
         let script = "${REMOTE_PATH_PREFIX}$boot_and_slim; defaults write com.apple.iphonesimulator UIAnimationDragCoefficient -float $drag; xcrun simctl status_bar $u override --time 9:41 --dataNetwork 5g --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100"
         let base_to = d.cmd_timeout_secs()
@@ -1543,7 +1550,7 @@ pub fn SimDriver.tap_target(
             if node.activation_point is .Some(_) || node.frame.w > 0.0f32 || node.frame.h > 0.0f32 {
                 let pt = node.tap_point()
                 d.tap(pt.0, pt.1)?
-            } else if d.resolve_backend() is .Axe | .SimUse {
+            } else if d.resolve_backend() is .Axe | .SimUse | .Baguette {
                 if !node.label.is_empty() && !iosmux.driver.sim.backend.is_synthesized_ref(node.label) {
                     let _ = d.run_ui_op(.PressRef { ref_id: node.label.clone() }, .None)?
                 } else {
@@ -1762,7 +1769,7 @@ pub fn SimDriver.long_press(
     duration_ms: u64,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let backend = d.resolve_backend()
-    if !(backend is .AgentDevice | .Axe | .SimUse) {
+    if !(backend is .AgentDevice | .Axe | .SimUse | .Baguette) {
         fail iosmux.core.IosmuxError.Unsupported {
             driver: d.cfg.id.clone(),
             op: "long_press",
@@ -1807,7 +1814,7 @@ pub fn SimDriver.long_press(
                     },
                     .None,
                 )?
-            } else if backend is .Axe | .SimUse {
+            } else if backend is .Axe | .SimUse | .Baguette {
                 if !node.label.is_empty() && !iosmux.driver.sim.backend.is_synthesized_ref(node.label) {
                     let _ = d.run_ui_op(
                         .LongPressRef { ref_id: node.label.clone(), duration_ms },

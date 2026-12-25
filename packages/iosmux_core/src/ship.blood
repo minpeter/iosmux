@@ -366,41 +366,87 @@ pub fn build_testflight_upload_command(
     cmd
 }
 
-/// Build the best available Linux/macOS physical USB `.ipa` install command (`xtool` -> `ios` -> `agent-iphone`).
-pub fn build_usb_install_command(
+/// Build the best available Linux/macOS physical USB `.ipa` install command
+/// (`xtool` -> `rxc devicectl` -> `ios` (`go-ios`) -> `agent-iphone`) using a custom binary lookup.
+pub fn build_usb_install_command_with_lookup(
     ipa_path: str,
     udid: Option<str>,
-) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs } {
-    if iosmux.core.ecosystem.find_binary_in_path("xtool") is .Some(_) {
+    find_bin: str -> Option<str>,
+) -> Option<(str, Vec<str>)> {
+    if find_bin("xtool") is .Some(_) {
         let cmd: Vec<str> = ["xtool", "install", ipa_path.clone()]
         if udid is .Some(u) {
-            if !u.trim().is_empty() {
+            let trimmed = u.trim()
+            if !trimmed.is_empty() {
                 cmd.push("--udid")
-                cmd.push(u.clone())
+                cmd.push(trimmed)
             }
         }
         return .Some(("xtool", cmd))
     }
-    if iosmux.core.ecosystem.find_binary_in_path("ios") is .Some(_) {
+    if find_bin("rxc") is .Some(_) {
+        let cmd: Vec<str> = ["rxc", "devicectl", "device", "install", "app"]
+        if udid is .Some(u) {
+            let trimmed = u.trim()
+            if !trimmed.is_empty() {
+                cmd.push("--device")
+                cmd.push(trimmed)
+            }
+        }
+        cmd.push(ipa_path.clone())
+        return .Some(("rxc", cmd))
+    }
+    if find_bin("ios") is .Some(_) {
         let cmd: Vec<str> = ["ios", "install", "--path=$ipa_path"]
         if udid is .Some(u) {
-            if !u.trim().is_empty() {
-                cmd.push("--udid=$u")
+            let trimmed = u.trim()
+            if !trimmed.is_empty() {
+                cmd.push("--udid=$trimmed")
             }
         }
         return .Some(("go-ios", cmd))
     }
-    if iosmux.core.ecosystem.find_binary_in_path("agent-iphone") is .Some(_) {
+    if find_bin("agent-iphone") is .Some(_) {
         let cmd: Vec<str> = ["agent-iphone"]
         if udid is .Some(u) {
-            if !u.trim().is_empty() {
+            let trimmed = u.trim()
+            if !trimmed.is_empty() {
                 cmd.push("--udid")
-                cmd.push(u.clone())
+                cmd.push(trimmed)
             }
         }
         cmd.push("install")
         cmd.push(ipa_path.clone())
         return .Some(("agent-iphone", cmd))
+    }
+    .None
+}
+
+/// Build the best available Linux/macOS physical USB `.ipa` install command
+/// (`xtool` -> `rxc devicectl` -> `ios` (`go-ios`) -> `agent-iphone`).
+pub fn build_usb_install_command(
+    ipa_path: str,
+    udid: Option<str>,
+) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs } {
+    if iosmux.core.ecosystem.find_binary_in_path("xtool") is .Some(_) {
+        return build_usb_install_command_with_lookup(ipa_path, udid, { b =>
+            if b == "xtool" { .Some("xtool") } else { .None }
+        })
+    }
+    if iosmux.core.ecosystem.find_binary_in_path("rxc") is .Some(_) {
+        return build_usb_install_command_with_lookup(ipa_path, udid, { b =>
+            if b == "rxc" { .Some("rxc") } else { .None }
+        })
+    }
+    if iosmux.core.ecosystem.find_binary_in_path("ios") is .Some(_) {
+        return build_usb_install_command_with_lookup(ipa_path, udid, { b =>
+            if b == "ios" { .Some("ios") } else { .None }
+        })
+    }
+    if iosmux.core.ecosystem.find_binary_in_path("agent-iphone") is .Some(_) {
+        return build_usb_install_command_with_lookup(ipa_path, udid, { b =>
+            if b == "agent-iphone" { .Some("agent-iphone") } else { .None }
+        })
     }
     .None
 }
@@ -971,8 +1017,10 @@ priv fn run_ship_pipeline_body(
             "codesign"
         } else if iosmux.core.ecosystem.find_binary_in_path("zsign") is .Some(_) {
             "zsign"
+        } else if iosmux.core.ecosystem.find_binary_in_path("rxc") is .Some(_) {
+            "rxc"
         } else {
-            "zsign (not installed)"
+            "zsign/rxc (not installed)"
         }
         let signed_out = match opts.output_ipa {
             .Some(o) => o.clone(),
@@ -1077,14 +1125,14 @@ priv fn run_ship_pipeline_body(
                     remote_lock_id: .None,
                 })
             }
-            let detail = if signer == "zsign (not installed)" {
-                "dry-run: `zsign` binary not found in PATH (install zsign or run on macOS with --codesign-identity)"
+            let detail = if signer == "zsign/rxc (not installed)" {
+                "dry-run: neither `zsign` nor `rxc` binary found in PATH (install zsign/rxctools or run on macOS with --codesign-identity)"
             } else {
                 "dry-run: would re-sign `$current_ipa` -> `$signed_out` via `$signer`"
             }
             stages.push(ShipStageResult {
                 stage: "resign",
-                ok: signer != "zsign (not installed)",
+                ok: signer != "zsign/rxc (not installed)",
                 executed: false,
                 command: .Some("$signer -> $signed_out"),
                 detail,
@@ -1164,7 +1212,7 @@ priv fn run_ship_pipeline_body(
                         ok: false,
                         executed: false,
                         command: .None,
-                        detail: "no USB installer found in PATH (`xtool`, `ios`, or `agent-iphone`)",
+                        detail: "no USB installer found in PATH (`xtool`, `rxc`, `ios`, or `agent-iphone`)",
                     })
                 }
             }

@@ -1,0 +1,601 @@
+namespace iosmux.mcp.tasks
+
+/// Maximum number of retained tasks in `TaskRegistry` before oldest terminal tasks are evicted.
+pub const MAX_RETAINED_TASKS: u64 = 128u64
+
+/// Default poll hint returned on created/running MCP tasks (milliseconds).
+priv const DEFAULT_POLL_INTERVAL_MS: u64 = 500u64
+
+/// Long-running MCP tools that support asynchronous execution via `params.task` or
+/// `params._meta["io.modelcontextprotocol/task"]`.
+pub const ASYNC_TASK_TOOLS: [str; 6] = [
+    "iosmux_dev",
+    "iosmux_flow",
+    "iosmux_crawl",
+    "iosmux_simbox",
+    "iosmux_launch_bench",
+    "iosmux_batch",
+]
+
+/// Returns `true` iff `name` is one of the long-running `ASYNC_TASK_TOOLS`.
+pub fn is_async_task_tool(name: str) -> bool {
+    for t in ASYNC_TASK_TOOLS {
+        if t == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Lifecycle state of an MCP async task.
+@derive(std.Eq, Copy)
+pub enum TaskStatus {
+    Working,
+    InputRequired,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+pub fn TaskStatus.as_str(s: TaskStatus) -> str {
+    match s {
+        .Working => "working",
+        .InputRequired => "input_required",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn TaskStatus.parse(raw: str) -> Option<TaskStatus> {
+    match iosmux.core.ascii_lower(raw.trim()) {
+        "working" => .Some(.Working),
+        "input_required" => .Some(.InputRequired),
+        "completed" => .Some(.Completed),
+        "failed" => .Some(.Failed),
+        "cancelled" => .Some(.Cancelled),
+        _ => .None,
+    }
+}
+
+pub fn TaskStatus.is_terminal(s: TaskStatus) -> bool {
+    match s {
+        .Completed | .Failed | .Cancelled => true,
+        .Working | .InputRequired => false,
+    }
+}
+
+/// Error returned by `TaskRegistry` operations, mapped cleanly to JSON-RPC error codes.
+@derive(std.Eq)
+pub enum TaskRegistryError {
+    NotFound { msg: str },
+    InvalidParams { msg: str },
+    TaskError { msg: str },
+    CapacityExceeded { msg: str },
+}
+
+pub fn TaskRegistryError.jsonrpc_code(e: TaskRegistryError) -> i64 {
+    match e {
+        .NotFound { .. } => -32002i64,
+        .InvalidParams { .. } => -32602i64,
+        .TaskError { .. } | .CapacityExceeded { .. } => -32000i64,
+    }
+}
+
+pub fn TaskRegistryError.message(e: TaskRegistryError) -> str {
+    match e {
+        .NotFound { msg } => msg.clone(),
+        .InvalidParams { msg } => msg.clone(),
+        .TaskError { msg } => msg.clone(),
+        .CapacityExceeded { msg } => msg.clone(),
+    }
+}
+
+/// Stored metadata and lifecycle record for a single MCP async task.
+pub struct TaskRecord {
+    pub task_id: str,
+    pub tool_name: str,
+    pub session_id: str,
+    pub ephemeral_stateless_session: bool,
+    pub status: TaskStatus,
+    pub status_message: Option<str> = .None,
+    pub progress: Option<std.json.Value> = .None,
+    pub created_at: str,
+    pub last_updated_at: str,
+    pub created_at_ns: i64 = 0i64,
+    pub last_updated_at_ns: i64 = 0i64,
+    pub ttl_ms: Option<u64> = .None,
+    pub poll_interval_ms: u64 = DEFAULT_POLL_INTERVAL_MS,
+    pub result: Option<std.json.Value> = .None,
+    pub error: Option<str> = .None,
+    pub aborted: bool = false,
+    pub seq: u64 = 0u64,
+}
+
+pub fn TaskRecord.to_summary_json(rec: TaskRecord) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("taskId", iosmux.core.json_str(rec.task_id))
+    obj.push("status", iosmux.core.json_str(rec.status.as_str()))
+    obj.push("createdAt", iosmux.core.json_str(rec.created_at))
+    obj.push("lastUpdatedAt", iosmux.core.json_str(rec.last_updated_at))
+    obj.push("pollInterval", std.json.Value.from_u64(rec.poll_interval_ms))
+    obj.push("tool", iosmux.core.json_str(rec.tool_name))
+    if rec.status_message is .Some(msg) {
+        obj.push("statusMessage", iosmux.core.json_str(msg))
+    }
+    if rec.progress is .Some(prog) {
+        obj.push("progress", prog.clone())
+    }
+    if rec.ttl_ms is .Some(ttl) {
+        obj.push("ttl", std.json.Value.from_u64(ttl))
+    }
+    obj.finish()
+}
+
+priv fn push_padded_u64(mut out: str, val: u64, width: u64) {
+    let digits: str = ""
+    std.text.push_u64(mut digits, val)
+    let pad: u64 = if digits.len() < width { width - digits.len() } else { 0u64 }
+    for i in 0u64..pad {
+        let _ = i
+        out.push("0")
+    }
+    out.push(digits)
+}
+
+/// Format current UTC wall-clock time as ISO-8601 (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn now_iso8601_utc() -> str needs { iosmux.sys.Native } {
+    let ns = iosmux.sys.now_realtime_ns()
+    let safe_ns: u64 = if ns <= 0i64 { 0u64 } else { ns.to_u64() }
+    let total_secs: u64 = safe_ns / 1_000_000_000u64
+    let millis: u64 = (safe_ns % 1_000_000_000u64) / 1_000_000u64
+    let days: i64 = (total_secs / 86_400u64).to_i64()
+    let secs_of_day: u64 = total_secs % 86_400u64
+    let hour: u64 = secs_of_day / 3_600u64
+    let minute: u64 = (secs_of_day % 3_600u64) / 60u64
+    let second: u64 = secs_of_day % 60u64
+
+    // Howard Hinnant's civil-from-days algorithm (UTC proleptic Gregorian calendar).
+    let z: i64 = days + 719_468i64
+    let era: i64 = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe: u64 = (z - era * 146_097i64).to_u64()
+    let yoe: u64 = (doe - doe / 1_460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y: i64 = yoe.to_i64() + era * 400i64
+    let doy: u64 = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp: u64 = (5u64 * doy + 2u64) / 153u64
+    let day: u64 = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month: u64 = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year: i64 = y + (if month <= 2u64 { 1i64 } else { 0i64 })
+
+    let out: str = ""
+    push_padded_u64(mut out, if year < 0i64 { 0u64 } else { year.to_u64() }, 4u64)
+    out.push("-")
+    push_padded_u64(mut out, month, 2u64)
+    out.push("-")
+    push_padded_u64(mut out, day, 2u64)
+    out.push("T")
+    push_padded_u64(mut out, hour, 2u64)
+    out.push(":")
+    push_padded_u64(mut out, minute, 2u64)
+    out.push(":")
+    push_padded_u64(mut out, second, 2u64)
+    out.push(".")
+    push_padded_u64(mut out, millis, 3u64)
+    out.push("Z")
+    out
+}
+
+priv fn apply_result_type_field(val: std.json.Value, include_result_type: bool) -> std.json.Value {
+    match val {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            if include_result_type {
+                out.push("resultType", iosmux.core.json_str("complete"))
+            }
+            for i in 0u64..keys.len() {
+                if keys[i] != "resultType" {
+                    out.push(keys[i].clone(), values[i].clone())
+                }
+            }
+            out.finish()
+        }
+        other => other.clone(),
+    }
+}
+
+priv fn default_empty_tool_result() -> std.json.Value {
+    let out = std.json.object()
+    out.push("content", iosmux.core.json_arr([]))
+    out.push("isError", std.json.Value.Bool { value: false })
+    out.finish()
+}
+
+/// Bounded in-memory registry of MCP async tasks (`io.modelcontextprotocol/tasks`)
+/// shared across an `McpServer`.
+pub struct TaskRegistry {
+    priv tasks: Map<str, TaskRecord> = Map.new<str, TaskRecord>(),
+    priv max_tasks: u64 = MAX_RETAINED_TASKS,
+    priv next_seq: u64 = 1u64,
+}
+
+pub fn TaskRegistry.default() -> TaskRegistry {
+    TaskRegistry.new(MAX_RETAINED_TASKS)
+}
+
+pub fn TaskRegistry.new(max_tasks: u64) -> TaskRegistry {
+    let cap = if max_tasks < 1u64 { 1u64 } else { max_tasks }
+    TaskRegistry {
+        tasks: Map.new<str, TaskRecord>(),
+        max_tasks: cap,
+        next_seq: 1u64,
+    }
+}
+
+/// Number of tasks currently retained in the registry.
+pub fn TaskRegistry.len(r: TaskRegistry) -> u64 {
+    r.tasks.len()
+}
+
+pub fn TaskRegistry.is_empty(r: TaskRegistry) -> bool {
+    r.tasks.len() == 0u64
+}
+
+/// Returns `true` if `session_id` has any non-terminal (`Working` or `InputRequired`) task.
+pub fn TaskRegistry.has_active_task_for_session(r: TaskRegistry, session_id: str) -> bool {
+    let keys = r.tasks.keys()
+    for i in 0u64..keys.len() {
+        if r.tasks.get_view(keys[i]) is .Some(rec) {
+            if rec.session_id == session_id && !rec.status.is_terminal() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Evict terminal tasks whose configured `ttl_ms` has elapsed since `last_updated_at_ns`.
+/// Returns the number of evicted tasks.
+pub fn TaskRegistry.evict_expired(mut r: TaskRegistry) -> u64 needs { iosmux.sys.Native } {
+    let now_ns = iosmux.sys.now_monotonic_ns()
+    let keys = r.tasks.keys()
+    let to_remove: Vec<str> = []
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if r.tasks.get_view(k) is .Some(rec) {
+            if rec.status.is_terminal() {
+                if rec.ttl_ms is .Some(ttl) {
+                    if now_ns >= rec.last_updated_at_ns {
+                        let elapsed_ms = ((now_ns - rec.last_updated_at_ns) / 1_000_000i64).to_u64()
+                        if elapsed_ms >= ttl {
+                            to_remove.push(k.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let removed: u64 = 0u64
+    for i in 0u64..to_remove.len() {
+        if r.tasks.remove(to_remove[i]) is .Some(_) {
+            removed = removed + 1u64
+        }
+    }
+    removed
+}
+
+/// Allocate a new task in `Working` state, evicting expired or oldest terminal tasks if at capacity.
+pub fn TaskRegistry.create_task(
+    mut r: TaskRegistry,
+    tool_name: str,
+    session_id: str,
+    ephemeral_stateless_session: bool,
+    ttl_ms: Option<u64>,
+) -> Result<(str, std.json.Value), TaskRegistryError> needs { iosmux.sys.Native } {
+    let _ = r.evict_expired()
+    while r.tasks.len() >= r.max_tasks {
+        let keys = r.tasks.keys()
+        let oldest_id: Option<str> = .None
+        let oldest_seq: u64 = std.u64.MAX
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if r.tasks.get_view(k) is .Some(rec) {
+                if rec.status.is_terminal() && (oldest_id is .None || rec.seq < oldest_seq) {
+                    oldest_id = .Some(k.clone())
+                    oldest_seq = rec.seq
+                }
+            }
+        }
+        if oldest_id is .Some(evict_id) {
+            let _ = r.tasks.remove(evict_id)
+        } else {
+            return .Err(.CapacityExceeded {
+                msg: "maximum active MCP tasks (${r.max_tasks}) reached",
+            })
+        }
+    }
+
+    let seq = r.next_seq
+    r.next_seq = r.next_seq + 1u64
+    let suffix = iosmux.mcp.session.generate_session_id()
+    let short_suffix = iosmux.core.take_chars(suffix, 12u64)
+    let task_id = "task-$seq-$short_suffix"
+    let now = now_iso8601_utc()
+    let now_mono = iosmux.sys.now_monotonic_ns()
+    let ttl_copy: Option<u64> = match ttl_ms {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+    let rec = TaskRecord {
+        task_id: task_id.clone(),
+        tool_name: tool_name.clone(),
+        session_id: session_id.clone(),
+        ephemeral_stateless_session,
+        status: .Working,
+        status_message: .None,
+        progress: .None,
+        created_at: now.clone(),
+        last_updated_at: now,
+        created_at_ns: now_mono,
+        last_updated_at_ns: now_mono,
+        ttl_ms: ttl_copy,
+        poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
+        result: .None,
+        error: .None,
+        aborted: false,
+        seq,
+    }
+    let summary = rec.to_summary_json()
+    r.tasks.insert(task_id.clone(), move rec)
+    .Ok((task_id, summary))
+}
+
+/// Mark a running task as `Completed` with its final MCP tool result object.
+/// Does not overwrite if the task was already transitioned to a terminal state (e.g. cancelled).
+pub fn TaskRegistry.complete_task(
+    mut r: TaskRegistry,
+    task_id: str,
+    result: std.json.Value,
+) needs { iosmux.sys.Native } {
+    let .Some(rec) = r.tasks.remove(task_id) else { return }
+    if !rec.status.is_terminal() {
+        rec.status = .Completed
+        rec.result = .Some(result.clone())
+        rec.error = .None
+        rec.aborted = false
+        rec.last_updated_at = now_iso8601_utc()
+        rec.last_updated_at_ns = iosmux.sys.now_monotonic_ns()
+    }
+    r.tasks.insert(task_id.clone(), move rec)
+}
+
+/// Mark a running task as `Failed` with an error message.
+/// Does not overwrite if the task was already transitioned to a terminal state (e.g. cancelled).
+pub fn TaskRegistry.fail_task(
+    mut r: TaskRegistry,
+    task_id: str,
+    error_message: str,
+) needs { iosmux.sys.Native } {
+    let .Some(rec) = r.tasks.remove(task_id) else { return }
+    if !rec.status.is_terminal() {
+        rec.status = .Failed
+        rec.status_message = .Some(error_message.clone())
+        rec.error = .Some(error_message.clone())
+        rec.aborted = false
+        rec.last_updated_at = now_iso8601_utc()
+        rec.last_updated_at_ns = iosmux.sys.now_monotonic_ns()
+    }
+    r.tasks.insert(task_id.clone(), move rec)
+}
+
+/// Retrieve summary metadata for `task_id` (`tasks/get`).
+pub fn TaskRegistry.get_task(
+    r: TaskRegistry,
+    task_id: str,
+) -> Result<std.json.Value, TaskRegistryError> {
+    match r.tasks.get_view(task_id) {
+        .Some(rec) => .Ok(rec.to_summary_json()),
+        .None => .Err(.NotFound { msg: "task not found: $task_id" }),
+    }
+}
+
+/// List tasks with optional cursor and limit pagination (`tasks/list`).
+pub fn TaskRegistry.list_tasks(
+    r: TaskRegistry,
+    cursor: Option<str>,
+    limit: Option<u64>,
+) -> Result<std.json.Value, TaskRegistryError> {
+    let after_seq: u64 = match cursor {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                0u64
+            } else {
+                let digits = match iosmux.core.strip_prefix_str(trimmed, "seq:") {
+                    .Some(rest) => rest,
+                    .None => trimmed,
+                }
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
+                match parsed {
+                    .Some(n) => n,
+                    .None => return .Err(.InvalidParams { msg: "invalid cursor `$trimmed`" }),
+                }
+            }
+        }
+        .None => 0u64,
+    }
+
+    let limit_val: u64 = match limit {
+        .Some(0u64) => return .Err(.InvalidParams { msg: "`limit` must be >= 1" }),
+        .Some(n) => if n > MAX_RETAINED_TASKS { MAX_RETAINED_TASKS } else { n },
+        .None => 50u64,
+    }
+
+    let keys = r.tasks.keys()
+    let ordered: Vec<TaskRecord> = []
+    for i in 0u64..keys.len() {
+        if r.tasks.lookup(keys[i]) is .Some(rec) {
+            if rec.seq > after_seq {
+                ordered.push(move rec)
+            }
+        }
+    }
+
+    // Insertion sort ascending by `seq` (bounded by MAX_RETAINED_TASKS = 128).
+    if ordered.len() > 1u64 {
+        for i in 1u64..ordered.len() {
+            let cur = ordered[i].clone()
+            let j = i
+            while j > 0u64 && ordered[j - 1u64].seq > cur.seq {
+                ordered[j] = ordered[j - 1u64].clone()
+                j = j - 1u64
+            }
+            ordered[j] = move cur
+        }
+    }
+
+    let has_more = ordered.len() > limit_val
+    let page_len = if ordered.len() > limit_val { limit_val } else { ordered.len() }
+    let items: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(page_len)
+    for i in 0u64..page_len {
+        items.push(ordered[i].to_summary_json())
+    }
+
+    let out = std.json.object()
+    out.push("tasks", iosmux.core.json_arr(items))
+    if has_more && page_len > 0u64 {
+        let next_s: str = ""
+        std.text.push_u64(mut next_s, ordered[page_len - 1u64].seq)
+        out.push("nextCursor", iosmux.core.json_str(next_s))
+    }
+    .Ok(out.finish())
+}
+
+/// Cancel a running task (`tasks/cancel`), marking it aborted.
+/// Returns `(task_summary, optional_ephemeral_session_id_to_release)`.
+pub fn TaskRegistry.cancel_task(
+    mut r: TaskRegistry,
+    task_id: str,
+) -> Result<(std.json.Value, Option<str>), TaskRegistryError> needs { iosmux.sys.Native } {
+    let .Some(rec) = r.tasks.remove(task_id) else {
+        return .Err(.NotFound { msg: "task not found: $task_id" })
+    }
+    match rec.status {
+        .Cancelled => {
+            let summary = rec.to_summary_json()
+            r.tasks.insert(task_id.clone(), move rec)
+            return .Ok((summary, .None))
+        }
+        .Completed | .Failed => {
+            let st_str = rec.status.as_str()
+            r.tasks.insert(task_id.clone(), move rec)
+            return .Err(.InvalidParams {
+                msg: "cannot cancel task `$task_id` in terminal state `$st_str`",
+            })
+        }
+        .Working | .InputRequired => {}
+    }
+
+    rec.aborted = true
+    rec.status = .Cancelled
+    rec.status_message = .Some("cancelled by client")
+    rec.last_updated_at = now_iso8601_utc()
+    rec.last_updated_at_ns = iosmux.sys.now_monotonic_ns()
+    let ephemeral_sid: Option<str> = if rec.ephemeral_stateless_session {
+        .Some(rec.session_id.clone())
+    } else {
+        .None
+    }
+    let summary = rec.to_summary_json()
+    r.tasks.insert(task_id.clone(), move rec)
+    .Ok((summary, ephemeral_sid))
+}
+
+/// Update status / statusMessage / progress metadata for `task_id` (`tasks/update`).
+/// Returns `(task_summary, optional_ephemeral_session_id_to_release)`.
+pub fn TaskRegistry.update_task(
+    mut r: TaskRegistry,
+    task_id: str,
+    status: Option<TaskStatus>,
+    status_message: Option<str>,
+    progress: Option<std.json.Value>,
+) -> Result<(std.json.Value, Option<str>), TaskRegistryError> needs { iosmux.sys.Native } {
+    let .Some(rec) = r.tasks.remove(task_id) else {
+        return .Err(.NotFound { msg: "task not found: $task_id" })
+    }
+    let ephemeral_to_release: Option<str> = .None
+
+    if status is .Some(new_status) {
+        if rec.status.is_terminal() && new_status != rec.status {
+            let cur_s = rec.status.as_str()
+            let next_s = new_status.as_str()
+            r.tasks.insert(task_id.clone(), move rec)
+            return .Err(.InvalidParams {
+                msg: "cannot transition task `$task_id` from terminal state `$cur_s` to `$next_s`",
+            })
+        }
+        if new_status.is_terminal() && !rec.status.is_terminal() {
+            rec.aborted = true
+            if rec.ephemeral_stateless_session {
+                ephemeral_to_release = .Some(rec.session_id.clone())
+            }
+        }
+        if new_status == .Failed && rec.error is .None {
+            let err_opt: Option<str> = match status_message {
+                .Some(m) => .Some(m.clone()),
+                .None => .Some("marked failed via tasks/update"),
+            }
+            rec.error = err_opt
+        }
+        rec.status = new_status
+    }
+    if status_message is .Some(msg) {
+        rec.status_message = .Some(msg.clone())
+    }
+    if progress is .Some(prog) {
+        rec.progress = .Some(prog.clone())
+    }
+    rec.last_updated_at = now_iso8601_utc()
+    rec.last_updated_at_ns = iosmux.sys.now_monotonic_ns()
+    let summary = rec.to_summary_json()
+    r.tasks.insert(task_id.clone(), move rec)
+    .Ok((summary, ephemeral_to_release))
+}
+
+/// Retrieve the final result of a completed task (`tasks/result`).
+/// Returns an error if the task is still working, failed, or cancelled.
+pub fn TaskRegistry.get_task_result(
+    r: TaskRegistry,
+    task_id: str,
+    include_result_type: bool,
+) -> Result<std.json.Value, TaskRegistryError> {
+    let .Some(rec) = r.tasks.get_view(task_id) else {
+        return .Err(.NotFound { msg: "task not found: $task_id" })
+    }
+    match rec.status {
+        .Completed => {
+            let base = match rec.result {
+                .Some(val) => val.clone(),
+                .None => default_empty_tool_result(),
+            }
+            .Ok(apply_result_type_field(base, include_result_type))
+        }
+        .Working | .InputRequired => .Err(.TaskError {
+            msg: "task `$task_id` is still ${rec.status.as_str()}",
+        }),
+        .Cancelled => .Err(.TaskError {
+            msg: "task `$task_id` was cancelled",
+        }),
+        .Failed => {
+            let detail: str = match rec.error {
+                .Some(e) => e.clone(),
+                .None => match rec.status_message {
+                    .Some(m) => m.clone(),
+                    .None => "unknown error",
+                },
+            }
+            .Err(.TaskError {
+                msg: "task `$task_id` failed: $detail",
+            })
+        }
+    }
+}

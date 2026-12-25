@@ -3,12 +3,130 @@ namespace iosmux.mcp
 pub const MCP_SERVER_NAME: str = "iosmux"
 pub const MCP_SERVER_VERSION: str = "0.15.0"
 
-pub const SUPPORTED_PROTOCOL_VERSIONS: [str; 4] = [
-    "2025-11-25",
+/// Baseline MCP protocol version preserved as default for full backward compatibility.
+pub const MCP_PROTOCOL_VERSION_2025_11_25: str = "2025-11-25"
+
+/// MCP `2026-07-28` protocol version supporting zero-handshake `server/discover`, stateless
+/// per-request `_meta` context, `resultType` envelopes, and async task primitives.
+pub const MCP_PROTOCOL_VERSION_2026_07_28: str = "2026-07-28"
+
+pub const SUPPORTED_PROTOCOL_VERSIONS: [str; 5] = [
+    MCP_PROTOCOL_VERSION_2026_07_28,
+    MCP_PROTOCOL_VERSION_2025_11_25,
     "2025-06-18",
     "2025-03-26",
     "2024-11-05",
 ]
+
+/// Per-request MCP `2026-07-28` `_meta` context extracted from incoming JSON-RPC params.
+pub struct RequestMetaContext {
+    pub protocol_version: Option<str> = .None,
+    pub client_capabilities: Option<std.json.Value> = .None,
+    pub log_level: Option<str> = .None,
+    pub task_requested: bool = false,
+    pub task_ttl_ms: Option<u64> = .None,
+}
+
+priv fn is_valid_mcp_log_level(level: str) -> bool {
+    match level {
+        "debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert" | "emergency" => true,
+        _ => false,
+    }
+}
+
+pub fn parse_request_meta_context(params: std.json.Value) -> Result<RequestMetaContext, str> {
+    let ctx = RequestMetaContext {}
+    if json_get_val(params, "_meta") is .Some(meta_val) {
+        if !meta_val.is_null() {
+            if !meta_val.is_object() {
+                return .Err("invalid params: `_meta` must be an object")
+            }
+            if json_get_val(meta_val, "io.modelcontextprotocol/protocolVersion") is .Some(pv_val) {
+                if !pv_val.is_null() {
+                    let pv_opt: Option<str> = match pv_val {
+                        .Str { value } => {
+                            let t = value.trim()
+                            if t.is_empty() { .None } else { .Some(t) }
+                        }
+                        _ => .None,
+                    }
+                    let .Some(pv) = pv_opt else {
+                        return .Err("invalid params: `_meta[\"io.modelcontextprotocol/protocolVersion\"]` must be a non-empty string")
+                    }
+                    ctx.protocol_version = .Some(pv)
+                }
+            }
+            if json_get_val(meta_val, "io.modelcontextprotocol/clientCapabilities") is .Some(caps_val) {
+                if !caps_val.is_null() {
+                    if !caps_val.is_object() {
+                        return .Err("invalid params: `_meta[\"io.modelcontextprotocol/clientCapabilities\"]` must be an object")
+                    }
+                    ctx.client_capabilities = .Some(caps_val.clone())
+                }
+            }
+            if json_get_val(meta_val, "io.modelcontextprotocol/logLevel") is .Some(level_val) {
+                if !level_val.is_null() {
+                    let raw_opt: Option<str> = match level_val {
+                        .Str { value } => .Some(value.clone()),
+                        _ => .None,
+                    }
+                    let .Some(raw) = raw_opt else {
+                        return .Err("invalid params: `_meta[\"io.modelcontextprotocol/logLevel\"]` must be a string")
+                    }
+                    let norm = iosmux.core.ascii_lower(raw.trim())
+                    if !is_valid_mcp_log_level(norm) {
+                        return .Err("invalid params: unsupported `_meta[\"io.modelcontextprotocol/logLevel\"]` `$raw` (expected debug|info|notice|warning|error|critical|alert|emergency)")
+                    }
+                    ctx.log_level = .Some(norm)
+                }
+            }
+            if json_get_val(meta_val, "io.modelcontextprotocol/task") is .Some(task_val) {
+                if !task_val.is_null() {
+                    if task_val.is_object() {
+                        ctx.task_requested = true
+                        ctx.task_ttl_ms = json_get_u64(task_val, "ttl")
+                    } else {
+                        match task_val {
+                            .Bool { value } => {
+                                ctx.task_requested = value
+                            }
+                            .Str { value } => {
+                                let trimmed = value.trim()
+                                ctx.task_requested = !trimmed.is_empty()
+                                    && !iosmux.core.eq_ignore_ascii_case(trimmed, "false")
+                            }
+                            _ => {
+                                return .Err("invalid params: `_meta[\"io.modelcontextprotocol/task\"]` must be a boolean or object")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if json_get_val(params, "task") is .Some(task_param) {
+        if !task_param.is_null() {
+            if task_param.is_object() {
+                ctx.task_requested = true
+                if ctx.task_ttl_ms is .None {
+                    ctx.task_ttl_ms = json_get_u64(task_param, "ttl")
+                }
+            } else {
+                match task_param {
+                    .Bool { value } => {
+                        ctx.task_requested = ctx.task_requested || value
+                    }
+                    _ => {
+                        return .Err("invalid params: `params.task` must be an object")
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(ctx)
+}
 
 /// Structured MCP tool return payload supporting text + inline multimodal image blocks.
 pub struct ToolOutput {
@@ -102,6 +220,23 @@ pub enum ToolMutationKind {
 
 /// Explicitly classify every MCP tool invocation as `ReadOnly`, `MutatingDevice`, or `HostLevel`.
 pub fn classify_tool_mutation(tool_name: str, args: std.json.Value) -> ToolMutationKind {
+    if tool_name == "iosmux_simbox" {
+        let action = match json_get_str(args, "action") {
+            .Some(a) => iosmux.core.ascii_lower(a),
+            .None => "status",
+        }
+        return match action {
+            "status" | "doctor" | "verify" | "diff" | "equiv" => .ReadOnly,
+            "driver" => {
+                let sub = match json_get_str(args, "driver_action") {
+                    .Some(s) => iosmux.core.ascii_lower(s),
+                    .None => "",
+                }
+                if sub == "probe" || sub == "devices" { .ReadOnly } else { .HostLevel }
+            }
+            _ => .HostLevel,
+        }
+    }
     match iosmux.mcp.prompts.classify_tool_mutation(tool_name, args) {
         .ReadOnly => .ReadOnly,
         .MutatingDevice => .MutatingDevice,
@@ -309,6 +444,8 @@ pub struct McpServer {
     pub phase_mgr: iosmux.core.phase_lock.HostPhaseManager,
     pub lease_mgr: iosmux.core.lease.LeaseManager,
     pub sessions: iosmux.mcp.session.SessionRegistry,
+    pub tasks: iosmux.mcp.tasks.TaskRegistry = iosmux.mcp.tasks.TaskRegistry.default(),
+    pub current_request_meta: Option<RequestMetaContext> = .None,
     pub profile: McpProfile,
     pub enabled_groups: Vec<str>,
     pub record_path: Option<str>,
@@ -318,6 +455,109 @@ pub struct McpServer {
     pub cached_all_tool_names: Option<Vec<str>> = .None,
     pub cached_all_tool_input_schemas: Option<Map<str, std.json.Value>> = .None,
     pub cached_tools_list_result_json: Option<str> = .None,
+}
+
+/// Inspect the active request's parsed MCP `_meta` context (when inside a JSON-RPC request).
+pub fn McpServer.current_request_meta_context(srv: McpServer) -> Option<RequestMetaContext> {
+    srv.current_request_meta.clone()
+}
+
+/// Number of active MCP sessions currently registered in `srv`.
+pub fn McpServer.active_session_count(srv: McpServer) -> u64 {
+    srv.sessions.active_session_count()
+}
+
+/// Canonical MCP server capabilities advertised in `initialize` and `server/discover`.
+pub fn server_capabilities() -> std.json.Value {
+    let tools_req = std.json.object()
+    tools_req.push("call", std.json.object().finish())
+
+    let requests_obj = std.json.object()
+    requests_obj.push("tools", tools_req.finish())
+
+    let tasks_cap = std.json.object()
+    tasks_cap.push("list", std.json.object().finish())
+    tasks_cap.push("cancel", std.json.object().finish())
+    tasks_cap.push("requests", requests_obj.finish())
+
+    let caps = std.json.object()
+    caps.push("tools", std.json.object().finish())
+    caps.push("resources", std.json.object().finish())
+    caps.push("prompts", std.json.object().finish())
+    caps.push("tasks", tasks_cap.finish())
+    caps.finish()
+}
+
+/// Build the `server/discover` JSON-RPC result payload without requiring a session.
+pub fn McpServer.discover_result(srv: McpServer) -> std.json.Value {
+    let tool_count = srv.list_tools_for_profile().len()
+    let profile_str = match srv.profile {
+        .Agent => "agent",
+        .Full => "full",
+    }
+
+    let info = std.json.object()
+    info.push("name", iosmux.core.json_str(MCP_SERVER_NAME))
+    info.push("version", iosmux.core.json_str(MCP_SERVER_VERSION))
+
+    let protos = iosmux.core.json_arr([
+        iosmux.core.json_str(MCP_PROTOCOL_VERSION_2026_07_28),
+        iosmux.core.json_str(MCP_PROTOCOL_VERSION_2025_11_25),
+    ])
+
+    let res = std.json.object()
+    res.push("serverInfo", info.finish())
+    res.push("protocolVersions", protos)
+    res.push("capabilities", server_capabilities())
+    res.push("profile", iosmux.core.json_str(profile_str))
+    res.push("toolCount", std.json.Value.from_u64(tool_count))
+    res.push("statelessSupported", std.json.Value.Bool { value: true })
+    res.finish()
+}
+
+/// Handle a zero-handshake `server/discover` JSON-RPC request without creating or entering
+/// any session. Returns `(is_valid_envelope, jsonrpc_response)`.
+pub fn McpServer.handle_discover_request(
+    srv: McpServer,
+    msg: std.json.Value,
+) -> (bool, std.json.Value) {
+    if !msg.is_object() {
+        return (
+            false,
+            jsonrpc_error_response(std.json.Value.Null, -32600i64, "invalid request: expected JSON-RPC object"),
+        )
+    }
+    let raw_id = match json_get_val(msg, "id") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    if json_get_str(msg, "jsonrpc") != .Some("2.0") {
+        return (
+            false,
+            jsonrpc_error_response(raw_id, -32600i64, "invalid request: jsonrpc must be \"2.0\""),
+        )
+    }
+    let id_opt = json_get_val(msg, "id")
+    let .Some(id) = id_opt else {
+        return (
+            false,
+            jsonrpc_error_response(std.json.Value.Null, -32600i64, "invalid request: missing required non-null `id`"),
+        )
+    }
+    if !is_valid_jsonrpc_id(id) {
+        return (
+            false,
+            jsonrpc_error_response(std.json.Value.Null, -32600i64, "invalid request: missing required non-null `id`"),
+        )
+    }
+    let params = match json_get_val(msg, "params") {
+        .Some(p) => p,
+        .None => std.json.Value.Null,
+    }
+    match parse_request_meta_context(params) {
+        .Ok(_) => (true, jsonrpc_ok_response(id, srv.discover_result())),
+        .Err(err_msg) => (false, jsonrpc_error_response(id, -32602i64, err_msg)),
+    }
 }
 
 priv fn McpServer.invalidate_tool_cache(mut srv: McpServer) {
@@ -584,6 +824,16 @@ pub fn McpServer.release_session(
     rep
 }
 
+/// Release all currently active sessions and their tracked device leases.
+pub fn McpServer.release_all_sessions(
+    mut srv: McpServer,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let active_ids = srv.sessions.all_session_ids()
+    for i in 0u64..active_ids.len() {
+        let _ = srv.release_session(active_ids[i])
+    }
+}
+
 // =============================================================================
 // Tool catalog filtering (McpProfile + enabled_groups)
 // =============================================================================
@@ -678,44 +928,44 @@ priv fn negotiate_protocol_version(params: std.json.Value) -> str {
             }
         }
     }
-    SUPPORTED_PROTOCOL_VERSIONS[0u64]
+    MCP_PROTOCOL_VERSION_2025_11_25
 }
 
-priv fn build_initialize_result(params: std.json.Value) -> std.json.Value {
-    let version = negotiate_protocol_version(params)
-
-    let caps = std.json.object()
-    caps.push("tools", std.json.object().finish())
-    caps.push("resources", std.json.object().finish())
-    caps.push("prompts", std.json.object().finish())
-
+priv fn build_initialize_result(version: str) -> std.json.Value {
     let info = std.json.object()
     info.push("name", iosmux.core.json_str(MCP_SERVER_NAME))
     info.push("version", iosmux.core.json_str(MCP_SERVER_VERSION))
 
     let res = std.json.object()
     res.push("protocolVersion", iosmux.core.json_str(version))
-    res.push("capabilities", caps.finish())
+    res.push("capabilities", server_capabilities())
     res.push("serverInfo", info.finish())
     res.finish()
 }
 
-priv fn tool_error_result_envelope(err_json_text: str) -> std.json.Value {
-    let block = std.json.object()
-    block.push("type", iosmux.core.json_str("text"))
-    block.push("text", iosmux.core.json_str(err_json_text))
-
+pub fn build_tool_call_result(
+    content: Vec<std.json.Value>,
+    is_error: bool,
+    is_2026: bool,
+) -> std.json.Value {
     let res = std.json.object()
-    res.push("content", iosmux.core.json_arr([block.finish()]))
-    res.push("isError", std.json.Value.Bool { value: true })
+    if is_2026 {
+        res.push("resultType", iosmux.core.json_str("complete"))
+    }
+    res.push("content", iosmux.core.json_arr(content))
+    res.push("isError", std.json.Value.Bool { value: is_error })
     res.finish()
 }
 
-priv fn tool_ok_result_envelope(out: ToolOutput) -> std.json.Value {
-    let res = std.json.object()
-    res.push("content", iosmux.core.json_arr(out.content))
-    res.push("isError", std.json.Value.Bool { value: false })
-    res.finish()
+priv fn tool_error_result_envelope(err_json_text: str, is_2026: bool) -> std.json.Value {
+    let block = std.json.object()
+    block.push("type", iosmux.core.json_str("text"))
+    block.push("text", iosmux.core.json_str(err_json_text))
+    build_tool_call_result([block.finish()], true, is_2026)
+}
+
+priv fn tool_ok_result_envelope(out: ToolOutput, is_2026: bool) -> std.json.Value {
+    build_tool_call_result(out.content, false, is_2026)
 }
 
 priv fn append_jsonl_safe(path: str, line: str) needs { std.sys.Fs, iosmux.sys.Native } {
@@ -802,14 +1052,12 @@ priv fn McpServer.record_tool_invocation(
     }
 }
 
-priv fn McpServer.handle_tool_call(
+/// Validate tool existence, profile/group visibility, and JSON Schema argument constraints.
+pub fn McpServer.validate_tool_call(
     mut srv: McpServer,
-    session_id: str,
     name: str,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
-    let sid = srv.sessions.get_or_create_session(session_id)
-
+) fails { iosmux.mcp.validator.ToolError } {
     srv.ensure_all_tool_defs_cached()
     let is_known = match srv.cached_all_tool_names {
         .Some(names) => names.contains(name),
@@ -820,13 +1068,11 @@ priv fn McpServer.handle_tool_call(
             .Some(names) => names.clone(),
             .None => [],
         }
-        let err = iosmux.mcp.validator.ToolError.unknown_tool(name, known_names)
-        return tool_error_result_envelope(err.to_mcp_json_string())
+        fail iosmux.mcp.validator.ToolError.unknown_tool(name, known_names)
     }
 
     if !srv.is_tool_enabled(name) {
-        let err = iosmux.mcp.validator.ToolError.hidden_tool(name)
-        return tool_error_result_envelope(err.to_mcp_json_string())
+        fail iosmux.mcp.validator.ToolError.hidden_tool(name)
     }
 
     let input_schema_opt: Option<std.json.Value> = match srv.cached_all_tool_input_schemas {
@@ -834,16 +1080,17 @@ priv fn McpServer.handle_tool_call(
         .None => .None,
     }
     if input_schema_opt is .Some(input_schema) {
-        let val_err: Option<iosmux.mcp.validator.ToolError> = try {
-            iosmux.mcp.validator.validate_tool_arguments(name, input_schema, args)?
-            .None
-        } catch {
-            e => .Some(e)
-        }
-        if val_err is .Some(ve) {
-            return tool_error_result_envelope(ve.to_mcp_json_string())
-        }
+        iosmux.mcp.validator.validate_tool_arguments(name, input_schema, args)?
     }
+}
+
+priv fn McpServer.execute_validated_tool_call(
+    mut srv: McpServer,
+    session_id: str,
+    name: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let sid = srv.sessions.get_or_create_session(session_id)
 
     // Centralized session-scoped auto-lease enforcement for mutating device operations.
     // (`iosmux_dev` manages its own post-build lease acquisition.)
@@ -873,8 +1120,7 @@ priv fn McpServer.handle_tool_call(
                 }
             }
             if lease_err is .Some(lmsg) {
-                let err = iosmux.mcp.validator.classify_runtime_error(name, lmsg)
-                return tool_error_result_envelope(err.to_mcp_json_string())
+                return .Err { msg: lmsg }
             }
             if lease_opt is .Some(lease) {
                 let _ = srv.sessions.record_lease_if_active(sid, dev_id, lease.fencing_token)
@@ -910,12 +1156,37 @@ priv fn McpServer.handle_tool_call(
     match outcome {
         .Ok { out } => {
             srv.record_tool_invocation(sid, name, args, true, .None, dur_ms)
-            tool_ok_result_envelope(out)
+            .Ok { out }
         }
         .Err { msg } => {
             srv.record_tool_invocation(sid, name, args, false, .Some(msg.clone()), dur_ms)
+            .Err { msg }
+        }
+    }
+}
+
+priv fn McpServer.handle_tool_call(
+    mut srv: McpServer,
+    session_id: str,
+    name: str,
+    args: std.json.Value,
+    is_2026: bool,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let val_err: Option<iosmux.mcp.validator.ToolError> = try {
+        srv.validate_tool_call(name, args)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if val_err is .Some(ve) {
+        return tool_error_result_envelope(ve.to_mcp_json_string(), is_2026)
+    }
+
+    match srv.execute_validated_tool_call(session_id, name, args) {
+        .Ok { out } => tool_ok_result_envelope(out, is_2026),
+        .Err { msg } => {
             let err = iosmux.mcp.validator.classify_runtime_error(name, msg)
-            tool_error_result_envelope(err.to_mcp_json_string())
+            tool_error_result_envelope(err.to_mcp_json_string(), is_2026)
         }
     }
 }
@@ -927,8 +1198,24 @@ pub fn McpServer.handle_jsonrpc_value(
     session_id: str,
     req: std.json.Value,
 ) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    srv.handle_jsonrpc_value_with_protocol(session_id, req, .None)
+}
+
+/// Process a single decoded JSON-RPC 2.0 request or notification value for `session_id`
+/// with an optional transport-level `Mcp-Protocol-Version` header hint.
+pub fn McpServer.handle_jsonrpc_value_with_protocol(
+    mut srv: McpServer,
+    session_id: str,
+    req: std.json.Value,
+    header_protocol_version: Option<str>,
+) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
     if !req.is_object() {
         return .Some(jsonrpc_error_response(std.json.Value.Null, -32600i64, "Invalid Request: expected JSON object"))
+    }
+
+    if json_get_str(req, "method") == .Some("server/discover") {
+        let (_, resp) = srv.handle_discover_request(req)
+        return .Some(resp)
     }
 
     let id_opt = json_get_val(req, "id")
@@ -968,9 +1255,49 @@ pub fn McpServer.handle_jsonrpc_value(
         .None => std.json.object().finish(),
     }
 
+    let meta_ctx = match parse_request_meta_context(params) {
+        .Ok(c) => c,
+        .Err(err_msg) => {
+            return .Some(jsonrpc_error_response(id, -32602i64, err_msg))
+        }
+    }
+
+    let sid = match iosmux.mcp.session.sanitize_session_id(session_id) {
+        .Some(s) => s,
+        .None => iosmux.mcp.session.DEFAULT_SESSION_ID,
+    }
+
+    let (session_protocol_version, is_ephemeral_stateless) = srv.sessions.apply_request_meta(
+        sid,
+        meta_ctx.client_capabilities.clone(),
+        meta_ctx.log_level.clone(),
+    )
+
+    let effective_protocol_version: str = match meta_ctx.protocol_version {
+        .Some(pv) => pv.clone(),
+        .None => match header_protocol_version {
+            .Some(hpv) => {
+                let t = hpv.trim()
+                if t.is_empty() { session_protocol_version.clone() } else { t }
+            }
+            .None => session_protocol_version.clone(),
+        },
+    }
+    let is_2026 = effective_protocol_version == MCP_PROTOCOL_VERSION_2026_07_28
+
     match method {
+        "server/discover" => {
+            .Some(jsonrpc_ok_response(id, srv.discover_result()))
+        }
         "initialize" => {
-            .Some(jsonrpc_ok_response(id, build_initialize_result(params)))
+            let negotiated = negotiate_protocol_version(params)
+            let init_caps: Option<std.json.Value> = match json_get_val(params, "capabilities") {
+                .Some(c) if c.is_object() => .Some(c),
+                _ => .None,
+            }
+            let eff_sid = srv.sessions.get_or_create_session(sid)
+            srv.sessions.apply_initialize_metadata(eff_sid, negotiated, init_caps)
+            .Some(jsonrpc_ok_response(id, build_initialize_result(negotiated)))
         }
         "ping" => {
             .Some(jsonrpc_ok_response(id, std.json.object().finish()))
@@ -981,6 +1308,140 @@ pub fn McpServer.handle_jsonrpc_value(
             let res = std.json.object()
             res.push("tools", iosmux.core.json_arr(tools))
             .Some(jsonrpc_ok_response(id, res.finish()))
+        }
+        "tasks/get" => {
+            let task_id_opt: Option<str> = match json_get_str(params, "taskId") {
+                .Some(s) => {
+                    let t = s.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .None => .None,
+            }
+            let .Some(task_id) = task_id_opt else {
+                return .Some(jsonrpc_error_response(id, -32602i64, "invalid params: `tasks/get` requires string `params.taskId`"))
+            }
+            match srv.tasks.get_task(task_id) {
+                .Ok(summary) => .Some(jsonrpc_ok_response(id, summary)),
+                .Err(err) => .Some(jsonrpc_error_response(id, err.jsonrpc_code(), err.message())),
+            }
+        }
+        "tasks/list" => {
+            let cursor = json_get_str(params, "cursor")
+            let limit_opt: Option<u64> = match json_get_val(params, "limit") {
+                .None => .None,
+                .Some(v) => {
+                    if v.is_null() {
+                        .None
+                    } else {
+                        match json_get_u64(params, "limit") {
+                            .Some(n) => .Some(n),
+                            .None => {
+                                return .Some(jsonrpc_error_response(id, -32602i64, "invalid params: `tasks/list` `limit` must be a positive integer"))
+                            }
+                        }
+                    }
+                }
+            }
+            match srv.tasks.list_tasks(cursor, limit_opt) {
+                .Ok(res) => .Some(jsonrpc_ok_response(id, res)),
+                .Err(err) => .Some(jsonrpc_error_response(id, err.jsonrpc_code(), err.message())),
+            }
+        }
+        "tasks/cancel" => {
+            let task_id_opt: Option<str> = match json_get_str(params, "taskId") {
+                .Some(s) => {
+                    let t = s.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .None => .None,
+            }
+            let .Some(task_id) = task_id_opt else {
+                return .Some(jsonrpc_error_response(id, -32602i64, "invalid params: `tasks/cancel` requires string `params.taskId`"))
+            }
+            match srv.tasks.cancel_task(task_id) {
+                .Ok(pair) => {
+                    if pair.1 is .Some(ephem_sid) {
+                        let _ = srv.release_session(ephem_sid)
+                    }
+                    .Some(jsonrpc_ok_response(id, pair.0))
+                }
+                .Err(err) => .Some(jsonrpc_error_response(id, err.jsonrpc_code(), err.message())),
+            }
+        }
+        "tasks/update" => {
+            let task_id_opt: Option<str> = match json_get_str(params, "taskId") {
+                .Some(s) => {
+                    let t = s.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .None => .None,
+            }
+            let .Some(task_id) = task_id_opt else {
+                return .Some(jsonrpc_error_response(id, -32602i64, "invalid params: `tasks/update` requires string `params.taskId`"))
+            }
+            let status_opt: Option<iosmux.mcp.tasks.TaskStatus> = match json_get_val(params, "status") {
+                .None => .None,
+                .Some(v) => {
+                    if v.is_null() {
+                        .None
+                    } else {
+                        let parsed: Option<iosmux.mcp.tasks.TaskStatus> = match v {
+                            .Str { value } => iosmux.mcp.tasks.TaskStatus.parse(value),
+                            _ => .None,
+                        }
+                        match parsed {
+                            .Some(st) => .Some(st),
+                            .None => {
+                                return .Some(jsonrpc_error_response(id, -32602i64, "invalid params: `tasks/update` `status` must be one of working|input_required|completed|failed|cancelled"))
+                            }
+                        }
+                    }
+                }
+            }
+            let status_msg_opt: Option<str> = match json_get_val(params, "statusMessage") {
+                .None => .None,
+                .Some(v) => {
+                    if v.is_null() {
+                        .None
+                    } else {
+                        match v {
+                            .Str { value } => .Some(value.clone()),
+                            _ => {
+                                return .Some(jsonrpc_error_response(id, -32602i64, "invalid params: `tasks/update` `statusMessage` must be a string"))
+                            }
+                        }
+                    }
+                }
+            }
+            let progress_opt: Option<std.json.Value> = match json_get_val(params, "progress") {
+                .Some(v) if !v.is_null() => .Some(v),
+                _ => .None,
+            }
+            match srv.tasks.update_task(task_id, status_opt, status_msg_opt, progress_opt) {
+                .Ok(pair) => {
+                    if pair.1 is .Some(ephem_sid) {
+                        let _ = srv.release_session(ephem_sid)
+                    }
+                    .Some(jsonrpc_ok_response(id, pair.0))
+                }
+                .Err(err) => .Some(jsonrpc_error_response(id, err.jsonrpc_code(), err.message())),
+            }
+        }
+        "tasks/result" => {
+            let task_id_opt: Option<str> = match json_get_str(params, "taskId") {
+                .Some(s) => {
+                    let t = s.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .None => .None,
+            }
+            let .Some(task_id) = task_id_opt else {
+                return .Some(jsonrpc_error_response(id, -32602i64, "invalid params: `tasks/result` requires string `params.taskId`"))
+            }
+            match srv.tasks.get_task_result(task_id, is_2026) {
+                .Ok(res) => .Some(jsonrpc_ok_response(id, res)),
+                .Err(err) => .Some(jsonrpc_error_response(id, err.jsonrpc_code(), err.message())),
+            }
         }
         "tools/call" => {
             if !params.is_object() {
@@ -996,7 +1457,66 @@ pub fn McpServer.handle_jsonrpc_value(
                 .Some(a) => a,
                 .None => std.json.object().finish(),
             }
-            let result = srv.handle_tool_call(session_id, tool_name, args)
+
+            // Task-augmented execution path for long-running tools when requested via
+            // `params.task` or `params._meta["io.modelcontextprotocol/task"]`.
+            if meta_ctx.task_requested && iosmux.mcp.tasks.is_async_task_tool(tool_name) {
+                let val_err: Option<iosmux.mcp.validator.ToolError> = try {
+                    srv.validate_tool_call(tool_name, args)?
+                    .None
+                } catch {
+                    e => .Some(e)
+                }
+                if val_err is .Some(ve) {
+                    let err_json = ve.to_mcp_json_string()
+                    srv.record_tool_invocation(sid, tool_name, args, false, .Some(err_json.clone()), 0u64)
+                    return .Some(jsonrpc_ok_response(id, tool_error_result_envelope(err_json, is_2026)))
+                }
+
+                let created = srv.tasks.create_task(
+                    tool_name,
+                    sid,
+                    is_ephemeral_stateless,
+                    meta_ctx.task_ttl_ms,
+                )
+                let (task_id, task_summary) = match created {
+                    .Ok(pair) => pair,
+                    .Err(err) => {
+                        return .Some(jsonrpc_error_response(id, err.jsonrpc_code(), err.message()))
+                    }
+                }
+
+                let prev_meta = srv.current_request_meta.clone()
+                srv.current_request_meta = .Some(meta_ctx.clone())
+                let outcome = srv.execute_validated_tool_call(sid, tool_name, args)
+                srv.current_request_meta = prev_meta
+
+                match outcome {
+                    .Ok { out } => {
+                        let final_val = build_tool_call_result(out.content, false, false)
+                        srv.tasks.complete_task(task_id, final_val)
+                    }
+                    .Err { msg } => {
+                        let err_json = iosmux.mcp.validator.classify_runtime_error(tool_name, msg).to_mcp_json_string()
+                        srv.tasks.fail_task(task_id, err_json)
+                    }
+                }
+                if is_ephemeral_stateless {
+                    let _ = srv.release_session(sid)
+                }
+
+                let task_res = std.json.object()
+                if is_2026 {
+                    task_res.push("resultType", iosmux.core.json_str("task"))
+                }
+                task_res.push("task", task_summary)
+                return .Some(jsonrpc_ok_response(id, task_res.finish()))
+            }
+
+            let prev_meta = srv.current_request_meta.clone()
+            srv.current_request_meta = .Some(meta_ctx.clone())
+            let result = srv.handle_tool_call(sid, tool_name, args, is_2026)
+            srv.current_request_meta = prev_meta
             .Some(jsonrpc_ok_response(id, result))
         }
         "resources/list" => {
@@ -1017,7 +1537,7 @@ pub fn McpServer.handle_jsonrpc_value(
                 return .Some(jsonrpc_error_response(id, -32602i64, "Invalid params: empty resource `uri`"))
             }
             let read_res: Result<Vec<std.json.Value>, ResourceReadError> = try {
-                .Ok(srv.read_resource(session_id, trimmed_uri)?)
+                .Ok(srv.read_resource(sid, trimmed_uri)?)
             } catch {
                 e => .Err(e)
             }
@@ -1084,28 +1604,59 @@ priv fn extract_stdio_session_id(req: std.json.Value) -> str {
 
 /// Process a single decoded JSON-RPC 2.0 request and return the wire JSON string directly.
 /// Fast-paths `tools/list` using the pre-serialized catalog cache (`cached_tools_list_result_encoded`)
-/// to avoid cloning/re-encoding ~15–49 tool schemas on every call.
+/// for both `2025-11-25` and `2026-07-28` to avoid cloning/re-encoding ~15–49 tool schemas on every call.
 pub fn McpServer.handle_jsonrpc_encoded(
     mut srv: McpServer,
     session_id: str,
     req: std.json.Value,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    srv.handle_jsonrpc_encoded_with_protocol(session_id, req, .None)
+}
+
+/// Process a single decoded JSON-RPC 2.0 request with an optional `Mcp-Protocol-Version` header
+/// hint and return the wire JSON string directly, preserving the `tools/list` canonical JSON cache.
+pub fn McpServer.handle_jsonrpc_encoded_with_protocol(
+    mut srv: McpServer,
+    session_id: str,
+    req: std.json.Value,
+    header_protocol_version: Option<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
     if req.is_object() {
         if json_get_str(req, "jsonrpc") == .Some("2.0") && json_get_str(req, "method") == .Some("tools/list") {
             if json_get_val(req, "id") is .Some(id) && is_valid_jsonrpc_id(id) {
-                let result_json = srv.cached_tools_list_result_encoded()
-                let id_json = id.encode()
-                let out: str = ""
-                out.push("{\"jsonrpc\":\"2.0\",\"id\":")
-                out.push(id_json)
-                out.push(",\"result\":")
-                out.push(result_json)
-                out.push("}")
-                return .Some(out)
+                let params = match json_get_val(req, "params") {
+                    .Some(p) => p,
+                    .None => std.json.object().finish(),
+                }
+                match parse_request_meta_context(params) {
+                    .Ok(meta_ctx) => {
+                        let sid = match iosmux.mcp.session.sanitize_session_id(session_id) {
+                            .Some(s) => s,
+                            .None => iosmux.mcp.session.DEFAULT_SESSION_ID,
+                        }
+                        let _ = srv.sessions.apply_request_meta(
+                            sid,
+                            meta_ctx.client_capabilities,
+                            meta_ctx.log_level,
+                        )
+                        let result_json = srv.cached_tools_list_result_encoded()
+                        let id_json = id.encode()
+                        let out: str = ""
+                        out.push("{\"jsonrpc\":\"2.0\",\"id\":")
+                        out.push(id_json)
+                        out.push(",\"result\":")
+                        out.push(result_json)
+                        out.push("}")
+                        return .Some(out)
+                    }
+                    .Err(err_msg) => {
+                        return .Some(jsonrpc_error_response(id, -32602i64, err_msg).encode())
+                    }
+                }
             }
         }
     }
-    match srv.handle_jsonrpc_value(session_id, req) {
+    match srv.handle_jsonrpc_value_with_protocol(session_id, req, header_protocol_version) {
         .Some(resp) => .Some(resp.encode()),
         .None => .None,
     }
@@ -1138,6 +1689,11 @@ priv fn process_stdio_line(
     let .Some(req) = req_opt else {
         let err = jsonrpc_error_response(std.json.Value.Null, -32700i64, "Parse error: invalid JSON")
         write_jsonrpc_line_stdout(err)?
+        return
+    }
+    if req.is_object() && json_get_str(req, "method") == .Some("server/discover") {
+        let (_, resp) = srv.handle_discover_request(req)
+        write_jsonrpc_line_stdout(resp)?
         return
     }
     let sid = extract_stdio_session_id(req)

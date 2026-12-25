@@ -1,7 +1,74 @@
 /// `x86sim` CLI command validation, output parsers, plist/app extraction, and file confinement.
 namespace iosmux.driver.x86sim.commands
 
-/// Infer the specific `DeviceKind` for an `x86sim` device from its OS/model strings.
+/// Runtime mode reported via the optional `"kind"` field of `x86sim device list --json`
+/// (`"kind": "retail"` introduced in `x86sim v0.20.0` `#866` for source-built retail iOS/macOS images).
+@derive(std.Eq)
+pub enum X86SimDeviceMode {
+    /// Standard simulator image with full `simctl`/AX IPC support.
+    Simulator,
+    /// Source-built retail iOS/macOS firmware (`x86sim v0.20.0` `#866`); lacks `simctl`/AX IPC.
+    Retail,
+    /// Unrecognized future `"kind"` value preserved verbatim.
+    Other { value: str },
+}
+
+/// Typed entry parsed from `x86sim device list --json`.
+@derive(std.Eq)
+pub struct X86SimListedDevice {
+    pub name: str,
+    pub kind: Option<str> = .None,
+    pub mode: X86SimDeviceMode,
+    pub os: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub state: Option<str> = .None,
+    /// Mapped `iosmux` simulator `DeviceKind`, or `.None` when the device is a retail image
+    /// lacking `simctl`/AX simulator support.
+    pub device_kind: Option<iosmux.core.DeviceKind> = .None,
+    pub supports_simctl_and_ax: bool,
+}
+
+/// Typed result parsed from `x86sim record` / `x86sim io recordVideo` output, safely accepting
+/// optional VFR `frames` / `lost_frames` counters added in `x86sim v0.20.1+` (`#911`).
+@derive(std.Eq)
+pub struct X86SimRecordResult {
+    pub ok: bool,
+    pub path: Option<str> = .None,
+    pub duration_ms: Option<u64> = .None,
+    pub frames: Option<u64> = .None,
+    pub lost_frames: Option<u64> = .None,
+    pub raw: std.json.Value,
+}
+
+/// Parse the optional `"kind"` field from `x86sim device list --json`.
+pub fn parse_x86sim_device_mode(kind: Option<str>) -> X86SimDeviceMode {
+    let .Some(raw) = kind else { return .Simulator }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Simulator
+    }
+    if iosmux.core.eq_ignore_ascii_case(trimmed, "simulator")
+        || iosmux.core.eq_ignore_ascii_case(trimmed, "sim")
+    {
+        return .Simulator
+    }
+    if iosmux.core.eq_ignore_ascii_case(trimmed, "retail") {
+        return .Retail
+    }
+    .Other { value: trimmed }
+}
+
+/// Returns `true` when an optional `x86sim` `"kind"` field denotes a retail iOS/macOS device (`#866`).
+pub fn is_x86sim_retail_kind(kind: Option<str>) -> bool {
+    parse_x86sim_device_mode(kind) is .Retail
+}
+
+/// Returns `true` when a JSON device/phone entry from `x86sim` reports `"kind": "retail"`.
+pub fn is_x86sim_retail_entry(entry: std.json.Value) -> bool {
+    is_x86sim_retail_kind(iosmux.core.json_get_str(entry, "kind"))
+}
+
+/// Infer the specific `DeviceKind` for an `x86sim` simulator from its OS/model strings.
 pub fn classify_x86sim_device_kind(os_or_platform: str, model: str) -> iosmux.core.DeviceKind {
     let os_l = iosmux.core.ascii_lower(os_or_platform)
     let model_l = iosmux.core.ascii_lower(model)
@@ -16,6 +83,258 @@ pub fn classify_x86sim_device_kind(os_or_platform: str, model: str) -> iosmux.co
     } else {
         .X86Sim
     }
+}
+
+/// Classify a device entry from `x86sim device list --json`, returning `.None` for retail
+/// iOS/macOS devices (`"kind": "retail"` in `x86sim v0.20.0` `#866`) so they are never
+/// silently misclassified as full-AX simulators lacking `simctl`/AX IPC.
+pub fn classify_x86sim_device_entry(
+    kind: Option<str>,
+    os_or_platform: str,
+    model: str,
+) -> Option<iosmux.core.DeviceKind> {
+    if is_x86sim_retail_kind(kind) {
+        return .None
+    }
+    let os_l = iosmux.core.ascii_lower(os_or_platform)
+    let model_l = iosmux.core.ascii_lower(model)
+    if os_l.contains("retail") || model_l.contains("retail") || os_l.contains("ikernel") {
+        return .None
+    }
+    .Some(classify_x86sim_device_kind(os_or_platform, model))
+}
+
+priv fn parse_x86sim_device_item(item: std.json.Value) -> Option<X86SimListedDevice> {
+    let name: str = match iosmux.core.json_get_str(item, "name") {
+        .Some(s) => s,
+        .None => match iosmux.core.json_get_str(item, "id") {
+            .Some(s) => s,
+            .None => return .None,
+        },
+    }
+    let kind: Option<str> = match iosmux.core.json_get_str(item, "kind") {
+        .Some(k) => {
+            let kt = k.trim()
+            if kt.is_empty() { .None } else { .Some(kt) }
+        }
+        .None => .None,
+    }
+    let mode = parse_x86sim_device_mode(kind)
+    let os: Option<str> = match iosmux.core.json_get_str(item, "os") {
+        .Some(s) => .Some(s),
+        .None => match iosmux.core.json_get_str(item, "runtime") {
+            .Some(s) => .Some(s),
+            .None => iosmux.core.json_get_str(item, "platform"),
+        },
+    }
+    let model: Option<str> = iosmux.core.json_get_str(item, "model")
+    let state: Option<str> = iosmux.core.json_get_str(item, "state")
+    let os_str: str = match os {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let model_str: str = match model {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let device_kind: Option<iosmux.core.DeviceKind> = classify_x86sim_device_entry(
+        kind,
+        os_str,
+        model_str,
+    )
+    let supports_simctl_and_ax = !(mode is .Retail) && device_kind.is_some()
+    .Some(X86SimListedDevice {
+        name,
+        kind,
+        mode,
+        os,
+        model,
+        state,
+        device_kind,
+        supports_simctl_and_ax,
+    })
+}
+
+priv fn parse_x86sim_device_array(arr: std.json.Value) -> Vec<X86SimListedDevice> {
+    let out: Vec<X86SimListedDevice> = []
+    if !arr.is_array() {
+        return out
+    }
+    for i in 0u64..arr.len() {
+        if arr.at_view(i) is .Some(item) {
+            if parse_x86sim_device_item(item) is .Some(dev) {
+                out.push(move dev)
+            }
+        }
+    }
+    out
+}
+
+/// Parse `x86sim device list --json` output into typed `X86SimListedDevice` entries,
+/// recognizing optional `"kind": "retail"` devices from `x86sim v0.20.0` (`#866`).
+pub fn parse_x86sim_device_list(val: std.json.Value) -> Vec<X86SimListedDevice> {
+    if val.is_array() {
+        return parse_x86sim_device_array(val)
+    }
+    if val.get_view("devices") is .Some(arr) && arr.is_array() {
+        return parse_x86sim_device_array(arr)
+    }
+    if val.get_view("phones") is .Some(arr) && arr.is_array() {
+        return parse_x86sim_device_array(arr)
+    }
+    []
+}
+
+priv fn annotate_device_item(item: std.json.Value) -> std.json.Value {
+    match item {
+        .Object { keys, values } => {
+            let kind_opt: Option<str> = iosmux.core.json_get_str(item, "kind")
+            let os_str: str = match iosmux.core.json_get_str(item, "os") {
+                .Some(s) => s,
+                .None => match iosmux.core.json_get_str(item, "runtime") {
+                    .Some(s) => s,
+                    .None => iosmux.core.json_get_str(item, "platform") ?? "",
+                },
+            }
+            let model_str: str = iosmux.core.json_get_str(item, "model") ?? ""
+
+            let is_retail = is_x86sim_retail_kind(kind_opt)
+            let classified: Option<iosmux.core.DeviceKind> = classify_x86sim_device_entry(
+                kind_opt,
+                os_str,
+                model_str,
+            )
+            let supports_sim = !is_retail && classified.is_some()
+            let iosmux_kind_val: std.json.Value = match classified {
+                .Some(k) => iosmux.core.json_str(k.as_str()),
+                .None => std.json.Value.Null,
+            }
+
+            let b = std.json.object()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "is_retail"
+                    || k == "supports_simctl"
+                    || k == "supports_ax"
+                    || k == "iosmux_kind"
+                {
+                    continue
+                }
+                b.push(k, values[i])
+            }
+            b.push("is_retail", std.json.Value.Bool { value: is_retail })
+            b.push("supports_simctl", std.json.Value.Bool { value: supports_sim })
+            b.push("supports_ax", std.json.Value.Bool { value: supports_sim })
+            b.push("iosmux_kind", iosmux_kind_val)
+            b.finish()
+        }
+        _ => item.clone(),
+    }
+}
+
+priv fn annotate_device_array(arr: std.json.Value) -> std.json.Value {
+    match arr {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                let tagged = annotate_device_item(items[i])
+                out.push(move tagged)
+            }
+            std.json.Value.List { items: out }
+        }
+        _ => arr.clone(),
+    }
+}
+
+/// Non-destructively tag entries in `x86sim device list --json` so retail devices (`#866`)
+/// are explicitly marked (`is_retail: true`, `supports_simctl: false`, `supports_ax: false`,
+/// `iosmux_kind: null`) rather than silently treated as full-AX simulators.
+pub fn annotate_x86sim_device_list(val: std.json.Value) -> std.json.Value {
+    match val {
+        .List { .. } => annotate_device_array(val),
+        .Object { keys, values } => {
+            let b = std.json.object()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if (k == "devices" || k == "phones") && values[i].is_array() {
+                    b.push(k, annotate_device_array(values[i]))
+                } else {
+                    b.push(k, values[i])
+                }
+            }
+            b.finish()
+        }
+        _ => val.clone(),
+    }
+}
+
+/// Parse `x86sim record` / `x86sim io recordVideo` output into `X86SimRecordResult`,
+/// safely accepting optional `frames` and `lost_frames` fields introduced in `x86sim v0.20.1+` (`#911`).
+pub fn parse_x86sim_record_output(raw: str) -> X86SimRecordResult {
+    let val_opt: Option<std.json.Value> = try {
+        .Some(parse_json_tolerant(raw, "x86sim record")?)
+    } catch {
+        _ => .None
+    }
+    match val_opt {
+        .Some(val) => {
+            let ok = iosmux.core.json_get_bool(val, "ok") ?? true
+            let path: Option<str> = match iosmux.core.json_get_str(val, "path") {
+                .Some(s) => .Some(s),
+                .None => match iosmux.core.json_get_str(val, "output") {
+                    .Some(s) => .Some(s),
+                    .None => iosmux.core.json_get_str(val, "file"),
+                },
+            }
+            let duration_ms: Option<u64> = match iosmux.core.json_get_u64(val, "duration_ms") {
+                .Some(ms) => .Some(ms),
+                .None => {
+                    let secs_opt: Option<f64> = match iosmux.core.json_get_f64(val, "duration_secs") {
+                        .Some(d) => .Some(d),
+                        .None => iosmux.core.json_get_f64(val, "duration"),
+                    }
+                    match secs_opt {
+                        .Some(d) => if std.f64.is_finite(d) && d >= 0.0 {
+                            .Some(round_nonneg_f64_u64(d * 1000.0))
+                        } else {
+                            .None
+                        },
+                        .None => .None,
+                    }
+                }
+            }
+            let frames: Option<u64> = iosmux.core.json_get_u64(val, "frames")
+            let lost_frames: Option<u64> = iosmux.core.json_get_u64(val, "lost_frames")
+            X86SimRecordResult {
+                ok,
+                path,
+                duration_ms,
+                frames,
+                lost_frames,
+                raw: val.clone(),
+            }
+        }
+        .None => {
+            let fallback = iosmux.core.json_obj([
+                ("ok", std.json.Value.Bool { value: true }),
+                ("raw", iosmux.core.json_str(raw.trim())),
+            ])
+            X86SimRecordResult {
+                ok: true,
+                path: .None,
+                duration_ms: .None,
+                frames: .None,
+                lost_frames: .None,
+                raw: fallback,
+            }
+        }
+    }
+}
+
+/// Parse `x86sim record` / `x86sim io recordVideo` output as a JSON `Value`, preserving
+/// optional `frames` / `lost_frames` (`v0.20.1+` `#911`) when emitted by `x86sim`.
+pub fn parse_x86sim_record_json(raw: str) -> std.json.Value {
+    parse_x86sim_record_output(raw).raw
 }
 
 pub fn is_sensitive_or_ref_form_key(key: str) -> bool {

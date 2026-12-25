@@ -46,6 +46,120 @@ priv fn ascii_upper(s: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
 }
 
+priv fn cmp_str_lex(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0u64..min_len {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len < bb.len { .Less } else if ab.len > bb.len { .Greater } else { .Equal }
+}
+
+priv fn push_unique_str(mut out: Vec<str>, p: str) {
+    for existing in out {
+        if existing == p {
+            return
+        }
+    }
+    out.push(p.clone())
+}
+
+priv fn path_parent_opt(p: str) -> Option<str> {
+    try {
+        let par = std.path.parent(p)?
+        if par.is_empty() { .None } else { .Some(par) }
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+/// Check that a configured UDID is a single safe path segment before probing
+/// `<runtime_dir>/agent-iphone-*/devices/<udid>` on disk.
+priv fn is_safe_udid_path_segment(udid: str) -> bool {
+    if udid.is_empty() || udid == "." || udid == ".." {
+        return false
+    }
+    let bs: [u8] = udid
+    for b in bs {
+        // Reject '/', '\\', and NUL ('\0')
+        if b == 47u8 || b == 92u8 || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv struct MatchedSocket {
+    mtime_ns: Option<i64>,
+    path: str,
+}
+
+priv fn cmp_matched_socket(a: MatchedSocket, b: MatchedSocket) -> std.Ordering {
+    let ord_time: std.Ordering = match a.mtime_ns {
+        .Some(ta) => match b.mtime_ns {
+            .Some(tb) => if ta > tb { .Less } else if ta < tb { .Greater } else { .Equal },
+            .None => .Less,
+        },
+        .None => match b.mtime_ns {
+            .Some(_) => .Greater,
+            .None => .Equal,
+        },
+    }
+    match ord_time {
+        .Equal => cmp_str_lex(a.path, b.path),
+        other => other,
+    }
+}
+
+/// Discover per-instance `agent-iphone-*/daemon.sock` sockets under `base_dir` that
+/// explicitly own `udid` (verified via `<instance>/devices/<udid>`). Never matches
+/// another device's instance directory.
+priv fn discover_udid_instance_sockets(
+    base_dir: str,
+    udid: str,
+) -> Vec<str> needs { std.sys.Fs, iosmux.sys.Native } {
+    if !is_safe_udid_path_segment(udid) {
+        return []
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(base_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else {
+        return []
+    }
+    let matched: Vec<MatchedSocket> = []
+    for entry in entries {
+        let name = entry.name
+        if !name.starts_with("agent-iphone-") || name.len() <= 13u64 {
+            continue
+        }
+        let dir_path = std.path.join(base_dir, name)
+        let sock_path = std.path.join(dir_path, "daemon.sock")
+        if !(std.sys.Fs.exists(sock_path) ?? false) {
+            continue
+        }
+        let dev_marker = std.path.join(std.path.join(dir_path, "devices"), udid)
+        let dev_mtime: Option<i64> = iosmux.sys.stat_mtime_ns(dev_marker)
+        if dev_mtime is .None {
+            if !(std.sys.Fs.exists(dev_marker) ?? false) {
+                continue
+            }
+        }
+        matched.push(MatchedSocket { mtime_ns: dev_mtime, path: sock_path })
+    }
+    // Prefer the most recently active matching instance, with deterministic path tie-breaker.
+    matched.sort_by(|a, b| cmp_matched_socket(a, b))
+    let out: Vec<str> = Vec.with_capacity<str>(matched.len())
+    for m in matched {
+        out.push(m.path.clone())
+    }
+    out
+}
+
 /// Resolve candidate local `agent-iphone` JSON-RPC 2.0 Unix domain socket paths in priority order.
 ///
 /// Priority:
@@ -53,18 +167,20 @@ priv fn ascii_upper(s: str) -> str {
 /// 2. Per-device `agent_iphone_runtime_dir` + `/daemon.sock` (strict)
 /// 3. `AGENT_IPHONE_SOCKET` env var (strict)
 /// 4. `AGENT_IPHONE_RUNTIME_DIR` env var + `/daemon.sock` (strict)
-/// 5. `$XDG_RUNTIME_DIR/agent-iphone/daemon.sock` (modern `agent-iphone v0.4.x` default)
-/// 6. `$XDG_CACHE_HOME/agent-iphone/daemon.sock` (legacy fallback)
-/// 7. `$HOME/.cache/agent-iphone/daemon.sock` (legacy fallback)
+/// 5. Per-device `$XDG_RUNTIME_DIR/agent-iphone-*/daemon.sock` matching `devices/<udid>`
+/// 6. `$XDG_RUNTIME_DIR/agent-iphone/daemon.sock` (modern `agent-iphone v0.4.x` default)
+/// 7. `$XDG_CACHE_HOME/agent-iphone-*/daemon.sock` (UDID-matched) & `/agent-iphone/daemon.sock`
+/// 8. `$HOME/.cache/agent-iphone-*/daemon.sock` (UDID-matched) & `/agent-iphone/daemon.sock`
 pub fn resolve_agent_iphone_socket_candidates(
     cfg_socket: Option<str>,
     cfg_runtime_dir: Option<str>,
+    udid: Option<str>,
     env_socket: Option<str>,
     env_runtime_dir: Option<str>,
     xdg_runtime_dir: Option<str>,
     xdg_cache_home: Option<str>,
     home: Option<str>,
-) -> Vec<str> {
+) -> Vec<str> needs { std.sys.Fs, iosmux.sys.Native } {
     if clean_opt(cfg_socket) is .Some(s) {
         return [s]
     }
@@ -78,20 +194,94 @@ pub fn resolve_agent_iphone_socket_candidates(
         return [std.path.join(dir, "daemon.sock")]
     }
 
-    let candidates: Vec<str> = Vec.with_capacity<str>(3u64)
+    let clean_udid = clean_opt(udid)
+    let candidates: Vec<str> = Vec.with_capacity<str>(6u64)
+
     if clean_opt(xdg_runtime_dir) is .Some(xdg_runtime) {
-        candidates.push(std.path.join(xdg_runtime, "agent-iphone/daemon.sock"))
+        if clean_udid is .Some(u) {
+            for sock in discover_udid_instance_sockets(xdg_runtime, u) {
+                push_unique_str(mut candidates, sock)
+            }
+        }
+        push_unique_str(mut candidates, std.path.join(xdg_runtime, "agent-iphone/daemon.sock"))
     }
     if clean_opt(xdg_cache_home) is .Some(xdg_cache) {
-        candidates.push(std.path.join(xdg_cache, "agent-iphone/daemon.sock"))
+        if clean_udid is .Some(u) {
+            for sock in discover_udid_instance_sockets(xdg_cache, u) {
+                push_unique_str(mut candidates, sock)
+            }
+        }
+        push_unique_str(mut candidates, std.path.join(xdg_cache, "agent-iphone/daemon.sock"))
     }
     if clean_opt(home) is .Some(h) {
-        candidates.push(std.path.join(h, ".cache/agent-iphone/daemon.sock"))
+        let base = std.path.join(h, ".cache")
+        if clean_udid is .Some(u) {
+            for sock in discover_udid_instance_sockets(base, u) {
+                push_unique_str(mut candidates, sock)
+            }
+        }
+        push_unique_str(mut candidates, std.path.join(base, "agent-iphone/daemon.sock"))
     }
     candidates
 }
 
-priv fn pick_agent_iphone_socket(candidates: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+/// Resolve candidate `usbmuxd` Unix domain socket paths in priority order:
+/// 1. `USBMUXD_SOCKET_ADDRESS` (when pointing to a local path or `UNIX:<path>`)
+/// 2. `<daemon_socket parent>/usbmuxd.sock` (co-located instance usbmuxd bridge)
+/// 3. `$XDG_RUNTIME_DIR/agent-iphone/usbmuxd.sock` (userspace `agent-iphone` usbmuxd)
+/// 4. `/var/run/usbmuxd` (system default)
+/// 5. `/run/usbmuxd` (systemd runtime path)
+pub fn resolve_usbmuxd_socket_candidates(
+    env_usbmuxd_addr: Option<str>,
+    daemon_socket: Option<str>,
+    xdg_runtime_dir: Option<str>,
+) -> Vec<str> {
+    let candidates: Vec<str> = Vec.with_capacity<str>(5u64)
+
+    if clean_opt(env_usbmuxd_addr) is .Some(raw) {
+        let stripped: Option<str> = match iosmux.core.strip_prefix_str(raw, "UNIX:") {
+            .Some(s) => .Some(s),
+            .None => iosmux.core.strip_prefix_str(raw, "unix:"),
+        }
+        if clean_opt(stripped) is .Some(p) {
+            push_unique_str(mut candidates, p)
+        } else if raw.starts_with("/") {
+            push_unique_str(mut candidates, raw)
+        }
+    }
+
+    if daemon_socket is .Some(sock) {
+        if path_parent_opt(sock) is .Some(parent) {
+            push_unique_str(mut candidates, std.path.join(parent, "usbmuxd.sock"))
+        }
+    }
+
+    if clean_opt(xdg_runtime_dir) is .Some(xdg_runtime) {
+        push_unique_str(mut candidates, std.path.join(xdg_runtime, "agent-iphone/usbmuxd.sock"))
+    }
+
+    push_unique_str(mut candidates, "/var/run/usbmuxd")
+    push_unique_str(mut candidates, "/run/usbmuxd")
+    candidates
+}
+
+/// Probe for an active local `usbmuxd` Unix domain socket (system or user-scoped
+/// `agent-iphone` userspace bridge) and return the first existing path.
+pub fn probe_usbmuxd_socket(
+    daemon_socket: Option<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let env_addr = std.sys.Env.var("USBMUXD_SOCKET_ADDRESS")
+    let xdg_runtime = std.sys.Env.var("XDG_RUNTIME_DIR")
+    let candidates = resolve_usbmuxd_socket_candidates(env_addr, daemon_socket, xdg_runtime)
+    for p in candidates {
+        if std.sys.Fs.exists(p) ?? false {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+pub fn pick_agent_iphone_socket(candidates: Vec<str>) -> Option<str> needs { std.sys.Fs } {
     for p in candidates {
         if std.sys.Fs.exists(p) ?? false {
             return .Some(p.clone())
@@ -107,13 +297,14 @@ priv fn pick_agent_iphone_socket(candidates: Vec<str>) -> Option<str> needs { st
 /// Resolve the local `agent-iphone` JSON-RPC 2.0 Unix domain socket path using environment
 /// variables (`AGENT_IPHONE_SOCKET`, `AGENT_IPHONE_RUNTIME_DIR`, `$XDG_RUNTIME_DIR`,
 /// legacy `$XDG_CACHE_HOME` / `$HOME/.cache`).
-pub fn resolve_agent_iphone_socket() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+pub fn resolve_agent_iphone_socket() -> Option<str> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
     let env_socket = std.sys.Env.var("AGENT_IPHONE_SOCKET")
     let env_runtime = std.sys.Env.var("AGENT_IPHONE_RUNTIME_DIR")
     let xdg_runtime = std.sys.Env.var("XDG_RUNTIME_DIR")
     let xdg_cache = std.sys.Env.var("XDG_CACHE_HOME")
     let home = std.sys.Env.var("HOME")
     let candidates = resolve_agent_iphone_socket_candidates(
+        .None,
         .None,
         .None,
         env_socket,
@@ -127,10 +318,11 @@ pub fn resolve_agent_iphone_socket() -> Option<str> needs { std.sys.Env, std.sys
 
 /// Resolve the `agent-iphone` daemon socket for a specific configured USB device,
 /// honoring per-device `agent_iphone_socket` / `agent_iphone_runtime_dir` overrides
-/// before global env vars and XDG runtime/cache defaults.
+/// before global env vars, UDID-matched multi-instance `$XDG_RUNTIME_DIR/agent-iphone-*`
+/// daemons, and XDG runtime/cache defaults.
 pub fn resolve_agent_iphone_socket_for_device(
     cfg: iosmux.core.DeviceConfig,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
     let env_socket = std.sys.Env.var("AGENT_IPHONE_SOCKET")
     let env_runtime = std.sys.Env.var("AGENT_IPHONE_RUNTIME_DIR")
     let xdg_runtime = std.sys.Env.var("XDG_RUNTIME_DIR")
@@ -139,6 +331,7 @@ pub fn resolve_agent_iphone_socket_for_device(
     let candidates = resolve_agent_iphone_socket_candidates(
         cfg.agent_iphone_socket.clone(),
         cfg.agent_iphone_runtime_dir.clone(),
+        cfg.udid.clone(),
         env_socket,
         env_runtime,
         xdg_runtime,

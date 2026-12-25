@@ -30,7 +30,11 @@ pub fn resolve_simbox_bin(explicit: Option<str>) -> str needs { std.sys.Env } {
 ///
 /// Enforces `X86SIM_A64_JITCACHE_AUTOSAVE=0` + `X86SIM_A64_AOT_LIVE=0` on `x86sim < 0.19.1`
 /// (or when the version cannot be parsed) to guard against `#843`, and allows live JIT/AOT
-/// autosave on `x86sim >= 0.19.1`.
+/// autosave on `x86sim >= 0.19.1` (fixed upstream in `#844` + `dynarmic#19` / `#851`).
+///
+/// On `x86sim >= 0.19.1`, also injects `SIMBOX_X86SIM_TAG=v<major>.<minor>.<patch>` so
+/// `simbox v0.5.0` (which pins `x86Sim v0.18.0` by default) does not abort or downgrade
+/// the host's `x86sim` binary.
 pub fn build_simbox_env_for_version(
     ignore_load_limit: bool,
     x86sim_version: Option<iosmux.core.x86sim_version.X86SimVersion>,
@@ -39,6 +43,11 @@ pub fn build_simbox_env_for_version(
     if iosmux.core.x86sim_version.should_disable_shared_jitcache_autosave(.None, x86sim_version) {
         env.push(("X86SIM_A64_JITCACHE_AUTOSAVE", "0"))
         env.push(("X86SIM_A64_AOT_LIVE", "0"))
+    }
+    if x86sim_version is .Some(ver) {
+        if ver.has_pidns_jitcache_tmp_fix() {
+            env.push(("SIMBOX_X86SIM_TAG", "v${ver.major}.${ver.minor}.${ver.patch}"))
+        }
     }
     if ignore_load_limit {
         env.push(("X86SIM_MAX_LOAD", "0"))
@@ -139,6 +148,7 @@ pub fn simbox_exec(
     for kv in base_env {
         let is_guarded = kv.0 == "X86SIM_A64_JITCACHE_AUTOSAVE"
             || kv.0 == "X86SIM_A64_AOT_LIVE"
+            || kv.0 == "SIMBOX_X86SIM_TAG"
             || kv.0 == "SSL_CERT_FILE"
         if is_guarded {
             if std.sys.Env.var(kv.0) is .Some(existing) {
@@ -247,20 +257,130 @@ pub fn simbox_stop(
     simbox_exec(bin, ["stop", device.clone()], false, .Some(60u64))?
 }
 
+priv fn vec_contains_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+/// Build `simbox snap <dir> [--epoch-ms N] --json` arguments (`simbox v0.5.0` has no `--out` flag).
+pub fn build_snap_args(dir: str, epoch_ms: Option<u64>) -> Vec<str> {
+    let args: Vec<str> = ["snap", dir.clone()]
+    if epoch_ms is .Some(ms) {
+        args.push("--epoch-ms")
+        args.push("$ms")
+    }
+    args.push("--json")
+    args
+}
+
+/// Snapshot a simulator state directory into a content-addressed `simbox` world digest.
+pub fn simbox_snap_world(
+    bin: Option<str>,
+    dir: str,
+    epoch_ms: Option<u64>,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args = build_snap_args(dir, epoch_ms)
+    simbox_exec(bin, args, false, .Some(120u64))?
+}
+
+/// Backward-compatible wrapper around `simbox_snap_world`.
+///
+/// Drops the invalid `--out` flag; if `out_world` parses as a decimal `u64` timestamp,
+/// it is forwarded via `--epoch-ms`, otherwise omitted.
 pub fn simbox_snap(
     bin: Option<str>,
     dir: str,
     out_world: str,
 ) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    simbox_exec(bin, ["snap", dir.clone(), "--out", out_world.clone(), "--json"], false, .Some(120u64))?
+    let trimmed = out_world.trim()
+    let epoch_ms: Option<u64> = if trimmed.is_empty() {
+        .None
+    } else {
+        try { .Some(std.num.parse_u64(trimmed)?) } catch { _ => .None }
+    }
+    simbox_snap_world(bin, dir, epoch_ms)?
 }
 
+/// Build `simbox fork <digest> [--label <label>] --json` arguments (`simbox v0.5.0` has no `--out` flag).
+pub fn build_fork_args(digest: str, label: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["fork", digest.clone()]
+    if label is .Some(lbl) {
+        let trimmed = lbl.trim()
+        if !trimmed.is_empty() {
+            args.push("--label")
+            args.push(trimmed)
+        }
+    }
+    args.push("--json")
+    args
+}
+
+/// Fork a `simbox` world digest under an optional human-readable label.
+pub fn simbox_fork_digest(
+    bin: Option<str>,
+    digest: str,
+    label: Option<str>,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args = build_fork_args(digest, label)
+    simbox_exec(bin, args, false, .Some(120u64))?
+}
+
+/// Backward-compatible wrapper around `simbox_fork_digest`.
+///
+/// Treats the third argument (`out_dir`) as the `--label` passed to `simbox fork <digest>`.
 pub fn simbox_fork(
     bin: Option<str>,
     world: str,
     out_dir: str,
 ) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    simbox_exec(bin, ["fork", world.clone(), "--out", out_dir.clone(), "--json"], false, .Some(120u64))?
+    let trimmed = out_dir.trim()
+    let label: Option<str> = if trimmed.is_empty() { .None } else { .Some(trimmed) }
+    simbox_fork_digest(bin, world, label)?
+}
+
+/// Build `simbox verify --spec <spec> --world <world> [--before <before>] [--spec-sha256 <hex>] --json`.
+pub fn build_verify_args(
+    spec: str,
+    world: str,
+    before: Option<str>,
+    spec_sha256: Option<str>,
+) -> Vec<str> {
+    let args: Vec<str> = [
+        "verify",
+        "--spec",
+        spec.clone(),
+        "--world",
+        world.clone(),
+    ]
+    if before is .Some(b) {
+        let trimmed = b.trim()
+        if !trimmed.is_empty() {
+            args.push("--before")
+            args.push(trimmed)
+        }
+    }
+    if spec_sha256 is .Some(sha) {
+        let trimmed = sha.trim()
+        if !trimmed.is_empty() {
+            args.push("--spec-sha256")
+            args.push(trimmed)
+        }
+    }
+    args.push("--json")
+    args
+}
+
+pub fn simbox_verify_with_options(
+    bin: Option<str>,
+    spec: str,
+    world: str,
+    before: Option<str>,
+    spec_sha256: Option<str>,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args = build_verify_args(spec, world, before, spec_sha256)
+    simbox_exec(bin, args, false, .Some(120u64))?
 }
 
 pub fn simbox_verify(
@@ -268,7 +388,7 @@ pub fn simbox_verify(
     spec: str,
     world: str,
 ) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    simbox_exec(bin, ["verify", "--spec", spec.clone(), "--world", world.clone(), "--json"], false, .Some(120u64))?
+    simbox_verify_with_options(bin, spec, world, .None, .None)?
 }
 
 pub fn simbox_diff(
@@ -277,4 +397,245 @@ pub fn simbox_diff(
     world_b: str,
 ) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     simbox_exec(bin, ["diff", world_a.clone(), world_b.clone(), "--json"], false, .Some(120u64))?
+}
+
+/// Build `simbox chaos <world> [--profile <p>] ... --json` arguments (`simbox v0.3.0+`).
+pub fn build_chaos_args(world: str, profile: Option<str>, extra_args: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["chaos"]
+    let tw = world.trim()
+    if !tw.is_empty() {
+        args.push(tw)
+    }
+    if profile is .Some(p) {
+        let tp = p.trim()
+        if !tp.is_empty() {
+            args.push("--profile")
+            args.push(tp)
+        }
+    }
+    for extra in extra_args {
+        args.push(extra.clone())
+    }
+    if !vec_contains_flag(args, "--json") {
+        args.push("--json")
+    }
+    args
+}
+
+pub fn simbox_chaos(
+    bin: Option<str>,
+    world: str,
+    profile: Option<str>,
+    extra_args: Vec<str>,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args = build_chaos_args(world, profile, extra_args)
+    simbox_exec(bin, args, false, .Some(180u64))?
+}
+
+/// Build `simbox equiv <world_a> <world_b> [--spec <spec>] ... --json` arguments (`simbox v0.3.0+`).
+pub fn build_equiv_args(
+    world_a: str,
+    world_b: str,
+    spec: Option<str>,
+    extra_args: Vec<str>,
+) -> Vec<str> {
+    let args: Vec<str> = [
+        "equiv",
+        world_a.clone(),
+        world_b.clone(),
+    ]
+    if spec is .Some(s) {
+        let ts = s.trim()
+        if !ts.is_empty() {
+            args.push("--spec")
+            args.push(ts)
+        }
+    }
+    for extra in extra_args {
+        args.push(extra.clone())
+    }
+    if !vec_contains_flag(args, "--json") {
+        args.push("--json")
+    }
+    args
+}
+
+pub fn simbox_equiv(
+    bin: Option<str>,
+    world_a: str,
+    world_b: str,
+    spec: Option<str>,
+    extra_args: Vec<str>,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args = build_equiv_args(world_a, world_b, spec, extra_args)
+    simbox_exec(bin, args, false, .Some(180u64))?
+}
+
+/// Build `simbox shrink --spec <spec> --world <world> [--trace <trace>] ... --json` arguments (`simbox v0.3.0+`).
+pub fn build_shrink_args(
+    spec: str,
+    world: str,
+    trace: Option<str>,
+    extra_args: Vec<str>,
+) -> Vec<str> {
+    let args: Vec<str> = [
+        "shrink",
+        "--spec",
+        spec.clone(),
+        "--world",
+        world.clone(),
+    ]
+    if trace is .Some(t) {
+        let tt = t.trim()
+        if !tt.is_empty() {
+            args.push("--trace")
+            args.push(tt)
+        }
+    }
+    for extra in extra_args {
+        args.push(extra.clone())
+    }
+    if !vec_contains_flag(args, "--json") {
+        args.push("--json")
+    }
+    args
+}
+
+pub fn simbox_shrink(
+    bin: Option<str>,
+    spec: str,
+    world: str,
+    trace: Option<str>,
+    extra_args: Vec<str>,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args = build_shrink_args(spec, world, trace, extra_args)
+    simbox_exec(bin, args, false, .Some(300u64))?
+}
+
+/// Build `simbox bisect --spec <spec> --good <good> --bad <bad> ... --json` arguments (`simbox v0.3.0+`).
+pub fn build_bisect_args(
+    spec: str,
+    good_world: str,
+    bad_world: str,
+    extra_args: Vec<str>,
+) -> Vec<str> {
+    let args: Vec<str> = [
+        "bisect",
+        "--spec",
+        spec.clone(),
+        "--good",
+        good_world.clone(),
+        "--bad",
+        bad_world.clone(),
+    ]
+    for extra in extra_args {
+        args.push(extra.clone())
+    }
+    if !vec_contains_flag(args, "--json") {
+        args.push("--json")
+    }
+    args
+}
+
+pub fn simbox_bisect(
+    bin: Option<str>,
+    spec: str,
+    good_world: str,
+    bad_world: str,
+    extra_args: Vec<str>,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args = build_bisect_args(spec, good_world, bad_world, extra_args)
+    simbox_exec(bin, args, false, .Some(300u64))?
+}
+
+/// Build `simbox recover-staging [--dry-run] ... --json` arguments (`simbox v0.5.0`).
+pub fn build_recover_staging_args(dry_run: bool, extra_args: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["recover-staging"]
+    if dry_run {
+        args.push("--dry-run")
+    }
+    for extra in extra_args {
+        args.push(extra.clone())
+    }
+    if !vec_contains_flag(args, "--json") {
+        args.push("--json")
+    }
+    args
+}
+
+pub fn simbox_recover_staging(
+    bin: Option<str>,
+    dry_run: bool,
+    extra_args: Vec<str>,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args = build_recover_staging_args(dry_run, extra_args)
+    simbox_exec(bin, args, false, .Some(120u64))?
+}
+
+/// Build `simbox play <trace_or_script> [--device <dev>] ... --json` for sensor/motion replay (`simbox v0.5.0`).
+pub fn build_play_args(
+    trace_or_script: str,
+    device: Option<str>,
+    extra_args: Vec<str>,
+) -> Vec<str> {
+    let args: Vec<str> = ["play", trace_or_script.clone()]
+    if device is .Some(dev) {
+        let td = dev.trim()
+        if !td.is_empty() {
+            args.push("--device")
+            args.push(td)
+        }
+    }
+    for extra in extra_args {
+        args.push(extra.clone())
+    }
+    if !vec_contains_flag(args, "--json") {
+        args.push("--json")
+    }
+    args
+}
+
+pub fn simbox_play(
+    bin: Option<str>,
+    trace_or_script: str,
+    device: Option<str>,
+    extra_args: Vec<str>,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args = build_play_args(trace_or_script, device, extra_args)
+    simbox_exec(bin, args, false, .Some(180u64))?
+}
+
+/// Build `simbox driver <probe|devices|capture|restore|reconcile> ... --json` arguments (`simbox v0.5.0`).
+pub fn build_driver_args(
+    action: str,
+    extra_args: Vec<str>,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let norm = iosmux.core.ascii_lower(action.trim())
+    let valid = norm == "probe"
+        || norm == "devices"
+        || norm == "capture"
+        || norm == "restore"
+        || norm == "reconcile"
+    if !valid {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "unsupported simbox driver action `$action` (expected probe|devices|capture|restore|reconcile)",
+        }
+    }
+    let args: Vec<str> = ["driver", norm]
+    for extra in extra_args {
+        args.push(extra.clone())
+    }
+    if !vec_contains_flag(args, "--json") {
+        args.push("--json")
+    }
+    args
+}
+
+pub fn simbox_driver(
+    bin: Option<str>,
+    action: str,
+    extra_args: Vec<str>,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args = build_driver_args(action, extra_args)?
+    simbox_exec(bin, args, false, .Some(120u64))?
 }

@@ -437,6 +437,115 @@ test "commands defaults bundle id rejects traversal and fill form protects secre
     assert(iosmux.driver.x86sim.X86SimDriver.new(cfg).effective_pixel_scale() == 3.0f32)
 }
 
+test "commands parses and guards v020 retail devices in device list" {
+    let raw = std.json.Value.parse(
+        "{\"devices\":[{\"name\":\"sim-main\",\"model\":\"iPhone 17 Pro\",\"os\":\"iOS 27.3\",\"state\":\"booted\"},{\"name\":\"retail-ios27\",\"kind\":\"retail\",\"model\":\"iPhone 17 Pro\",\"os\":\"iOS 27.2.1\",\"state\":\"off\"},{\"name\":\"watch-sim\",\"kind\":\"simulator\",\"model\":\"Apple Watch Ultra 4\",\"os\":\"watchOS 27.2\",\"state\":\"off\"}]}",
+    )?
+
+    let listed = iosmux.driver.x86sim.commands.parse_x86sim_device_list(raw)
+    assert(listed.len() == 3u64)
+
+    // Standard simulator without explicit kind -> full-AX X86Sim
+    assert(listed[0u64].name == "sim-main")
+    assert(listed[0u64].mode == .Simulator)
+    assert(listed[0u64].device_kind == .Some(.X86Sim))
+    assert(listed[0u64].supports_simctl_and_ax)
+
+    // v0.20.0 `#866` `"kind": "retail"` -> explicitly recognized & guarded (NOT DeviceKind.X86Sim!)
+    assert(listed[1u64].name == "retail-ios27")
+    assert(listed[1u64].kind == .Some("retail"))
+    assert(listed[1u64].mode == .Retail)
+    assert(listed[1u64].device_kind == .None)
+    assert(!listed[1u64].supports_simctl_and_ax)
+
+    // Explicit `"kind": "simulator"` watch -> X86SimWatch
+    assert(listed[2u64].name == "watch-sim")
+    assert(listed[2u64].mode == .Simulator)
+    assert(listed[2u64].device_kind == .Some(.X86SimWatch))
+    assert(listed[2u64].supports_simctl_and_ax)
+
+    // Direct guard helper checks
+    assert(iosmux.driver.x86sim.commands.parse_x86sim_device_mode(.Some("future-mode")) == .Other { value: "future-mode" })
+    assert(iosmux.driver.x86sim.commands.is_x86sim_retail_kind(.Some("retail")))
+    assert(iosmux.driver.x86sim.commands.is_x86sim_retail_kind(.Some(" RETAIL ")))
+    assert(!iosmux.driver.x86sim.commands.is_x86sim_retail_kind(.Some("simulator")))
+    assert(!iosmux.driver.x86sim.commands.is_x86sim_retail_kind(.None))
+    assert(iosmux.driver.x86sim.commands.classify_x86sim_device_entry(.Some("retail"), "iOS 27.2.1", "iPhone 17 Pro") == .None)
+    assert(iosmux.driver.x86sim.commands.classify_x86sim_device_entry(.None, "ikernel-ios-27.2", "iPhone") == .None)
+    assert(iosmux.driver.x86sim.commands.classify_x86sim_device_entry(.None, "ios-27.3", "iPhone Duo") == .Some(.X86SimDuo))
+
+    // Annotated JSON preserves fields and explicitly tags retail vs simulator entries
+    let annotated = iosmux.driver.x86sim.commands.annotate_x86sim_device_list(raw)
+    assert(annotated.get_view("devices") is .Some(_))
+    if annotated.get_view("devices") is .Some(devs) {
+        assert(devs.is_array() && devs.len() == 3u64)
+        if devs.at_view(0u64) is .Some(d0) {
+            assert(iosmux.core.json_get_bool(d0, "is_retail") == .Some(false))
+            assert(iosmux.core.json_get_bool(d0, "supports_simctl") == .Some(true))
+            assert(iosmux.core.json_get_bool(d0, "supports_ax") == .Some(true))
+            assert(iosmux.core.json_get_str(d0, "iosmux_kind") == .Some("x86sim"))
+        } else {
+            assert(false)
+        }
+        if devs.at_view(1u64) is .Some(d1) {
+            assert(iosmux.core.json_get_str(d1, "kind") == .Some("retail"))
+            assert(iosmux.core.json_get_bool(d1, "is_retail") == .Some(true))
+            assert(iosmux.core.json_get_bool(d1, "supports_simctl") == .Some(false))
+            assert(iosmux.core.json_get_bool(d1, "supports_ax") == .Some(false))
+            let k1_is_null = match d1.get_view("iosmux_kind") {
+                .Some(kv) => kv.is_null(),
+                .None => false,
+            }
+            assert(k1_is_null)
+        } else {
+            assert(false)
+        }
+        if devs.at_view(2u64) is .Some(d2) {
+            assert(iosmux.core.json_get_bool(d2, "is_retail") == .Some(false))
+            assert(iosmux.core.json_get_str(d2, "iosmux_kind") == .Some("x86sim_watch"))
+        } else {
+            assert(false)
+        }
+    }
+}
+
+test "commands record video parser accepts v0201 vfr frames and lost frames optionally" {
+    // x86sim v0.20.1+ (`#911`) VFR recording payload with `frames` and `lost_frames`
+    let v0201 = iosmux.driver.x86sim.commands.parse_x86sim_record_output(
+        "{\"ok\":true,\"path\":\"/tmp/clip.mp4\",\"duration_secs\":4.5,\"frames\":214,\"lost_frames\":2}",
+    )
+    assert(v0201.ok)
+    assert(v0201.path == .Some("/tmp/clip.mp4"))
+    assert(v0201.duration_ms == .Some(4500u64))
+    assert(v0201.frames == .Some(214u64))
+    assert(v0201.lost_frames == .Some(2u64))
+    assert(iosmux.core.json_get_u64(v0201.raw, "frames") == .Some(214u64))
+    assert(iosmux.core.json_get_u64(v0201.raw, "lost_frames") == .Some(2u64))
+
+    // Pre-v0.20.1 payload omitting `frames` / `lost_frames`
+    let legacy = iosmux.driver.x86sim.commands.parse_x86sim_record_output(
+        "{\"ok\":true,\"path\":\"/tmp/old.mp4\"}",
+    )
+    assert(legacy.ok)
+    assert(legacy.path == .Some("/tmp/old.mp4"))
+    assert(legacy.frames == .None)
+    assert(legacy.lost_frames == .None)
+
+    // Explicit null fields remain safe
+    let null_fields = iosmux.driver.x86sim.commands.parse_x86sim_record_output(
+        "{\"ok\":true,\"frames\":null,\"lost_frames\":null}",
+    )
+    assert(null_fields.ok)
+    assert(null_fields.frames == .None)
+    assert(null_fields.lost_frames == .None)
+
+    // Plain-text fallback
+    let plain = iosmux.driver.x86sim.commands.parse_x86sim_record_output("recording stopped: /tmp/out.mp4\n")
+    assert(plain.ok)
+    assert(iosmux.core.json_get_str(plain.raw, "raw") == .Some("recording stopped: /tmp/out.mp4"))
+    assert(plain.frames == .None)
+}
+
 // ============================================================================
 // 3. Pool, Launcher, Darlingserver & Jetsam Hygiene Tests (from pool.rs)
 // ============================================================================
@@ -1056,13 +1165,40 @@ test "driver check exit 1 tolerant json parsing" {
 test "driver tuned env sets polaris and io knobs and stream command" {
     provide { std.sys.Host } {
         let drv = iosmux.driver.x86sim.X86SimDriver.new(test_device_config("x86sim"))
-        let envs = drv.tuned_env_pairs()
-        assert(env_pairs_contains(envs, "SIMFB_MAX_INFLIGHT", "1"))
-        assert(env_pairs_contains(envs, "DARLING_RPC_SPIN", "256"))
-        assert(env_pairs_contains(envs, "SIMFB_SURFACE_LOCK", "0"))
-        assert(env_pairs_contains(envs, "SIMFB_COPY_THREADS", "4"))
-        assert(env_pairs_contains(envs, "X86SIM_IO_BOOT_MAX", "400M"))
-        assert(env_pairs_contains(envs, "X86SIM_IO_TEST_MAX", "400M"))
+        let .Some(v19_1) = iosmux.core.x86sim_version.parse_x86sim_version("0.19.1") else { assert(false); return }
+        let .Some(v20_0) = iosmux.core.x86sim_version.parse_x86sim_version("0.20.0") else { assert(false); return }
+        let .Some(v20_0_rc1) = iosmux.core.x86sim_version.parse_x86sim_version("0.20.0-rc1") else { assert(false); return }
+        let .Some(v20_0_dirty) = iosmux.core.x86sim_version.parse_x86sim_version("0.20.0-dirty") else { assert(false); return }
+        let .Some(v20_1) = iosmux.core.x86sim_version.parse_x86sim_version("0.20.1") else { assert(false); return }
+
+        // Legacy `< 0.20.0` (and unknown-legacy `.None` / `0.20.0-rc1`) still injects `SIMFB_COPY_THREADS=4`.
+        let legacy_vers: Vec<Option<iosmux.core.x86sim_version.X86SimVersion>> = [
+            .None,
+            .Some(v19_1.clone()),
+            .Some(v20_0_rc1.clone()),
+        ]
+        for ver in legacy_vers {
+            let envs = drv.tuned_env_pairs_for_version(ver)
+            assert(env_pairs_contains(envs, "SIMFB_MAX_INFLIGHT", "1"))
+            assert(env_pairs_contains(envs, "DARLING_RPC_SPIN", "256"))
+            assert(env_pairs_contains(envs, "SIMFB_SURFACE_LOCK", "0"))
+            assert(env_pairs_contains(envs, "SIMFB_COPY_THREADS", "4"))
+            assert(env_pairs_contains(envs, "X86SIM_IO_BOOT_MAX", "400M"))
+            assert(env_pairs_contains(envs, "X86SIM_IO_TEST_MAX", "400M"))
+        }
+
+        // `>= 0.20.0` (`#896` single-piece ring copy) omits legacy `SIMFB_COPY_THREADS`.
+        let modern_vers: Vec<Option<iosmux.core.x86sim_version.X86SimVersion>> = [
+            .Some(v20_0.clone()),
+            .Some(v20_0_dirty.clone()),
+            .Some(v20_1.clone()),
+        ]
+        for ver in modern_vers {
+            let envs = drv.tuned_env_pairs_for_version(ver)
+            assert(!env_pairs_has_key(envs, "SIMFB_COPY_THREADS"))
+            assert(env_pairs_contains(envs, "SIMFB_MAX_INFLIGHT", "1"))
+            assert(env_pairs_contains(envs, "X86SIM_IO_BOOT_MAX", "400M"))
+        }
 
         let resolved_bin = drv.bin()
         assert(drv.stream_command(.None)? == [resolved_bin.clone(), "serve", "--listen", "127.0.0.1:7380"])
@@ -1161,13 +1297,13 @@ test "driver auto detects installed x86sim version for jitcache guard" {
         let td = std.r#test.TempDir.with_prefix("iosmux-x86sim-ver-")?
         defer std.r#test.TempDir.close_quiet(move td)
 
-        let cases: Vec<(str, str, bool)> = [
-            ("v018", "x86Sim 0.18.0 (Darling abc, userns mode)", true),
-            ("v0190", "x86Sim 0.19.0 (Darling abc, userns mode)", true),
-            ("v0191rc1", "x86Sim 0.19.1-rc1 (Darling abc, userns mode)", true),
-            ("v0191", "x86Sim 0.19.1 (Darling abc, userns mode)", false),
-            ("v0200", "x86Sim 0.20.0 (Darling abc, userns mode)", false),
-            ("garbage", "x86Sim unknown-dev-build", true),
+        let cases: Vec<(str, str, bool, bool)> = [
+            ("v018", "x86Sim 0.18.0 (Darling abc, userns mode)", true, true),
+            ("v0190", "x86Sim 0.19.0 (Darling abc, userns mode)", true, true),
+            ("v0191rc1", "x86Sim 0.19.1-rc1 (Darling abc, userns mode)", true, true),
+            ("v0191", "x86Sim 0.19.1 (Darling abc, userns mode)", false, true),
+            ("v0200", "x86Sim 0.20.0 (Darling abc, userns mode)", false, false),
+            ("garbage", "x86Sim unknown-dev-build", true, true),
         ]
 
         for c in cases {
@@ -1185,6 +1321,7 @@ test "driver auto detects installed x86sim version for jitcache guard" {
             let pairs = drv.tuned_env_pairs()
             assert(env_pairs_contains(pairs, "X86SIM_A64_JITCACHE_AUTOSAVE", "0") == c.2)
             assert(env_pairs_contains(pairs, "X86SIM_A64_AOT_LIVE", "0") == c.2)
+            assert(env_pairs_has_key(pairs, "SIMFB_COPY_THREADS") == c.3)
         }
 
         // Verify explicit override wins over probed version in end-to-end driver.
@@ -1316,5 +1453,60 @@ test "raw launcher upgrade auto refreshes binary path and detected version" {
         let rep2 = drv.health_check()?
         assert(rep2.status is .Ready)
         assert(str_vec_any_contains(rep2.details, "0.20.0"))
+    }
+}
+
+test "driver v020 device list health check retail guard and record video vfr fields" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let td = std.r#test.TempDir.with_prefix("iosmux-x86sim-v020-hygiene-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let mock = td.join("mock-x86sim-v020.sh")?
+        let script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf 'x86Sim 0.20.1 (Darling abc, userns mode)\\n'\n  exit 0\nfi\nif [ \"$1\" = \"device\" ] && [ \"$2\" = \"list\" ]; then\n  printf '{\"devices\":[{\"name\":\"sim-main\",\"model\":\"iPhone 17 Pro\",\"os\":\"iOS 27.3\",\"state\":\"booted\"},{\"name\":\"retail-ios\",\"kind\":\"retail\",\"model\":\"iPhone 17 Pro\",\"os\":\"iOS 27.2.1\",\"state\":\"booted\"}]}\\n'\n  exit 0\nfi\nif [ \"$1\" = \"check\" ]; then\n  printf '{\"ready\":true,\"phones\":[{\"name\":\"retail-ios\",\"kind\":\"retail\",\"model\":\"iPhone 17 Pro\",\"os\":\"iOS 27.2.1\",\"state\":\"booted\"}]}\\n'\n  exit 0\nfi\nif [ \"$1\" = \"record\" ]; then\n  printf '{\"ok\":true,\"path\":\"/tmp/vfr.mp4\",\"duration_secs\":3.2,\"frames\":180,\"lost_frames\":1}\\n'\n  exit 0\nfi\nexit 0\n"
+        make_executable_file(mock, script)?
+
+        let cfg = test_device_config(mock)
+        cfg.udid = .Some("retail-ios")
+        let drv = iosmux.driver.x86sim.X86SimDriver.new(cfg)
+
+        // 1. SIMFB_COPY_THREADS omitted on v0.20.1
+        assert(!env_pairs_has_key(drv.tuned_env_pairs(), "SIMFB_COPY_THREADS"))
+
+        // 2. device_list tags retail device vs simulator cleanly
+        let list = drv.device_list()?
+        assert(list.get_view("devices") is .Some(_))
+        if list.get_view("devices") is .Some(devs) {
+            assert(devs.is_array() && devs.len() == 2u64)
+            if devs.at_view(0u64) is .Some(d0) {
+                assert(iosmux.core.json_get_bool(d0, "is_retail") == .Some(false))
+                assert(iosmux.core.json_get_str(d0, "iosmux_kind") == .Some("x86sim"))
+            } else {
+                assert(false)
+            }
+            if devs.at_view(1u64) is .Some(d1) {
+                assert(iosmux.core.json_get_str(d1, "kind") == .Some("retail"))
+                assert(iosmux.core.json_get_bool(d1, "is_retail") == .Some(true))
+                assert(iosmux.core.json_get_bool(d1, "supports_simctl") == .Some(false))
+                assert(iosmux.core.json_get_bool(d1, "supports_ax") == .Some(false))
+                let k1_is_null = match d1.get_view("iosmux_kind") {
+                    .Some(kv) => kv.is_null(),
+                    .None => false,
+                }
+                assert(k1_is_null)
+            } else {
+                assert(false)
+            }
+        }
+
+        // 3. health_check surfaces Degraded warning for retail device
+        let health = drv.health_check()?
+        assert(health.status is .Degraded)
+        assert(health.summary.contains("retail mode: no simctl/AX"))
+        assert(str_vec_any_contains(health.details, "device_mode=retail"))
+
+        // 4. record_video safely accepts v0.20.1+ `#911` `frames` & `lost_frames`
+        let rec = drv.record_video(.Stop)?
+        assert(iosmux.core.json_get_bool(rec, "ok") == .Some(true))
+        assert(iosmux.core.json_get_u64(rec, "frames") == .Some(180u64))
+        assert(iosmux.core.json_get_u64(rec, "lost_frames") == .Some(1u64))
     }
 }

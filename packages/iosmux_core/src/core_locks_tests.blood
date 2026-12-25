@@ -767,15 +767,15 @@ priv fn linux_probe_base() -> iosmux.core.preflight.HostPreflightProbe {
         }),
         x86sim_installed_version: .Some(iosmux.core.x86sim_version.X86SimVersion {
             major: 0u64,
-            minor: 19u64,
-            patch: 1u64,
+            minor: 20u64,
+            patch: 0u64,
             prerelease: .None,
         }),
         running_x86sim_processes: [
             iosmux.core.preflight.RunningX86SimProcess {
                 pid: 1001u32,
                 role: "sim",
-                version: "0.19.1",
+                version: "0.20.0",
             },
         ],
         x86sim_scopes: [
@@ -924,7 +924,7 @@ test "preflight evaluates healthy, drift/warnings, required failures, and scopes
         iosmux.core.preflight.RunningX86SimProcess { pid: 100u32, role: "serve", version: "0.18.0" },
         iosmux.core.preflight.RunningX86SimProcess { pid: 101u32, role: "sim", version: "0.18.0" },
         iosmux.core.preflight.RunningX86SimProcess { pid: 102u32, role: "sim", version: "0.18.0" },
-        iosmux.core.preflight.RunningX86SimProcess { pid: 103u32, role: "sim", version: "0.19.1" },
+        iosmux.core.preflight.RunningX86SimProcess { pid: 103u32, role: "sim", version: "0.20.0" },
     ]
     let rep_warn = iosmux.core.preflight.evaluate_host_preflight(cfg, false, probe_warn)
     assert(rep_warn.required_failures == 0u64)
@@ -1015,4 +1015,180 @@ test "preflight evaluates healthy, drift/warnings, required failures, and scopes
     }
     let fixes = rep_scopes.host_remediation_actions()
     assert(fixes.len() == 2u64)
+}
+
+// =============================================================================
+// 8. v0.15.0 Config, SimGuard (simslim v0.19.0), and X86SimVersion (v0.20.0) tests
+// =============================================================================
+
+test "v015 config bridge_control_lock simslim_profile warm_idle and vphone fields" {
+    let raw = r#"
+[hosts.macbox]
+transport = "ssh"
+ssh_target = "macbox"
+simslim_profile = "/etc/iosmux/simslim-ci.json"
+warm_idle_secs = 600
+
+[[devices]]
+id = "usb-default"
+driver = "usb"
+kind = "physical_iphone"
+
+[[devices]]
+id = "usb-opt-out"
+driver = "usb"
+kind = "physical_ipad"
+bridge_control_lock = false
+
+[[devices]]
+id = "sim-default"
+driver = "sim"
+kind = "iphone_sim"
+host = "macbox"
+
+[[devices]]
+id = "vphone-mac"
+driver = "vphone"
+kind = "vphone"
+vphone_transport = "vphone-sock"
+vphone_socket = "/tmp/vphone.sock"
+"#
+    let cfg = iosmux.core.IosmuxConfig.from_toml_str(raw)?
+    let .Some(macbox) = cfg.hosts.lookup("macbox") else { assert(false); return }
+    assert(macbox.simslim_profile == .Some("/etc/iosmux/simslim-ci.json"))
+    assert(macbox.warm_idle_secs == .Some(600u64))
+
+    // USB device without bridge_control_lock defaults to true for agent-iphone >= 0.4.33 strict mode.
+    assert(cfg.devices[0u64].bridge_control_lock == .None)
+    assert(cfg.devices[0u64].effective_bridge_control_lock())
+
+    // Explicit bridge_control_lock = false still opts out cleanly.
+    assert(cfg.devices[1u64].bridge_control_lock == .Some(false))
+    assert(!cfg.devices[1u64].effective_bridge_control_lock())
+
+    // Non-USB simulator defaults to false.
+    assert(cfg.devices[2u64].bridge_control_lock == .None)
+    assert(!cfg.devices[2u64].effective_bridge_control_lock())
+
+    // Vphone transport + socket fields deserialize cleanly.
+    assert(cfg.devices[3u64].vphone_transport == .Some("vphone-sock"))
+    assert(cfg.devices[3u64].vphone_socket == .Some("/tmp/vphone.sock"))
+}
+
+test "sim_guard v019 dyld json fb25870208 missing runtime and probe builder" {
+    // simslim v0.19.0 JSON: macOS 27.2.x FB25870208 4x RAM __DATA_CONST bug
+    let fb_bug = iosmux.core.sim_guard.analyze_dyld_shared_cache_probe(
+        "DYLD_CACHE_FILES=present\nSIMSLIM_MEASURE_JSON={\"sharedCacheUnshared\":true,\"dyldCacheMissing\":false}\n",
+    )
+    assert(fb_bug.status == .MissingOrUnshared)
+    let .Some(fb_warn) = fb_bug.warning else { assert(false); return }
+    assert(fb_warn.contains("FB25870208"))
+    assert(fb_warn.contains("27.3+"))
+    assert(fb_warn.contains("26.5"))
+
+    // simslim v0.19.0 JSON: missing cache with specific runtimeId
+    let json_missing = iosmux.core.sim_guard.analyze_dyld_shared_cache_probe(
+        "DYLD_CACHE_FILES=missing\nSIMSLIM_MEASURE_JSON={\"sharedCacheUnshared\":false,\"dyldCacheMissing\":true,\"runtimeId\":\"com.apple.CoreSimulator.SimRuntime.iOS-27-2\"}\n",
+    )
+    assert(json_missing.status == .MissingOrUnshared)
+    let .Some(miss_warn) = json_missing.warning else { assert(false); return }
+    assert(miss_warn.contains("dyld_shared_cache update com.apple.CoreSimulator.SimRuntime.iOS-27-2"))
+
+    // simslim v0.19.0 JSON: iOS 27+ prebuilt shared cache overrides empty legacy dir
+    let ios27_ok = iosmux.core.sim_guard.analyze_dyld_shared_cache_probe(
+        "DYLD_CACHE_FILES=missing\nSIMSLIM_MEASURE_JSON={\"sharedCacheUnshared\":false,\"dyldCacheMissing\":false}\n",
+    )
+    assert(ios27_ok.status == .Ok)
+    assert(ios27_ok.warning == .None)
+
+    // Raw JSON input without SIMSLIM_MEASURE_JSON= prefix
+    let raw_json_ok = iosmux.core.sim_guard.analyze_dyld_shared_cache_probe(
+        "{\"shared_cache_unshared\":false,\"dyld_cache_missing\":false}",
+    )
+    assert(raw_json_ok.status == .Ok)
+
+    let probe_cmd = iosmux.core.sim_guard.build_macos_dyld_cache_probe_shell(
+        .Some("11111111-2222-3333-4444-555555555555"),
+    )
+    assert(probe_cmd.contains("simslim measure 11111111-2222-3333-4444-555555555555 --json"))
+    assert(probe_cmd.contains("RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*"))
+
+    let default_probe = iosmux.core.sim_guard.build_macos_dyld_cache_probe_shell(.None)
+    assert(default_probe == iosmux.core.sim_guard.MACOS_DYLD_CACHE_PROBE_SHELL)
+}
+
+test "sim_guard maps push maps location and linkd to valid simslim categories" {
+    let logs = "Error: com.apple.apsd connection refused\nError: com.apple.geod Mach service unavailable\nError: com.apple.locationd CoreLocation failed\nError: com.apple.linkd XPC connection invalidated\n"
+    let diag = iosmux.core.sim_guard.diagnose_disabled_daemon_logs(logs, [])
+    assert(diag.findings.len() == 4u64)
+    assert(diag.recommended_simslim_except.contains("store"))
+    assert(diag.recommended_simslim_except.contains("apps"))
+    assert(diag.recommended_simslim_except.contains("widgets"))
+    assert(!diag.recommended_simslim_except.contains("push"))
+    assert(!diag.recommended_simslim_except.contains("maps"))
+    assert(!diag.recommended_simslim_except.contains("location"))
+    assert(diag.recommended_x86sim_needs.contains("location"))
+    assert(diag.recommended_x86sim_needs.contains("maps"))
+}
+
+test "sim_guard parses simslim auto report json and excludes photos from except" {
+    let cmd = iosmux.core.sim_guard.build_simslim_auto_report_command("ABCD-1234", 120u64)
+    let expected_cmd: Vec<str> = ["simslim", "auto", "report", "ABCD-1234", "--since", "120s", "--json"]
+    assert(cmd == expected_cmd)
+
+    let raw = r#"{
+        "udid": "ABCD-1234",
+        "sinceSecs": 120,
+        "wakeups": [
+            {"label": "com.apple.storekitd", "category": "store", "count": 3, "lastSeen": "2026-12-25T10:00:00Z"},
+            {"label": "com.apple.chronod", "category": "widgets", "count": 2},
+            {"label": "com.apple.assetsd", "category": "photos", "count": 5}
+        ]
+    }"#
+    let rep = iosmux.core.sim_guard.parse_simslim_auto_report(raw)?
+    assert(rep.udid == .Some("ABCD-1234"))
+    assert(rep.since_secs == .Some(120u64))
+    assert(rep.total_wakeups == 10u64)
+    assert(rep.wakeups.len() == 3u64)
+    let expected_except: Vec<str> = ["store", "widgets"]
+    assert(rep.recommended_simslim_except == expected_except)
+    assert(rep.wakeups[0u64].last_seen == .Some("2026-12-25T10:00:00Z"))
+
+    // Reject empty and malformed JSON
+    let empty_err = try {
+        let _ = iosmux.core.sim_guard.parse_simslim_auto_report("   ")?
+        false
+    } catch { _ => true }
+    assert(empty_err)
+
+    let bad_err = try {
+        let _ = iosmux.core.sim_guard.parse_simslim_auto_report("{not json")?
+        false
+    } catch { _ => true }
+    assert(bad_err)
+}
+
+test "x86sim_version recommended min version and upgrade advisory cover 020 features" {
+    let .Some(v19_0) = iosmux.core.x86sim_version.parse_x86sim_version("0.19.0") else { assert(false); return }
+    let .Some(v19_1) = iosmux.core.x86sim_version.parse_x86sim_version("0.19.1") else { assert(false); return }
+    let .Some(v20_rc) = iosmux.core.x86sim_version.parse_x86sim_version("0.20.0-rc1") else { assert(false); return }
+    let .Some(v20) = iosmux.core.x86sim_version.parse_x86sim_version("0.20.0") else { assert(false); return }
+    let .Some(v20_dirty) = iosmux.core.x86sim_version.parse_x86sim_version("0.20.0-dirty") else { assert(false); return }
+
+    assert(!v19_0.meets_recommended_min())
+    assert(v19_0.upgrade_advisory() == .None)
+
+    assert(!v19_1.meets_recommended_min())
+    assert(!v19_1.has_basic_jetsam_pruning())
+    let .Some(adv) = v19_1.upgrade_advisory() else { assert(false); return }
+    assert(adv.contains("#910"))
+    assert(adv.contains("darlingserver#17"))
+    assert(adv.contains("#909"))
+    assert(adv.contains("-27%"))
+
+    assert(!v20_rc.meets_recommended_min())
+    assert(v20.meets_recommended_min())
+    assert(v20.has_basic_jetsam_pruning())
+    assert(v20.upgrade_advisory() == .None)
+    assert(v20_dirty.meets_recommended_min())
 }

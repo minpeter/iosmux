@@ -106,6 +106,9 @@ pub struct EphemeralCloneRef {
     pub clone_udid: str,
 }
 
+/// Baseline MCP protocol version preserved as default for full backward compatibility.
+pub const DEFAULT_PROTOCOL_VERSION: str = "2025-11-25"
+
 /// Fully isolated mutable state belonging to a single MCP session.
 pub struct SessionState {
     pub session_id: str,
@@ -137,6 +140,16 @@ pub struct SessionState {
     pub closing: bool = false,
     /// Monotonic flag set once drain finishes and teardown finalizes heartbeats and leases.
     pub finalized: bool = false,
+    /// Negotiated MCP protocol version for this session (`"2025-11-25"` by default, or
+    /// `"2026-07-28"` when negotiated via `initialize` or stateless 2026-07-28 requests).
+    pub protocol_version: str = DEFAULT_PROTOCOL_VERSION,
+    /// Client capabilities declared during `initialize` or via `_meta`.
+    pub client_capabilities: Option<std.json.Value> = .None,
+    /// Requested MCP log level (RFC 5424 severity), when set.
+    pub log_level: Option<str> = .None,
+    /// Whether this session is an ephemeral per-request stateless HTTP session that tears down
+    /// immediately once its request (or spawned task) finishes.
+    pub ephemeral_stateless: bool = false,
 }
 
 pub fn SessionState.new(
@@ -370,6 +383,74 @@ pub fn SessionRegistry.active_session_count(r: SessionRegistry) -> u64 {
 
 pub fn SessionRegistry.all_session_ids(r: SessionRegistry) -> Vec<str> {
     r.sessions.keys()
+}
+
+/// Return the negotiated MCP protocol version for `session_id` (defaults to `"2025-11-25"`).
+pub fn SessionRegistry.protocol_version(r: SessionRegistry, session_id: str) -> str {
+    match r.sessions.get_view(session_id) {
+        .Some(st) => st.protocol_version.clone(),
+        .None => DEFAULT_PROTOCOL_VERSION,
+    }
+}
+
+/// Return whether `session_id` is an ephemeral stateless HTTP session.
+pub fn SessionRegistry.is_ephemeral_stateless(r: SessionRegistry, session_id: str) -> bool {
+    match r.sessions.get_view(session_id) {
+        .Some(st) => st.ephemeral_stateless,
+        .None => false,
+    }
+}
+
+/// Mark `session_id` as an ephemeral stateless session with `protocol_version`.
+pub fn SessionRegistry.set_ephemeral_stateless(
+    mut r: SessionRegistry,
+    session_id: str,
+    protocol_version: str,
+    ephemeral: bool,
+) {
+    let .Some(st) = r.sessions.remove(session_id) else { return }
+    st.protocol_version = protocol_version.clone()
+    st.ephemeral_stateless = ephemeral
+    r.sessions.insert(session_id.clone(), move st)
+}
+
+/// Persist negotiated protocol version and optional client capabilities from `initialize`.
+pub fn SessionRegistry.apply_initialize_metadata(
+    mut r: SessionRegistry,
+    session_id: str,
+    negotiated_version: str,
+    client_capabilities: Option<std.json.Value>,
+) {
+    let .Some(st) = r.sessions.remove(session_id) else { return }
+    st.protocol_version = negotiated_version.clone()
+    if client_capabilities is .Some(caps) {
+        st.client_capabilities = .Some(caps.clone())
+    }
+    r.sessions.insert(session_id.clone(), move st)
+}
+
+/// Touch an active session (if bound), apply optional per-request `_meta` capabilities/log level,
+/// and return `(session_protocol_version, ephemeral_stateless)`.
+pub fn SessionRegistry.apply_request_meta(
+    mut r: SessionRegistry,
+    session_id: str,
+    client_capabilities: Option<std.json.Value>,
+    log_level: Option<str>,
+) -> (str, bool) needs { iosmux.sys.Native } {
+    let .Some(st) = r.sessions.remove(session_id) else {
+        return (DEFAULT_PROTOCOL_VERSION, false)
+    }
+    st.touch()
+    if client_capabilities is .Some(caps) {
+        st.client_capabilities = .Some(caps.clone())
+    }
+    if log_level is .Some(lvl) {
+        st.log_level = .Some(lvl.clone())
+    }
+    let pv = st.protocol_version.clone()
+    let ephem = st.ephemeral_stateless
+    r.sessions.insert(session_id.clone(), move st)
+    (pv, ephem)
 }
 
 /// Update session defaults (`device_id`, `bundle_id`, `record_path`) if the session is active.

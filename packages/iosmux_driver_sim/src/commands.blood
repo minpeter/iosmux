@@ -6,6 +6,7 @@ pub const DEFAULT_HOST_SHELL_TIMEOUT_SECS: u64 = 90u64
 pub const DEFAULT_PREPARE_SHELL_TIMEOUT_SECS: u64 = 240u64
 pub const DEFAULT_BUILD_SHELL_TIMEOUT_SECS: u64 = 600u64
 pub const DEFAULT_XCTEST_SHELL_TIMEOUT_SECS: u64 = 900u64
+pub const DEFAULT_SIMSLIM_BOOT_TIMEOUT_SECS: u64 = 180u64
 pub const HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS: u64 = 5u64
 pub const HEALTH_CHECK_SHELL_TIMEOUT_SECS: u64 = 12u64
 
@@ -278,12 +279,63 @@ pub fn probe_cold_boot_lock_state(host_name: str) -> str needs { std.sys.Env, st
 // simctl command builders & parsers
 // -----------------------------------------------------------------------------
 
-pub fn build_simslim_cmd(
-    udid: str,
-    mode: iosmux.core.SimslimMode,
+/// Validate a `simslim --profile <profile>` value to prevent shell or CLI-flag injection.
+pub fn validate_simslim_profile(profile: str) -> str fails { iosmux.core.IosmuxError } {
+    let trimmed = profile.trim()
+    if trimmed.is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "simslim_profile must not be empty",
+        }
+    }
+    if trimmed.starts_with("-") {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid simslim_profile `$trimmed`: must not start with `-`",
+        }
+    }
+    if trimmed.contains("..") {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid simslim_profile `$trimmed`: path traversal `..` is not allowed",
+        }
+    }
+    let bs: [u8] = trimmed
+    for b in bs {
+        let ok = iosmux.core.is_ascii_alnum(b)
+            || b == 46u8 // '.'
+            || b == 95u8 // '_'
+            || b == 45u8 // '-'
+            || b == 47u8 // '/'
+            || b == 58u8 // ':'
+            || b == 64u8 // '@'
+        if !ok {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid simslim_profile `$trimmed`: contains disallowed characters or shell metacharacters",
+            }
+        }
+    }
+    trimmed
+}
+
+pub fn effective_simslim_boot_timeout_secs(host: iosmux.core.HostConfig) -> u64 {
+    if host.boot_timeout_secs == 0u64 {
+        DEFAULT_SIMSLIM_BOOT_TIMEOUT_SECS
+    } else if host.boot_timeout_secs < 30u64 {
+        30u64
+    } else if host.boot_timeout_secs > 600u64 {
+        600u64
+    } else {
+        host.boot_timeout_secs
+    }
+}
+
+pub fn build_simslim_flags(
     except: Vec<str>,
-) -> str {
-    let u = iosmux.core.shell.shell_escape(udid)
+    profile: Option<str>,
+) -> str fails { iosmux.core.IosmuxError } {
+    let flags: str = ""
+    if profile is .Some(raw_profile) {
+        let valid = validate_simslim_profile(raw_profile)?
+        flags.push(" --profile ${iosmux.core.shell.shell_escape(valid)}")
+    }
     let cleaned: Vec<str> = []
     for s in except {
         let t = s.trim()
@@ -292,17 +344,107 @@ pub fn build_simslim_cmd(
         }
     }
     let except_csv = std.text.join(cleaned, ",")
-    let except_flag = if except_csv.is_empty() {
-        ""
+    if !except_csv.is_empty() {
+        flags.push(" --except ${iosmux.core.shell.shell_escape(except_csv)}")
+    }
+    flags
+}
+
+/// Build a `simslim v0.19.0` command for either an already-booted or shutdown simulator.
+///
+/// - Already booted (`already_booted == true`): uses `--no-reboot` (`simslim auto --udid <U> --no-reboot`
+///   or `simslim on --udid <U> --no-reboot`) so it never triggers an expensive reboot.
+/// - Shutdown (`already_booted == false`): uses `simslim on --udid <U> --no-boot` to slim offline
+///   BEFORE `xcrun simctl boot <U>`, preventing double-boots.
+pub fn build_simslim_cmd(
+    udid: str,
+    mode: iosmux.core.SimslimMode,
+    except: Vec<str>,
+    profile: Option<str>,
+    boot_timeout_secs: u64,
+    already_booted: bool,
+) -> str fails { iosmux.core.IosmuxError } {
+    if mode == iosmux.core.SimslimMode.Off {
+        return "true"
+    }
+    let u = iosmux.core.shell.shell_escape(udid)
+    let flags = build_simslim_flags(except, profile)?
+    let timeout = if boot_timeout_secs == 0u64 {
+        DEFAULT_SIMSLIM_BOOT_TIMEOUT_SECS
+    } else if boot_timeout_secs < 30u64 {
+        30u64
+    } else if boot_timeout_secs > 600u64 {
+        600u64
     } else {
-        let esc = iosmux.core.shell.shell_escape(except_csv)
-        " --except $esc"
+        boot_timeout_secs
     }
-    match mode {
-        .Auto => "simslim auto $u$except_flag 2>/dev/null || simslim on $u --no-reboot$except_flag 2>/dev/null || true",
-        .Manual => "simslim on $u --no-reboot$except_flag 2>/dev/null || true",
-        .Off => "true",
+    let env_prefix = "SIMSLIM_BOOT_TIMEOUT=$timeout"
+
+    if already_booted {
+        match mode {
+            .Auto => "$env_prefix simslim auto --udid $u --no-reboot$flags 2>/dev/null || $env_prefix simslim on --udid $u --no-reboot$flags 2>/dev/null || true",
+            .Manual => "$env_prefix simslim on --udid $u --no-reboot$flags 2>/dev/null || true",
+            .Off => "true",
+        }
+    } else {
+        // Shutdown simulator: slim offline BEFORE `xcrun simctl boot` to prevent double-boot!
+        "$env_prefix simslim on --udid $u --no-boot$flags 2>/dev/null || true"
     }
+}
+
+/// Build the combined `simslim` + `xcrun simctl boot` + `bootstatus -b` shell fragment for
+/// `SimDriver.prepare`.
+pub fn build_prepare_boot_and_slim_script(
+    udid: str,
+    host: iosmux.core.HostConfig,
+    already_booted: bool,
+) -> str fails { iosmux.core.IosmuxError } {
+    let u = iosmux.core.shell.shell_escape(udid)
+    if host.simslim_mode == iosmux.core.SimslimMode.Off {
+        return "xcrun simctl boot $u 2>/dev/null || true; xcrun simctl bootstatus $u -b"
+    }
+    let timeout = effective_simslim_boot_timeout_secs(host)
+    let profile = host.simslim_profile.clone()
+    if already_booted {
+        let simslim_booted = build_simslim_cmd(
+            udid,
+            host.simslim_mode,
+            host.simslim_except,
+            profile,
+            timeout,
+            true,
+        )?
+        "export SIMSLIM_BOOT_TIMEOUT=$timeout; (command -v simslim >/dev/null 2>&1 && { $simslim_booted; }) || true; xcrun simctl boot $u 2>/dev/null || true; xcrun simctl bootstatus $u -b"
+    } else {
+        // Shutdown simulator: run `simslim on --udid <udid> --no-boot` BEFORE `xcrun simctl boot`
+        // to prevent double-boot; in `Auto` mode also register `simslim auto --udid <udid> --no-reboot`
+        // once booted.
+        let pre_boot_slim = build_simslim_cmd(
+            udid,
+            host.simslim_mode,
+            host.simslim_except,
+            profile.clone(),
+            timeout,
+            false,
+        )?
+        let post_boot_auto = if host.simslim_mode == iosmux.core.SimslimMode.Auto {
+            let flags = build_simslim_flags(host.simslim_except, profile)?
+            "; (command -v simslim >/dev/null 2>&1 && SIMSLIM_BOOT_TIMEOUT=$timeout simslim auto --udid $u --no-reboot$flags 2>/dev/null) || true"
+        } else {
+            ""
+        }
+        "export SIMSLIM_BOOT_TIMEOUT=$timeout; (command -v simslim >/dev/null 2>&1 && { $pre_boot_slim; }) || true; xcrun simctl boot $u 2>/dev/null || true; xcrun simctl bootstatus $u -b$post_boot_auto"
+    }
+}
+
+/// Build a shell-escaped `simslim auto report <udid> --since <N>s --json` command (`simslim v0.19.0+`).
+pub fn build_simslim_auto_report_script(udid: str, since_secs: u64) -> str {
+    let argv = iosmux.core.sim_guard.build_simslim_auto_report_command(udid, since_secs)
+    let esc: Vec<str> = Vec.with_capacity<str>(argv.len())
+    for a in argv {
+        esc.push(iosmux.core.shell.shell_escape(a))
+    }
+    std.text.join(esc, " ")
 }
 
 pub fn build_logs_script(udid: str, bundle_id: Option<str>, lines: u64) -> str {

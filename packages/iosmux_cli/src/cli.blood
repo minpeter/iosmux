@@ -606,18 +606,41 @@ pub enum EphemeralAction {
         kind: str,
         pid: Option<u32>,
         reconcile_orphans: bool,
+        app_affinity: Option<str>,
+        warm_idle_secs: Option<u64>,
     },
     Checkin {
         host: Option<str>,
         udid: str,
         owner: Option<str>,
         force: bool,
+        installed_apps: Vec<str>,
+        warm_idle_secs: Option<u64>,
     },
     List { host: Option<str> },
     Gc {
         host: Option<str>,
         reconcile_orphans: bool,
     },
+    EvictWarm {
+        host: str,
+        max_evict: Option<u64>,
+    },
+}
+
+@derive(std.Eq)
+pub struct ArtifactResignArgs {
+    pub input: str,
+    pub output: str,
+    pub p12: Option<str> = .None,
+    pub p12_password_env: Option<str> = .None,
+    pub mobileprovision: Option<str> = .None,
+    pub bundle_id: Option<str> = .None,
+    pub bundle_name: Option<str> = .None,
+    pub codesign_identity: Option<str> = .None,
+    pub zsign_bin: Option<str> = .None,
+    pub backend: str = "auto",
+    pub rxc_bin: Option<str> = .None,
 }
 
 @derive(std.Eq)
@@ -626,17 +649,7 @@ pub enum ArtifactAction {
     Size { path: str },
     Pack { app_dir: str, out_ipa: str },
     Unpack { ipa: str, out_dir: str },
-    Resign {
-        input: str,
-        output: str,
-        p12: Option<str>,
-        p12_password_env: Option<str>,
-        mobileprovision: Option<str>,
-        bundle_id: Option<str>,
-        bundle_name: Option<str>,
-        codesign_identity: Option<str>,
-        zsign_bin: Option<str>,
-    },
+    Resign { args: ArtifactResignArgs },
 }
 
 @derive(std.Eq)
@@ -645,6 +658,48 @@ pub enum FarmAction {
     Uhubctl { ssh_host: Option<str>, action: UhubctlAction },
     Netmuxd { host: str, port: u16, disable_unix: bool },
     Pmd3 { bin: Option<str>, action: Pmd3Action },
+    Tunneld {
+        host: str,
+        port: u16,
+        upstream: Vec<str>,
+        run: bool,
+        bin: Option<str>,
+    },
+    Ddi {
+        udid: Option<str>,
+        replace: bool,
+        print_only: bool,
+        bin: Option<str>,
+    },
+    ScreenRecord {
+        out: Option<str>,
+        udid: Option<str>,
+        duration_secs: Option<u64>,
+        codec: Option<str>,
+        cleanup: bool,
+        run: bool,
+        bin: Option<str>,
+    },
+    ThermalStandby {
+        udid: Option<str>,
+        run: bool,
+        bin: Option<str>,
+    },
+    WebinspectorCdp {
+        udid: Option<str>,
+        host: Option<str>,
+        port: Option<u16>,
+        run: bool,
+        bin: Option<str>,
+    },
+    Gps {
+        action: Option<str>,
+        lat: Option<f64>,
+        lon: Option<f64>,
+        udid: Option<str>,
+        backend: Option<str>,
+        device: Option<str>,
+    },
     Devicectl { host: Option<str>, action: DevicectlAction },
     Wda { endpoint: str, action: WdaAction },
     GoIos { bin: Option<str>, action: GoIosAction },
@@ -652,6 +707,7 @@ pub enum FarmAction {
         flow: str,
         udid: Option<str>,
         platform: Option<str>,
+        launch_env: Vec<str>,
         bin: Option<str>,
         host: Option<str>,
     },
@@ -685,7 +741,8 @@ pub enum UhubctlAction {
 @derive(std.Eq)
 pub enum Pmd3Action {
     List,
-    MountDdi { udid: Option<str> },
+    MountDdi { udid: Option<str>, replace: bool },
+    RemotepairingHost { host_port: str },
     Crashes { udid: Option<str>, out_dir: str },
     Recovery,
 }
@@ -736,10 +793,51 @@ pub enum SimboxAction {
         ignore_load_limit: bool,
     },
     Stop { device: str },
-    Snap { dir: str, out: str },
-    Fork { world: str, out: str },
-    Verify { spec: str, world: str },
+    Snap { dir: str, epoch_ms: Option<u64> },
+    Fork { digest: str, label: Option<str> },
+    Verify {
+        spec: str,
+        world: str,
+        before: Option<str>,
+        spec_sha256: Option<str>,
+    },
     Diff { world_a: str, world_b: str },
+    Chaos {
+        world: str,
+        profile: Option<str>,
+        args: Vec<str>,
+    },
+    Equiv {
+        world_a: str,
+        world_b: str,
+        spec: Option<str>,
+        args: Vec<str>,
+    },
+    Shrink {
+        spec: str,
+        world: str,
+        trace: Option<str>,
+        args: Vec<str>,
+    },
+    Bisect {
+        spec: str,
+        good: str,
+        bad: str,
+        args: Vec<str>,
+    },
+    RecoverStaging {
+        dry_run: bool,
+        args: Vec<str>,
+    },
+    Play {
+        trace_or_script: str,
+        device: Option<str>,
+        args: Vec<str>,
+    },
+    Driver {
+        action: str,
+        args: Vec<str>,
+    },
     Raw { ignore_load_limit: bool, args: Vec<str> },
 }
 
@@ -781,10 +879,13 @@ pub enum PreviewAction {
     Peek { action: str, dir: Option<str>, args: Vec<str> },
     Simless { action: str, dir: Option<str>, args: Vec<str> },
     XcodeMcp {
+        action: str,
+        project: Option<str>,
         file: Option<str>,
         device: Option<str>,
         variant: Option<str>,
         out: Option<str>,
+        backend: str,
         bin: Option<str>,
         dir: Option<str>,
         args: Vec<str>,
@@ -806,7 +907,13 @@ pub enum ProxyAction {
         mock_status: u16,
         mock_body: str,
         mock_delay_ms: u64,
+        jitter_ms: Option<u64>,
+        drop_probability: Option<f64>,
+        reset_connection: bool,
         record: Option<str>,
+        hardump: Option<str>,
+        http3: bool,
+        no_http3: bool,
     },
     Stop { lane: str },
     Status,
@@ -1331,7 +1438,7 @@ priv fn parse_ephemeral(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fa
         break
     }
     let .Some(sub_name) = sub else {
-        fail ArgError.Msg { text: "missing subcommand for `ephemeral` (expected `checkout`, `checkin`, `list`, or `gc`)" }
+        fail ArgError.Msg { text: "missing subcommand for `ephemeral` (expected `checkout`, `checkin`, `list`, `gc`, or `evict-warm`)" }
     }
     if sub_name == "checkout" {
         let host: Option<str> = .None
@@ -1343,6 +1450,8 @@ priv fn parse_ephemeral(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fa
         let kind: str = "iphone_sim"
         let pid: Option<u32> = .None
         let reconcile_orphans: bool = false
+        let app_affinity: Option<str> = .None
+        let warm_idle_secs: Option<u64> = .None
         while cur.next() is .Some(tok) {
             let (flag, inline) = split_flag(tok)
             if try_global_flag(flag, inline, mut cur, mut globals, "ephemeral")? { continue }
@@ -1355,6 +1464,8 @@ priv fn parse_ephemeral(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fa
             else if flag == "--kind" { kind = cur.take_val(flag, inline)? }
             else if flag == "--pid" { pid = .Some(parse_u32_val(cur.take_val(flag, inline)?, "--pid")?) }
             else if flag == "--reconcile-orphans" { require_no_inline(flag, inline)?; reconcile_orphans = true }
+            else if flag == "--app-affinity" { app_affinity = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--warm-idle-secs" { warm_idle_secs = .Some(parse_u64_val(cur.take_val(flag, inline)?, "--warm-idle-secs")?) }
             else { fail ArgError.Msg { text: "unexpected argument `$tok` for `ephemeral checkout`" } }
         }
         let .Some(h) = host else { fail ArgError.Msg { text: "missing required option `--host` for `ephemeral checkout`" } }
@@ -1369,6 +1480,8 @@ priv fn parse_ephemeral(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fa
                 kind,
                 pid,
                 reconcile_orphans,
+                app_affinity,
+                warm_idle_secs,
             },
         }
     }
@@ -1377,6 +1490,8 @@ priv fn parse_ephemeral(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fa
         let host: Option<str> = .None
         let owner: Option<str> = .None
         let force: bool = false
+        let installed_apps: Vec<str> = []
+        let warm_idle_secs: Option<u64> = .None
         let after_dd: bool = false
         while cur.next() is .Some(tok) {
             if after_dd { pos.push(tok); continue }
@@ -1387,6 +1502,8 @@ priv fn parse_ephemeral(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fa
                 if flag == "--host" { host = .Some(cur.take_val(flag, inline)?) }
                 else if flag == "--owner" { owner = .Some(cur.take_val(flag, inline)?) }
                 else if flag == "--force" { require_no_inline(flag, inline)?; force = true }
+                else if flag == "--installed-app" { installed_apps.push(cur.take_val(flag, inline)?) }
+                else if flag == "--warm-idle-secs" { warm_idle_secs = .Some(parse_u64_val(cur.take_val(flag, inline)?, "--warm-idle-secs")?) }
                 else { fail ArgError.Msg { text: "unknown option `$tok` for `ephemeral checkin`" } }
             } else {
                 pos.push(tok)
@@ -1394,7 +1511,7 @@ priv fn parse_ephemeral(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fa
         }
         let udid = require_pos(pos, 0u64, "udid", "ephemeral checkin")?
         reject_extra_pos(pos, 1u64, "ephemeral checkin")?
-        return .Ephemeral { action: .Checkin { host, udid, owner, force } }
+        return .Ephemeral { action: .Checkin { host, udid, owner, force, installed_apps, warm_idle_secs } }
     }
     if sub_name == "list" {
         let host: Option<str> = .None
@@ -1417,6 +1534,19 @@ priv fn parse_ephemeral(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fa
             else { fail ArgError.Msg { text: "unexpected argument `$tok` for `ephemeral gc`" } }
         }
         return .Ephemeral { action: .Gc { host, reconcile_orphans } }
+    }
+    if sub_name == "evict-warm" {
+        let host: Option<str> = .None
+        let max_evict: Option<u64> = .None
+        while cur.next() is .Some(tok) {
+            let (flag, inline) = split_flag(tok)
+            if try_global_flag(flag, inline, mut cur, mut globals, "ephemeral")? { continue }
+            if flag == "--host" { host = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--max-evict" { max_evict = .Some(parse_u64_val(cur.take_val(flag, inline)?, "--max-evict")?) }
+            else { fail ArgError.Msg { text: "unexpected argument `$tok` for `ephemeral evict-warm`" } }
+        }
+        let .Some(h) = host else { fail ArgError.Msg { text: "missing required option `--host` for `ephemeral evict-warm`" } }
+        return .Ephemeral { action: .EvictWarm { host: h, max_evict } }
     }
     fail ArgError.Msg { text: "unknown `ephemeral` subcommand `$sub_name`" }
 }
@@ -1702,6 +1832,8 @@ priv fn parse_artifact(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fai
         let bundle_name: Option<str> = .None
         let codesign_identity: Option<str> = .None
         let zsign_bin: Option<str> = .None
+        let backend: str = "auto"
+        let rxc_bin: Option<str> = .None
         let after_dd: bool = false
         while cur.next() is .Some(tok) {
             if after_dd { pos.push(tok); continue }
@@ -1717,6 +1849,8 @@ priv fn parse_artifact(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fai
                 else if flag == "--bundle-name" { bundle_name = .Some(cur.take_val(flag, inline)?) }
                 else if flag == "--codesign-identity" { codesign_identity = .Some(cur.take_val(flag, inline)?) }
                 else if flag == "--zsign-bin" { zsign_bin = .Some(cur.take_val(flag, inline)?) }
+                else if flag == "--backend" { backend = cur.take_val(flag, inline)? }
+                else if flag == "--rxc-bin" { rxc_bin = .Some(cur.take_val(flag, inline)?) }
                 else { fail ArgError.Msg { text: "unknown option `$tok` for `artifact resign`" } }
             } else { pos.push(tok) }
         }
@@ -1727,15 +1861,19 @@ priv fn parse_artifact(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fai
         }
         return .Artifact {
             action: .Resign {
-                input,
-                output: out_path,
-                p12,
-                p12_password_env,
-                mobileprovision,
-                bundle_id,
-                bundle_name,
-                codesign_identity,
-                zsign_bin,
+                args: ArtifactResignArgs {
+                    input,
+                    output: out_path,
+                    p12,
+                    p12_password_env,
+                    mobileprovision,
+                    bundle_id,
+                    bundle_name,
+                    codesign_identity,
+                    zsign_bin,
+                    backend,
+                    rxc_bin,
+                },
             },
         }
     }
@@ -1784,7 +1922,13 @@ priv fn parse_proxy(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fails 
         let mock_status: u16 = 200u16
         let mock_body: str = "{}"
         let mock_delay_ms: u64 = 0u64
+        let jitter_ms: Option<u64> = .None
+        let drop_probability: Option<f64> = .None
+        let reset_connection: bool = false
         let record: Option<str> = .None
+        let hardump: Option<str> = .None
+        let http3: bool = false
+        let no_http3: bool = false
         let after_dd: bool = false
         while cur.next() is .Some(tok) {
             if after_dd { pos.push(tok); continue }
@@ -1799,9 +1943,18 @@ priv fn parse_proxy(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fails 
                 else if flag == "--mock-status" { mock_status = parse_u16_val(cur.take_val(flag, inline)?, "--mock-status")? }
                 else if flag == "--mock-body" { mock_body = cur.take_val(flag, inline)? }
                 else if flag == "--mock-delay-ms" { mock_delay_ms = parse_u64_val(cur.take_val(flag, inline)?, "--mock-delay-ms")? }
+                else if flag == "--jitter-ms" { jitter_ms = .Some(parse_u64_val(cur.take_val(flag, inline)?, "--jitter-ms")?) }
+                else if flag == "--drop-probability" { drop_probability = .Some(parse_f64_val(cur.take_val(flag, inline)?, "--drop-probability")?) }
+                else if flag == "--reset-connection" { require_no_inline(flag, inline)?; reset_connection = true }
                 else if flag == "--record" { record = .Some(cur.take_val(flag, inline)?) }
+                else if flag == "--hardump" { hardump = .Some(cur.take_val(flag, inline)?) }
+                else if flag == "--http3" { require_no_inline(flag, inline)?; http3 = true }
+                else if flag == "--no-http3" { require_no_inline(flag, inline)?; no_http3 = true }
                 else { fail ArgError.Msg { text: "unknown option `$tok` for `proxy start`" } }
             } else { pos.push(tok) }
+        }
+        if http3 && no_http3 {
+            fail ArgError.Msg { text: "the argument `--http3` cannot be used with `--no-http3`" }
         }
         let lane = require_pos(pos, 0u64, "lane", "proxy start")?
         reject_extra_pos(pos, 1u64, "proxy start")?
@@ -1815,7 +1968,13 @@ priv fn parse_proxy(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fails 
                 mock_status,
                 mock_body,
                 mock_delay_ms,
+                jitter_ms,
+                drop_probability,
+                reset_connection,
                 record,
+                hardump,
+                http3,
+                no_http3,
             },
         }
     }
@@ -2031,13 +2190,32 @@ priv fn parse_farm(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fails {
         }
         if an == "mount-ddi" {
             let udid: Option<str> = .None
+            let replace: bool = false
             while cur.next() is .Some(tok) {
                 let (flag, inline) = split_flag(tok)
                 if try_global_flag(flag, inline, mut cur, mut globals, "farm")? { continue }
                 if flag == "--udid" { udid = .Some(cur.take_val(flag, inline)?) }
+                else if flag == "--replace" { require_no_inline(flag, inline)?; replace = true }
                 else { fail ArgError.Msg { text: "unexpected argument `$tok` for `farm pmd3 mount-ddi`" } }
             }
-            return .Farm { action: .Pmd3 { bin, action: .MountDdi { udid } } }
+            return .Farm { action: .Pmd3 { bin, action: .MountDdi { udid, replace } } }
+        }
+        if an == "remotepairing-host" {
+            let pos: Vec<str> = []
+            let after_dd: bool = false
+            while cur.next() is .Some(tok) {
+                if after_dd { pos.push(tok); continue }
+                if tok == "--" { after_dd = true; continue }
+                if is_flag_token(tok) {
+                    let (flag, inline) = split_flag(tok)
+                    if try_global_flag(flag, inline, mut cur, mut globals, "farm")? { continue }
+                    fail ArgError.Msg { text: "unknown option `$tok` for `farm pmd3 remotepairing-host`" }
+                }
+                pos.push(tok)
+            }
+            let host_port = require_pos(pos, 0u64, "host_port", "farm pmd3 remotepairing-host")?
+            reject_extra_pos(pos, 1u64, "farm pmd3 remotepairing-host")?
+            return .Farm { action: .Pmd3 { bin, action: .RemotepairingHost { host_port } } }
         }
         if an == "crashes" {
             let udid: Option<str> = .None
@@ -2052,6 +2230,114 @@ priv fn parse_farm(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fails {
             return .Farm { action: .Pmd3 { bin, action: .Crashes { udid, out_dir } } }
         }
         fail ArgError.Msg { text: "unknown `farm pmd3` subcommand `$an`" }
+    }
+    if sub_name == "tunneld" {
+        let host: str = "127.0.0.1"
+        let port: u16 = 49151u16
+        let upstream: Vec<str> = []
+        let run: bool = false
+        let bin: Option<str> = .None
+        while cur.next() is .Some(tok) {
+            let (flag, inline) = split_flag(tok)
+            if try_global_flag(flag, inline, mut cur, mut globals, "farm")? { continue }
+            if flag == "--host" { host = cur.take_val(flag, inline)? }
+            else if flag == "--port" { port = parse_u16_val(cur.take_val(flag, inline)?, "--port")? }
+            else if flag == "--upstream" { upstream.push(cur.take_val(flag, inline)?) }
+            else if flag == "--run" { require_no_inline(flag, inline)?; run = true }
+            else if flag == "--bin" { bin = .Some(cur.take_val(flag, inline)?) }
+            else { fail ArgError.Msg { text: "unexpected argument `$tok` for `farm tunneld`" } }
+        }
+        return .Farm { action: .Tunneld { host, port, upstream, run, bin } }
+    }
+    if sub_name == "ddi" {
+        let udid: Option<str> = .None
+        let replace: bool = false
+        let print_only: bool = false
+        let bin: Option<str> = .None
+        while cur.next() is .Some(tok) {
+            let (flag, inline) = split_flag(tok)
+            if try_global_flag(flag, inline, mut cur, mut globals, "farm")? { continue }
+            if flag == "--udid" { udid = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--replace" { require_no_inline(flag, inline)?; replace = true }
+            else if flag == "--print-only" { require_no_inline(flag, inline)?; print_only = true }
+            else if flag == "--bin" { bin = .Some(cur.take_val(flag, inline)?) }
+            else { fail ArgError.Msg { text: "unexpected argument `$tok` for `farm ddi`" } }
+        }
+        return .Farm { action: .Ddi { udid, replace, print_only, bin } }
+    }
+    if sub_name == "screen-record" {
+        let out: Option<str> = .None
+        let udid: Option<str> = .None
+        let duration_secs: Option<u64> = .None
+        let codec: Option<str> = .None
+        let cleanup: bool = false
+        let run: bool = false
+        let bin: Option<str> = .None
+        while cur.next() is .Some(tok) {
+            let (flag, inline) = split_flag(tok)
+            if try_global_flag(flag, inline, mut cur, mut globals, "farm")? { continue }
+            if flag == "-o" || flag == "--out" { out = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--udid" { udid = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--duration-secs" { duration_secs = .Some(parse_u64_val(cur.take_val(flag, inline)?, "--duration-secs")?) }
+            else if flag == "--codec" { codec = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--cleanup" { require_no_inline(flag, inline)?; cleanup = true }
+            else if flag == "--run" { require_no_inline(flag, inline)?; run = true }
+            else if flag == "--bin" { bin = .Some(cur.take_val(flag, inline)?) }
+            else { fail ArgError.Msg { text: "unexpected argument `$tok` for `farm screen-record`" } }
+        }
+        return .Farm { action: .ScreenRecord { out, udid, duration_secs, codec, cleanup, run, bin } }
+    }
+    if sub_name == "thermal-standby" {
+        let udid: Option<str> = .None
+        let run: bool = false
+        let bin: Option<str> = .None
+        while cur.next() is .Some(tok) {
+            let (flag, inline) = split_flag(tok)
+            if try_global_flag(flag, inline, mut cur, mut globals, "farm")? { continue }
+            if flag == "--udid" { udid = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--run" { require_no_inline(flag, inline)?; run = true }
+            else if flag == "--bin" { bin = .Some(cur.take_val(flag, inline)?) }
+            else { fail ArgError.Msg { text: "unexpected argument `$tok` for `farm thermal-standby`" } }
+        }
+        return .Farm { action: .ThermalStandby { udid, run, bin } }
+    }
+    if sub_name == "webinspector-cdp" {
+        let udid: Option<str> = .None
+        let host: Option<str> = .None
+        let port: Option<u16> = .None
+        let run: bool = false
+        let bin: Option<str> = .None
+        while cur.next() is .Some(tok) {
+            let (flag, inline) = split_flag(tok)
+            if try_global_flag(flag, inline, mut cur, mut globals, "farm")? { continue }
+            if flag == "--udid" { udid = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--host" { host = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--port" { port = .Some(parse_u16_val(cur.take_val(flag, inline)?, "--port")?) }
+            else if flag == "--run" { require_no_inline(flag, inline)?; run = true }
+            else if flag == "--bin" { bin = .Some(cur.take_val(flag, inline)?) }
+            else { fail ArgError.Msg { text: "unexpected argument `$tok` for `farm webinspector-cdp`" } }
+        }
+        return .Farm { action: .WebinspectorCdp { udid, host, port, run, bin } }
+    }
+    if sub_name == "gps" {
+        let action: Option<str> = .None
+        let lat: Option<f64> = .None
+        let lon: Option<f64> = .None
+        let udid: Option<str> = .None
+        let backend: Option<str> = .None
+        let device: Option<str> = .None
+        while cur.next() is .Some(tok) {
+            let (flag, inline) = split_flag(tok)
+            if try_global_flag(flag, inline, mut cur, mut globals, "farm")? { continue }
+            if flag == "--action" { action = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--lat" { lat = .Some(parse_f64_val(cur.take_val(flag, inline)?, "--lat")?) }
+            else if flag == "--lon" { lon = .Some(parse_f64_val(cur.take_val(flag, inline)?, "--lon")?) }
+            else if flag == "--udid" { udid = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--backend" { backend = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--device" { device = .Some(cur.take_val(flag, inline)?) }
+            else { fail ArgError.Msg { text: "unexpected argument `$tok` for `farm gps`" } }
+        }
+        return .Farm { action: .Gps { action, lat, lon, udid, backend, device } }
     }
     if sub_name == "devicectl" {
         let host: Option<str> = .None
@@ -2192,6 +2478,7 @@ priv fn parse_farm(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fails {
         let pos: Vec<str> = []
         let udid: Option<str> = .None
         let platform: Option<str> = .None
+        let launch_env: Vec<str> = []
         let bin: Option<str> = .None
         let host: Option<str> = .None
         let after_dd: bool = false
@@ -2203,6 +2490,7 @@ priv fn parse_farm(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fails {
                 if try_global_flag(flag, inline, mut cur, mut globals, "farm")? { continue }
                 if flag == "--udid" { udid = .Some(cur.take_val(flag, inline)?) }
                 else if flag == "--platform" { platform = .Some(cur.take_val(flag, inline)?) }
+                else if flag == "--launch-env" { launch_env.push(cur.take_val(flag, inline)?) }
                 else if flag == "--bin" { bin = .Some(cur.take_val(flag, inline)?) }
                 else if flag == "--host" { host = .Some(cur.take_val(flag, inline)?) }
                 else { fail ArgError.Msg { text: "unknown option `$tok` for `farm maestro-runner`" } }
@@ -2210,7 +2498,7 @@ priv fn parse_farm(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fails {
         }
         let flow = require_pos(pos, 0u64, "flow", "farm maestro-runner")?
         reject_extra_pos(pos, 1u64, "farm maestro-runner")?
-        return .Farm { action: .MaestroRunner { flow, udid, platform, bin, host } }
+        return .Farm { action: .MaestroRunner { flow, udid, platform, launch_env, bin, host } }
     }
     if sub_name == "reloc" {
         let action: str = "start"
@@ -2350,9 +2638,9 @@ priv fn parse_simbox(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fails
         reject_extra_pos(pos, 1u64, "simbox stop")?
         return .Simbox { bin, action: .Stop { device } }
     }
-    if sub_name == "snap" || sub_name == "fork" {
+    if sub_name == "snap" {
         let pos: Vec<str> = []
-        let out: Option<str> = .None
+        let epoch_ms: Option<u64> = .None
         let after_dd: bool = false
         while cur.next() is .Some(tok) {
             if after_dd { pos.push(tok); continue }
@@ -2360,29 +2648,49 @@ priv fn parse_simbox(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fails
             if is_flag_token(tok) {
                 let (flag, inline) = split_flag(tok)
                 if try_global_flag(flag, inline, mut cur, mut globals, "simbox")? { continue }
-                if flag == "--out" { out = .Some(cur.take_val(flag, inline)?) }
-                else { fail ArgError.Msg { text: "unknown option `$tok` for `simbox $sub_name`" } }
+                if flag == "--epoch-ms" { epoch_ms = .Some(parse_u64_val(cur.take_val(flag, inline)?, "--epoch-ms")?) }
+                else { fail ArgError.Msg { text: "unknown option `$tok` for `simbox snap`" } }
             } else { pos.push(tok) }
         }
-        let first = require_pos(pos, 0u64, if sub_name == "snap" { "dir" } else { "world" }, "simbox $sub_name")?
-        reject_extra_pos(pos, 1u64, "simbox $sub_name")?
-        let .Some(out_v) = out else { fail ArgError.Msg { text: "missing required option `--out` for `simbox $sub_name`" } }
-        if sub_name == "snap" { return .Simbox { bin, action: .Snap { dir: first, out: out_v } } }
-        return .Simbox { bin, action: .Fork { world: first, out: out_v } }
+        let dir = require_pos(pos, 0u64, "dir", "simbox snap")?
+        reject_extra_pos(pos, 1u64, "simbox snap")?
+        return .Simbox { bin, action: .Snap { dir, epoch_ms } }
+    }
+    if sub_name == "fork" {
+        let pos: Vec<str> = []
+        let label: Option<str> = .None
+        let after_dd: bool = false
+        while cur.next() is .Some(tok) {
+            if after_dd { pos.push(tok); continue }
+            if tok == "--" { after_dd = true; continue }
+            if is_flag_token(tok) {
+                let (flag, inline) = split_flag(tok)
+                if try_global_flag(flag, inline, mut cur, mut globals, "simbox")? { continue }
+                if flag == "--label" { label = .Some(cur.take_val(flag, inline)?) }
+                else { fail ArgError.Msg { text: "unknown option `$tok` for `simbox fork`" } }
+            } else { pos.push(tok) }
+        }
+        let digest = require_pos(pos, 0u64, "digest", "simbox fork")?
+        reject_extra_pos(pos, 1u64, "simbox fork")?
+        return .Simbox { bin, action: .Fork { digest, label } }
     }
     if sub_name == "verify" {
         let spec: Option<str> = .None
         let world: Option<str> = .None
+        let before: Option<str> = .None
+        let spec_sha256: Option<str> = .None
         while cur.next() is .Some(tok) {
             let (flag, inline) = split_flag(tok)
             if try_global_flag(flag, inline, mut cur, mut globals, "simbox")? { continue }
             if flag == "--spec" { spec = .Some(cur.take_val(flag, inline)?) }
             else if flag == "--world" { world = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--before" { before = .Some(cur.take_val(flag, inline)?) }
+            else if flag == "--spec-sha256" { spec_sha256 = .Some(cur.take_val(flag, inline)?) }
             else { fail ArgError.Msg { text: "unexpected argument `$tok` for `simbox verify`" } }
         }
         let .Some(s) = spec else { fail ArgError.Msg { text: "missing required option `--spec` for `simbox verify`" } }
         let .Some(w) = world else { fail ArgError.Msg { text: "missing required option `--world` for `simbox verify`" } }
-        return .Simbox { bin, action: .Verify { spec: s, world: w } }
+        return .Simbox { bin, action: .Verify { spec: s, world: w, before, spec_sha256 } }
     }
     if sub_name == "diff" {
         let pos: Vec<str> = []
@@ -2401,6 +2709,229 @@ priv fn parse_simbox(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fails
         let world_b = require_pos(pos, 1u64, "world_b", "simbox diff")?
         reject_extra_pos(pos, 2u64, "simbox diff")?
         return .Simbox { bin, action: .Diff { world_a, world_b } }
+    }
+    if sub_name == "chaos" {
+        let world: Option<str> = .None
+        let profile: Option<str> = .None
+        let args: Vec<str> = []
+        while cur.next() is .Some(tok) {
+            if tok == "--" {
+                if world is .None {
+                    if cur.next() is .Some(w) {
+                        world = .Some(w)
+                        cur.drain_remaining(mut args)
+                    }
+                } else {
+                    cur.drain_remaining(mut args)
+                }
+                break
+            }
+            if args.is_empty() && is_flag_token(tok) {
+                let (flag, inline) = split_flag(tok)
+                if try_global_flag(flag, inline, mut cur, mut globals, "simbox")? { continue }
+                if flag == "--profile" { profile = .Some(cur.take_val(flag, inline)?); continue }
+                if world is .None {
+                    fail ArgError.Msg { text: "unknown option `$tok` for `simbox chaos`" }
+                }
+            }
+            if world is .None {
+                world = .Some(tok)
+            } else {
+                args.push(tok)
+                cur.drain_remaining(mut args)
+                break
+            }
+        }
+        let .Some(w) = world else { fail ArgError.Msg { text: "missing required argument `<world>` for `simbox chaos`" } }
+        return .Simbox { bin, action: .Chaos { world: w, profile, args } }
+    }
+    if sub_name == "equiv" {
+        let world_a: Option<str> = .None
+        let world_b: Option<str> = .None
+        let spec: Option<str> = .None
+        let args: Vec<str> = []
+        while cur.next() is .Some(tok) {
+            if tok == "--" {
+                if world_a is .None {
+                    if cur.next() is .Some(w) {
+                        world_a = .Some(w)
+                    } else {
+                        break
+                    }
+                }
+                if world_b is .None {
+                    if cur.next() is .Some(w) {
+                        world_b = .Some(w)
+                    } else {
+                        break
+                    }
+                }
+                cur.drain_remaining(mut args)
+                break
+            }
+            if args.is_empty() && is_flag_token(tok) {
+                let (flag, inline) = split_flag(tok)
+                if try_global_flag(flag, inline, mut cur, mut globals, "simbox")? { continue }
+                if flag == "--spec" { spec = .Some(cur.take_val(flag, inline)?); continue }
+                if world_a is .None || world_b is .None {
+                    fail ArgError.Msg { text: "unknown option `$tok` for `simbox equiv`" }
+                }
+            }
+            if world_a is .None {
+                world_a = .Some(tok)
+            } else if world_b is .None {
+                world_b = .Some(tok)
+            } else {
+                args.push(tok)
+                cur.drain_remaining(mut args)
+                break
+            }
+        }
+        let .Some(wa) = world_a else { fail ArgError.Msg { text: "missing required argument `<world_a>` for `simbox equiv`" } }
+        let .Some(wb) = world_b else { fail ArgError.Msg { text: "missing required argument `<world_b>` for `simbox equiv`" } }
+        return .Simbox { bin, action: .Equiv { world_a: wa, world_b: wb, spec, args } }
+    }
+    if sub_name == "shrink" {
+        let spec: Option<str> = .None
+        let world: Option<str> = .None
+        let trace: Option<str> = .None
+        let args: Vec<str> = []
+        while cur.next() is .Some(tok) {
+            if tok == "--" {
+                cur.drain_remaining(mut args)
+                break
+            }
+            if args.is_empty() && is_flag_token(tok) {
+                let (flag, inline) = split_flag(tok)
+                if try_global_flag(flag, inline, mut cur, mut globals, "simbox")? { continue }
+                if flag == "--spec" { spec = .Some(cur.take_val(flag, inline)?); continue }
+                if flag == "--world" { world = .Some(cur.take_val(flag, inline)?); continue }
+                if flag == "--trace" { trace = .Some(cur.take_val(flag, inline)?); continue }
+            }
+            args.push(tok)
+            cur.drain_remaining(mut args)
+            break
+        }
+        let .Some(s) = spec else { fail ArgError.Msg { text: "missing required option `--spec` for `simbox shrink`" } }
+        let .Some(w) = world else { fail ArgError.Msg { text: "missing required option `--world` for `simbox shrink`" } }
+        return .Simbox { bin, action: .Shrink { spec: s, world: w, trace, args } }
+    }
+    if sub_name == "bisect" {
+        let spec: Option<str> = .None
+        let good: Option<str> = .None
+        let bad: Option<str> = .None
+        let args: Vec<str> = []
+        while cur.next() is .Some(tok) {
+            if tok == "--" {
+                cur.drain_remaining(mut args)
+                break
+            }
+            if args.is_empty() && is_flag_token(tok) {
+                let (flag, inline) = split_flag(tok)
+                if try_global_flag(flag, inline, mut cur, mut globals, "simbox")? { continue }
+                if flag == "--spec" { spec = .Some(cur.take_val(flag, inline)?); continue }
+                if flag == "--good" { good = .Some(cur.take_val(flag, inline)?); continue }
+                if flag == "--bad" { bad = .Some(cur.take_val(flag, inline)?); continue }
+            }
+            args.push(tok)
+            cur.drain_remaining(mut args)
+            break
+        }
+        let .Some(s) = spec else { fail ArgError.Msg { text: "missing required option `--spec` for `simbox bisect`" } }
+        let .Some(g) = good else { fail ArgError.Msg { text: "missing required option `--good` for `simbox bisect`" } }
+        let .Some(b) = bad else { fail ArgError.Msg { text: "missing required option `--bad` for `simbox bisect`" } }
+        return .Simbox { bin, action: .Bisect { spec: s, good: g, bad: b, args } }
+    }
+    if sub_name == "recover-staging" {
+        let dry_run: bool = false
+        let args: Vec<str> = []
+        while cur.next() is .Some(tok) {
+            if tok == "--" {
+                cur.drain_remaining(mut args)
+                break
+            }
+            if args.is_empty() && is_flag_token(tok) {
+                let (flag, inline) = split_flag(tok)
+                if try_global_flag(flag, inline, mut cur, mut globals, "simbox")? { continue }
+                if flag == "--dry-run" { require_no_inline(flag, inline)?; dry_run = true; continue }
+            }
+            args.push(tok)
+            cur.drain_remaining(mut args)
+            break
+        }
+        return .Simbox { bin, action: .RecoverStaging { dry_run, args } }
+    }
+    if sub_name == "play" {
+        let trace_or_script: Option<str> = .None
+        let device: Option<str> = .None
+        let args: Vec<str> = []
+        while cur.next() is .Some(tok) {
+            if tok == "--" {
+                if trace_or_script is .None {
+                    if cur.next() is .Some(t) {
+                        trace_or_script = .Some(t)
+                        cur.drain_remaining(mut args)
+                    }
+                } else {
+                    cur.drain_remaining(mut args)
+                }
+                break
+            }
+            if args.is_empty() && is_flag_token(tok) {
+                let (flag, inline) = split_flag(tok)
+                if try_global_flag(flag, inline, mut cur, mut globals, "simbox")? { continue }
+                if flag == "--device" { device = .Some(cur.take_val(flag, inline)?); continue }
+                if trace_or_script is .None {
+                    fail ArgError.Msg { text: "unknown option `$tok` for `simbox play`" }
+                }
+            }
+            if trace_or_script is .None {
+                trace_or_script = .Some(tok)
+            } else {
+                args.push(tok)
+                cur.drain_remaining(mut args)
+                break
+            }
+        }
+        let .Some(t) = trace_or_script else {
+            fail ArgError.Msg { text: "missing required argument `<trace_or_script>` for `simbox play`" }
+        }
+        return .Simbox { bin, action: .Play { trace_or_script: t, device, args } }
+    }
+    if sub_name == "driver" {
+        let action: Option<str> = .None
+        let args: Vec<str> = []
+        while cur.next() is .Some(tok) {
+            if tok == "--" {
+                if action is .None {
+                    if cur.next() is .Some(a) {
+                        action = .Some(a)
+                        cur.drain_remaining(mut args)
+                    }
+                } else {
+                    cur.drain_remaining(mut args)
+                }
+                break
+            }
+            if args.is_empty() && is_flag_token(tok) {
+                let (flag, inline) = split_flag(tok)
+                if try_global_flag(flag, inline, mut cur, mut globals, "simbox")? { continue }
+                if action is .None {
+                    fail ArgError.Msg { text: "unknown option `$tok` for `simbox driver`" }
+                }
+            }
+            if action is .None {
+                action = .Some(tok)
+            } else {
+                args.push(tok)
+                cur.drain_remaining(mut args)
+                break
+            }
+        }
+        let .Some(a) = action else {
+            fail ArgError.Msg { text: "missing required argument `<action>` for `simbox driver`" }
+        }
+        return .Simbox { bin, action: .Driver { action: a, args } }
     }
     if sub_name == "raw" {
         let ignore_load_limit: bool = false
@@ -2818,10 +3349,13 @@ priv fn parse_preview(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fail
         return .Preview { run, background, log, ssh, timeout, action: .Prefire { action: act_val, dir, args } }
     }
     if sub_name == "xcode-mcp" {
+        let action: str = "render"
+        let project: Option<str> = .None
         let file: Option<str> = .None
         let device: Option<str> = .None
         let variant: Option<str> = .None
         let out: Option<str> = .None
+        let backend: str = "mcpbridge"
         let bin: Option<str> = .None
         let dir: Option<str> = .None
         let args: Vec<str> = []
@@ -2833,10 +3367,13 @@ priv fn parse_preview(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fail
             if args.is_empty() && is_flag_token(tok) {
                 let (flag, inline) = split_flag(tok)
                 if try_global_flag(flag, inline, mut cur, mut globals, "preview")? { continue }
+                if flag == "--action" { action = cur.take_val(flag, inline)?; continue }
+                if flag == "--project" { project = .Some(cur.take_val(flag, inline)?); continue }
                 if flag == "--file" { file = .Some(cur.take_val(flag, inline)?); continue }
                 if flag == "--device" { device = .Some(cur.take_val(flag, inline)?); continue }
                 if flag == "--variant" { variant = .Some(cur.take_val(flag, inline)?); continue }
                 if flag == "--out" { out = .Some(cur.take_val(flag, inline)?); continue }
+                if flag == "--backend" { backend = cur.take_val(flag, inline)?; continue }
                 if flag == "--bin" { bin = .Some(cur.take_val(flag, inline)?); continue }
                 if flag == "--dir" { dir = .Some(cur.take_val(flag, inline)?); continue }
             }
@@ -2844,7 +3381,14 @@ priv fn parse_preview(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fail
             cur.drain_remaining(mut args)
             break
         }
-        return .Preview { run, background, log, ssh, timeout, action: .XcodeMcp { file, device, variant, out, bin, dir, args } }
+        return .Preview {
+            run,
+            background,
+            log,
+            ssh,
+            timeout,
+            action: .XcodeMcp { action, project, file, device, variant, out, backend, bin, dir, args },
+        }
     }
     if sub_name == "serve-sim" {
         let port: u16 = 3200u16
@@ -2859,7 +3403,7 @@ priv fn parse_preview(mut cur: Cursor, mut globals: GlobalOpts) -> Commands fail
         return .Preview { run, background, log, ssh, timeout, action: .ServeSim { port, udid } }
     }
     if sub_name == "tapflow" {
-        let port: u16 = 8080u16
+        let port: u16 = iosmux.core.ecosystem.DEFAULT_TAPFLOW_PORT
         while cur.next() is .Some(tok) {
             let (flag, inline) = split_flag(tok)
             if try_global_flag(flag, inline, mut cur, mut globals, "preview")? { continue }
@@ -4269,17 +4813,17 @@ pub fn help_text(topic: str) -> str {
         "build" => "Usage: iosmux build --host <HOST> --cmd <CMD> [OPTIONS]\n\nOptions:\n      --host <HOST>                        Host name from `[hosts.<name>]`\n      --cmd <CMD>                          Shell command inside Phase A lock\n      --skip-sim-shutdown                  Skip `xcrun simctl shutdown all`\n      --timeout-secs <TIMEOUT_SECS>        Build timeout in seconds\n      --lock-timeout-secs <LOCK_TIMEOUT>   Lock acquisition deadline in seconds",
         "archive" => "Usage: iosmux archive [OPTIONS] <PROJECT>\n\nOptions:\n      --host <HOST>                        Target macOS host\n  -o, --out <OUT>                          Output `.xcarchive` path [default: build/App.xcarchive]\n      --scheme <SCHEME>                    Xcode scheme name\n      --configuration <CONFIGURATION>      Build configuration [default: Release]\n      --sdk <SDK>                          Apple SDK [default: iphoneos]\n      --destination <DESTINATION>          xcodebuild `-destination`\n      --export-options-plist <PLIST>       ExportOptions.plist for `-exportArchive`\n      --export-path <PATH>                 Output dir for `-exportArchive`\n      --lock-timeout-secs <SECS>           Phase A lock timeout\n      --timeout-secs <SECS>                Archive command timeout\n      --skip-sim-shutdown                  Skip simulator shutdown\n      --extra-arg <ARG>                    Extra xcodebuild arg (repeatable)\n      --execute                            Execute archive (omit for dry-run)",
         "lock" => "Usage: iosmux lock <status|break> [OPTIONS]\n\nSubcommands:\n  status [--host <HOST>]\n  break [--host <HOST>] [--stale-only]",
-        "ephemeral" => "Usage: iosmux ephemeral <checkout|checkin|list|gc> [OPTIONS]",
+        "ephemeral" => "Usage: iosmux ephemeral <checkout|checkin|list|gc|evict-warm> [OPTIONS]\n\nSubcommands:\n  checkout    --host <HOST> [--template-udid <UDID>] [--owner <OWNER>] [--ttl-secs <SECS>] [--max-clones <N>] [--boot] [--kind <KIND>] [--pid <PID>] [--reconcile-orphans] [--app-affinity <BUNDLE_ID>] [--warm-idle-secs <SECS>]\n  checkin     [--host <HOST>] [--owner <OWNER>] [--force] [--installed-app <BUNDLE_ID>]... [--warm-idle-secs <SECS>] <UDID>\n  list        [--host <HOST>]\n  gc          [--host <HOST>] [--reconcile-orphans]\n  evict-warm  --host <HOST> [--max-evict <N>]",
         "host" => "Usage: iosmux host <list|status|up|park|stop|snapshot|rollback|clone|destroy> [ARGS]",
         "lease" => "Usage: iosmux lease <list|acquire|renew|release|prune> [OPTIONS]",
-        "artifact" => "Usage: iosmux artifact <inspect|size|pack|unpack|resign> [ARGS]",
-        "farm" => "Usage: iosmux farm <usbip|uhubctl|netmuxd|pmd3|devicectl|wda|go-ios|maestro-runner|reloc|idb> [ARGS]",
-        "proxy" => "Usage: iosmux proxy <start|stop|status> [ARGS]",
+        "artifact" => "Usage: iosmux artifact <inspect|size|pack|unpack|resign> [ARGS]\n\nSubcommands:\n  inspect  <PATH>\n  size     <PATH>\n  pack     <APP_DIR> <OUT_IPA>\n  unpack   <IPA> <OUT_DIR>\n  resign   <INPUT> -o|--output <OUTPUT> [--p12 <PATH>] [--p12-password-env <ENV>] [--mobileprovision <PATH>] [--bundle-id <ID>] [--bundle-name <NAME>] [--codesign-identity <ID>] [--zsign-bin <BIN>] [--backend <auto|codesign|rxc|zsign>] [--rxc-bin <BIN>]",
+        "farm" => "Usage: iosmux farm <usbip|uhubctl|netmuxd|pmd3|tunneld|ddi|screen-record|thermal-standby|webinspector-cdp|gps|devicectl|wda|go-ios|maestro-runner|reloc|idb> [ARGS]",
+        "proxy" => "Usage: iosmux proxy <start|stop|status> [ARGS]\n\nSubcommands:\n  start   <LANE> [--port 8899] [--listen-host 127.0.0.1] [--rules <PATH>] [--mock-url <PAT>] [--mock-status 200] [--mock-body <BODY>] [--mock-delay-ms 0] [--jitter-ms <MS>] [--drop-probability <P>] [--reset-connection] [--record <PATH>] [--hardump <PATH>] [--http3|--no-http3]\n  stop    <LANE>\n  status",
         "maestro" => "Usage: iosmux maestro <import|export> <INPUT> [-o|--out <OUT>]",
-        "simbox" => "Usage: iosmux simbox [--bin <BIN>] <status|doctor|setup|start|stop|snap|fork|verify|diff|raw>",
+        "simbox" => "Usage: iosmux simbox [--bin <BIN>] <status|doctor|setup|start|stop|snap|fork|verify|diff|chaos|equiv|shrink|bisect|recover-staging|play|driver|raw>",
         "x86sim" => "Usage: iosmux x86sim <device|saved|runtime|pair|pool> [ARGS]",
         "xtool" => "Usage: iosmux xtool [--bin <BIN>] [--cwd <CWD>] <status|raw>",
-        "preview" => "Usage: iosmux preview [--run] [--background] [--log <LOG>] [--ssh <SSH>] [--timeout <SECS>] <peek|simless|xcode-mcp|prefire|serve-sim|tapflow|hub>",
+        "preview" => "Usage: iosmux preview [--run] [--background] [--log <LOG>] [--ssh <SSH>] [--timeout <SECS>] <peek|simless|xcode-mcp|prefire|serve-sim|tapflow|hub>\n\nSubcommands:\n  peek       [ACTION=dev] [--dir <DIR>] [ARGS]...\n  simless    [ACTION=status] [--dir <DIR>] [ARGS]...\n  xcode-mcp  [--action render|status|info] [--project <PATH>] [--file <PATH>] [--device <NAME>] [--variant <V>] [--out <PATH>] [--backend mcpbridge|xcode-mcp-kit] [--bin <BIN>] [--dir <DIR>] [ARGS]...\n  prefire    [ACTION=mcp] [--dir <DIR>] [ARGS]...\n  serve-sim  [--port 3200] [--udid <UDID>]\n  tapflow    [--port 4000]\n  hub        [--port 7380]",
         "webkit" => "Usage: iosmux webkit [--listen-port 9221] [--inspector-start 9222] [--inspector-end 9322] [--udid <UDID>] [--run] [--log <LOG>] [--ssh <SSH>] [--probe]",
         "ecosystem" => "Usage: iosmux ecosystem [OPTIONS]",
         "service" => "Usage: iosmux service <start|list|stop|logs|probe> [ARGS]",

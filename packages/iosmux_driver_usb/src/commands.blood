@@ -70,6 +70,19 @@ priv fn is_finite_f32(x: f32) -> bool {
     (x - x) == 0.0f32
 }
 
+priv fn ascii_upper(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
 priv fn join_str(items: Vec<str>, sep: str) -> str {
     let out: str = ""
     for i in 0u64..items.len() {
@@ -885,6 +898,58 @@ pub fn parse_apps_json(raw: str) -> Vec<iosmux.core.InstalledApp> fails { iosmux
     }
 
     apps
+}
+
+/// Enrich `agent-iphone` control-lock errors (`CONTROL_LOCKED`, `CONTROL_BUSY`,
+/// `CONTROL_LOCK_NOT_HELD`) with actionable lock-holder & strict-policy guidance.
+///
+/// Starting in `agent-iphone v0.4.33`, `lock_policy = "strict"` is the default, so interactive
+/// commands fail with `CONTROL_LOCK_NOT_HELD` unless `iosmux` bridges the lock (`bridge_control_lock`
+/// enabled, now the USB default) and a lease / `prepare()` has acquired control.
+pub fn enrich_control_lock_error(
+    device_id: str,
+    err: iosmux.core.IosmuxError,
+    bridge_enabled: bool,
+) -> iosmux.core.IosmuxError {
+    let raw_detail = match err {
+        .PhaseViolation { detail, .. } => detail.clone(),
+        .CommandFailed { stderr, .. } => stderr.clone(),
+        _ => return err.clone(),
+    }
+    let upper = ascii_upper(raw_detail)
+    let is_not_held = upper.contains("CONTROL_LOCK_NOT_HELD")
+        || upper.contains("CONTROL LOCK IS NOT HELD")
+        || upper.contains("NO CONTROL LOCK HELD")
+    let is_locked = upper.contains("CONTROL_LOCKED")
+        || upper.contains("CONTROL_BUSY")
+        || raw_detail.contains("Control is held by")
+
+    if is_not_held {
+        let guidance = if !bridge_enabled {
+            "action: `agent-iphone >= 0.4.33` defaults to `lock_policy = \"strict\"`, but `bridge_control_lock = false` is set for `$device_id`; remove `bridge_control_lock = false` (or set `true`) and run `iosmux lease acquire $device_id` / `iosmux prepare $device_id`, or inspect via `agent-iphone lock status`"
+        } else {
+            "action: `agent-iphone >= 0.4.33` enforces `lock_policy = \"strict\"`; run `iosmux lease acquire $device_id` or `iosmux prepare $device_id` before interactive commands, or inspect current lock state via `agent-iphone lock status`"
+        }
+        return iosmux.core.IosmuxError.PhaseViolation {
+            host: device_id.clone(),
+            detail: "agent-iphone CONTROL_LOCK_NOT_HELD: $raw_detail ($guidance)",
+        }
+    }
+
+    if is_locked {
+        let guidance = "action: inspect active holder with `agent-iphone lock status` and `iosmux lease list`; wait for the holder to finish, or release an orphaned lock with `agent-iphone lock release` / `iosmux lease release $device_id --force`"
+        let detail = if raw_detail.contains("agent-iphone lock status") {
+            raw_detail.clone()
+        } else {
+            "$raw_detail ($guidance)"
+        }
+        return iosmux.core.IosmuxError.PhaseViolation {
+            host: device_id.clone(),
+            detail,
+        }
+    }
+
+    err.clone()
 }
 
 pub fn build_crashes_subcmd(process_or_bundle: Option<str>, limit: u64) -> Vec<str> {

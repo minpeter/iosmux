@@ -37,6 +37,207 @@ test "parses tart list json and lume ls json variants" {
     assert(parse_lume_ls_state(lume_sample, "missing") == .None)
 }
 
+test "tart provider vsock socket builder env and validation" {
+    assert(
+        tart_run_args("tahoe-ci", .None)?
+            == ["tart", "run", "--no-graphics", "tahoe-ci"]
+    )
+    assert(
+        tart_run_args("tahoe-ci", .Some("4000"))?
+            == ["tart", "run", "--no-graphics", "--vsock-socket", "4000", "tahoe-ci"]
+    )
+    let cmd = tart_run_command("tahoe-ci", .Some("4000"))?
+    assert(cmd.contains("nohup tart run --no-graphics --vsock-socket 4000 tahoe-ci"))
+    assert(cmd.contains(">/tmp/iosmux-tart-tahoe-ci.log 2>&1 &"))
+
+    // Builder method sets vsock_socket and threads it into `build_run_command`
+    provide { std.sys.Host } {
+        let cfg = iosmux.core.HostConfig.default()
+        cfg.provider = .Tart
+        cfg.vm_name = .Some("macos-27")
+        let prov = TartHostProvider.new("mac-tart", cfg).with_vsock_socket("4242")
+        assert(prov.vsock_socket() == .Some("4242"))
+        let built = prov.build_run_command()?
+        assert(built.contains("--vsock-socket 4242"))
+    }
+
+    // Env lookup precedence: IOSMUX_TART_VSOCK_SOCKET > TART_VSOCK_SOCKET
+    let from_primary: Option<str> = resolve_tart_vsock_socket_from({ k =>
+        let r: Option<str> = if k == TART_VSOCK_SOCKET_ENV {
+            .Some("5001")
+        } else if k == TART_VSOCK_SOCKET_FALLBACK_ENV {
+            .Some("5002")
+        } else {
+            .None
+        }
+        r
+    })
+    assert(from_primary == .Some("5001"))
+
+    let from_fallback: Option<str> = resolve_tart_vsock_socket_from({ k =>
+        let r: Option<str> = if k == TART_VSOCK_SOCKET_FALLBACK_ENV {
+            .Some("5002")
+        } else {
+            .None
+        }
+        r
+    })
+    assert(from_fallback == .Some("5002"))
+
+    // Reject unusable/reserved/unsafe vsock specs
+    let bad_specs: Vec<str> = [
+        "",
+        "0",
+        "8080",
+        "4294967295",
+        "--evil",
+        "4000; rm -rf /",
+    ]
+    for bad in bad_specs {
+        let failed = try {
+            let _ = validate_tart_vsock_spec(bad)?
+            false
+        } catch {
+            _ => true
+        }
+        assert(failed)
+    }
+    let valid_sock = validate_tart_vsock_spec("4000:/tmp/tart.sock")?
+    assert(valid_sock == "4000:/tmp/tart.sock")
+}
+
+test "lume provider telemetry suppression shutdown fallback and unattended" {
+    assert(
+        lume_shell_command("ls --format json")
+            == "LUME_TELEMETRY_ENABLED=0 lume ls --format json"
+    )
+    let run_cmd = lume_run_command("macos-tahoe")?
+    assert(
+        run_cmd.starts_with("LUME_TELEMETRY_ENABLED=0 nohup lume run macos-tahoe --no-display")
+    )
+
+    // Graceful shutdown vs force stop
+    assert(
+        lume_stop_command("macos-tahoe", false)?
+            == "LUME_TELEMETRY_ENABLED=0 lume shutdown macos-tahoe"
+    )
+    assert(
+        lume_stop_command("macos-tahoe", true)?
+            == "LUME_TELEMETRY_ENABLED=0 lume stop macos-tahoe"
+    )
+
+    // Older `lume` unsupported-shutdown detection
+    assert(is_lume_shutdown_unsupported(
+        "Error: Unexpected argument 'shutdown'\nUsage: lume <subcommand>"
+    ))
+    assert(is_lume_shutdown_unsupported(
+        "Error: unknown subcommand 'shutdown'"
+    ))
+    assert(!is_lume_shutdown_unsupported(
+        "Error: VM 'macos-tahoe' not found"
+    ))
+    assert(!is_lume_shutdown_unsupported(
+        "Error: guest did not respond to ACPI"
+    ))
+
+    // Unattended Tahoe creation helper
+    assert(
+        lume_create_unattended_command("ci-tahoe", "tahoe")?
+            == "LUME_TELEMETRY_ENABLED=0 lume create ci-tahoe --unattended tahoe"
+    )
+    assert(
+        lume_create_unattended_command("ci-tahoe", "")?
+            == "LUME_TELEMETRY_ENABLED=0 lume create ci-tahoe --unattended tahoe"
+    )
+    assert(
+        lume_create_unattended_command("ci-custom", "./presets/tahoe.yml")?
+            == "LUME_TELEMETRY_ENABLED=0 lume create ci-custom --unattended ./presets/tahoe.yml"
+    )
+
+    let bad_name = try {
+        let _ = lume_create_unattended_command("ci;bad", "tahoe")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_name)
+
+    let bad_flag = try {
+        let _ = lume_create_unattended_command("ci-tahoe", "--evil")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_flag)
+
+    let bad_inject = try {
+        let _ = lume_create_unattended_command("ci-tahoe", "tahoe; id")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_inject)
+}
+
+test "parses agent sim v0 4 status variants resiliently" {
+    // v0.4.x exact PAUSED string starts with "running (paused ...)" — must classify as Paused
+    assert(
+        parse_agent_sim_status(
+            "default\trunning (paused while nobody uses it; the next command wakes it)\tiPhone18,1\n",
+            .Some("default"),
+        ) == HostState.Paused
+    )
+    // v0.4.x exact STARTING string mentions "ready within half a minute" — must NOT classify as Running
+    assert(
+        parse_agent_sim_status(
+            "default\tstarting (ready within half a minute or so; `agent-sim up` would start it over)\tiPhone18,1\n",
+            .Some("default"),
+        ) == HostState.Unknown
+    )
+    // Degraded / recovering / hung / crashed / saved-snapshot states
+    assert(
+        parse_agent_sim_status(
+            "default\thung (SpringBoard does not answer; `agent-sim up` restarts it)\tiPhone18,1\n",
+            .Some("default"),
+        ) == HostState.Unknown
+    )
+    assert(
+        parse_agent_sim_status(
+            "default\trecovering (its touch input stopped; the watchdog is bringing it back)\tiPhone18,1\n",
+            .Some("default"),
+        ) == HostState.Unknown
+    )
+    assert(
+        parse_agent_sim_status(
+            "default\tcrashed (Darling's server exited; `agent-sim up` restarts it)\tiPhone18,1\n",
+            .Some("default"),
+        ) == HostState.Stopped
+    )
+    assert(
+        parse_agent_sim_status("snap-clean\tsaved (snapshot-phone)\tiPhone18,1\n", .None)
+            == HostState.Stopped
+    )
+    // Empty / no phones yet / negative text must NOT match Running
+    assert(
+        parse_agent_sim_status("no phones yet: run scripts/setup-vm.sh\n", .None)
+            == HostState.Stopped
+    )
+    assert(
+        parse_agent_sim_status("simulator is not running\n", .None)
+            == HostState.Stopped
+    )
+    assert(parse_agent_sim_status("", .None) == HostState.Stopped)
+    // ANSI colored output + TSV header row
+    let esc = std.text.from_scalar(0x1Bu32)
+    let ansi_out = "NAME\tSTATE\tMODEL\nsim-1\t${esc}[32mrunning${esc}[0m\tiPhone18,1\n"
+    assert(parse_agent_sim_status(ansi_out, .Some("sim-1")) == HostState.Running)
+    // JSON payload with filter isolation
+    let json_out = r#"{"devices":[{"name":"a","state":"running"},{"name":"b","state":"stopped"}]}"#
+    assert(parse_agent_sim_status(json_out, .Some("a")) == HostState.Running)
+    assert(parse_agent_sim_status(json_out, .Some("b")) == HostState.Stopped)
+    assert(parse_agent_sim_status(json_out, .Some("missing")) == HostState.Stopped)
+}
+
 test "rejects unsafe identifiers" {
     validate_safe_identifier("snapshot", "clean-xcode_26.5")?
 

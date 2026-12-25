@@ -157,7 +157,30 @@ test "sim backend command construction and udid targeting" {
             .Baguette, .None, .Some(udid.clone()), .Ssh, vp, .PressKey { key: .Home },
         )
         assert bag.0 == "baguette"
-        assert bag.1 == ["--udid", udid, "key", "home"]
+        assert bag.1 == ["press", "--udid", udid.clone(), "--button", "home"]
+
+        let bag_scroll = iosmux.driver.sim.backend.build_backend_command(
+            .Baguette,
+            .Some("agent-device"),
+            .Some(udid.clone()),
+            .Ssh,
+            (402.0f32, 874.0f32),
+            .Scroll { dir: "down", distance: "1.00" },
+        )
+        assert bag_scroll.0 == "baguette"
+        assert bag_scroll.1[0u64] == "swipe"
+        assert bag_scroll.1[1u64] == "--udid"
+        assert bag_scroll.1[2u64] == udid
+        assert contains_str_item(bag_scroll.1, "--x1")
+        assert contains_str_item(bag_scroll.1, "--y1")
+        assert contains_str_item(bag_scroll.1, "--x2")
+        assert contains_str_item(bag_scroll.1, "--y2")
+        assert contains_str_item(bag_scroll.1, "--width")
+        assert contains_str_item(bag_scroll.1, "402")
+        assert contains_str_item(bag_scroll.1, "--height")
+        assert contains_str_item(bag_scroll.1, "874")
+        assert contains_str_item(bag_scroll.1, "--duration")
+        assert contains_str_item(bag_scroll.1, "0.25")
     }
 }
 
@@ -239,6 +262,201 @@ test "axe serve rejects newlines and synthesized refs and uses viewport" {
     }
 }
 
+test "baguette v0.6.1 cli commands and axe and agent-device upgrades" {
+    provide { std.sys.Host } {
+        let udid = "11111111-2222-3333-4444-555555555555"
+
+        // launch
+        let b_launch = iosmux.driver.sim.backend.build_backend_command(
+            .Baguette, .None, .Some(udid.clone()), .Ssh, (402.0f32, 874.0f32), .Open { bundle_id: "com.apple.Preferences" },
+        )
+        assert b_launch.0 == "baguette"
+        assert b_launch.1 == ["launch", "--udid", udid.clone(), "--bundle-id", "com.apple.Preferences"]
+
+        // describe-ui
+        let b_snap = iosmux.driver.sim.backend.build_backend_command(
+            .Baguette, .None, .Some(udid.clone()), .Ssh, (402.0f32, 874.0f32), .Snapshot,
+        )
+        assert b_snap.1 == ["describe-ui", "--udid", udid.clone()]
+
+        // tap with viewport fallback (0, 0) -> 393 x 852
+        let b_tap = iosmux.driver.sim.backend.build_backend_command(
+            .Baguette, .None, .Some(udid.clone()), .Local, (0.0f32, 0.0f32), .Tap { x: "120.5", y: "240.0" },
+        )
+        assert b_tap.1 == ["tap", "--udid", udid.clone(), "--x", "120.5", "--y", "240.0", "--width", "393", "--height", "852"]
+
+        // long-press uses tap --duration <sec>
+        let b_lp = iosmux.driver.sim.backend.build_backend_command(
+            .Baguette, .None, .Some(udid.clone()), .Local, (402.0f32, 874.0f32), .LongPressPoint { x: "100.0", y: "200.0", duration_ms: 850u64 },
+        )
+        assert b_lp.1 == ["tap", "--udid", udid.clone(), "--x", "100.0", "--y", "200.0", "--width", "402", "--height", "874", "--duration", "0.85"]
+
+        // type
+        let b_type = iosmux.driver.sim.backend.build_backend_command(
+            .Baguette, .None, .Some(udid.clone()), .Local, (402.0f32, 874.0f32), .TypeText { text: "hello world" },
+        )
+        assert b_type.1 == ["type", "--udid", udid.clone(), "--text", "hello world"]
+
+        // key vs press
+        let b_enter = iosmux.driver.sim.backend.build_backend_command(
+            .Baguette, .None, .Some(udid.clone()), .Local, (402.0f32, 874.0f32), .PressKey { key: .Enter },
+        )
+        assert b_enter.1 == ["key", "--udid", udid.clone(), "--code", "40"]
+
+        let b_home = iosmux.driver.sim.backend.build_backend_command(
+            .Baguette, .None, .Some(udid.clone()), .Local, (402.0f32, 874.0f32), .PressKey { key: .Home },
+        )
+        assert b_home.1 == ["press", "--udid", udid.clone(), "--button", "home"]
+
+        let b_lock = iosmux.driver.sim.backend.build_backend_command(
+            .Baguette, .None, .Some(udid.clone()), .Local, (402.0f32, 874.0f32), .PressKey { key: .Named { name: "lock" } },
+        )
+        assert b_lock.1 == ["press", "--udid", udid.clone(), "--button", "lock"]
+
+        // screenshot
+        let b_shot = iosmux.driver.sim.backend.build_backend_command(
+            .Baguette, .None, .Some(udid.clone()), .Local, (402.0f32, 874.0f32), .Screenshot { path: "/tmp/shot.png" },
+        )
+        assert b_shot.1 == ["screenshot", "--udid", udid.clone(), "--output", "/tmp/shot.png"]
+
+        // interface appearance
+        let b_app = iosmux.driver.sim.backend.build_backend_command(
+            .Baguette, .None, .Some(udid.clone()), .Local, (402.0f32, 874.0f32), .SetAppearance { mode: "dark" },
+        )
+        assert b_app.1 == ["interface", "--udid", udid.clone(), "appearance", "dark"]
+
+        // AXe v2.3.0 settings set --appearance
+        let axe_app = iosmux.driver.sim.backend.build_backend_command(
+            .Axe, .None, .Some(udid.clone()), .Ssh, (402.0f32, 874.0f32), .SetAppearance { mode: "dark" },
+        )
+        assert axe_app.0 == "axe"
+        assert axe_app.1 == ["settings", "set", "--appearance", "dark", "--udid", udid.clone()]
+
+        // AgentDevice v0.22.14 open appends --no-snapshot
+        let ad_open = iosmux.driver.sim.backend.build_backend_command(
+            .AgentDevice, .Some("agent-device"), .Some(udid.clone()), .Ssh, (402.0f32, 874.0f32), .Open { bundle_id: "com.apple.Preferences" },
+        )
+        assert ad_open.0 == "agent-device"
+        assert ad_open.1 == ["--udid", udid, "open", "com.apple.Preferences", "--no-snapshot"]
+    }
+}
+
+test "baguette error parsing and ndjson pipe protocol" {
+    // String error envelope
+    let err1_msg = try {
+        let _ = iosmux.driver.sim.backend.parse_baguette_result(
+            "{\"ok\":false,\"error\":\"simulator UDID not booted\"}",
+            "baguette tap",
+        )?
+        ""
+    } catch {
+        e => e.to_string()
+    }
+    assert err1_msg.contains("simulator UDID not booted")
+
+    // Structured object error envelope with code/message/hint
+    let err2_msg = try {
+        let _ = iosmux.driver.sim.backend.parse_baguette_result(
+            "{\"ok\":false,\"error\":{\"code\":\"DEVICE_NOT_BOOTED\",\"message\":\"device is Shutdown\",\"hint\":\"boot with simctl boot\"}}",
+            "baguette describe-ui",
+        )?
+        ""
+    } catch {
+        e => e.to_string()
+    }
+    assert err2_msg.contains("[DEVICE_NOT_BOOTED]")
+    assert err2_msg.contains("device is Shutdown")
+    assert err2_msg.contains("boot with simctl boot")
+
+    // Enriching CommandFailed stderr containing stdout JSON from exit code 3
+    let raw_cmd_err = iosmux.core.IosmuxError.CommandFailed {
+        cmd: "baguette tap",
+        stderr: "exit 3 | stdout: {\"ok\":false,\"error\":{\"code\":\"BAD_COORD\",\"message\":\"x out of bounds\"}}",
+    }
+    let enriched = iosmux.driver.sim.backend.enrich_baguette_command_error(raw_cmd_err, "baguette tap")
+    assert enriched.to_string().contains("[BAD_COORD]")
+    assert enriched.to_string().contains("x out of bounds")
+
+    // Success payloads pass through untouched
+    let ok_out = iosmux.driver.sim.backend.parse_baguette_result("{\"ok\":true,\"nodes\":[]}", "baguette")?
+    assert ok_out.contains("\"ok\":true")
+
+    // Persistent NDJSON input pipe args & payloads
+    assert iosmux.driver.sim.backend.build_baguette_input_pipe_args(.Some("UDID-1")) == ["input", "--udid", "UDID-1"]
+    assert iosmux.driver.sim.backend.build_baguette_input_pipe_args(.None) == ["input"]
+
+    let batch_cmds: Vec<iosmux.driver.sim.backend.BaguetteInputCommand> = [
+        .Tap { x: 100.0f32, y: 200.0f32, width: 0.0f32, height: 0.0f32, duration: .Some(0.5) },
+        .Swipe { x1: 200.0f32, y1: 600.0f32, x2: 200.0f32, y2: 200.0f32, width: 402.0f32, height: 874.0f32, duration: 0.25 },
+        .TypeText { text: "line1\nline2" },
+        .Key { code: 40u32 },
+        .Press { button: "home" },
+    ]
+    let batch = iosmux.driver.sim.backend.format_baguette_ndjson_batch(batch_cmds)?
+    let lines: Vec<str> = []
+    for ln in batch.lines() {
+        if !ln.is_empty() {
+            lines.push(ln.clone())
+        }
+    }
+    assert lines.len() == 5u64
+    let tap_v = std.json.Value.parse(lines[0u64])?
+    assert iosmux.core.json_get_str(tap_v, "cmd") == .Some("tap")
+    assert iosmux.core.json_get_f64(tap_v, "width") == .Some(393.0)
+    assert iosmux.core.json_get_f64(tap_v, "height") == .Some(852.0)
+    assert iosmux.core.json_get_f64(tap_v, "duration") == .Some(0.5)
+
+    let swipe_v = std.json.Value.parse(lines[1u64])?
+    assert iosmux.core.json_get_str(swipe_v, "cmd") == .Some("swipe")
+    assert iosmux.core.json_get_f64(swipe_v, "x1") == .Some(200.0)
+    assert iosmux.core.json_get_f64(swipe_v, "y2") == .Some(200.0)
+
+    let type_v = std.json.Value.parse(lines[2u64])?
+    assert iosmux.core.json_get_str(type_v, "cmd") == .Some("type")
+    assert iosmux.core.json_get_str(type_v, "text") == .Some("line1\nline2")
+
+    let key_v = std.json.Value.parse(lines[3u64])?
+    assert iosmux.core.json_get_str(key_v, "cmd") == .Some("key")
+    assert iosmux.core.json_get_u64(key_v, "code") == .Some(40u64)
+
+    let press_v = std.json.Value.parse(lines[4u64])?
+    assert iosmux.core.json_get_str(press_v, "cmd") == .Some("press")
+    assert iosmux.core.json_get_str(press_v, "button") == .Some("home")
+
+    // NDJSON response parsing
+    let ok_resp = iosmux.driver.sim.backend.parse_baguette_ndjson_response("{\"ok\":true,\"seq\":1}", "baguette input")?
+    assert iosmux.core.json_get_u64(ok_resp, "seq") == .Some(1u64)
+    let err_resp_msg = try {
+        let _ = iosmux.driver.sim.backend.parse_baguette_ndjson_response("{\"ok\":false,\"error\":\"pipe closed\"}", "baguette input")?
+        ""
+    } catch {
+        e => e.to_string()
+    }
+    assert err_resp_msg.contains("pipe closed")
+
+    // Invalid inputs rejected
+    let bad_press = try {
+        let _ = iosmux.driver.sim.backend.format_baguette_ndjson_command(.Press { button: "   " })?
+        false
+    } catch {
+        iosmux.core.IosmuxError.Config { .. } => true
+        _ => false
+    }
+    assert bad_press
+
+    let nan_f32 = 0.0f32 / 0.0f32
+    let bad_nan = try {
+        let _ = iosmux.driver.sim.backend.format_baguette_ndjson_command(
+            .Tap { x: nan_f32, y: 10.0f32, width: 393.0f32, height: 852.0f32, duration: .None },
+        )?
+        false
+    } catch {
+        iosmux.core.IosmuxError.Config { .. } => true
+        _ => false
+    }
+    assert bad_nan
+}
+
 // =============================================================================
 // commands.blood tests (15)
 // =============================================================================
@@ -295,16 +513,96 @@ test "ssh control master args use xdg runtime dir and fallback" {
     assert contains_str_item(args, "echo hi")
 }
 
-test "simslim cmd interpolates except list in auto and manual" {
-    let auto_cmd = iosmux.driver.sim.commands.build_simslim_cmd("UDID-1", .Auto, ["push", "location"])
-    assert auto_cmd.contains("simslim auto UDID-1")
-    assert auto_cmd.contains("--except push,location")
+test "simslim cmd v0.19 handles booted shutdown profile timeout and validation" {
+    let udid = "11111111-2222-3333-4444-555555555555"
+    let custom: Vec<str> = ["pim", "search", "cloudkit"]
 
-    let manual_cmd = iosmux.driver.sim.commands.build_simslim_cmd("UDID-1", .Manual, ["camera"])
-    assert manual_cmd.contains("simslim on UDID-1 --no-reboot --except camera")
+    // Already booted in Auto mode uses --udid <U> --no-reboot (never forces reboot)
+    let auto_booted = iosmux.driver.sim.commands.build_simslim_cmd(
+        udid, .Auto, custom, .Some("ci-lean.json"), 180u64, true,
+    )?
+    assert auto_booted.contains(
+        "SIMSLIM_BOOT_TIMEOUT=180 simslim auto --udid 11111111-2222-3333-4444-555555555555 --no-reboot --profile ci-lean.json --except pim,search,cloudkit"
+    )
+    assert auto_booted.contains(
+        "SIMSLIM_BOOT_TIMEOUT=180 simslim on --udid 11111111-2222-3333-4444-555555555555 --no-reboot --profile ci-lean.json --except pim,search,cloudkit"
+    )
 
-    let off_cmd = iosmux.driver.sim.commands.build_simslim_cmd("UDID-1", .Off, ["camera"])
-    assert off_cmd == "true"
+    // Already booted in Auto mode with empty except & no profile
+    let auto_empty = iosmux.driver.sim.commands.build_simslim_cmd(udid, .Auto, [], .None, 0u64, true)?
+    assert auto_empty.contains(
+        "SIMSLIM_BOOT_TIMEOUT=180 simslim auto --udid 11111111-2222-3333-4444-555555555555 --no-reboot 2>/dev/null || "
+    )
+    assert !auto_empty.contains("--except")
+    assert !auto_empty.contains("--profile")
+
+    // Already booted in Manual mode
+    let manual_booted = iosmux.driver.sim.commands.build_simslim_cmd(udid, .Manual, custom, .None, 240u64, true)?
+    assert manual_booted == "SIMSLIM_BOOT_TIMEOUT=240 simslim on --udid 11111111-2222-3333-4444-555555555555 --no-reboot --except pim,search,cloudkit 2>/dev/null || true"
+
+    // Shutdown simulator uses `simslim on --udid <U> --no-boot` BEFORE boot
+    let shutdown_cmd = iosmux.driver.sim.commands.build_simslim_cmd(
+        udid, .Auto, custom, .Some("/Users/mini/.config/simslim/ci.json"), 200u64, false,
+    )?
+    assert shutdown_cmd == "SIMSLIM_BOOT_TIMEOUT=200 simslim on --udid 11111111-2222-3333-4444-555555555555 --no-boot --profile /Users/mini/.config/simslim/ci.json --except pim,search,cloudkit 2>/dev/null || true"
+
+    // Prepare script places `simslim on --udid <U> --no-boot` BEFORE `xcrun simctl boot`
+    let host = iosmux.core.HostConfig {
+        simslim_mode: .Auto,
+        simslim_except: custom.clone(),
+        simslim_profile: .Some("ci-lean.json"),
+        boot_timeout_secs: 210u64,
+    }
+    let shutdown_prepare = iosmux.driver.sim.commands.build_prepare_boot_and_slim_script(udid, host, false)?
+    assert shutdown_prepare.starts_with("export SIMSLIM_BOOT_TIMEOUT=210;")
+    let slim_pos = shutdown_prepare.find("simslim on --udid 11111111-2222-3333-4444-555555555555 --no-boot")?
+    let boot_pos = shutdown_prepare.find("xcrun simctl boot 11111111-2222-3333-4444-555555555555")?
+    assert slim_pos < boot_pos
+
+    let booted_prepare = iosmux.driver.sim.commands.build_prepare_boot_and_slim_script(udid, host, true)?
+    assert booted_prepare.contains("export SIMSLIM_BOOT_TIMEOUT=210;")
+    assert booted_prepare.contains("simslim auto --udid 11111111-2222-3333-4444-555555555555 --no-reboot --profile ci-lean.json")
+    assert !booted_prepare.contains("--no-boot")
+
+    // Off mode returns "true"
+    assert iosmux.driver.sim.commands.build_simslim_cmd(udid, .Off, custom, .None, 180u64, true)? == "true"
+
+    // Auto report script builder
+    let report_script = iosmux.driver.sim.commands.build_simslim_auto_report_script(udid, 120u64)
+    assert report_script == "simslim auto report 11111111-2222-3333-4444-555555555555 --since 120s --json"
+
+    // Profile validation rejects shell metacharacters, leading dashes, traversal, and empty strings
+    let bad_profiles: Vec<str> = [
+        "",
+        "   ",
+        "--evil",
+        "-p",
+        "ci;rm -rf /",
+        "ci$(whoami).json",
+        "ci`id`.json",
+        "ci|cat.json",
+        "ci&bg.json",
+        "ci space.json",
+        "../escape.json",
+    ]
+    for bad in bad_profiles {
+        let rej_v = try {
+            let _ = iosmux.driver.sim.commands.validate_simslim_profile(bad)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.Config { .. } => true
+            _ => false
+        }
+        assert rej_v
+        let rej_c = try {
+            let _ = iosmux.driver.sim.commands.build_simslim_cmd(udid, .Auto, [], .Some(bad.clone()), 180u64, true)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.Config { .. } => true
+            _ => false
+        }
+        assert rej_c
+    }
 }
 
 test "logs script and secret redaction behave safely" {
@@ -523,18 +821,21 @@ test "checkout happy path clones boots persists and returns device config" {
         ms.push_ok("$clone_u\n")
         ms.push_ok("")
         let runner = iosmux.driver.sim.ephemeral.SimctlRunner.mock(move ms)
-        let host = iosmux.core.HostConfig { serialize_cold_boots: false }
+        let host = iosmux.core.HostConfig { serialize_cold_boots: false, min_free_ram_pct: 0u8 }
         let spec = make_ephemeral_spec(tmpl, "agent-a", 4u64, true)
 
         let res = pool.checkout_with("macbox", host, spec, mut runner)?
         assert res.0.clone_udid == clone_u
         assert res.0.owner == "agent-a"
+        assert res.0.state == iosmux.driver.sim.ephemeral.EphemeralSlotState.CheckedOut
+        assert res.0.warm_until == .None
         assert res.1.udid == .Some(clone_u.clone())
         assert res.1.id.starts_with("ephemeral-")
         assert res.1.driver == "sim"
         assert runner.mock.scripts.len() == 2u64
-        assert runner.mock.scripts[0u64].starts_with("xcrun simctl clone ")
-        assert runner.mock.scripts[1u64].starts_with("xcrun simctl boot ")
+        assert runner.mock.scripts[0u64].contains("simslim clone $tmpl iosmux-ephemeral-")
+        assert runner.mock.scripts[0u64].contains("xcrun simctl clone $tmpl iosmux-ephemeral-")
+        assert runner.mock.scripts[1u64] == "xcrun simctl boot $clone_u"
 
         let listed = pool.list(.Some("macbox"))?
         assert listed.len() == 1u64
@@ -581,7 +882,7 @@ test "rollback deletes clone when boot fails after clone" {
         ms.push_err("CoreSimulator boot failure")
         ms.push_ok("")
         let runner = iosmux.driver.sim.ephemeral.SimctlRunner.mock(move ms)
-        let host = iosmux.core.HostConfig { serialize_cold_boots: false }
+        let host = iosmux.core.HostConfig { serialize_cold_boots: false, min_free_ram_pct: 0u8 }
 
         let failed = try {
             let _ = pool.checkout_with("macbox", host, make_ephemeral_spec(tmpl, "agent-rb", 4u64, true), mut runner)?
@@ -802,6 +1103,9 @@ test "gc_stale detects pid reuse via proc start ticks and deserializes legacy js
 
         let reg = pool.read_registry_locked()?
         assert reg.records.len() == 1u64
+        assert reg.records[0u64].state == iosmux.driver.sim.ephemeral.EphemeralSlotState.CheckedOut
+        assert reg.records[0u64].warm_until == .None
+        assert reg.records[0u64].installed_apps.is_empty()
 
         let ms = iosmux.driver.sim.ephemeral.MockSimctlState.new()
         ms.push_ok("")
@@ -822,7 +1126,7 @@ test "reconcile_orphans preserves in-flight cloning and booting simulators" {
         let clone_orphan = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee2"
         let boot_orphan = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee3"
         let user_sim = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee4"
-        let host = iosmux.core.HostConfig { serialize_cold_boots: false }
+        let host = iosmux.core.HostConfig { serialize_cold_boots: false, min_free_ram_pct: 0u8 }
 
         let ms = iosmux.driver.sim.ephemeral.MockSimctlState {
             hook: .ReentrantReconcile {
@@ -884,6 +1188,298 @@ test "parse_cloned_udid rejects short status words and accepts real uuids" {
     assert bad
 }
 
+test "build_ephemeral_clone_cmd prefers simslim with fallback and validates profile" {
+    let tmpl = "11111111-2222-3333-4444-555555555555"
+    let name = "iosmux-ephemeral-dev-abcd1234"
+
+    let off_host = iosmux.core.HostConfig { simslim_mode: .Off }
+    assert iosmux.driver.sim.ephemeral.build_ephemeral_clone_cmd(off_host, tmpl, name)? == "xcrun simctl clone $tmpl $name"
+
+    let auto_host = iosmux.core.HostConfig { simslim_mode: .Auto, simslim_profile: .None }
+    assert iosmux.driver.sim.ephemeral.build_ephemeral_clone_cmd(auto_host, tmpl, name)? == "if command -v simslim >/dev/null 2>&1; then simslim clone $tmpl $name; else xcrun simctl clone $tmpl $name; fi"
+
+    let profile_host = iosmux.core.HostConfig { simslim_mode: .Manual, simslim_profile: .Some("ci-lean.json") }
+    assert iosmux.driver.sim.ephemeral.build_ephemeral_clone_cmd(profile_host, tmpl, name)? == "if command -v simslim >/dev/null 2>&1; then simslim clone $tmpl $name --profile ci-lean.json; else xcrun simctl clone $tmpl $name; fi"
+
+    let bad_host = iosmux.core.HostConfig { simslim_mode: .Auto, simslim_profile: .Some("--bad;rm -rf /") }
+    let rejected = try {
+        let _ = iosmux.driver.sim.ephemeral.build_ephemeral_clone_cmd(bad_host, tmpl, name)?
+        false
+    } catch {
+        iosmux.core.IosmuxError.Config { .. } => true
+        _ => false
+    }
+    assert rejected
+}
+
+test "parse_host_memory_probe handles macos and linux formats" {
+    let macos_raw = "17179869184\nMach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 50000.\nPages inactive: 150000.\nPages speculative: 9715.\n"
+    let mac_opt = iosmux.driver.sim.ephemeral.parse_host_memory_probe(macos_raw)
+    assert mac_opt is .Some(_)
+    if mac_opt is .Some(mac_snap) {
+        assert mac_snap.source == "macos:vm_stat"
+        assert std.f64.abs(mac_snap.free_pct - 20.0) < 0.2
+    }
+
+    let linux_raw = "MemTotal:       16384000 kB\nMemFree:         1024000 kB\nMemAvailable:    4096000 kB\n"
+    let lin_opt = iosmux.driver.sim.ephemeral.parse_host_memory_probe(linux_raw)
+    assert lin_opt is .Some(_)
+    if lin_opt is .Some(lin_snap) {
+        assert lin_snap.source == "linux:/proc/meminfo"
+        assert std.f64.abs(lin_snap.free_pct - 25.0) < 0.1
+    }
+
+    assert iosmux.driver.sim.ephemeral.parse_host_memory_probe("") is .None
+}
+
+test "min_free_ram_pct gate evicts warm idle or blocks with actionable error" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let low_ram_linux = "MemTotal: 16384000 kB\nMemAvailable: 1638400 kB\n"
+        let ok_ram_linux = "MemTotal: 16384000 kB\nMemAvailable: 4096000 kB\n"
+        let tmpl = "11111111-2222-3333-4444-555555555555"
+
+        // Case 1: No warm idle clones -> fails immediately before cloning with actionable error
+        let td1 = std.r#test.TempDir.with_prefix("iosmux-eph-ram-block-")?
+        defer std.r#test.TempDir.close_quiet(move td1)
+        let pool1 = iosmux.driver.sim.ephemeral.EphemeralSimPool.at_dir(td1.path())
+        let ms1 = iosmux.driver.sim.ephemeral.MockSimctlState.new()
+        ms1.push_ok(low_ram_linux)
+        let runner1 = iosmux.driver.sim.ephemeral.SimctlRunner.mock(move ms1)
+        let host = iosmux.core.HostConfig { serialize_cold_boots: false, min_free_ram_pct: 20u8 }
+        let spec = make_ephemeral_spec(tmpl, "agent-ram", 4u64, true)
+        let err_msg = try {
+            let _ = pool1.checkout_with("macbox", host, spec, mut runner1)?
+            ""
+        } catch {
+            e => e.to_string()
+        }
+        assert err_msg.contains("min_free_ram_pct")
+        assert runner1.mock.scripts.len() == 1u64
+        assert runner1.mock.scripts[0u64].contains("/proc/meminfo")
+
+        // Case 2: Low RAM triggers soft eviction of oldest WarmIdle clone, RAM recovers, clone+boot succeeds
+        let warm_udid = "AAAAAAAA-0000-0000-0000-000000000010"
+        let fresh_udid = "BBBBBBBB-0000-0000-0000-000000000020"
+        let td2 = std.r#test.TempDir.with_prefix("iosmux-eph-ram-evict-")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let pool2 = iosmux.driver.sim.ephemeral.EphemeralSimPool.at_dir(td2.path())
+        let now_ns = iosmux.sys.now_realtime_ns()
+        let warm_reg = iosmux.driver.sim.ephemeral.EphemeralSimRegistry {
+            records: [
+                iosmux.driver.sim.ephemeral.EphemeralSimRecord {
+                    clone_udid: warm_udid.clone(),
+                    name: "iosmux-ephemeral-warmold1",
+                    host_name: "macbox",
+                    template_udid: "99999999-2222-3333-4444-555555555555",
+                    owner: "prev-agent",
+                    pid: .None,
+                    proc_start_ticks: .None,
+                    host_machine: .Some(iosmux.core.sessions.local_hostname()),
+                    created_at: iosmux.driver.sim.ephemeral.format_utc_rfc3339(iosmux.driver.sim.ephemeral.add_secs_ns(now_ns, -120i64)),
+                    expires_at: iosmux.driver.sim.ephemeral.format_utc_rfc3339(iosmux.driver.sim.ephemeral.add_secs_ns(now_ns, 300i64)),
+                    state: .WarmIdle,
+                    warm_until: .Some(iosmux.driver.sim.ephemeral.format_utc_rfc3339(iosmux.driver.sim.ephemeral.add_secs_ns(now_ns, 300i64))),
+                    installed_apps: ["com.other.App"],
+                    warm_idle_secs: .Some(300u64),
+                },
+            ],
+        }
+        pool2.write_registry_locked(warm_reg)?
+
+        let ms2 = iosmux.driver.sim.ephemeral.MockSimctlState.new()
+        ms2.push_ok(low_ram_linux)
+        ms2.push_ok("")
+        ms2.push_ok(ok_ram_linux)
+        ms2.push_ok("$fresh_udid\n")
+        ms2.push_ok("")
+        let runner2 = iosmux.driver.sim.ephemeral.SimctlRunner.mock(move ms2)
+        let res2 = pool2.checkout_with("macbox", host, spec, mut runner2)?
+        assert res2.0.clone_udid == fresh_udid
+        assert runner2.mock.scripts.len() == 5u64
+        assert runner2.mock.scripts[1u64].contains("simctl delete $warm_udid")
+        let remaining = pool2.list(.Some("macbox"))?
+        assert remaining.len() == 1u64
+        assert remaining[0u64].clone_udid == fresh_udid
+    }
+}
+
+test "warm clone pool reuses with app affinity and gc reconcile rules" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let tmpl = "11111111-2222-3333-4444-555555555555"
+        let udid_a = "AAAAAAAA-1111-2222-3333-000000000001"
+        let udid_b = "BBBBBBBB-1111-2222-3333-000000000002"
+
+        let td = std.r#test.TempDir.with_prefix("iosmux-eph-warm-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let pool = iosmux.driver.sim.ephemeral.EphemeralSimPool.at_dir(td.path())
+
+        let ms = iosmux.driver.sim.ephemeral.MockSimctlState.new()
+        ms.push_ok("$udid_a\n")
+        ms.push_ok("$udid_b\n")
+        let runner = iosmux.driver.sim.ephemeral.SimctlRunner.mock(move ms)
+        let host = iosmux.core.HostConfig {
+            serialize_cold_boots: false,
+            warm_idle_secs: .Some(300u64),
+            min_free_ram_pct: 0u8,
+        }
+
+        let res_a = pool.checkout_with("macbox", host, make_ephemeral_spec(tmpl, "agent-a", 4u64, false), mut runner)?
+        let res_b = pool.checkout_with("macbox", host, make_ephemeral_spec(tmpl, "agent-b", 4u64, false), mut runner)?
+        assert res_a.0.clone_udid == udid_a
+        assert res_b.0.clone_udid == udid_b
+        assert runner.mock.scripts.len() == 2u64
+
+        // Check in A with com.acme.Alpha (parks warm, no simctl delete!)
+        let parked_a = pool.checkin_with_options_runner(host, udid_a, .Some("agent-a"), ["com.acme.Alpha"], .None, mut runner)?
+        assert parked_a
+
+        // Check in B later with com.acme.Beta (fresher warm_until than A)
+        let parked_b = pool.checkin_with_options_runner(host, udid_b, .Some("agent-b"), ["com.acme.Beta"], .Some(600u64), mut runner)?
+        assert parked_b
+
+        // Zero delete commands were executed!
+        assert runner.mock.scripts.len() == 2u64
+        let listed = pool.list(.Some("macbox"))?
+        assert listed.len() == 2u64
+        assert listed[0u64].state == .WarmIdle
+        assert listed[1u64].state == .WarmIdle
+        assert listed[0u64].warm_until is .Some(_)
+        assert listed[1u64].warm_until is .Some(_)
+
+        // Re-checking in an already WarmIdle clone by same owner is idempotent Ok(false)
+        assert !pool.checkin_with(host, udid_a, .Some("agent-a"), mut runner)?
+
+        // reconcile_orphans MUST NOT reap active unexpired WarmIdle clones!
+        let local_prefix = iosmux.driver.sim.ephemeral.local_ephemeral_name_prefix()
+        let orphan_udid = "EEEEEEEE-0000-0000-0000-000000000077"
+        let simctl_list = "{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-18-5\":[{\"udid\":\"$udid_a\",\"name\":\"${res_a.0.name}\"},{\"udid\":\"$udid_b\",\"name\":\"${res_b.0.name}\"},{\"udid\":\"$orphan_udid\",\"name\":\"${local_prefix}orph77\"}]}}"
+        runner.mock.push_ok(simctl_list)
+        runner.mock.push_ok("")
+        let rec_rep = pool.reconcile_orphans_with("macbox", host, mut runner)?
+        assert rec_rep.reaped_orphans == [orphan_udid]
+        assert rec_rep.reaped_expired.is_empty()
+        assert rec_rep.reaped_dead_pid.is_empty()
+        assert rec_rep.remaining_active == 2u64
+
+        // Checkout with app_affinity = "COM.ACME.ALPHA" (case-insensitive) MUST pick udid_a
+        // even though udid_b has a fresher warm_until, and MUST NOT call simctl clone!
+        let calls_before = runner.mock.scripts.len()
+        let spec_alpha = iosmux.driver.sim.ephemeral.EphemeralCheckoutSpec {
+            template_udid: tmpl.clone(),
+            owner: "agent-c",
+            max_clones: 4u64,
+            boot: false,
+            pid: .Some(iosmux.sys.getpid().to_u32()),
+            host_machine: .Some(iosmux.core.sessions.local_hostname()),
+            app_affinity: .Some("COM.ACME.ALPHA"),
+        }
+        let reused_a = pool.checkout_with("macbox", host, spec_alpha, mut runner)?
+        assert reused_a.0.clone_udid == udid_a
+        assert reused_a.0.state == .CheckedOut
+        assert reused_a.0.owner == "agent-c"
+        assert reused_a.0.warm_until == .None
+        assert reused_a.1.udid == .Some(udid_a.clone())
+        assert runner.mock.scripts.len() == calls_before
+
+        // Checkout without app_affinity picks remaining warm clone udid_b immediately
+        let reused_b = pool.checkout_with("macbox", host, make_ephemeral_spec(tmpl, "agent-d", 4u64, false), mut runner)?
+        assert reused_b.0.clone_udid == udid_b
+        assert reused_b.0.owner == "agent-d"
+        assert runner.mock.scripts.len() == calls_before
+
+        // Explicit warm_idle_override = Some(0) forces immediate deletion even with host.warm_idle_secs
+        runner.mock.push_ok("")
+        let deleted_a = pool.checkin_with_options_runner(host, udid_a, .Some("agent-c"), [], .Some(0u64), mut runner)?
+        assert deleted_a
+        assert runner.mock.scripts[runner.mock.scripts.len() - 1u64].contains("simctl delete $udid_a")
+
+        // Park udid_b warm, backdate warm_until into the past -> gc_stale reaps it!
+        assert pool.checkin_with(host, udid_b, .Some("agent-d"), mut runner)?
+        let reg_mod = pool.read_registry_locked()?
+        let past = iosmux.driver.sim.ephemeral.format_utc_rfc3339(
+            iosmux.driver.sim.ephemeral.add_secs_ns(iosmux.sys.now_realtime_ns(), -5i64),
+        )
+        for i in 0u64..reg_mod.records.len() {
+            if reg_mod.records[i].clone_udid == udid_b {
+                reg_mod.records[i].warm_until = .Some(past.clone())
+                reg_mod.records[i].expires_at = past.clone()
+            }
+        }
+        pool.write_registry_locked(reg_mod)?
+        runner.mock.push_ok("")
+        let gc = pool.gc_stale_with("macbox", host, mut runner)?
+        assert gc.reaped_expired == [udid_b]
+        assert gc.remaining_active == 0u64
+        assert pool.list(.Some("macbox"))?.is_empty()
+    }
+}
+
+test "evict_warm_idle drains oldest first" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let udid_old = "11111111-AAAA-0000-0000-000000000001"
+        let udid_new = "22222222-BBBB-0000-0000-000000000002"
+        let td = std.r#test.TempDir.with_prefix("iosmux-eph-evict-ord-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let pool = iosmux.driver.sim.ephemeral.EphemeralSimPool.at_dir(td.path())
+        let now_ns = iosmux.sys.now_realtime_ns()
+
+        let reg = iosmux.driver.sim.ephemeral.EphemeralSimRegistry {
+            records: [
+                iosmux.driver.sim.ephemeral.EphemeralSimRecord {
+                    clone_udid: udid_new.clone(),
+                    name: "iosmux-ephemeral-new00002",
+                    host_name: "macbox",
+                    template_udid: "99999999-2222-3333-4444-555555555555",
+                    owner: "a",
+                    pid: .None,
+                    proc_start_ticks: .None,
+                    host_machine: .Some(iosmux.core.sessions.local_hostname()),
+                    created_at: iosmux.driver.sim.ephemeral.format_utc_rfc3339(iosmux.driver.sim.ephemeral.add_secs_ns(now_ns, -10i64)),
+                    expires_at: iosmux.driver.sim.ephemeral.format_utc_rfc3339(iosmux.driver.sim.ephemeral.add_secs_ns(now_ns, 600i64)),
+                    state: .WarmIdle,
+                    warm_until: .Some(iosmux.driver.sim.ephemeral.format_utc_rfc3339(iosmux.driver.sim.ephemeral.add_secs_ns(now_ns, 600i64))),
+                    installed_apps: [],
+                    warm_idle_secs: .None,
+                },
+                iosmux.driver.sim.ephemeral.EphemeralSimRecord {
+                    clone_udid: udid_old.clone(),
+                    name: "iosmux-ephemeral-old00001",
+                    host_name: "macbox",
+                    template_udid: "99999999-2222-3333-4444-555555555555",
+                    owner: "b",
+                    pid: .None,
+                    proc_start_ticks: .None,
+                    host_machine: .Some(iosmux.core.sessions.local_hostname()),
+                    created_at: iosmux.driver.sim.ephemeral.format_utc_rfc3339(iosmux.driver.sim.ephemeral.add_secs_ns(now_ns, -50i64)),
+                    expires_at: iosmux.driver.sim.ephemeral.format_utc_rfc3339(iosmux.driver.sim.ephemeral.add_secs_ns(now_ns, 120i64)),
+                    state: .WarmIdle,
+                    warm_until: .Some(iosmux.driver.sim.ephemeral.format_utc_rfc3339(iosmux.driver.sim.ephemeral.add_secs_ns(now_ns, 120i64))),
+                    installed_apps: [],
+                    warm_idle_secs: .None,
+                },
+            ],
+        }
+        pool.write_registry_locked(reg)?
+
+        let ms = iosmux.driver.sim.ephemeral.MockSimctlState.new()
+        ms.push_ok("")
+        ms.push_ok("")
+        let runner = iosmux.driver.sim.ephemeral.SimctlRunner.mock(move ms)
+        let host = iosmux.core.HostConfig { serialize_cold_boots: false }
+
+        let first = pool.evict_warm_with(
+            host,
+            iosmux.driver.sim.ephemeral.EphemeralEvictWarmSpec { host_name: "macbox", max_evict: .Some(1u64) },
+            mut runner,
+        )?
+        assert first == [udid_old]
+
+        let second = pool.evict_warm_idle_with("macbox", host, .None, mut runner)?
+        assert second == [udid_new]
+        assert pool.list(.Some("macbox"))?.is_empty()
+    }
+}
+
 // =============================================================================
 // driver.blood (lib.rs) tests (3)
 // =============================================================================
@@ -911,7 +1507,7 @@ test "agent_device open binds session instead of bypassing to simctl" {
             .Open { bundle_id: "com.apple.Preferences" },
         )
         assert built.0 == "agent-device"
-        assert built.1 == ["--udid", udid.clone(), "open", "com.apple.Preferences"]
+        assert built.1 == ["--udid", udid.clone(), "open", "com.apple.Preferences", "--no-snapshot"]
 
         let td = std.r#test.TempDir.with_prefix("iosmux-sim-open-ad-")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -940,7 +1536,7 @@ test "agent_device open binds session instead of bypassing to simctl" {
                 argv.push(l.clone())
             }
         }
-        assert argv == ["--udid", udid, "open", "com.apple.Preferences"]
+        assert argv == ["--udid", udid, "open", "com.apple.Preferences", "--no-snapshot"]
     }
 }
 

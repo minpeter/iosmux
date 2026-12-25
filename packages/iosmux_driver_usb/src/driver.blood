@@ -35,13 +35,13 @@ pub fn parse_status_rsd_capabilities(
     iosmux.driver.usb.commands.parse_status_rsd_capabilities(raw)
 }
 
-pub fn resolve_agent_iphone_socket() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+pub fn resolve_agent_iphone_socket() -> Option<str> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
     iosmux.driver.usb.daemon.resolve_agent_iphone_socket()
 }
 
 pub fn resolve_agent_iphone_socket_for_device(
     cfg: iosmux.core.DeviceConfig,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
     iosmux.driver.usb.daemon.resolve_agent_iphone_socket_for_device(cfg)
 }
 
@@ -365,7 +365,7 @@ priv fn UsbDriver.default_point_size(d: UsbDriver) -> (f32, f32) {
     }
 }
 
-priv fn UsbDriver.resolved_socket(d: UsbDriver) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+priv fn UsbDriver.resolved_socket(d: UsbDriver) -> Option<str> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
     iosmux.driver.usb.daemon.resolve_agent_iphone_socket_for_device(d.cfg)
 }
 
@@ -380,7 +380,7 @@ priv fn UsbDriver.probe_daemon_ipc(d: UsbDriver) -> str needs { std.sys.Env, std
     let .Some(sock) = d.resolved_socket() else {
         return "cli_fallback"
     }
-    match iosmux.driver.usb.daemon.call_daemon_rpc(sock, "ping", iosmux.core.json_obj([]), 300u64) {
+    match iosmux.driver.usb.daemon.call_daemon_rpc(sock, "ping", iosmux.core.json_obj([]), 500u64) {
         .Ok { .. } => "connected",
         .Unreachable | .Err { .. } => "cli_fallback",
     }
@@ -398,6 +398,7 @@ priv fn UsbDriver.try_daemon_rpc_with_timeout(
     let .Some(sock) = d.resolved_socket() else {
         return .None
     }
+    let bridge_enabled = d.cfg.effective_bridge_control_lock()
     let eff_params = params.clone()
     if eff_params.is_object() {
         if !obj_contains_key(eff_params, "udid") {
@@ -405,7 +406,7 @@ priv fn UsbDriver.try_daemon_rpc_with_timeout(
                 eff_params = obj_set(eff_params, "udid", iosmux.core.json_str(udid))
             }
         }
-        if d.cfg.bridge_control_lock && rpc_accepts_session_key(method) && !obj_contains_key(eff_params, "session_key") {
+        if bridge_enabled && rpc_accepts_session_key(method) && !obj_contains_key(eff_params, "session_key") {
             let ident = d.current_lock_identity()
             eff_params = obj_set(eff_params, "session_key", iosmux.core.json_str(ident.1))
         }
@@ -413,13 +414,20 @@ priv fn UsbDriver.try_daemon_rpc_with_timeout(
     match iosmux.driver.usb.daemon.call_daemon_rpc(sock, method, eff_params, timeout_ms) {
         .Unreachable => .None,
         .Ok { value } => .Some(.Ok(value)),
-        .Err { err } => match err {
-            .PhaseViolation { detail, .. } => .Some(.Err(iosmux.core.IosmuxError.PhaseViolation {
-                host: d.cfg.id.clone(),
-                detail,
-            })),
-            other => .Some(.Err(other)),
-        },
+        .Err { err } => {
+            let normalized_err = match err {
+                .PhaseViolation { detail, .. } => iosmux.core.IosmuxError.PhaseViolation {
+                    host: d.cfg.id.clone(),
+                    detail,
+                },
+                other => other,
+            }
+            .Some(.Err(iosmux.driver.usb.commands.enrich_control_lock_error(
+                d.cfg.id,
+                normalized_err,
+                bridge_enabled,
+            )))
+        }
     }
 }
 
@@ -505,12 +513,17 @@ priv fn UsbDriver.run_cli_with_options_and_session(
             .Some(sec) => iosmux.core.shell.scrub_secret(out.stderr, sec),
             .None => out.stderr,
         }
-        fail iosmux.driver.usb.daemon.classify_cli_error(
+        let classified = iosmux.driver.usb.daemon.classify_cli_error(
             d.cfg.id,
             cmd_label,
             "exit status ${out.exit_code}",
             safe_stdout,
             safe_stderr,
+        )
+        fail iosmux.driver.usb.commands.enrich_control_lock_error(
+            d.cfg.id,
+            classified,
+            d.cfg.effective_bridge_control_lock(),
         )
     }
     out.stdout
@@ -523,7 +536,7 @@ priv fn UsbDriver.run_cli_with_options(
     secret_to_scrub: Option<str>,
     timeout_override_ms: Option<u64>,
 ) -> str needs { std.sys.Env, std.sys.Process } fails { iosmux.core.IosmuxError } {
-    let session_override: Option<str> = if d.cfg.bridge_control_lock {
+    let session_override: Option<str> = if d.cfg.effective_bridge_control_lock() {
         .Some(d.current_lock_identity().1)
     } else {
         .None
@@ -812,12 +825,18 @@ pub fn UsbDriver.capabilities(d: UsbDriver) -> iosmux.core.DriverCapabilities {
 pub fn UsbDriver.health_check(
     d: UsbDriver,
 ) -> iosmux.core.HealthReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    let usbmux_exists = std.sys.Fs.exists("/var/run/usbmuxd") ?? false
+    let resolved_sock = d.resolved_socket()
+    let usbmux_socket = iosmux.driver.usb.daemon.probe_usbmuxd_socket(resolved_sock.clone())
+    let usbmux_exists = usbmux_socket is .Some(_)
+    let usbmux_path_detail: Option<str> = match usbmux_socket {
+        .Some(p) => if p != "/var/run/usbmuxd" { .Some("usbmuxd_socket_path=$p") } else { .None },
+        .None => .None,
+    }
     let devices_args: Vec<str> = ["devices"]
 
     let configured_host = non_empty_trimmed(d.cfg.device_ip)
     let configured_udid = non_empty_trimmed(d.cfg.udid)
-    let status_budget_ms: u64 = if configured_host is .Some(_) { 3500u64 } else { 1200u64 }
+    let status_budget_ms: u64 = if configured_host is .Some(_) { 3500u64 } else { 2500u64 }
 
     // Fast-path: if the local `agent-iphone daemon` socket answers `status` directly,
     // avoid spawning `devices` + `status` subprocesses altogether.
@@ -834,7 +853,10 @@ pub fn UsbDriver.health_check(
                             "daemon_ipc=connected",
                             "prefer_zero_wda_ios27=${d.cfg.prefer_zero_wda_ios27}",
                         ]
-                        if d.resolved_socket() is .Some(sock) {
+                        if usbmux_path_detail is .Some(up) {
+                            details.push(up.clone())
+                        }
+                        if resolved_sock is .Some(sock) {
                             details.push("daemon_socket=$sock")
                         }
                         let udid = match caps.udid {
@@ -857,7 +879,10 @@ pub fn UsbDriver.health_check(
                         "prefer_zero_wda_ios27=${d.cfg.prefer_zero_wda_ios27}",
                         "daemon_status_error=$err_str",
                     ]
-                    if d.resolved_socket() is .Some(sock) {
+                    if usbmux_path_detail is .Some(up) {
+                        details.push(up.clone())
+                    }
+                    if resolved_sock is .Some(sock) {
                         details.push("daemon_socket=$sock")
                     }
                     if configured_udid is .Some(u) {
@@ -888,6 +913,9 @@ pub fn UsbDriver.health_check(
             "prefer_zero_wda_ios27=${d.cfg.prefer_zero_wda_ios27}",
             "endpoint=$host",
         ]
+        if usbmux_path_detail is .Some(up) {
+            details.push(up.clone())
+        }
         if configured_udid is .Some(u) {
             details.push("udid=$u")
         }
@@ -958,6 +986,9 @@ pub fn UsbDriver.health_check(
                 "daemon_ipc=$daemon_ipc_state",
                 "prefer_zero_wda_ios27=${d.cfg.prefer_zero_wda_ios27}",
             ]
+            if usbmux_path_detail is .Some(up) {
+                details.push(up.clone())
+            }
 
             let sel = iosmux.driver.usb.commands.select_device_from_list(devices_opt, d.cfg.udid)
             let dev = match sel {
@@ -1003,7 +1034,9 @@ pub fn UsbDriver.health_check(
                 }
             let udid_opt: Option<str> = if udid != "?" { .Some(udid.clone()) } else { .None }
             let status_args = d.build_cli_args(false, udid_opt, ["status"])
-            let budget_ms: u64 = if is_usb_attached { 4000u64 } else { 1200u64 }
+            // Allow 4s for cabled USB CoreDevice tunnel setup and 2.5s for saved Wi-Fi
+            // CLI fallback probes (Wi-Fi cold status RTT is ~1.4s on iOS 27).
+            let budget_ms: u64 = if is_usb_attached { 4000u64 } else { 2500u64 }
 
             let status_res: Result<str, iosmux.core.IosmuxError> = try {
                 .Ok(d.run_cli_with_options(status_args, .None, .None, .Some(budget_ms))?)
@@ -1060,17 +1093,21 @@ pub fn UsbDriver.health_check(
             }
             let err_str = err.to_string()
             let b = d.bin()
+            let details: Vec<str> = [
+                "usbmuxd_socket=$usbmux_exists",
+                "daemon_ipc=$daemon_ipc_state",
+                "prefer_zero_wda_ios27=${d.cfg.prefer_zero_wda_ios27}",
+                "devices_error=$err_str",
+            ]
+            if usbmux_path_detail is .Some(up) {
+                details.push(up.clone())
+            }
             iosmux.core.HealthReport {
                 device_id: d.cfg.id.clone(),
                 kind: d.cfg.kind,
                 status: .Unavailable,
                 summary: "`$b` device probe failed (usbmuxd=$usbmux_exists): $err_str",
-                details: [
-                    "usbmuxd_socket=$usbmux_exists",
-                    "daemon_ipc=$daemon_ipc_state",
-                    "prefer_zero_wda_ios27=${d.cfg.prefer_zero_wda_ios27}",
-                    "devices_error=$err_str",
-                ],
+                details,
                 checked_at: iosmux.core.now_rfc3339_utc(),
             }
         }
@@ -1083,7 +1120,7 @@ pub fn UsbDriver.on_lease_acquired(
     ttl_secs: u64,
     reason: str,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    if !d.cfg.bridge_control_lock {
+    if !d.cfg.effective_bridge_control_lock() {
         return
     }
     let ident = d.lock_identity_for_owner(owner)
@@ -1097,7 +1134,7 @@ pub fn UsbDriver.on_lease_renewed(
     owner: str,
     ttl_secs: u64,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    if !d.cfg.bridge_control_lock {
+    if !d.cfg.effective_bridge_control_lock() {
         return
     }
     let ident = d.lock_identity_for_owner(owner)
@@ -1110,7 +1147,7 @@ pub fn UsbDriver.on_lease_released(
     mut d: UsbDriver,
     owner: str,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    if !d.cfg.bridge_control_lock {
+    if !d.cfg.effective_bridge_control_lock() {
         return
     }
     let ident = d.lock_identity_for_owner(owner)
@@ -1135,7 +1172,7 @@ pub fn UsbDriver.on_lease_released(
 pub fn UsbDriver.prepare(
     mut d: UsbDriver,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    if d.cfg.bridge_control_lock {
+    if d.cfg.effective_bridge_control_lock() {
         let ident = d.current_lock_identity()
         d.bridge_acquire_control_lock(ident.0, ident.1, 600u64, "iosmux prepare")?
         d.active_lock_owner = .Some(ident.0)
@@ -2245,7 +2282,7 @@ pub fn UsbDriver.ax_audit(
 pub fn UsbDriver.park(
     mut d: UsbDriver,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    if d.cfg.bridge_control_lock {
+    if d.cfg.effective_bridge_control_lock() {
         let ident = d.current_lock_identity()
         try { d.bridge_release_control_lock(ident.0, ident.1)? } catch { _ => {} }
         d.active_lock_owner = .None

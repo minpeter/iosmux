@@ -245,3 +245,477 @@ test "native visual diff matches pure Blood bit-for-bit including overlay and ma
         }
     }
 }
+
+// =============================================================================
+// v0.15.0 Ecosystem & Preflight Parity Tests
+// =============================================================================
+
+priv fn find_catalog_tool(
+    catalog: Vec<iosmux.core.ecosystem.EcosystemToolSpec>,
+    id: str,
+) -> Option<iosmux.core.ecosystem.EcosystemToolSpec> {
+    for spec in catalog {
+        if spec.id == id {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_preflight_check(
+    rep: iosmux.core.preflight.HostPreflightReport,
+    id: str,
+) -> Option<iosmux.core.preflight.PreflightCheck> {
+    for c in rep.checks {
+        if c.id == id {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn make_all_missing_ecosystem_report() -> iosmux.core.ecosystem.EcosystemReport {
+    let tools: Vec<iosmux.core.ecosystem.EcosystemToolProbe> = []
+    for spec in iosmux.core.ecosystem.ecosystem_catalog() {
+        tools.push(iosmux.core.ecosystem.EcosystemToolProbe {
+            spec: spec.clone(),
+            installed: false,
+            resolved_path: .None,
+            remote_paths: Map.new<str, str>(),
+        })
+    }
+    iosmux.core.ecosystem.EcosystemReport {
+        total: tools.len(),
+        installed_count: 0u64,
+        available_anywhere_count: 0u64,
+        probed_hosts: ["local", "macbox"],
+        tools,
+    }
+}
+
+priv fn make_v015_linux_probe() -> iosmux.core.preflight.HostPreflightProbe {
+    let bins: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    let names: Vec<str> = [
+        "zsign",
+        "xtool",
+        "x86sim",
+        "agent-iphone",
+        "pymobiledevice3",
+        "ssh",
+        "rsync",
+        "docker",
+        "simbox",
+        "mitmdump",
+        "ios_webkit_debug_proxy",
+    ]
+    for b in names {
+        bins.insert(b.clone(), .Some("/usr/local/bin/$b"))
+    }
+    iosmux.core.preflight.HostPreflightProbe {
+        host_os: "linux",
+        host_arch: "x86_64",
+        memory: .Some(iosmux.core.sim_guard.HostMemorySnapshot {
+            total_bytes: 128u64 * 1024u64 * 1024u64 * 1024u64,
+            available_bytes: 64u64 * 1024u64 * 1024u64 * 1024u64,
+            free_pct: 50.0,
+            source: "linux:/proc/meminfo",
+        }),
+        inotify_max_user_instances: .Some(8192u64),
+        inotify_max_user_watches: .Some(524288u64),
+        udmabuf_rw: .Some(true),
+        kvm_rw: .Some(true),
+        swaps: .Some(iosmux.core.preflight.LinuxSwapSummary {
+            total_kb: 32u64 * 1024u64 * 1024u64,
+            zram_kb: 32u64 * 1024u64 * 1024u64,
+            zram_devices: 1u64,
+        }),
+        x86sim_installed_version: .Some(iosmux.core.x86sim_version.X86SimVersion {
+            major: 0u64,
+            minor: 20u64,
+            patch: 0u64,
+            prerelease: .None,
+        }),
+        running_x86sim_processes: [
+            iosmux.core.preflight.RunningX86SimProcess {
+                pid: 1001u32,
+                role: "sim",
+                version: "0.20.0",
+            },
+        ],
+        x86sim_scopes: [
+            iosmux.core.preflight.X86SimScopeInspection {
+                scope_name: "x86sim-1001.scope",
+                scope_pid: 1001u32,
+                proc_count: 95u64,
+                has_runtime_proc: true,
+                has_guest_boot_proc: true,
+                launcher_age_secs: .None,
+                sample_comms: ["x86sim-boot", "launchd_sim"],
+            },
+        ],
+        macos_coresimulator_stat: .None,
+        xtool_version: .None,
+        mitmdump_version_output: .None,
+        binaries: bins,
+    }
+}
+
+test "v015 ecosystem catalog licenses, new tools, and metadata" {
+    let cat = iosmux.core.ecosystem.ecosystem_catalog()
+    assert(cat.len() >= 41u64)
+
+    let rxc_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "rxctools")
+    let .Some(rxc) = rxc_opt else { assert(false); return }
+    assert(rxc.binary == "rxc")
+    assert(rxc.upstream.contains("software-mansion-labs/rxctools"))
+
+    let serve_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "serve-sim")
+    let .Some(serve) = serve_opt else { assert(false); return }
+    assert(serve.license == "Apache-2.0")
+    assert(serve.platforms == ["macos-arm64"])
+
+    let axe_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "axe")
+    let .Some(axe) = axe_opt else { assert(false); return }
+    assert(axe.license.contains("GPL-3.0"))
+
+    let aip_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "agent-iphone")
+    let .Some(aip) = aip_opt else { assert(false); return }
+    assert(aip.license.contains("AGPL-3.0"))
+
+    let netmuxd_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "netmuxd")
+    let .Some(netmuxd) = netmuxd_opt else { assert(false); return }
+    assert(netmuxd.license.contains("LGPL-2.1"))
+
+    let ireloc_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "ireloc")
+    let .Some(ireloc) = ireloc_opt else { assert(false); return }
+    assert(ireloc.license.contains("AGPL-3.0"))
+
+    let isim_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "isim")
+    let .Some(isim) = isim_opt else { assert(false); return }
+    assert(isim.license == "Apache-2.0")
+
+    let argent_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "argent")
+    let .Some(argent) = argent_opt else { assert(false); return }
+    assert(argent.license.contains("Apache-2.0"))
+
+    let macbox_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "macbox")
+    let .Some(macbox) = macbox_opt else { assert(false); return }
+    assert(macbox.license.contains("PolyForm Noncommercial 1.0.0"))
+
+    let vphone_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "vphone-cli")
+    let .Some(vphone) = vphone_opt else { assert(false); return }
+    assert(vphone.license == "MIT")
+    assert(vphone.platforms == ["macos-arm64"])
+
+    let malum_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "project-malum")
+    let .Some(malum) = malum_opt else { assert(false); return }
+    assert(malum.summary.contains("Raspberry Pi 5"))
+
+    let reloc_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "reloc")
+    let .Some(reloc) = reloc_opt else { assert(false); return }
+    assert(reloc.summary.contains("27.4"))
+
+    let iloader_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "iloader")
+    let .Some(iloader) = iloader_opt else { assert(false); return }
+    assert(iloader.upstream.contains("nab138/iloader"))
+
+    let assetkit_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "assetkit")
+    let .Some(assetkit) = assetkit_opt else { assert(false); return }
+    assert(assetkit.upstream.contains("xtool-org/AssetKit"))
+
+    let vplinux_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "vphone-linux")
+    let .Some(vplinux) = vplinux_opt else { assert(false); return }
+    assert(vplinux.upstream.contains("YahiaAngelo/vphone-linux"))
+
+    let tear_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "tear")
+    let .Some(tear) = tear_opt else { assert(false); return }
+    assert(tear.upstream.contains("anomalyco/tear"))
+
+    let geoport_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "geoport")
+    let .Some(geoport) = geoport_opt else { assert(false); return }
+    assert(geoport.upstream.contains("GeoPortApp/geoport-desktop"))
+
+    let xmk_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "xcode-mcp-kit")
+    let .Some(xmk) = xmk_opt else { assert(false); return }
+    assert(xmk.upstream.contains("lynns-lab/XcodeMCPKit"))
+
+    let simless_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "simless")
+    let .Some(simless) = simless_opt else { assert(false); return }
+    assert(simless.summary.contains("Kitless"))
+
+    let tart_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "tart")
+    let .Some(tart) = tart_opt else { assert(false); return }
+    assert(tart.upstream.contains("openai/tart"))
+    assert(tart.summary.contains("--vsock-socket"))
+
+    let lume_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "lume")
+    let .Some(lume) = lume_opt else { assert(false); return }
+    assert(lume.upstream.contains("trycua/cua"))
+    assert(lume.summary.contains("--unattended tahoe"))
+
+    let pmd3_opt: Option<iosmux.core.ecosystem.EcosystemToolSpec> = find_catalog_tool(cat, "pymobiledevice3")
+    let .Some(pmd3) = pmd3_opt else { assert(false); return }
+    assert(pmd3.summary.contains("11.83.2"))
+}
+
+test "v015 mitmproxy version guard, xcode mcp preview v2, and tapflow relay" {
+    let v8_opt: Option<(u64, u64, u64)> = iosmux.core.ecosystem.parse_mitmproxy_version("Mitmproxy: 8.1.1\nPython: 3.12")
+    let .Some(v8) = v8_opt else { assert(false); return }
+    assert(v8.0 == 8u64 && v8.1 == 1u64 && v8.2 == 1u64)
+
+    let v12_opt: Option<(u64, u64, u64)> = iosmux.core.ecosystem.parse_mitmproxy_version("Mitmproxy: 12.3.2")
+    let .Some(v12) = v12_opt else { assert(false); return }
+    assert(v12.0 == 12u64 && v12.1 == 3u64 && v12.2 == 2u64)
+
+    let v_single_opt: Option<(u64, u64, u64)> = iosmux.core.ecosystem.parse_mitmproxy_version("v12.3.1-beta1")
+    let .Some(v_single) = v_single_opt else { assert(false); return }
+    assert(v_single.0 == 12u64 && v_single.1 == 3u64 && v_single.2 == 1u64)
+
+    let w8_opt: Option<str> = iosmux.core.ecosystem.mitmproxy_version_warning("Mitmproxy: 8.1.1")
+    let .Some(w8) = w8_opt else { assert(false); return }
+    assert(w8.contains("CVE-2026-111497"))
+    assert(w8.contains("mitmproxy>=12.3.2"))
+
+    assert(iosmux.core.ecosystem.mitmproxy_version_warning("Mitmproxy: 12.3.0") is .Some(_))
+    assert(iosmux.core.ecosystem.mitmproxy_version_warning("Mitmproxy: 12.3.1") is .None)
+    assert(iosmux.core.ecosystem.mitmproxy_version_warning("Mitmproxy: 12.3.2") is .None)
+
+    assert(
+        iosmux.core.ecosystem.build_xcode_mcp_preview_command(
+            .Some("Sources/HomeView.swift"),
+            .Some("iPhone 17 Pro"),
+            .Some("dark"),
+            .Some("/tmp/home.png"),
+            .None,
+            [],
+        ) == [
+            "swiftui-preview-cli",
+            "render",
+            "--file",
+            "Sources/HomeView.swift",
+            "--device",
+            "iPhone 17 Pro",
+            "--variant",
+            "dark",
+            "--out",
+            "/tmp/home.png",
+        ]
+    )
+    assert(
+        iosmux.core.ecosystem.build_xcode_mcp_preview_command_v2(
+            .Some("App.xcodeproj"),
+            .Some("Sources/HomeView.swift"),
+            .Some("iPhone 17 Pro"),
+            .None,
+            .Some("/tmp/home.png"),
+            .None,
+            [],
+        ) == [
+            "swiftui-preview-cli",
+            "render",
+            "--project",
+            "App.xcodeproj",
+            "--file",
+            "Sources/HomeView.swift",
+            "--device",
+            "iPhone 17 Pro",
+            "--out",
+            "/tmp/home.png",
+        ]
+    )
+    assert(
+        iosmux.core.ecosystem.build_xcode_mcp_preview_command(.None, .None, .None, .None, .Some("mcpbridge"), [])
+            == ["xcrun", "mcpbridge"]
+    )
+
+    assert(iosmux.core.ecosystem.build_tapflow_command(0u16) == ["tapflow", "start", "--platform", "ios"])
+    assert(iosmux.core.ecosystem.build_tapflow_command(4000u16) == ["tapflow", "start", "--platform", "ios"])
+    assert(iosmux.core.ecosystem.build_tapflow_command(8080u16) == ["tapflow", "relay", "start", "--port", "8080"])
+}
+
+test "v015 ecosystem install planner pins, rxctools tarballs, isideload, and zsign macos" {
+    let report = make_all_missing_ecosystem_report()
+
+    let sb_plan = iosmux.core.ecosystem.plan_ecosystem_installs(report, "linux", ["simbox"])
+    assert(sb_plan.len() == 1u64)
+    assert(sb_plan[0u64].command == .Some("uv tool install simbox==0.5.0"))
+
+    let pmd3_plan = iosmux.core.ecosystem.plan_ecosystem_installs(report, "linux", ["pymobiledevice3"])
+    assert(pmd3_plan.len() == 1u64)
+    assert(pmd3_plan[0u64].command == .Some("uv tool install \"pymobiledevice3>=11.83.2\""))
+
+    let mitm_plan = iosmux.core.ecosystem.plan_ecosystem_installs(report, "linux", ["mitmdump"])
+    assert(mitm_plan.len() == 1u64)
+    assert(mitm_plan[0u64].command == .Some("uv tool install \"mitmproxy>=12.3.2\""))
+
+    let rxc_linux = iosmux.core.ecosystem.plan_ecosystem_installs(report, "linux", ["rxctools"])
+    assert(rxc_linux.len() == 1u64)
+    assert(rxc_linux[0u64].binary == "rxc")
+    assert(rxc_linux[0u64].auto_installable)
+    let rxc_cmd_opt: Option<str> = rxc_linux[0u64].command.clone()
+    let .Some(rxc_cmd) = rxc_cmd_opt else { assert(false); return }
+    assert(rxc_cmd.contains("software-mansion-labs/rxctools"))
+    assert(rxc_cmd.contains("v0.5.1"))
+    assert(rxc_cmd.contains("sha256sum"))
+    assert(!rxc_cmd.contains("cargo install"))
+
+    let rxc_macos = iosmux.core.ecosystem.plan_ecosystem_installs(report, "macos", ["rxctools"])
+    assert(rxc_macos.len() == 1u64)
+    let rxc_mac_cmd_opt: Option<str> = rxc_macos[0u64].command.clone()
+    let .Some(rxc_mac_cmd) = rxc_mac_cmd_opt else { assert(false); return }
+    assert(rxc_mac_cmd.contains("rxc-aarch64-apple-darwin.tar.gz"))
+    assert(rxc_mac_cmd.contains("shasum -a 256"))
+
+    let isi_plan = iosmux.core.ecosystem.plan_ecosystem_installs(report, "linux", ["isideload"])
+    assert(isi_plan.len() == 1u64)
+    assert(!isi_plan[0u64].auto_installable)
+    assert(isi_plan[0u64].command is .None)
+
+    let zsign_macos = iosmux.core.ecosystem.plan_ecosystem_installs(report, "macos", ["zsign"])
+    assert(zsign_macos.len() == 1u64)
+    assert(zsign_macos[0u64].auto_installable)
+    let zsign_cmd_opt: Option<str> = zsign_macos[0u64].command.clone()
+    let .Some(zsign_cmd) = zsign_cmd_opt else { assert(false); return }
+    assert(zsign_cmd.contains("zsign-macos-arm64.tar.gz"))
+    assert(!zsign_cmd.contains("zsign-macos-x86_64.tar.gz"))
+    assert(zsign_cmd.contains("codesign"))
+}
+
+test "v015 preflight x86sim 0.20 advisory, jetsam pruning, coresim perms, xtool rsvg, and mitmdump" {
+    let cfg = iosmux.core.IosmuxConfig.from_toml_str(r#"
+[hosts.macbox]
+transport = "ssh"
+ssh_target = "macbox"
+provider = "macbox"
+
+[[devices]]
+id = "x86sim-local"
+driver = "x86sim"
+kind = "x86sim"
+enabled = true
+
+[[devices]]
+id = "usb-iphone"
+driver = "usb"
+kind = "physical_iphone"
+enabled = true
+"#)?
+
+    // Healthy v0.20.0 probe has zero issues
+    let ok_rep = iosmux.core.preflight.evaluate_host_preflight(cfg, false, make_v015_linux_probe())
+    assert(ok_rep.warn_count == 0u64)
+    assert(ok_rep.missing_count == 0u64)
+    assert(ok_rep.required_failures == 0u64)
+
+    // 0.19.1 advisory + xtool 2.0 missing rsvg-convert + old mitmdump 8.1.1
+    let probe = make_v015_linux_probe()
+    probe.x86sim_installed_version = .Some(iosmux.core.x86sim_version.X86SimVersion {
+        major: 0u64,
+        minor: 19u64,
+        patch: 1u64,
+        prerelease: .None,
+    })
+    probe.running_x86sim_processes = []
+    probe.xtool_version = .Some("xtool 2.0.0-beta.5")
+    probe.mitmdump_version_output = .Some("Mitmproxy: 8.1.1")
+
+    let rep = iosmux.core.preflight.evaluate_host_preflight(cfg, false, probe)
+
+    let ver_opt: Option<iosmux.core.preflight.PreflightCheck> = find_preflight_check(rep, "runtime.x86sim_version")
+    let .Some(ver_check) = ver_opt else { assert(false); return }
+    assert(ver_check.status == .Warn)
+    assert(ver_check.severity == .Optional)
+    let ver_imp_opt: Option<str> = ver_check.impact.clone()
+    let .Some(ver_imp) = ver_imp_opt else { assert(false); return }
+    assert(ver_imp.contains("#910"))
+    assert(ver_imp.contains("darlingserver#17"))
+
+    let rsvg_opt: Option<iosmux.core.preflight.PreflightCheck> = find_preflight_check(rep, "tool.xtool_rsvg_convert")
+    let .Some(rsvg_check) = rsvg_opt else { assert(false); return }
+    assert(rsvg_check.status == .Missing)
+    let rsvg_rem_opt: Option<str> = rsvg_check.remediation.clone()
+    let .Some(rsvg_rem) = rsvg_rem_opt else { assert(false); return }
+    assert(rsvg_rem.contains("librsvg2-tools"))
+
+    let mitm_opt: Option<iosmux.core.preflight.PreflightCheck> = find_preflight_check(rep, "tool.mitmdump_version")
+    let .Some(mitm_check) = mitm_opt else { assert(false); return }
+    assert(mitm_check.status == .Warn)
+    assert(mitm_check.fix_tool_id == .Some("mitmdump"))
+    let mitm_imp_opt: Option<str> = mitm_check.impact.clone()
+    let .Some(mitm_imp) = mitm_imp_opt else { assert(false); return }
+    assert(mitm_imp.contains("CVE-2026-111497"))
+    let mitm_rem_opt: Option<str> = mitm_check.remediation.clone()
+    let .Some(mitm_rem) = mitm_rem_opt else { assert(false); return }
+    assert(mitm_rem.contains("mitmproxy>=12.3.2"))
+
+    // Stale jetsam marks skipped on x86sim >= 0.20.0 (#859)
+    let opt_v19: Option<iosmux.core.x86sim_version.X86SimVersion> = .Some(iosmux.core.x86sim_version.X86SimVersion {
+        major: 0u64,
+        minor: 19u64,
+        patch: 1u64,
+        prerelease: .None,
+    })
+    let opt_v20_rc: Option<iosmux.core.x86sim_version.X86SimVersion> = .Some(iosmux.core.x86sim_version.X86SimVersion {
+        major: 0u64,
+        minor: 20u64,
+        patch: 0u64,
+        prerelease: .Some("rc1"),
+    })
+    let opt_v20: Option<iosmux.core.x86sim_version.X86SimVersion> = .Some(iosmux.core.x86sim_version.X86SimVersion {
+        major: 0u64,
+        minor: 20u64,
+        patch: 0u64,
+        prerelease: .None,
+    })
+    let opt_v20_dirty: Option<iosmux.core.x86sim_version.X86SimVersion> = .Some(iosmux.core.x86sim_version.X86SimVersion {
+        major: 0u64,
+        minor: 20u64,
+        patch: 0u64,
+        prerelease: .Some("dirty"),
+    })
+    assert(iosmux.core.preflight.should_warn_stale_jetsam_marks(opt_v19, 5u64))
+    assert(iosmux.core.preflight.format_stale_jetsam_mark_diagnostic(opt_v19, 5u64) is .Some(_))
+    assert(iosmux.core.preflight.should_warn_stale_jetsam_marks(opt_v20_rc, 5u64))
+    assert(!iosmux.core.preflight.should_warn_stale_jetsam_marks(opt_v20, 5u64))
+    assert(iosmux.core.preflight.format_stale_jetsam_mark_diagnostic(opt_v20, 5u64) is .None)
+    assert(!iosmux.core.preflight.should_warn_stale_jetsam_marks(opt_v20_dirty, 5u64))
+    assert(!iosmux.core.preflight.should_warn_stale_jetsam_marks(.None, 0u64))
+    assert(iosmux.core.preflight.should_warn_stale_jetsam_marks(.None, 2u64))
+
+    // macOS Xcode 27.3 CoreSimulator permissions
+    let ok_perm = iosmux.core.preflight.check_macos_coresimulator_permissions(0u32, "wheel", 0o40755u32)
+    assert(ok_perm.status == .Ok)
+    assert(ok_perm.current.contains("mode=0755"))
+    let bad_perm = iosmux.core.preflight.check_macos_coresimulator_permissions(0u32, "daemon", 0o775u32)
+    assert(bad_perm.status == .Warn)
+    assert(bad_perm.current.contains("daemon"))
+    assert(bad_perm.current.contains("mode=0775"))
+    let bad_perm_rem_opt: Option<str> = bad_perm.remediation.clone()
+    let .Some(bad_perm_rem) = bad_perm_rem_opt else { assert(false); return }
+    assert(bad_perm_rem.contains("chown root:wheel"))
+
+    // macOS evaluate_host_preflight surfaces host.macos_coresimulator_perms
+    let mac_probe = iosmux.core.preflight.HostPreflightProbe.default()
+    mac_probe.host_os = "macos"
+    mac_probe.host_arch = "aarch64"
+    mac_probe.macos_coresimulator_stat = .Some((0u32, "daemon", 0o775u32))
+    let mac_rep = iosmux.core.preflight.evaluate_host_preflight(cfg, false, mac_probe)
+    let mac_perm_opt: Option<iosmux.core.preflight.PreflightCheck> = find_preflight_check(mac_rep, "host.macos_coresimulator_perms")
+    let .Some(mac_perm) = mac_perm_opt else { assert(false); return }
+    assert(mac_perm.status == .Warn)
+    assert(mac_perm.severity == .Required)
+
+    // xtool 1.x does not require rsvg-convert; xtool 2.0 with rsvg-convert is Ok
+    assert(iosmux.core.preflight.check_xtool_rsvg_convert(.Some("xtool 1.26.0"), .None) is .None)
+    let rsvg_ok_opt: Option<iosmux.core.preflight.PreflightCheck> =
+        iosmux.core.preflight.check_xtool_rsvg_convert(.Some("xtool 2.0.0"), .Some("/usr/bin/rsvg-convert"))
+    let .Some(rsvg_ok) = rsvg_ok_opt else { assert(false); return }
+    assert(rsvg_ok.status == .Ok)
+
+    // mitmdump 12.3.2 passes
+    let mitm_ok_opt: Option<iosmux.core.preflight.PreflightCheck> =
+        iosmux.core.preflight.check_mitmdump_version("Mitmproxy: 12.3.2")
+    let .Some(mitm_ok) = mitm_ok_opt else { assert(false); return }
+    assert(mitm_ok.status == .Ok)
+    assert(mitm_ok.fix_tool_id is .None)
+}

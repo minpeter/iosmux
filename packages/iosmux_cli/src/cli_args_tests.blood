@@ -500,3 +500,863 @@ test "error outcomes for invalid arguments" {
     let missing_host = iosmux.cli.args.parse_cli(["build", "--cmd", "xcodebuild"])
     assert(missing_host is .Error { .. })
 }
+
+test "ephemeral v0.15.0 warm-pool checkout, checkin, and evict-warm" {
+    let co = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "ephemeral",
+        "checkout",
+        "--host",
+        "macbox",
+        "--app-affinity",
+        "com.acme.app",
+        "--warm-idle-secs",
+        "300",
+        "--boot",
+    ])
+    match co {
+        .Ok { cli } => {
+            match cli.command {
+                .Ephemeral { action } => {
+                    match action {
+                        .Checkout { host, boot, app_affinity, warm_idle_secs, ttl_secs, .. } => {
+                            assert(host == "macbox")
+                            assert(boot)
+                            assert(app_affinity == .Some("com.acme.app"))
+                            assert(warm_idle_secs == .Some(300u64))
+                            assert(ttl_secs == iosmux.cli.args.DEFAULT_EPHEMERAL_TTL_SECS)
+                        }
+                        _ => assert(false),
+                    }
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+
+    let ci = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "ephemeral",
+        "checkin",
+        "--host",
+        "macbox",
+        "UDID-1",
+        "--installed-app",
+        "com.acme.app",
+        "--installed-app",
+        "com.acme.helper",
+        "--warm-idle-secs",
+        "0",
+        "--force",
+    ])
+    match ci {
+        .Ok { cli } => {
+            assert(cli.command == .Ephemeral {
+                action: .Checkin {
+                    host: .Some("macbox"),
+                    udid: "UDID-1",
+                    owner: .None,
+                    force: true,
+                    installed_apps: ["com.acme.app", "com.acme.helper"],
+                    warm_idle_secs: .Some(0u64),
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let ev = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "ephemeral",
+        "evict-warm",
+        "--host",
+        "macbox",
+        "--max-evict",
+        "2",
+    ])
+    match ev {
+        .Ok { cli } => {
+            assert(cli.command == .Ephemeral {
+                action: .EvictWarm { host: "macbox", max_evict: .Some(2u64) },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let ev_all = iosmux.cli.args.parse_cli(["iosmux", "ephemeral", "evict-warm", "--host", "macbox"])
+    match ev_all {
+        .Ok { cli } => {
+            assert(cli.command == .Ephemeral {
+                action: .EvictWarm { host: "macbox", max_evict: .None },
+            })
+        }
+        _ => assert(false),
+    }
+
+    assert(iosmux.cli.args.parse_cli(["iosmux", "ephemeral", "evict-warm"]) is .Error { .. })
+}
+
+test "artifact resign v0.15.0 backend and rxc-bin" {
+    let def = iosmux.cli.args.parse_cli(["iosmux", "artifact", "resign", "App.ipa", "-o", "Out.ipa"])
+    match def {
+        .Ok { cli } => {
+            match cli.command {
+                .Artifact { action } => {
+                    match action {
+                        .Resign { args } => {
+                            assert(args.input == "App.ipa")
+                            assert(args.output == "Out.ipa")
+                            assert(args.backend == "auto")
+                            assert(args.rxc_bin == .None)
+                        }
+                        _ => assert(false),
+                    }
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+
+    let full = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "artifact",
+        "resign",
+        "App.ipa",
+        "--output",
+        "Out.ipa",
+        "--p12",
+        "cert.p12",
+        "--p12-password-env",
+        "P12_PW",
+        "--mobileprovision",
+        "dev.mobileprovision",
+        "--bundle-id",
+        "com.acme.resigned",
+        "--bundle-name",
+        "Resigned",
+        "--codesign-identity",
+        "Apple Development",
+        "--zsign-bin",
+        "/usr/local/bin/zsign",
+        "--backend",
+        "rxc",
+        "--rxc-bin",
+        "/usr/local/bin/rxc",
+    ])
+    match full {
+        .Ok { cli } => {
+            assert(cli.command == .Artifact {
+                action: .Resign {
+                    args: iosmux.cli.args.ArtifactResignArgs {
+                        input: "App.ipa",
+                        output: "Out.ipa",
+                        p12: .Some("cert.p12"),
+                        p12_password_env: .Some("P12_PW"),
+                        mobileprovision: .Some("dev.mobileprovision"),
+                        bundle_id: .Some("com.acme.resigned"),
+                        bundle_name: .Some("Resigned"),
+                        codesign_identity: .Some("Apple Development"),
+                        zsign_bin: .Some("/usr/local/bin/zsign"),
+                        backend: "rxc",
+                        rxc_bin: .Some("/usr/local/bin/rxc"),
+                    },
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    assert(iosmux.cli.args.parse_cli(["iosmux", "artifact", "resign", "App.ipa"]) is .Error { .. })
+}
+
+test "farm v0.15.0 tunneld, ddi, screen-record, thermal-standby, webinspector-cdp, gps, pmd3, and maestro-runner" {
+    let tun = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "farm",
+        "tunneld",
+        "--upstream",
+        "10.0.0.2:49151",
+        "--upstream",
+        "10.0.0.3:49151",
+        "--run",
+    ])
+    match tun {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .Tunneld {
+                    host: "127.0.0.1",
+                    port: 49151u16,
+                    upstream: ["10.0.0.2:49151", "10.0.0.3:49151"],
+                    run: true,
+                    bin: .None,
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let ddi = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "farm",
+        "ddi",
+        "--udid",
+        "00008130-001",
+        "--replace",
+        "--print-only",
+        "--bin",
+        "/opt/pmd3",
+    ])
+    match ddi {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .Ddi {
+                    udid: .Some("00008130-001"),
+                    replace: true,
+                    print_only: true,
+                    bin: .Some("/opt/pmd3"),
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let rec = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "farm",
+        "screen-record",
+        "-o",
+        "/tmp/rec.mp4",
+        "--udid",
+        "00008130-001",
+        "--duration-secs",
+        "15",
+        "--codec",
+        "hevc",
+        "--run",
+    ])
+    match rec {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .ScreenRecord {
+                    out: .Some("/tmp/rec.mp4"),
+                    udid: .Some("00008130-001"),
+                    duration_secs: .Some(15u64),
+                    codec: .Some("hevc"),
+                    cleanup: false,
+                    run: true,
+                    bin: .None,
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let rec_clean = iosmux.cli.args.parse_cli(["iosmux", "farm", "screen-record", "--cleanup"])
+    match rec_clean {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .ScreenRecord {
+                    out: .None,
+                    udid: .None,
+                    duration_secs: .None,
+                    codec: .None,
+                    cleanup: true,
+                    run: false,
+                    bin: .None,
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let therm = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "farm",
+        "thermal-standby",
+        "--udid",
+        "00008130-001",
+        "--run",
+    ])
+    match therm {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .ThermalStandby {
+                    udid: .Some("00008130-001"),
+                    run: true,
+                    bin: .None,
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let cdp = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "farm",
+        "webinspector-cdp",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "9222",
+        "--run",
+    ])
+    match cdp {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .WebinspectorCdp {
+                    udid: .None,
+                    host: .Some("127.0.0.1"),
+                    port: .Some(9222u16),
+                    run: true,
+                    bin: .None,
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let gps_empty = iosmux.cli.args.parse_cli(["iosmux", "farm", "gps"])
+    match gps_empty {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .Gps {
+                    action: .None,
+                    lat: .None,
+                    lon: .None,
+                    udid: .None,
+                    backend: .None,
+                    device: .None,
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let gps_neg = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "farm",
+        "gps",
+        "--action",
+        "set",
+        "--backend",
+        "dvt",
+        "--lat",
+        "-33.8688",
+        "--lon",
+        "-122.4194",
+        "--udid",
+        "00008130-001",
+        "--device",
+        "usb-iphone",
+    ])
+    match gps_neg {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .Gps {
+                    action: .Some("set"),
+                    lat: .Some(-33.8688),
+                    lon: .Some(-122.4194),
+                    udid: .Some("00008130-001"),
+                    backend: .Some("dvt"),
+                    device: .Some("usb-iphone"),
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let reloc_neg = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "farm",
+        "reloc",
+        "--lat",
+        "-37.7749",
+        "--lon",
+        "-122.4194",
+    ])
+    match reloc_neg {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .Reloc {
+                    action: "start",
+                    lat: .Some(-37.7749),
+                    lon: .Some(-122.4194),
+                    device: .None,
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let pmd3_ddi = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "farm",
+        "pmd3",
+        "mount-ddi",
+        "--replace",
+        "--udid",
+        "00008130-001",
+    ])
+    match pmd3_ddi {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .Pmd3 {
+                    bin: .None,
+                    action: .MountDdi { udid: .Some("00008130-001"), replace: true },
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let pmd3_rp = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "farm",
+        "pmd3",
+        "remotepairing-host",
+        "100.64.0.10:50000",
+    ])
+    match pmd3_rp {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .Pmd3 {
+                    bin: .None,
+                    action: .RemotepairingHost { host_port: "100.64.0.10:50000" },
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let mr = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "farm",
+        "maestro-runner",
+        "login.yaml",
+        "--launch-env",
+        "ENV=staging",
+        "--launch-env",
+        "MOCK=1",
+    ])
+    match mr {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .MaestroRunner {
+                    flow: "login.yaml",
+                    udid: .None,
+                    platform: .None,
+                    launch_env: ["ENV=staging", "MOCK=1"],
+                    bin: .None,
+                    host: .None,
+                },
+            })
+        }
+        _ => assert(false),
+    }
+}
+
+test "simbox v0.15.0 snap, fork, verify, and 7 new subcommands" {
+    assert(iosmux.cli.args.parse_cli(["iosmux", "simbox", "snap", "/tmp", "--out", "w"]) is .Error { .. })
+    assert(iosmux.cli.args.parse_cli(["iosmux", "simbox", "fork", "sha256:abc", "--out", "w"]) is .Error { .. })
+
+    let snap = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "simbox",
+        "snap",
+        "/tmp/app",
+        "--epoch-ms",
+        "1700000000000",
+    ])
+    match snap {
+        .Ok { cli } => {
+            assert(cli.command == .Simbox {
+                bin: .None,
+                action: .Snap { dir: "/tmp/app", epoch_ms: .Some(1700000000000u64) },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let fork = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "simbox",
+        "fork",
+        "sha256:abc",
+        "--label",
+        "feat-a",
+    ])
+    match fork {
+        .Ok { cli } => {
+            assert(cli.command == .Simbox {
+                bin: .None,
+                action: .Fork { digest: "sha256:abc", label: .Some("feat-a") },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let verify = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "simbox",
+        "verify",
+        "--spec",
+        "spec.yaml",
+        "--world",
+        "sha256:after",
+        "--before",
+        "sha256:before",
+        "--spec-sha256",
+        "deadbeef",
+    ])
+    match verify {
+        .Ok { cli } => {
+            assert(cli.command == .Simbox {
+                bin: .None,
+                action: .Verify {
+                    spec: "spec.yaml",
+                    world: "sha256:after",
+                    before: .Some("sha256:before"),
+                    spec_sha256: .Some("deadbeef"),
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let chaos = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "simbox",
+        "chaos",
+        "sha256:a",
+        "--profile",
+        "net-loss",
+        "--seed",
+        "42",
+    ])
+    match chaos {
+        .Ok { cli } => {
+            assert(cli.command == .Simbox {
+                bin: .None,
+                action: .Chaos {
+                    world: "sha256:a",
+                    profile: .Some("net-loss"),
+                    args: ["--seed", "42"],
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let equiv = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "simbox",
+        "equiv",
+        "sha256:a",
+        "sha256:b",
+        "--spec",
+        "s.yaml",
+        "--strict",
+    ])
+    match equiv {
+        .Ok { cli } => {
+            assert(cli.command == .Simbox {
+                bin: .None,
+                action: .Equiv {
+                    world_a: "sha256:a",
+                    world_b: "sha256:b",
+                    spec: .Some("s.yaml"),
+                    args: ["--strict"],
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let shrink = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "simbox",
+        "shrink",
+        "--spec",
+        "s.yaml",
+        "--world",
+        "sha256:a",
+        "--trace",
+        "t.simtrace",
+        "--max-steps",
+        "50",
+    ])
+    match shrink {
+        .Ok { cli } => {
+            assert(cli.command == .Simbox {
+                bin: .None,
+                action: .Shrink {
+                    spec: "s.yaml",
+                    world: "sha256:a",
+                    trace: .Some("t.simtrace"),
+                    args: ["--max-steps", "50"],
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let bisect = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "simbox",
+        "bisect",
+        "--spec",
+        "s.yaml",
+        "--good",
+        "g",
+        "--bad",
+        "b",
+        "--verbose",
+    ])
+    match bisect {
+        .Ok { cli } => {
+            assert(cli.command == .Simbox {
+                bin: .None,
+                action: .Bisect {
+                    spec: "s.yaml",
+                    good: "g",
+                    bad: "b",
+                    args: ["--verbose"],
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let recover = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "simbox",
+        "recover-staging",
+        "--dry-run",
+        "--all",
+    ])
+    match recover {
+        .Ok { cli } => {
+            assert(cli.command == .Simbox {
+                bin: .None,
+                action: .RecoverStaging { dry_run: true, args: ["--all"] },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let play = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "simbox",
+        "play",
+        "trace.json",
+        "--device",
+        "sim-1",
+        "--speed",
+        "2",
+    ])
+    match play {
+        .Ok { cli } => {
+            assert(cli.command == .Simbox {
+                bin: .None,
+                action: .Play {
+                    trace_or_script: "trace.json",
+                    device: .Some("sim-1"),
+                    args: ["--speed", "2"],
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let driver = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "simbox",
+        "driver",
+        "probe",
+        "--format",
+        "json",
+    ])
+    match driver {
+        .Ok { cli } => {
+            assert(cli.command == .Simbox {
+                bin: .None,
+                action: .Driver { action: "probe", args: ["--format", "json"] },
+            })
+        }
+        _ => assert(false),
+    }
+}
+
+test "preview v0.15.0 tapflow default 4000, xcode-mcp flags, and simless" {
+    let tf = iosmux.cli.args.parse_cli(["iosmux", "preview", "tapflow"])
+    match tf {
+        .Ok { cli } => {
+            match cli.command {
+                .Preview { action, .. } => assert(action == .Tapflow { port: 4000u16 }),
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+
+    let xm_def = iosmux.cli.args.parse_cli(["iosmux", "preview", "xcode-mcp"])
+    match xm_def {
+        .Ok { cli } => {
+            match cli.command {
+                .Preview { action, .. } => {
+                    assert(action == .XcodeMcp {
+                        action: "render",
+                        project: .None,
+                        file: .None,
+                        device: .None,
+                        variant: .None,
+                        out: .None,
+                        backend: "mcpbridge",
+                        bin: .None,
+                        dir: .None,
+                        args: [],
+                    })
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+
+    let xm = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "preview",
+        "xcode-mcp",
+        "--action",
+        "status",
+        "--project",
+        "Demo.xcworkspace",
+        "--backend",
+        "xcode-mcp-kit",
+        "--extra-flag",
+    ])
+    match xm {
+        .Ok { cli } => {
+            match cli.command {
+                .Preview { action, .. } => {
+                    assert(action == .XcodeMcp {
+                        action: "status",
+                        project: .Some("Demo.xcworkspace"),
+                        file: .None,
+                        device: .None,
+                        variant: .None,
+                        out: .None,
+                        backend: "xcode-mcp-kit",
+                        bin: .None,
+                        dir: .None,
+                        args: ["--extra-flag"],
+                    })
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+
+    let sl = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "preview",
+        "simless",
+        "render",
+        "--dir",
+        "/repo",
+        "--out",
+        "/tmp/s.png",
+    ])
+    match sl {
+        .Ok { cli } => {
+            match cli.command {
+                .Preview { action, .. } => {
+                    assert(action == .Simless {
+                        action: "render",
+                        dir: .Some("/repo"),
+                        args: ["--out", "/tmp/s.png"],
+                    })
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+}
+
+test "proxy start v0.15.0 chaos flags, hardump, and http3/no-http3 conflict" {
+    let px = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "proxy",
+        "start",
+        "sim-iphone",
+        "--mock-url",
+        "*/api/*",
+        "--jitter-ms",
+        "150",
+        "--drop-probability",
+        "0.25",
+        "--reset-connection",
+        "--record",
+        "/tmp/cap.flow",
+        "--hardump",
+        "/tmp/cap.har",
+        "--no-http3",
+    ])
+    match px {
+        .Ok { cli } => {
+            assert(cli.command == .Proxy {
+                action: .Start {
+                    lane: "sim-iphone",
+                    port: 8899u16,
+                    listen_host: "127.0.0.1",
+                    rules: .None,
+                    mock_url: .Some("*/api/*"),
+                    mock_status: 200u16,
+                    mock_body: "{}",
+                    mock_delay_ms: 0u64,
+                    jitter_ms: .Some(150u64),
+                    drop_probability: .Some(0.25),
+                    reset_connection: true,
+                    record: .Some("/tmp/cap.flow"),
+                    hardump: .Some("/tmp/cap.har"),
+                    http3: false,
+                    no_http3: true,
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let px_h3 = iosmux.cli.args.parse_cli(["iosmux", "proxy", "start", "sim-iphone", "--http3"])
+    match px_h3 {
+        .Ok { cli } => {
+            match cli.command {
+                .Proxy { action } => {
+                    match action {
+                        .Start { http3, no_http3, .. } => {
+                            assert(http3)
+                            assert(!no_http3)
+                        }
+                        _ => assert(false),
+                    }
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+
+    let conflict = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "proxy",
+        "start",
+        "sim-iphone",
+        "--http3",
+        "--no-http3",
+    ])
+    assert(conflict is .Error { .. })
+}

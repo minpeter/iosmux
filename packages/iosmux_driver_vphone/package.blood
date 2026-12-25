@@ -1,6 +1,8 @@
-/// `iosmux_driver_vphone`: Virtual research iPhone QEMU/vphone driver with QMP Unix socket control,
-/// `vphone-cli` execution (local and SSH-wrapped), TCC pre-granting, PPM screendump fast path,
-/// and AX UI tree parsing.
+/// `iosmux_driver_vphone`: Virtual research iPhone driver supporting both:
+/// - Transport A: macOS Apple Silicon `Lakr233/vphone-cli` (`vphone.sock` JSON-line control socket
+///   + `vphone-launchpad-cli` fallback, live `display.geometry` scaling, `input.type` dot-RPC)
+/// - Transport B: Linux `YahiaAngelo/vphone-linux` (QEMU `-M vresearch101` CLI + QMP Unix socket
+///   control, PPM P6 screendump fast path, TCC pre-granting, and AX UI tree parsing).
 Package {
     name: "iosmux_driver_vphone"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]

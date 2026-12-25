@@ -166,7 +166,15 @@ pub struct DeviceConfig {
     pub agent_iphone_cmd: Option<str> = .None,
     pub agent_iphone_socket: Option<str> = .None,
     pub agent_iphone_runtime_dir: Option<str> = .None,
-    pub bridge_control_lock: bool = false,
+    /// Controls whether `UsbDriver` acquires/renews/releases the `agent-iphone` daemon
+    /// `control_lock` (preserving `keep_awake`) and attaches `session_key` / `AGENT_IPHONE_SESSION`.
+    ///
+    /// - `.None` (default): enabled (`true`) automatically for USB/CoreDevice physical devices so
+    ///   `agent-iphone >= 0.4.33` (`lock_policy = "strict"` by default) works out of the box,
+    ///   and `false` for non-USB drivers.
+    /// - `.Some(true)`: always bridge control locks.
+    /// - `.Some(false)`: explicitly opt out of bridging control locks.
+    pub bridge_control_lock: Option<bool> = .None,
     pub device_ip: Option<str> = .None,
     pub prefer_zero_wda_ios27: bool = true,
     pub fleet_url: Option<str> = .None,
@@ -186,6 +194,25 @@ pub fn DeviceConfig.redacted(d: DeviceConfig) -> DeviceConfig {
     let out = d.clone()
     out.fleet_token = .None
     out
+}
+
+/// Whether `agent-iphone` daemon `control_lock` bridging is active for this device.
+///
+/// Defaults to `true` for USB / CoreDevice physical iOS devices (`driver == "usb"` or
+/// `PhysicalIphone` / `PhysicalIpad`) when `bridge_control_lock` is omitted (`.None`),
+/// matching `agent-iphone >= 0.4.33`'s `lock_policy = "strict"` default. Explicit
+/// `.Some(false)` still opts out cleanly.
+pub fn DeviceConfig.effective_bridge_control_lock(d: DeviceConfig) -> bool {
+    match d.bridge_control_lock {
+        .Some(v) => v,
+        .None => {
+            eq_ignore_ascii_case(d.driver, "usb")
+                || match d.kind {
+                    .PhysicalIphone | .PhysicalIpad => true,
+                    _ => false,
+                }
+        }
+    }
 }
 
 @derive(std.Eq, Copy, std.Json)
@@ -417,7 +444,7 @@ priv fn parse_device_config(tbl: toml.Value) -> DeviceConfig fails { IosmuxError
     if tbl.get_str("agent_iphone_cmd") is .Some(s) { d.agent_iphone_cmd = .Some(s) }
     if tbl.get_str("agent_iphone_socket") is .Some(s) { d.agent_iphone_socket = .Some(s) }
     if tbl.get_str("agent_iphone_runtime_dir") is .Some(s) { d.agent_iphone_runtime_dir = .Some(s) }
-    if tbl.get_bool("bridge_control_lock") is .Some(b) { d.bridge_control_lock = b }
+    if tbl.get_bool("bridge_control_lock") is .Some(b) { d.bridge_control_lock = .Some(b) }
     if tbl.get_str("device_ip") is .Some(s) { d.device_ip = .Some(s) }
     if tbl.get_bool("prefer_zero_wda_ios27") is .Some(b) { d.prefer_zero_wda_ios27 = b }
     if tbl.get_str("fleet_url") is .Some(s) { d.fleet_url = .Some(s) }

@@ -692,37 +692,60 @@ priv fn tq_simbox_tool(
         }
         "snap" => {
             let .Some(dir) = json_get_str(args, "dir") else {
-                return .Err { msg: "`iosmux_simbox` snap requires `dir`" }
+                return .Err { msg: "snap requires `dir`" }
             }
-            let out_w = json_get_str(args, "out") ?? "world.sbx"
+            let epoch_ms: Option<u64> = json_get_u64(args, "epoch_ms")
+            if epoch_ms is .None {
+                if json_get_str(args, "out") is .Some(s) {
+                    let trimmed = s.trim()
+                    if !trimmed.is_empty() {
+                        let parsed: Option<u64> = try {
+                            .Some(std.num.parse_u64(trimmed)?)
+                        } catch {
+                            _ => .None
+                        }
+                        epoch_ms = parsed
+                    }
+                }
+            }
             try {
-                .Some(iosmux.core.simbox.simbox_snap(bin, dir, out_w)?)
+                .Some(iosmux.core.simbox.simbox_snap_world(bin, dir, epoch_ms)?)
             } catch {
                 e => { err_opt = .Some(e.to_string()); .None }
             }
         }
         "fork" => {
             let .Some(world) = json_get_str(args, "world") else {
-                return .Err { msg: "`iosmux_simbox` fork requires `world`" }
+                return .Err { msg: "fork requires `world`" }
             }
-            let .Some(out_d) = json_get_str(args, "out") else {
-                return .Err { msg: "`iosmux_simbox` fork requires `out`" }
+            let raw_label: Option<str> = match json_get_str(args, "label") {
+                .Some(s) => .Some(s),
+                .None => json_get_str(args, "out"),
+            }
+            let label: Option<str> = match raw_label {
+                .Some(s) => {
+                    let trimmed = s.trim()
+                    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+                }
+                .None => .None,
             }
             try {
-                .Some(iosmux.core.simbox.simbox_fork(bin, world, out_d)?)
+                .Some(iosmux.core.simbox.simbox_fork_digest(bin, world, label)?)
             } catch {
                 e => { err_opt = .Some(e.to_string()); .None }
             }
         }
         "verify" => {
             let .Some(spec) = json_get_str(args, "spec") else {
-                return .Err { msg: "`iosmux_simbox` verify requires `spec`" }
+                return .Err { msg: "verify requires `spec`" }
             }
             let .Some(world) = json_get_str(args, "world") else {
-                return .Err { msg: "`iosmux_simbox` verify requires `world`" }
+                return .Err { msg: "verify requires `world`" }
             }
+            let before = json_get_str(args, "before")
+            let spec_sha256 = json_get_str(args, "spec_sha256")
             try {
-                .Some(iosmux.core.simbox.simbox_verify(bin, spec, world)?)
+                .Some(iosmux.core.simbox.simbox_verify_with_options(bin, spec, world, before, spec_sha256)?)
             } catch {
                 e => { err_opt = .Some(e.to_string()); .None }
             }
@@ -740,6 +763,103 @@ priv fn tq_simbox_tool(
                 e => { err_opt = .Some(e.to_string()); .None }
             }
         }
+        "chaos" => {
+            let world = json_get_str(args, "world") ?? ""
+            let profile = json_get_str(args, "profile")
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_chaos(bin, world, profile, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "equiv" => {
+            let .Some(world_a) = json_get_str(args, "world_a") else {
+                return .Err { msg: "equiv requires `world_a`" }
+            }
+            let .Some(world_b) = json_get_str(args, "world_b") else {
+                return .Err { msg: "equiv requires `world_b`" }
+            }
+            let spec = json_get_str(args, "spec")
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_equiv(bin, world_a, world_b, spec, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "shrink" => {
+            let .Some(spec) = json_get_str(args, "spec") else {
+                return .Err { msg: "shrink requires `spec`" }
+            }
+            let .Some(world) = json_get_str(args, "world") else {
+                return .Err { msg: "shrink requires `world`" }
+            }
+            let trace = json_get_str(args, "trace")
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_shrink(bin, spec, world, trace, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "bisect" => {
+            let .Some(spec) = json_get_str(args, "spec") else {
+                return .Err { msg: "bisect requires `spec`" }
+            }
+            let good_opt: Option<str> = match json_get_str(args, "good_world") {
+                .Some(s) => .Some(s),
+                .None => json_get_str(args, "world_a"),
+            }
+            let .Some(good_world) = good_opt else {
+                return .Err { msg: "bisect requires `good_world`" }
+            }
+            let bad_opt: Option<str> = match json_get_str(args, "bad_world") {
+                .Some(s) => .Some(s),
+                .None => json_get_str(args, "world_b"),
+            }
+            let .Some(bad_world) = bad_opt else {
+                return .Err { msg: "bisect requires `bad_world`" }
+            }
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_bisect(bin, spec, good_world, bad_world, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "recover_staging" | "recover-staging" => {
+            let dry_run = json_get_bool(args, "dry_run") ?? true
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_recover_staging(bin, dry_run, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "play" => {
+            let .Some(trace) = json_get_str(args, "trace") else {
+                return .Err { msg: "play requires `trace`" }
+            }
+            let device = json_get_str(args, "device")
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_play(bin, trace, device, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "driver" => {
+            let .Some(driver_action) = json_get_str(args, "driver_action") else {
+                return .Err { msg: "driver requires `driver_action` (probe|devices|capture|restore|reconcile)" }
+            }
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_driver(bin, driver_action, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
         "raw" => {
             let raw_args = json_get_str_list(args, "args")
             if raw_args.is_empty() {
@@ -752,7 +872,7 @@ priv fn tq_simbox_tool(
                 e => { err_opt = .Some(e.to_string()); .None }
             }
         }
-        _ => return .Err { msg: "unknown iosmux_simbox action `$action` (expected status|doctor|setup|start|stop|snap|fork|verify|diff|raw)" },
+        _ => return .Err { msg: "unsupported simbox action `$action` (use status|doctor|setup|start|stop|snap|fork|verify|diff|chaos|equiv|shrink|bisect|recover_staging|play|driver|raw)" },
     }
 
     if err_opt is .Some(msg) { return .Err { msg } }

@@ -8,6 +8,21 @@ namespace iosmux.driver.x86sim
 pub const X86SIM_CHECK_CACHE_TTL_NS: i64 = 2_000_000_000i64
 pub const X86SIM_HEALTH_CHECK_TIMEOUT_SECS: u64 = 30u64
 
+/// Minimum `x86sim` release that removed `SIMFB_COPY_THREADS` in favor of a single-piece
+/// ring copy (`x86sim/x86sim#896`, shipped in `v0.20.0`).
+pub const LEGACY_SIMFB_COPY_THREADS_REMOVED_MAJOR: u64 = 0u64
+pub const LEGACY_SIMFB_COPY_THREADS_REMOVED_MINOR: u64 = 20u64
+pub const LEGACY_SIMFB_COPY_THREADS_REMOVED_PATCH: u64 = 0u64
+
+/// Returns `true` when legacy `SIMFB_COPY_THREADS` should still be injected (`x86sim < 0.20.0`
+/// or unknown-legacy version). Omitted on `>= 0.20.0` where `#896` switched to single-piece copy.
+pub fn should_inject_legacy_simfb_copy_threads(
+    detected_version: Option<iosmux.core.x86sim_version.X86SimVersion>,
+) -> bool {
+    let .Some(ver) = detected_version else { return true }
+    !ver.meets_recommended_min()
+}
+
 pub struct X86SimDriver {
     pub cfg: iosmux.core.DeviceConfig,
     pub data_home_override: Option<str> = .None,
@@ -161,10 +176,13 @@ pub fn X86SimDriver.tuned_env_pairs_for_version(
         ("SIMFB_MAX_INFLIGHT", "$inflight"),
         ("DARLING_RPC_SPIN", "${d.cfg.darling_rpc_spin}"),
         ("SIMFB_SURFACE_LOCK", surf_lock),
-        ("SIMFB_COPY_THREADS", "$copy_threads"),
         ("X86SIM_IO_BOOT_MAX", d.cfg.io_boot_max.clone()),
         ("X86SIM_IO_TEST_MAX", d.cfg.io_boot_max.clone()),
     ]
+    // Legacy `< 0.20.0` knob removed upstream in `x86sim v0.20.0` (`#896` single-piece ring copy).
+    if should_inject_legacy_simfb_copy_threads(detected_version) {
+        pairs.push(("SIMFB_COPY_THREADS", "$copy_threads"))
+    }
     if d.cfg.ignore_load_limit {
         pairs.push(("X86SIM_MAX_LOAD", "0"))
     }
@@ -182,11 +200,7 @@ pub fn X86SimDriver.tuned_env_pairs_for_version(
 pub fn X86SimDriver.tuned_env_pairs(
     d: X86SimDriver,
 ) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let ver: Option<iosmux.core.x86sim_version.X86SimVersion> = if d.cfg.disable_shared_jitcache_autosave.is_some() {
-        .None
-    } else {
-        d.detected_version()
-    }
+    let ver: Option<iosmux.core.x86sim_version.X86SimVersion> = d.detected_version()
     d.tuned_env_pairs_for_version(ver)
 }
 
@@ -760,10 +774,14 @@ pub fn X86SimDriver.saved_delete(
     ])
 }
 
+/// List all provisioned `x86sim` devices (`x86sim device list --json`), tagging any
+/// `v0.20.0+` `#866` `"kind": "retail"` entries so callers never misclassify them as
+/// full-AX simulators.
 pub fn X86SimDriver.device_list(
     d: X86SimDriver,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
-    d.run_cli_json_tolerant(["device", "list", "--json"])?
+    let raw = d.run_cli_json_tolerant(["device", "list", "--json"])?
+    iosmux.driver.x86sim.commands.annotate_x86sim_device_list(raw)
 }
 
 pub fn X86SimDriver.device_models(
@@ -1070,7 +1088,13 @@ pub fn X86SimDriver.health_check(
         let model = iosmux.core.json_get_str(p, "model") ?? "iPhone"
         let os = iosmux.core.json_get_str(p, "os") ?? "iOS 27.x"
         let state = iosmux.core.json_get_str(p, "state") ?? "off"
-        status = if !ready {
+        let is_retail = iosmux.driver.x86sim.commands.is_x86sim_retail_entry(p)
+        if is_retail {
+            details.push(
+                "device_mode=retail (x86sim#866; source-built retail iOS/macOS image lacks simctl/AX simulator IPC)",
+            )
+        }
+        status = if !ready || is_retail {
             .Degraded
         } else {
             match iosmux.core.ascii_lower(state) {
@@ -1079,7 +1103,13 @@ pub fn X86SimDriver.health_check(
                 _ => .Degraded,
             }
         }
-        let suffix = if ready { "" } else { " (host check degraded)" }
+        let suffix = if is_retail {
+            " (retail mode: no simctl/AX)"
+        } else if ready {
+            ""
+        } else {
+            " (host check degraded)"
+        }
         summary = "$name ($model, $os) state=$state$suffix"
     } else if !ready {
         status = .Degraded
@@ -2184,14 +2214,7 @@ pub fn X86SimDriver.record_video(
             run_phone_cli(d, ["io", "recordVideo", "--secs", "$s", out_path.clone()])?
         }
     }
-    try {
-        iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim record")?
-    } catch {
-        _ => iosmux.core.json_obj([
-            ("ok", std.json.Value.Bool { value: true }),
-            ("raw", iosmux.core.json_str(raw.trim())),
-        ])
-    }
+    iosmux.driver.x86sim.commands.parse_x86sim_record_json(raw)
 }
 
 pub fn X86SimDriver.profile_fps(

@@ -1,6 +1,392 @@
 /// Simulator UI automation backend probing, command builders, and AXe/agent-device helpers.
 namespace iosmux.driver.sim.backend
 
+pub const BAGUETTE_DEFAULT_VIEWPORT_W: f32 = 393.0f32
+pub const BAGUETTE_DEFAULT_VIEWPORT_H: f32 = 852.0f32
+
+/// Structured command for `baguette input --udid <udid>` persistent NDJSON pipe mode.
+@derive(std.Eq)
+pub enum BaguetteInputCommand {
+    Tap {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        duration: Option<f64>,
+    },
+    Swipe {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        width: f32,
+        height: f32,
+        duration: f64,
+    },
+    TypeText {
+        text: str,
+    },
+    Key {
+        code: u32,
+    },
+    Press {
+        button: str,
+    },
+}
+
+priv fn baguette_viewport_dims(viewport: (f32, f32)) -> (f32, f32) {
+    let w = if std.f32.is_finite(viewport.0) && viewport.0 > 0.0f32 {
+        viewport.0
+    } else {
+        BAGUETTE_DEFAULT_VIEWPORT_W
+    }
+    let h = if std.f32.is_finite(viewport.1) && viewport.1 > 0.0f32 {
+        viewport.1
+    } else {
+        BAGUETTE_DEFAULT_VIEWPORT_H
+    }
+    (w, h)
+}
+
+priv fn format_viewport_dim(v: f32) -> str {
+    let rounded = std.f32.round(v)
+    let diff = if v >= rounded { v - rounded } else { rounded - v }
+    if diff < 1e-4f32 {
+        let i = rounded.to_i64()
+        "$i"
+    } else {
+        std.text.fmt_f32_fixed(v, 1u64)
+    }
+}
+
+priv enum BaguetteKeyDispatch {
+    Press { button: str },
+    Key { code: str },
+}
+
+priv fn baguette_key_dispatch(key: iosmux.core.KeyAction) -> BaguetteKeyDispatch {
+    match key {
+        .Home => .Press { button: "home" },
+        .Enter => .Key { code: "40" },
+        .Escape | .Back => .Key { code: "41" },
+        .Delete => .Key { code: "42" },
+        .Tab => .Key { code: "43" },
+        .Named { name } => {
+            let trimmed = name.trim()
+            let lower = iosmux.core.ascii_lower(trimmed)
+            match lower {
+                "home" | "lock" | "siri" | "side-button" | "apple-pay" | "volume-up" | "volume-down" => {
+                    .Press { button: lower }
+                }
+                "enter" | "return" => .Key { code: "40" },
+                "escape" | "esc" => .Key { code: "41" },
+                "delete" | "backspace" => .Key { code: "42" },
+                "tab" => .Key { code: "43" },
+                "space" => .Key { code: "44" },
+                "right" => .Key { code: "79" },
+                "left" => .Key { code: "80" },
+                "down" => .Key { code: "81" },
+                "up" => .Key { code: "82" },
+                _ => .Key { code: trimmed },
+            }
+        }
+    }
+}
+
+/// Build arguments for `baguette input [--udid <udid>]` persistent NDJSON pipe mode.
+pub fn build_baguette_input_pipe_args(udid: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["input"]
+    if udid is .Some(raw) {
+        let t = raw.trim()
+        if !t.is_empty() {
+            args.push("--udid")
+            args.push(t)
+        }
+    }
+    args
+}
+
+/// Format a single `BaguetteInputCommand` as a compact NDJSON line (without trailing newline).
+pub fn format_baguette_ndjson_command(
+    cmd: BaguetteInputCommand,
+) -> str fails { iosmux.core.IosmuxError } {
+    let val = match cmd {
+        .Tap { x, y, width, height, duration } => {
+            if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "baguette tap coordinates must be finite numbers",
+                }
+            }
+            let (w, h) = baguette_viewport_dims((width, height))
+            let pairs: Vec<(str, std.json.Value)> = [
+                ("cmd", iosmux.core.json_str("tap")),
+                ("x", std.json.Value.from_f64(x.to_f64())),
+                ("y", std.json.Value.from_f64(y.to_f64())),
+                ("width", std.json.Value.from_f64(w.to_f64())),
+                ("height", std.json.Value.from_f64(h.to_f64())),
+            ]
+            if duration is .Some(secs) {
+                if !std.f64.is_finite(secs) || secs < 0.0 {
+                    fail iosmux.core.IosmuxError.Config {
+                        msg: "baguette tap duration must be a non-negative finite number",
+                    }
+                }
+                pairs.push(("duration", std.json.Value.from_f64(secs)))
+            }
+            iosmux.core.json_obj(pairs)
+        }
+        .Swipe { x1, y1, x2, y2, width, height, duration } => {
+            if !std.f32.is_finite(x1)
+                || !std.f32.is_finite(y1)
+                || !std.f32.is_finite(x2)
+                || !std.f32.is_finite(y2)
+            {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "baguette swipe coordinates must be finite numbers",
+                }
+            }
+            if !std.f64.is_finite(duration) || duration <= 0.0 {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "baguette swipe duration must be a positive finite number",
+                }
+            }
+            let (w, h) = baguette_viewport_dims((width, height))
+            iosmux.core.json_obj([
+                ("cmd", iosmux.core.json_str("swipe")),
+                ("x1", std.json.Value.from_f64(x1.to_f64())),
+                ("y1", std.json.Value.from_f64(y1.to_f64())),
+                ("x2", std.json.Value.from_f64(x2.to_f64())),
+                ("y2", std.json.Value.from_f64(y2.to_f64())),
+                ("width", std.json.Value.from_f64(w.to_f64())),
+                ("height", std.json.Value.from_f64(h.to_f64())),
+                ("duration", std.json.Value.from_f64(duration)),
+            ])
+        }
+        .TypeText { text } => iosmux.core.json_obj([
+            ("cmd", iosmux.core.json_str("type")),
+            ("text", iosmux.core.json_str(text)),
+        ]),
+        .Key { code } => iosmux.core.json_obj([
+            ("cmd", iosmux.core.json_str("key")),
+            ("code", std.json.Value.from_u64(code.to_u64())),
+        ]),
+        .Press { button } => {
+            let b = button.trim()
+            if b.is_empty() {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "baguette press button must not be empty",
+                }
+            }
+            iosmux.core.json_obj([
+                ("cmd", iosmux.core.json_str("press")),
+                ("button", iosmux.core.json_str(b)),
+            ])
+        }
+    }
+    val.encode()
+}
+
+/// Format a batch of `BaguetteInputCommand`s into a newline-delimited NDJSON stream payload.
+pub fn format_baguette_ndjson_batch(
+    cmds: Vec<BaguetteInputCommand>,
+) -> str fails { iosmux.core.IosmuxError } {
+    let out: str = ""
+    for i in 0u64..cmds.len() {
+        out.push(format_baguette_ndjson_command(cmds[i].clone())?)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn extract_baguette_error_detail(val: std.json.Value) -> str {
+    if iosmux.driver.sim.ax.json_get(val, "error") is .Some(err_val) {
+        if err_val is .Str { value } {
+            let t = value.trim()
+            if !t.is_empty() {
+                return t
+            }
+        }
+        if err_val is .Object { .. } {
+            let code_opt: Option<str> = match iosmux.core.json_get_str(err_val, "code") {
+                .Some(s) => {
+                    let t = s.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .None => .None,
+            }
+            let msg_raw: Option<str> = match iosmux.core.json_get_str(err_val, "message") {
+                .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+                _ => match iosmux.core.json_get_str(err_val, "detail") {
+                    .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+                    _ => match iosmux.core.json_get_str(err_val, "reason") {
+                        .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+                        _ => .None,
+                    },
+                },
+            }
+            let hint_opt: Option<str> = match iosmux.core.json_get_str(err_val, "hint") {
+                .Some(s) => {
+                    let t = s.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .None => .None,
+            }
+            let parts: Vec<str> = []
+            if code_opt is .Some(c) {
+                parts.push("[$c]")
+            }
+            if msg_raw is .Some(m) {
+                parts.push(m.clone())
+            }
+            if hint_opt is .Some(h) {
+                parts.push("(hint: $h)")
+            }
+            if !parts.is_empty() {
+                return std.text.join(parts, " ")
+            }
+        }
+        if !(err_val is .Null) {
+            return err_val.encode()
+        }
+    }
+    if iosmux.core.json_get_str(val, "message") is .Some(msg) {
+        let t = msg.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    "baguette reported command failure (`ok: false`)"
+}
+
+priv fn find_balanced_json_object_end(slice: str) -> Option<u64> {
+    let bs: [u8] = slice
+    if bs.len == 0u64 || bs[0u64] != 123u8 { return .None }
+    let depth: i64 = 0i64
+    let in_str = false
+    let esc = false
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else {
+            if b == 34u8 {
+                in_str = true
+            } else if b == 123u8 {
+                depth = depth + 1i64
+            } else if b == 125u8 {
+                depth = depth - 1i64
+                if depth == 0i64 {
+                    return .Some(i + 1u64)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn try_parse_json_object(raw: str) -> Option<std.json.Value> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if iosmux.core.json_parse_opt(trimmed) is .Some(v) {
+        return .Some(v)
+    }
+    let start_opt: Option<u64> = try { .Some(trimmed.find("{")?) } catch { std.NotFound { .. } => .None }
+    let .Some(start) = start_opt else { return .None }
+    let slice_v: view str = trimmed[start..trimmed.len()]
+    let slice: str = ""
+    slice.push(slice_v)
+    if iosmux.core.json_parse_opt(slice) is .Some(v) {
+        return .Some(v)
+    }
+    if find_balanced_json_object_end(slice) is .Some(end_idx) {
+        let first_v: view str = slice[0u64..end_idx]
+        let first: str = ""
+        first.push(first_v)
+        return iosmux.core.json_parse_opt(first)
+    }
+    .None
+}
+
+/// Inspect `baguette` stdout for structured `{"ok":false,"error":...}` failures (typically
+/// emitted alongside exit code `3`) and surface actionable error details.
+pub fn parse_baguette_result(
+    stdout: str,
+    display_cmd: str,
+) -> str fails { iosmux.core.IosmuxError } {
+    let trimmed = stdout.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if try_parse_json_object(trimmed) is .Some(val) {
+        if iosmux.core.json_get_bool(val, "ok") == .Some(false) {
+            fail iosmux.core.IosmuxError.CommandFailed {
+                cmd: display_cmd.clone(),
+                stderr: extract_baguette_error_detail(val),
+            }
+        }
+    }
+    stdout.clone()
+}
+
+/// Parse a single NDJSON response line emitted by `baguette input --udid <udid>`.
+pub fn parse_baguette_ndjson_response(
+    line: str,
+    display_cmd: str,
+) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        fail iosmux.core.IosmuxError.Parse {
+            context: display_cmd.clone(),
+            detail: "empty NDJSON response line from baguette input",
+        }
+    }
+    let val = try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { .. } => fail iosmux.core.IosmuxError.Parse {
+            context: display_cmd.clone(),
+            detail: "invalid JSON from baguette input",
+        }
+    }
+    if iosmux.core.json_get_bool(val, "ok") == .Some(false) {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: display_cmd.clone(),
+            stderr: extract_baguette_error_detail(val),
+        }
+    }
+    val
+}
+
+pub fn enrich_baguette_command_error(
+    err: iosmux.core.IosmuxError,
+    display_cmd: str,
+) -> iosmux.core.IosmuxError {
+    match err {
+        .CommandFailed { cmd, stderr } => {
+            let parsed_err: Option<iosmux.core.IosmuxError> = try {
+                let _ = parse_baguette_result(stderr, display_cmd)?
+                .None
+            } catch {
+                parsed => .Some(parsed)
+            }
+            match parsed_err {
+                .Some(e) => e.clone(),
+                .None => iosmux.core.IosmuxError.CommandFailed {
+                    cmd: cmd.clone(),
+                    stderr: stderr.clone(),
+                },
+            }
+        }
+        other => other.clone(),
+    }
+}
+
 @derive(std.Eq)
 pub enum UiOp {
     Open { bundle_id: str },
@@ -181,7 +567,7 @@ pub fn build_backend_command(
             let inc = !is_prebound_wrapper(cmd, transport)
             (cmd, inc)
         }
-        .Baguette => ("baguette", true),
+        .Baguette => ("baguette", false),
         .SimUse => ("sim-use", false),
         .Axe => ("axe", false),
     }
@@ -199,6 +585,7 @@ pub fn build_backend_command(
             .Open { bundle_id } => {
                 args.push("open")
                 args.push(bundle_id.clone())
+                args.push("--no-snapshot")
             }
             .Snapshot => {
                 args.push("snapshot")
@@ -253,61 +640,155 @@ pub fn build_backend_command(
                 args.push(mode.clone())
             }
         },
-        .Baguette => match op {
-            .Open { bundle_id } => {
-                args.push("open")
-                args.push(bundle_id.clone())
-            }
-            .Snapshot => {
-                args.push("snapshot")
-                args.push("--json")
-            }
-            .Screenshot { path } => {
-                args.push("screenshot")
-                args.push(path.clone())
-            }
-            .Tap { x, y } => {
-                args.push("tap")
-                args.push(x.clone())
-                args.push(y.clone())
-            }
-            .PressRef { ref_id } => {
-                args.push("tap")
-                args.push(ref_id.clone())
-            }
-            .LongPressPoint { x, y, duration_ms } => {
-                args.push("longpress")
-                args.push(x.clone())
-                args.push(y.clone())
-                if duration_ms > 0u64 {
-                    args.push("$duration_ms")
+        .Baguette => {
+            // Verified `baguette` v0.6.1 CLI syntax: subcommand first, `--udid <UDID>` after.
+            let (bw, bh) = baguette_viewport_dims(viewport)
+            let w_str = format_viewport_dim(bw)
+            let h_str = format_viewport_dim(bh)
+            match op {
+                .Open { bundle_id } => {
+                    args.push("launch")
+                    if udid_clean is .Some(u) {
+                        args.push("--udid")
+                        args.push(u.clone())
+                    }
+                    args.push("--bundle-id")
+                    args.push(bundle_id.clone())
+                }
+                .Snapshot => {
+                    args.push("describe-ui")
+                    if udid_clean is .Some(u) {
+                        args.push("--udid")
+                        args.push(u.clone())
+                    }
+                }
+                .Screenshot { path } => {
+                    args.push("screenshot")
+                    if udid_clean is .Some(u) {
+                        args.push("--udid")
+                        args.push(u.clone())
+                    }
+                    args.push("--output")
+                    args.push(path.clone())
+                }
+                .Tap { x, y } => {
+                    args.push("tap")
+                    if udid_clean is .Some(u) {
+                        args.push("--udid")
+                        args.push(u.clone())
+                    }
+                    args.push("--x")
+                    args.push(x.clone())
+                    args.push("--y")
+                    args.push(y.clone())
+                    args.push("--width")
+                    args.push(w_str)
+                    args.push("--height")
+                    args.push(h_str)
+                }
+                .PressRef { ref_id } => {
+                    args.push("tap")
+                    if udid_clean is .Some(u) {
+                        args.push("--udid")
+                        args.push(u.clone())
+                    }
+                    args.push("--label")
+                    args.push(ref_id.clone())
+                }
+                .LongPressPoint { x, y, duration_ms } => {
+                    args.push("tap")
+                    if udid_clean is .Some(u) {
+                        args.push("--udid")
+                        args.push(u.clone())
+                    }
+                    args.push("--x")
+                    args.push(x.clone())
+                    args.push("--y")
+                    args.push(y.clone())
+                    args.push("--width")
+                    args.push(w_str)
+                    args.push("--height")
+                    args.push(h_str)
+                    let clamped_ms = if duration_ms < 100u64 { 100u64 } else { duration_ms }
+                    let secs = clamped_ms.to_f64() / 1000.0
+                    args.push("--duration")
+                    args.push(std.text.fmt_f64_fixed(secs, 2u64))
+                }
+                .LongPressRef { ref_id, duration_ms } => {
+                    args.push("tap")
+                    if udid_clean is .Some(u) {
+                        args.push("--udid")
+                        args.push(u.clone())
+                    }
+                    args.push("--label")
+                    args.push(ref_id.clone())
+                    let clamped_ms = if duration_ms < 100u64 { 100u64 } else { duration_ms }
+                    let secs = clamped_ms.to_f64() / 1000.0
+                    args.push("--duration")
+                    args.push(std.text.fmt_f64_fixed(secs, 2u64))
+                }
+                .Scroll { dir, distance } => {
+                    let (sx, sy, ex, ey) = axe_scroll_swipe_coords(dir, distance, bw, bh)
+                    args.push("swipe")
+                    if udid_clean is .Some(u) {
+                        args.push("--udid")
+                        args.push(u.clone())
+                    }
+                    args.push("--x1")
+                    args.push(std.text.fmt_f32_fixed(sx, 1u64))
+                    args.push("--y1")
+                    args.push(std.text.fmt_f32_fixed(sy, 1u64))
+                    args.push("--x2")
+                    args.push(std.text.fmt_f32_fixed(ex, 1u64))
+                    args.push("--y2")
+                    args.push(std.text.fmt_f32_fixed(ey, 1u64))
+                    args.push("--width")
+                    args.push(w_str)
+                    args.push("--height")
+                    args.push(h_str)
+                    args.push("--duration")
+                    args.push("0.25")
+                }
+                .TypeText { text } => {
+                    args.push("type")
+                    if udid_clean is .Some(u) {
+                        args.push("--udid")
+                        args.push(u.clone())
+                    }
+                    args.push("--text")
+                    args.push(text.clone())
+                }
+                .PressKey { key } => match baguette_key_dispatch(key) {
+                    .Press { button } => {
+                        args.push("press")
+                        if udid_clean is .Some(u) {
+                            args.push("--udid")
+                            args.push(u.clone())
+                        }
+                        args.push("--button")
+                        args.push(button)
+                    }
+                    .Key { code } => {
+                        args.push("key")
+                        if udid_clean is .Some(u) {
+                            args.push("--udid")
+                            args.push(u.clone())
+                        }
+                        args.push("--code")
+                        args.push(code)
+                    }
+                },
+                .SetAppearance { mode } => {
+                    args.push("interface")
+                    if udid_clean is .Some(u) {
+                        args.push("--udid")
+                        args.push(u.clone())
+                    }
+                    args.push("appearance")
+                    args.push(mode.clone())
                 }
             }
-            .LongPressRef { ref_id, duration_ms } => {
-                args.push("longpress")
-                args.push(ref_id.clone())
-                if duration_ms > 0u64 {
-                    args.push("$duration_ms")
-                }
-            }
-            .Scroll { dir, distance } => {
-                args.push("scroll")
-                args.push(dir.clone())
-                args.push(distance.clone())
-            }
-            .TypeText { text } => {
-                args.push("type")
-                args.push(text.clone())
-            }
-            .PressKey { key } => {
-                args.push("key")
-                args.push(canonical_key_name(key))
-            }
-            .SetAppearance { mode } => {
-                args.push("appearance")
-                args.push(mode.clone())
-            }
-        },
+        }
         .SimUse => {
             // `sim-use` uses Swift ArgumentParser: subcommand first, `--device <UDID>` after.
             match op {
@@ -490,7 +971,9 @@ pub fn build_backend_command(
                     }
                 },
                 .SetAppearance { mode } => {
-                    args.push("appearance")
+                    args.push("settings")
+                    args.push("set")
+                    args.push("--appearance")
                     args.push(mode.clone())
                 }
             }

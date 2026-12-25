@@ -93,6 +93,40 @@ pub struct ResignOptions {
 }
 
 @derive(std.Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum SignBackend {
+    /// Automatically choose `codesign` (when `codesign_identity` is set), explicit `rxc`
+    /// (when `zsign_bin` ends in `rxc`), `zsign` (if on PATH), or pure-Rust `rxc sign app` fallback.
+    Auto,
+    Codesign,
+    Rxc,
+    Zsign,
+}
+
+pub fn SignBackend.default() -> SignBackend {
+    .Auto
+}
+
+pub fn SignBackend.parse_str(s: str) -> Option<SignBackend> {
+    match iosmux.core.ascii_lower(s.trim()) {
+        "auto" => .Some(.Auto),
+        "codesign" => .Some(.Codesign),
+        "rxc" => .Some(.Rxc),
+        "zsign" => .Some(.Zsign),
+        _ => .None,
+    }
+}
+
+pub fn SignBackend.as_str(b: SignBackend) -> str {
+    match b {
+        .Auto => "auto",
+        .Codesign => "codesign",
+        .Rxc => "rxc",
+        .Zsign => "zsign",
+    }
+}
+
+@derive(std.Eq, std.Json)
 pub struct ResignResult {
     pub tool: str,
     pub input_path: str,
@@ -1207,137 +1241,48 @@ priv fn copy_mobileprovision(
     }
 }
 
-/// Re-sign an `.ipa` or `.app` using `zsign` (cross-platform Linux/macOS) or macOS `codesign`.
-/// When using `codesign`, always signs the `.app` bundle BEFORE packing into an `.ipa` and
-/// honors `opts.output_path`. Never echoes `.p12` password in returned error messages.
-pub fn resign_artifact(
-    opts: ResignOptions,
-) -> ResignResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    if opts.codesign_identity is .Some(ident) {
-        let out_is_ipa = path_ext_lower(opts.output_path) == "ipa"
-        let in_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(opts.input_path)?) } catch { std.sys.IoError { .. } => .None }
-        let in_is_dir = match in_st { .Some(s) => s.kind is .Dir, .None => false }
-
-        if !in_is_dir {
-            // Input is an `.ipa`: unpack -> embed profile -> codesign `.app` -> pack to `output_path`
-            let stage = create_unique_private_stage_dir("iosmux-codesign")?
-            let packed_out = ""
-            let detail_out = ""
-            let err_opt: Option<iosmux.core.IosmuxError> = try {
-                let app_dir = unpack_ipa_to_app(opts.input_path, stage)?
-                if opts.mobileprovision_path is .Some(mp) {
-                    copy_mobileprovision(mp, app_dir)?
-                }
-                detail_out = run_codesign_app(ident, app_dir)?
-                packed_out = pack_app_to_ipa(app_dir, opts.output_path)?
-                .None
-            } catch {
-                e => .Some(e)
-            }
-            remove_tree_quiet(stage)
-            if err_opt is .Some(err) { fail err }
-            return ResignResult {
-                tool: "codesign",
-                input_path: opts.input_path.clone(),
-                output_path: packed_out,
-                bundle_id_override: opts.bundle_id_override.clone(),
-                detail: detail_out,
-            }
-        }
-
-        if out_is_ipa {
-            // Input is a `.app`, output is an `.ipa`: stage copy -> sign `.app` FIRST -> pack `.ipa`
-            let stage = create_unique_private_stage_dir("iosmux-codesign")?
-            let app_name = try { std.path.file_name(opts.input_path)? } catch { std.NotFound { .. } => "App.app" }
-            let staged_app = std.path.join(stage, app_name)
-            let packed_out = ""
-            let detail_out = ""
-            let err_opt: Option<iosmux.core.IosmuxError> = try {
-                copy_app_bundle(opts.input_path, staged_app)?
-                if opts.mobileprovision_path is .Some(mp) {
-                    copy_mobileprovision(mp, staged_app)?
-                }
-                detail_out = run_codesign_app(ident, staged_app)?
-                packed_out = pack_app_to_ipa(staged_app, opts.output_path)?
-                .None
-            } catch {
-                e => .Some(e)
-            }
-            remove_tree_quiet(stage)
-            if err_opt is .Some(err) { fail err }
-            return ResignResult {
-                tool: "codesign",
-                input_path: opts.input_path.clone(),
-                output_path: packed_out,
-                bundle_id_override: opts.bundle_id_override.clone(),
-                detail: detail_out,
-            }
-        }
-
-        let target_app = if !opts.output_path.is_empty() && opts.output_path != opts.input_path {
-            if std.sys.Fs.exists(opts.output_path) ?? false {
-                remove_tree_quiet(opts.output_path)
-            }
-            let parent_opt: Option<str> = try { .Some(std.path.parent(opts.output_path)?) } catch { std.NotFound { .. } => .None }
-            if parent_opt is .Some(parent) {
-                if !parent.is_empty() {
-                    try { std.sys.Fs.make_dir_all(parent)? } catch {
-                        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "mkdir `$parent` failed: $kind" }
-                    }
-                }
-            }
-            copy_app_bundle(opts.input_path, opts.output_path)?
-            opts.output_path.clone()
-        } else {
-            opts.input_path.clone()
-        }
-        if opts.mobileprovision_path is .Some(mp) {
-            copy_mobileprovision(mp, target_app)?
-        }
-        let detail = run_codesign_app(ident, target_app)?
-        return ResignResult {
-            tool: "codesign",
-            input_path: opts.input_path.clone(),
-            output_path: target_app,
-            bundle_id_override: opts.bundle_id_override.clone(),
-            detail,
-        }
-    }
-
-    let zsign = match opts.zsign_bin { .Some(b) => b.clone(), .None => "zsign" }
-    let args: Vec<str> = []
+/// Build pure-Rust `rxc sign app` arguments (`software-mansion-labs/rxctools`).
+pub fn build_rxc_sign_args(opts: ResignOptions) -> Vec<str> {
+    let args: Vec<str> = ["sign", "app"]
     if opts.p12_path is .Some(p12) {
-        args.push("-k")
+        args.push("--p12")
         args.push(p12.clone())
     }
     if opts.p12_password is .Some(pw) {
-        args.push("-p")
+        args.push("--p12-password")
         args.push(pw.clone())
     }
     if opts.mobileprovision_path is .Some(mp) {
-        args.push("-m")
+        args.push("--provisioning-profile")
         args.push(mp.clone())
     }
     if opts.bundle_id_override is .Some(bid) {
-        args.push("-b")
+        args.push("--bundle-id")
         args.push(bid.clone())
     }
     if opts.bundle_name_override is .Some(bname) {
-        args.push("-n")
+        args.push("--bundle-name")
         args.push(bname.clone())
     }
-    args.push("-o")
+    args.push("--output")
     args.push(opts.output_path.clone())
     args.push(opts.input_path.clone())
+    args
+}
 
-    let out = iosmux.core.shell.run_cmd_timeout(zsign, args, [], .None, 180u64)?
+priv fn run_rxc_sign(
+    opts: ResignOptions,
+    rxc_bin: str,
+) -> ResignResult needs { std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let args = build_rxc_sign_args(opts)
+    let out = iosmux.core.shell.run_cmd_timeout(rxc_bin, args, [], .None, 180u64)?
     let secret = match opts.p12_password { .Some(pw) => pw.clone(), .None => "" }
     let clean_stdout = iosmux.core.shell.scrub_secret(out.stdout, secret)
     let clean_stderr = iosmux.core.shell.scrub_secret(out.stderr, secret)
 
     if out.exit_code != 0i32 {
         fail iosmux.core.IosmuxError.command_failed_with_output(
-            "zsign [args redacted]",
+            "rxc sign app [args redacted]",
             "exit status ${out.exit_code}",
             clean_stdout,
             clean_stderr,
@@ -1345,10 +1290,230 @@ pub fn resign_artifact(
     }
 
     ResignResult {
-        tool: zsign,
+        tool: rxc_bin.clone(),
         input_path: opts.input_path.clone(),
         output_path: opts.output_path.clone(),
         bundle_id_override: opts.bundle_id_override.clone(),
         detail: clean_stdout.trim(),
     }
+}
+
+/// Re-sign an `.ipa` or `.app` using the selected `SignBackend` (`codesign`, pure-Rust `rxc sign app`,
+/// or cross-platform `zsign`). Never echoes `.p12` passwords in returned errors or detail strings.
+pub fn resign_artifact_with_backend(
+    opts: ResignOptions,
+    backend: SignBackend,
+    rxc_bin: Option<str>,
+) -> ResignResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let explicit_zsign_is_rxc = match opts.zsign_bin {
+        .Some(b) => {
+            let fname_opt: Option<str> = try { .Some(std.path.file_name(b)?) } catch { std.NotFound { .. } => .None }
+            match fname_opt {
+                .Some(name) => iosmux.core.eq_ignore_ascii_case(name, "rxc"),
+                .None => false,
+            }
+        }
+        .None => false,
+    }
+
+    let rxc_lookup = match rxc_bin {
+        .Some(b) => b.clone(),
+        .None => "rxc",
+    }
+
+    let resolved_backend = match backend {
+        .Auto => {
+            if opts.codesign_identity is .Some(_) {
+                SignBackend.Codesign
+            } else if explicit_zsign_is_rxc {
+                SignBackend.Rxc
+            } else if (opts.zsign_bin is .Some(_))
+                || (iosmux.core.ecosystem.find_binary_in_path("zsign") is .Some(_))
+            {
+                SignBackend.Zsign
+            } else if iosmux.core.ecosystem.find_binary_in_path(rxc_lookup) is .Some(_) {
+                SignBackend.Rxc
+            } else {
+                SignBackend.Zsign
+            }
+        }
+        .Codesign => SignBackend.Codesign,
+        .Rxc => SignBackend.Rxc,
+        .Zsign => SignBackend.Zsign,
+    }
+
+    match resolved_backend {
+        .Codesign => {
+            let ident = match opts.codesign_identity {
+                .Some(id) => id.clone(),
+                .None => fail iosmux.core.IosmuxError.Config {
+                    msg: "codesign backend requires `codesign_identity` to be set",
+                },
+            }
+            let out_is_ipa = path_ext_lower(opts.output_path) == "ipa"
+            let in_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(opts.input_path)?) } catch { std.sys.IoError { .. } => .None }
+            let in_is_dir = match in_st { .Some(s) => s.kind is .Dir, .None => false }
+
+            if !in_is_dir {
+                // Input is an `.ipa`: unpack -> embed profile -> codesign `.app` -> pack to `output_path`
+                let stage = create_unique_private_stage_dir("iosmux-codesign")?
+                let packed_out = ""
+                let detail_out = ""
+                let err_opt: Option<iosmux.core.IosmuxError> = try {
+                    let app_dir = unpack_ipa_to_app(opts.input_path, stage)?
+                    if opts.mobileprovision_path is .Some(mp) {
+                        copy_mobileprovision(mp, app_dir)?
+                    }
+                    detail_out = run_codesign_app(ident, app_dir)?
+                    packed_out = pack_app_to_ipa(app_dir, opts.output_path)?
+                    .None
+                } catch {
+                    e => .Some(e)
+                }
+                remove_tree_quiet(stage)
+                if err_opt is .Some(err) { fail err }
+                return ResignResult {
+                    tool: "codesign",
+                    input_path: opts.input_path.clone(),
+                    output_path: packed_out,
+                    bundle_id_override: opts.bundle_id_override.clone(),
+                    detail: detail_out,
+                }
+            }
+
+            if out_is_ipa {
+                // Input is a `.app`, output is an `.ipa`: stage copy -> sign `.app` FIRST -> pack `.ipa`
+                let stage = create_unique_private_stage_dir("iosmux-codesign")?
+                let app_name = try { std.path.file_name(opts.input_path)? } catch { std.NotFound { .. } => "App.app" }
+                let staged_app = std.path.join(stage, app_name)
+                let packed_out = ""
+                let detail_out = ""
+                let err_opt: Option<iosmux.core.IosmuxError> = try {
+                    copy_app_bundle(opts.input_path, staged_app)?
+                    if opts.mobileprovision_path is .Some(mp) {
+                        copy_mobileprovision(mp, staged_app)?
+                    }
+                    detail_out = run_codesign_app(ident, staged_app)?
+                    packed_out = pack_app_to_ipa(staged_app, opts.output_path)?
+                    .None
+                } catch {
+                    e => .Some(e)
+                }
+                remove_tree_quiet(stage)
+                if err_opt is .Some(err) { fail err }
+                return ResignResult {
+                    tool: "codesign",
+                    input_path: opts.input_path.clone(),
+                    output_path: packed_out,
+                    bundle_id_override: opts.bundle_id_override.clone(),
+                    detail: detail_out,
+                }
+            }
+
+            let target_app = if !opts.output_path.is_empty() && opts.output_path != opts.input_path {
+                if std.sys.Fs.exists(opts.output_path) ?? false {
+                    remove_tree_quiet(opts.output_path)
+                }
+                let parent_opt: Option<str> = try { .Some(std.path.parent(opts.output_path)?) } catch { std.NotFound { .. } => .None }
+                if parent_opt is .Some(parent) {
+                    if !parent.is_empty() {
+                        try { std.sys.Fs.make_dir_all(parent)? } catch {
+                            std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "mkdir `$parent` failed: $kind" }
+                        }
+                    }
+                }
+                copy_app_bundle(opts.input_path, opts.output_path)?
+                opts.output_path.clone()
+            } else {
+                opts.input_path.clone()
+            }
+            if opts.mobileprovision_path is .Some(mp) {
+                copy_mobileprovision(mp, target_app)?
+            }
+            let detail = run_codesign_app(ident, target_app)?
+            ResignResult {
+                tool: "codesign",
+                input_path: opts.input_path.clone(),
+                output_path: target_app,
+                bundle_id_override: opts.bundle_id_override.clone(),
+                detail,
+            }
+        }
+        .Rxc => {
+            let rxc_from_arg: Option<str> = match rxc_bin {
+                .Some(s) => if !s.trim().is_empty() { .Some(s.clone()) } else { .None },
+                .None => .None,
+            }
+            let bin = match rxc_from_arg {
+                .Some(s) => s,
+                .None => if explicit_zsign_is_rxc {
+                    match opts.zsign_bin {
+                        .Some(z) => z.clone(),
+                        .None => "rxc",
+                    }
+                } else {
+                    "rxc"
+                },
+            }
+            run_rxc_sign(opts, bin)?
+        }
+        .Zsign | .Auto => {
+            let zsign = match opts.zsign_bin { .Some(b) => b.clone(), .None => "zsign" }
+            let args: Vec<str> = []
+            if opts.p12_path is .Some(p12) {
+                args.push("-k")
+                args.push(p12.clone())
+            }
+            if opts.p12_password is .Some(pw) {
+                args.push("-p")
+                args.push(pw.clone())
+            }
+            if opts.mobileprovision_path is .Some(mp) {
+                args.push("-m")
+                args.push(mp.clone())
+            }
+            if opts.bundle_id_override is .Some(bid) {
+                args.push("-b")
+                args.push(bid.clone())
+            }
+            if opts.bundle_name_override is .Some(bname) {
+                args.push("-n")
+                args.push(bname.clone())
+            }
+            args.push("-o")
+            args.push(opts.output_path.clone())
+            args.push(opts.input_path.clone())
+
+            let out = iosmux.core.shell.run_cmd_timeout(zsign, args, [], .None, 180u64)?
+            let secret = match opts.p12_password { .Some(pw) => pw.clone(), .None => "" }
+            let clean_stdout = iosmux.core.shell.scrub_secret(out.stdout, secret)
+            let clean_stderr = iosmux.core.shell.scrub_secret(out.stderr, secret)
+
+            if out.exit_code != 0i32 {
+                fail iosmux.core.IosmuxError.command_failed_with_output(
+                    "zsign [args redacted]",
+                    "exit status ${out.exit_code}",
+                    clean_stdout,
+                    clean_stderr,
+                )
+            }
+
+            ResignResult {
+                tool: zsign,
+                input_path: opts.input_path.clone(),
+                output_path: opts.output_path.clone(),
+                bundle_id_override: opts.bundle_id_override.clone(),
+                detail: clean_stdout.trim(),
+            }
+        }
+    }
+}
+
+/// Re-sign an `.ipa` or `.app` using `zsign` / `rxc sign app` (cross-platform Linux/macOS) or macOS `codesign`.
+/// When using `codesign`, always signs the `.app` bundle BEFORE packing into an `.ipa` and
+/// honors `opts.output_path`. Never echoes `.p12` password in returned error messages.
+pub fn resign_artifact(
+    opts: ResignOptions,
+) -> ResignResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    resign_artifact_with_backend(opts, .Auto, .None)?
 }

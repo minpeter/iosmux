@@ -1,6 +1,6 @@
 namespace iosmux.driver.vphone
 
-priv fn test_device_cfg(qmp_socket: Option<str>, vphone_cli: Option<str>) -> iosmux.core.DeviceConfig {
+priv fn vt_device_cfg(qmp_socket: Option<str>, vphone_cli: Option<str>) -> iosmux.core.DeviceConfig {
     let cfg = iosmux.core.DeviceConfig {
         id: "vphone-test",
         driver: "vphone",
@@ -10,6 +10,274 @@ priv fn test_device_cfg(qmp_socket: Option<str>, vphone_cli: Option<str>) -> ios
     cfg.vphone_cli = vphone_cli.clone()
     cfg
 }
+
+priv fn vt_linux_device_cfg(qmp_socket: Option<str>, vphone_cli: Option<str>) -> iosmux.core.DeviceConfig {
+    let cfg = vt_device_cfg(qmp_socket, vphone_cli)
+    cfg.vphone_transport = .Some("linux-vphone-qemu")
+    cfg
+}
+
+priv fn vt_approx_f32(a: f32, b: f32) -> bool {
+    let d = a - b
+    d > -0.01f32 && d < 0.01f32
+}
+
+priv fn vt_approx_f64(a: f64, b: f64) -> bool {
+    let d = a - b
+    d > -0.01 && d < 0.01
+}
+
+priv fn vt_wait_for_path(path: str) -> bool needs { std.sys.Fs, iosmux.sys.Native } {
+    for _ in 0u64..200u64 {
+        if std.sys.Fs.exists(path) ?? false {
+            return true
+        }
+        iosmux.sys.sleep_ms(25u64)
+    }
+    false
+}
+
+priv fn vt_make_short_dir(tag: str) -> str needs { std.sys.Fs, iosmux.sys.Native } fails { std.sys.IoError } {
+    let pid = iosmux.sys.getpid()
+    let seq = std.sync.next_unique_id()
+    let dir = "/tmp/im-vp-$tag-$pid-$seq"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn vt_write_text_exec(path: str, content: str) needs { std.sys.Fs, iosmux.sys.Native } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(content)
+    std.sys.Fs.write(path, b.into_vec())?
+    let _ = iosmux.sys.chmod_path(path, 0o755u32)
+}
+
+priv fn vt_json_str_at(v: std.json.Value, key: str) -> Option<str> {
+    iosmux.core.json_get_str(v, key)
+}
+
+priv fn vt_json_f64_at(v: std.json.Value, key: str) -> Option<f64> {
+    iosmux.core.json_get_f64(v, key)
+}
+
+priv fn vt_json_u64_at(v: std.json.Value, key: str) -> Option<u64> {
+    iosmux.core.json_get_u64(v, key)
+}
+
+priv fn vt_json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// =============================================================================
+// sock.blood protocol & DisplayGeometry tests (ported from sock.rs)
+// =============================================================================
+
+test "parses_display_geometry_for_ipad_duo_watch_and_pixel_fallback" {
+    let ipad_val = std.json.Value.parse("{\"ok\":true,\"point_width\":1024,\"point_height\":1366,\"coordinate_scale\":2.0}")?
+    let .Some(ipad) = parse_display_geometry(ipad_val) else { assert(false); return }
+    assert(vt_approx_f32(ipad.point_width, 1024.0f32))
+    assert(vt_approx_f32(ipad.point_height, 1366.0f32))
+    assert(vt_approx_f32(ipad.coordinate_scale, 2.0f32))
+    let scaled_ipad = ipad.scale_point(100.0f32, 200.0f32)
+    assert(vt_approx_f32(scaled_ipad.0, 200.0f32))
+    assert(vt_approx_f32(scaled_ipad.1, 400.0f32))
+
+    let duo_val = std.json.Value.parse("{\"result\":{\"pointWidth\":880,\"pointHeight\":956,\"backingScaleFactor\":3.0}}")?
+    let .Some(duo) = parse_display_geometry(duo_val) else { assert(false); return }
+    assert(vt_approx_f32(duo.point_width, 880.0f32))
+    assert(vt_approx_f32(duo.point_height, 956.0f32))
+    assert(vt_approx_f32(duo.coordinate_scale, 3.0f32))
+
+    let watch_val = std.json.Value.parse("{\"geometry\":{\"pixel_width\":396,\"pixel_height\":484,\"scale\":2.0}}")?
+    let .Some(watch) = parse_display_geometry(watch_val) else { assert(false); return }
+    assert(vt_approx_f32(watch.point_width, 198.0f32))
+    assert(vt_approx_f32(watch.point_height, 242.0f32))
+    assert(vt_approx_f32(watch.coordinate_scale, 2.0f32))
+
+    let empty_val = std.json.Value.parse("{\"ok\":true}")?
+    assert(parse_display_geometry(empty_val) is .None)
+}
+
+test "sock_client_roundtrips_all_json_line_protocol_messages" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let dir = vt_make_short_dir("s1")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+        let sock_path = std.path.join(dir, "vphone.sock")
+        let rec_path = std.path.join(dir, "req.jsonl")
+
+        let py_script = "import json, os, socket, sys\nsp, rp = sys.argv[1], sys.argv[2]\nif os.path.exists(sp): os.unlink(sp)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sp)\nsrv.listen(16)\nfor _ in range(9):\n    c, _ = srv.accept()\n    f = c.makefile('rwb', buffering=0)\n    line = f.readline()\n    if line:\n        req = json.loads(line.decode().strip())\n        with open(rp, 'a') as rf:\n            rf.write(json.dumps(req) + '\\n')\n            rf.flush()\n        t = req.get('t', '')\n        if t == 'ping': resp = {'ok': True, 't': 'pong'}\n        elif t == 'display.geometry': resp = {'ok': True, 'point_width': 880, 'point_height': 956, 'coordinate_scale': 2.0}\n        elif t == 'screenshot': resp = {'ok': True, 'data': 'iVBORw0KGgo='}\n        elif t == 'rpc': resp = {'ok': True, 'result': {'echo_method': req.get('method'), 'params': req.get('params')}}\n        else: resp = {'ok': True}\n        f.write((json.dumps(resp) + '\\n').encode())\n    c.close()\nsrv.close()\n"
+
+        let srv_pid = iosmux.sys.spawn_background(
+            ["python3", "-c", py_script, sock_path.clone(), rec_path.clone()],
+            ".",
+            "/dev/null",
+            "/dev/null",
+        )
+        assert(srv_pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(srv_pid, iosmux.sys.SIGTERM) }
+        assert(vt_wait_for_path(sock_path))
+
+        let client = VphoneSockClient.new(sock_path)
+        let pong = client.ping()?
+        assert(vt_json_str_at(pong, "t") == .Some("pong"))
+
+        let geom = client.display_geometry()?
+        assert(vt_approx_f32(geom.point_width, 880.0f32))
+        assert(vt_approx_f32(geom.point_height, 956.0f32))
+        assert(vt_approx_f32(geom.coordinate_scale, 2.0f32))
+
+        let shot = client.screenshot()?
+        let bytes = extract_screenshot_bytes(shot)?
+        assert(bytes.len() == 8u64)
+        assert(bytes[0u64] == 137u8 && bytes[1u64] == 80u8 && bytes[2u64] == 78u8 && bytes[3u64] == 71u8)
+
+        let _ = client.tap(120.5f32, 340.0f32)?
+        let _ = client.swipe(10.0f32, 20.0f32, 30.0f32, 40.0f32, .Some(350u64))?
+        let _ = client.key("home")?
+        let _ = client.set_clipboard("clip-only")?
+        let rpc_reply = client.rpc("input.type", iosmux.core.json_obj([("text", iosmux.core.json_str("hello keyboard"))]))?
+        let payload = extract_rpc_payload(rpc_reply)
+        assert(vt_json_str_at(payload, "echo_method") == .Some("input.type"))
+        let _ = client.pause()?
+
+        let raw_rec = std.sys.Fs.read_text(rec_path)?
+        let lines = raw_rec.lines()
+        assert(lines.len() == 9u64)
+        let .Some(r6) = iosmux.core.json_parse_opt(lines[6u64]) else { assert(false); return }
+        let .Some(r7) = iosmux.core.json_parse_opt(lines[7u64]) else { assert(false); return }
+        let .Some(r8) = iosmux.core.json_parse_opt(lines[8u64]) else { assert(false); return }
+        assert(vt_json_str_at(r6, "t") == .Some("type"))
+        assert(vt_json_str_at(r6, "text") == .Some("clip-only"))
+        assert(vt_json_str_at(r7, "t") == .Some("rpc"))
+        assert(vt_json_str_at(r7, "method") == .Some("input.type"))
+        assert(vt_json_str_at(r8, "t") == .Some("pause"))
+    }
+}
+
+test "sock_client_handles_errors_secret_scrubbing_and_timeout" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let dir = vt_make_short_dir("s2")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+        let sock_err = std.path.join(dir, "err.sock")
+
+        let py_err = "import json, os, socket, sys\nsp = sys.argv[1]\nif os.path.exists(sp): os.unlink(sp)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sp)\nsrv.listen(4)\nc, _ = srv.accept()\nf = c.makefile('rwb', buffering=0)\n_ = f.readline()\nf.write((json.dumps({'ok': False, 'error': 'failed typing super-secret-pw-123'}) + '\\n').encode())\nc.close()\nsrv.close()\n"
+        let pid_err = iosmux.sys.spawn_background(["python3", "-c", py_err, sock_err.clone()], ".", "/dev/null", "/dev/null")
+        assert(pid_err > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(pid_err, iosmux.sys.SIGTERM) }
+        assert(vt_wait_for_path(sock_err))
+
+        let client = VphoneSockClient.new(sock_err)
+        let msg = try {
+            let _ = client.rpc_with_secret(
+                "input.type",
+                iosmux.core.json_obj([("text", iosmux.core.json_str("super-secret-pw-123"))]),
+                .Some("super-secret-pw-123"),
+            )?
+            ""
+        } catch {
+            e => e.to_string()
+        }
+        assert(!msg.is_empty())
+        assert(!msg.contains("super-secret-pw-123"))
+        assert(msg.contains("[REDACTED]"))
+
+        // Hung socket times out cleanly.
+        let sock_hang = std.path.join(dir, "hang.sock")
+        let py_hang = "import os, socket, sys, time\nsp = sys.argv[1]\nif os.path.exists(sp): os.unlink(sp)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sp)\nsrv.listen(4)\nc, _ = srv.accept()\ntime.sleep(5)\nc.close()\nsrv.close()\n"
+        let pid_hang = iosmux.sys.spawn_background(["python3", "-c", py_hang, sock_hang.clone()], ".", "/dev/null", "/dev/null")
+        assert(pid_hang > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(pid_hang, iosmux.sys.SIGTERM) }
+        assert(vt_wait_for_path(sock_hang))
+
+        let fast_client = VphoneSockClient.with_timeout_ms(sock_hang, 150i32)
+        let timed_out = try {
+            let _ = fast_client.ping()?
+            false
+        } catch {
+            iosmux.core.IosmuxError.Timeout { .. } => true
+            _ => false
+        }
+        assert(timed_out)
+    }
+}
+
+// =============================================================================
+// Transport detection & dynamic viewport scaling tests (ported from lib.rs)
+// =============================================================================
+
+test "transport_auto_detection_selects_macos_vs_linux_cleanly" {
+    let base = vt_device_cfg(.None, .None)
+    assert(detect_vphone_transport(base, .None, true) == .MacosVphoneCli)
+    assert(detect_vphone_transport(base, .None, false) == .LinuxVphoneQemu)
+
+    // Explicit vphone.sock always selects macOS JSON-line lane even on Linux.
+    assert(detect_vphone_transport(base, .Some("/tmp/vphone.sock"), false) == .MacosVphoneCli)
+
+    // QMP socket always selects Linux QEMU even on macOS.
+    let qmp_cfg = vt_device_cfg(.Some("/tmp/qmp.sock"), .None)
+    assert(detect_vphone_transport(qmp_cfg, .None, true) == .LinuxVphoneQemu)
+
+    // Binary name `vphone-launchpad-cli` forces macOS lane.
+    let lp_cfg = vt_device_cfg(.None, .Some("/usr/local/bin/vphone-launchpad-cli"))
+    assert(detect_vphone_transport(lp_cfg, .None, false) == .MacosVphoneCli)
+
+    // Binary name `vphone` forces Linux QEMU lane.
+    let linux_bin_cfg = vt_device_cfg(.None, .Some("/opt/vphone-linux/vphone"))
+    assert(detect_vphone_transport(linux_bin_cfg, .None, true) == .LinuxVphoneQemu)
+
+    // `udid = "unix:///tmp/vphone.sock"` resolves as vphone.sock.
+    provide { std.sys.Host } {
+        let udid_sock_cfg = vt_device_cfg(.None, .None)
+        udid_sock_cfg.udid = .Some("unix:///tmp/custom-vphone.sock")
+        assert(resolve_vphone_sock_path(udid_sock_cfg) == .Some("/tmp/custom-vphone.sock"))
+
+        // Explicit `vphone_socket` field resolves (with or without `unix://` prefix).
+        let explicit_sock_cfg = vt_device_cfg(.None, .None)
+        explicit_sock_cfg.vphone_socket = .Some("unix:///var/run/vphone.sock")
+        assert(resolve_vphone_sock_path(explicit_sock_cfg) == .Some("/var/run/vphone.sock"))
+    }
+
+    // Explicit `vphone_transport` overrides auto-detection (even QMP socket or OS).
+    let override_macos = vt_device_cfg(.Some("/tmp/qmp.sock"), .None)
+    override_macos.vphone_transport = .Some("macos")
+    assert(detect_vphone_transport(override_macos, .None, false) == .MacosVphoneCli)
+
+    let override_linux = vt_device_cfg(.None, .Some("/usr/local/bin/vphone-launchpad-cli"))
+    override_linux.vphone_transport = .Some("linux-vphone-qemu")
+    assert(detect_vphone_transport(override_linux, .Some("/tmp/vphone.sock"), true) == .LinuxVphoneQemu)
+}
+
+test "dynamic_viewport_scaling_eliminates_hardcoded_448x932_for_duo_and_ipad" {
+    // iPad 1024x1366
+    let ipad_edge = edge_swipe_coords_for_viewport(.HomeIndicator, 1024.0f32, 1366.0f32)
+    assert(ipad_edge.0 == 512i32)
+    assert(ipad_edge.1 == 1356i32)
+    assert(ipad_edge.2 == 512i32)
+    assert(ipad_edge.3 > 700i32 && ipad_edge.3 < 800i32)
+
+    let ipad_scroll = scroll_swipe_coords_for_viewport(.Down, 1.0f32, 1024.0f32, 1366.0f32)
+    assert(ipad_scroll.0 == 512i32 && ipad_scroll.2 == 512i32)
+    assert(ipad_scroll.1 - ipad_scroll.3 > 600i32)
+
+    // iPhone Duo 880x956
+    let duo_back = edge_swipe_coords_for_viewport(.BackEdge, 880.0f32, 956.0f32)
+    assert(duo_back.1 == 478i32 && duo_back.3 == 478i32)
+    assert(duo_back.2 == 660i32)
+}
+
+// =============================================================================
+// Pure parser, SQL, coordinate & CLI wrapping tests
+// =============================================================================
 
 test "tcc_sql_sanitizes_and_rejects_injection" {
     let sql = VphoneDriver.tcc_pregrant_sql("com.example.app")
@@ -28,8 +296,8 @@ test "tcc_sql_sanitizes_and_rejects_injection" {
         "1.2.3",
         "",
     ]
-    for bad in bad_inputs {
-        assert(VphoneDriver.tcc_pregrant_sql(bad).is_empty())
+    for i in 0u64..bad_inputs.len() {
+        assert(VphoneDriver.tcc_pregrant_sql(bad_inputs[i]).is_empty())
     }
 }
 
@@ -112,9 +380,10 @@ test "map_tcc_services_covers_all_standard_services_and_rejects_unknown" {
     let all = map_tcc_services("all")?
     assert(all.len() == 13u64)
 
-    for bad in ["", "unknown", "camera'; DROP TABLE access;--", "root"] {
+    let bad_svcs: Vec<str> = ["", "unknown", "camera'; DROP TABLE access;--", "root"]
+    for i in 0u64..bad_svcs.len() {
         let rejected = try {
-            let _ = map_tcc_services(bad)?
+            let _ = map_tcc_services(bad_svcs[i])?
             false
         } catch {
             iosmux.core.IosmuxError.Config { .. } => true
@@ -159,10 +428,11 @@ test "build_tcc_privacy_sql_generates_safe_sql_and_rejects_injection" {
         "1.2.3",
         "",
     ]
-    for bad in bad_bids {
-        for act in [iosmux.core.PrivacyAction.Grant, iosmux.core.PrivacyAction.Revoke, iosmux.core.PrivacyAction.Reset] {
+    let acts: Vec<iosmux.core.PrivacyAction> = [.Grant, .Revoke, .Reset]
+    for i in 0u64..bad_bids.len() {
+        for j in 0u64..acts.len() {
             let rejected = try {
-                let _ = build_tcc_privacy_sql(act, "camera", .Some(bad.clone()))?
+                let _ = build_tcc_privacy_sql(acts[j], "camera", .Some(bad_bids[i].clone()))?
                 false
             } catch {
                 iosmux.core.IosmuxError.Config { .. } => true
@@ -249,9 +519,13 @@ test "build_vphone_cli_command_local_and_ssh_wrapping" {
     assert(remote_cmd.contains("'hello world'"))
 }
 
+// =============================================================================
+// Validation, secret scrubbing & error propagation tests
+// =============================================================================
+
 test "driver_validates_uninstall_location_and_hardware_action" {
     provide { std.sys.Host, iosmux.sys.Native } {
-        let drv = VphoneDriver.new(test_device_cfg(.None, .Some("false")))
+        let drv = VphoneDriver.new(vt_linux_device_cfg(.None, .Some("false")))
 
         let bad_uninst = try { drv.uninstall("bad; rm -rf /")?; false } catch { iosmux.core.IosmuxError.Config { .. } => true, _ => false }
         assert(bad_uninst)
@@ -272,7 +546,7 @@ test "driver_validates_uninstall_location_and_hardware_action" {
 
 test "type_text_secret_never_leaks_in_errors" {
     provide { std.sys.Host, iosmux.sys.Native } {
-        let drv = VphoneDriver.new(test_device_cfg(.None, .Some("false")))
+        let drv = VphoneDriver.new(vt_linux_device_cfg(.None, .Some("false")))
         let secret = "ultra-secret-password-999"
         let err_msg = try {
             drv.type_text(secret, true)?
@@ -288,20 +562,24 @@ test "type_text_secret_never_leaks_in_errors" {
 
 test "set_appearance_propagates_errors_and_screenshot_rejects_empty_file" {
     provide { std.sys.Host, iosmux.sys.Native } {
-        let drv = VphoneDriver.new(test_device_cfg(.None, .Some("false")))
+        let drv = VphoneDriver.new(vt_linux_device_cfg(.None, .Some("false")))
         let app_err = try { drv.set_appearance(.Dark)?; false } catch { _ => true }
         assert(app_err)
 
         let td = std.r#test.TempDir.with_prefix("iosmux-vphone-shot-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let nested_out = td.join("nested/shot.png")?
-        let drv_noop = VphoneDriver.new(test_device_cfg(.None, .Some("true")))
+        let drv_noop = VphoneDriver.new(vt_linux_device_cfg(.None, .Some("true")))
         let shot_err = try { let _ = drv_noop.screenshot(nested_out)?; false } catch { _ => true }
         assert(shot_err)
         let parent_dir = td.join("nested")?
         assert(std.sys.Fs.exists(parent_dir) ?? false)
     }
 }
+
+// =============================================================================
+// QMP Unix Socket protocol tests (ported from lib.rs)
+// =============================================================================
 
 test "qmp_client_missing_socket_and_recover_offline" {
     provide { std.sys.Host, iosmux.sys.Native } {
@@ -315,7 +593,7 @@ test "qmp_client_missing_socket_and_recover_offline" {
         }
         assert(failed)
 
-        let drv = VphoneDriver.new(test_device_cfg(.Some("/tmp/iosmux-nonexistent-qmp-999999.sock"), .None))
+        let drv = VphoneDriver.new(vt_device_cfg(.Some("/tmp/iosmux-nonexistent-qmp-999999.sock"), .None))
         let rec = drv.recover()?
         assert(!rec.recovered)
         assert(rec.method == "qmp")
@@ -323,18 +601,277 @@ test "qmp_client_missing_socket_and_recover_offline" {
     }
 }
 
-test "parity_ops_dispatch_expected_vphone_cli_invocations" {
+test "qmp_client_times_out_on_hung_socket" {
     provide { std.sys.Host, iosmux.sys.Native } {
-        let td = std.r#test.TempDir.with_prefix("iosmux-vphone-parity-")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        let script = td.join("mock-vphone-cli")?
-        let script_src = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nif [ \"$1\" = \"ui\" ] && [ \"$2\" = \"tree\" ]; then\n  echo '{\"bundle_id\":\"com.example.App\",\"children\":[{\"path\":\"0/0\",\"role\":\"button\",\"label\":\"Card\",\"frame\":{\"x\":10,\"y\":100,\"width\":100,\"height\":40}},{\"path\":\"0/1\",\"role\":\"button\",\"label\":\"Target\",\"frame\":{\"x\":200,\"y\":300,\"width\":80,\"height\":40}}]}'\n  exit 0\nfi\nif [ \"$1\" = \"syslog\" ]; then\n  echo \"line1\"\n  echo \"line2\"\n  exit 0\nfi\nif [ \"$1\" = \"shell\" ] && [ \"$2\" = \"ls\" ]; then\n  echo \"DemoApp-2026-12-20.ips\"\n  echo \"OtherApp-2026-12-19.ips\"\n  exit 0\nfi\nexit 0\n"
-        let sb = std.bytes.Bytes.new()
-        sb.push_str(script_src)
-        std.sys.Fs.write(script, sb.into_vec())?
-        let _ = iosmux.sys.chmod_path(script, 0o755u32)
+        let dir = vt_make_short_dir("qhang")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+        let sock_path = std.path.join(dir, "qmp.sock")
 
-        let drv = VphoneDriver.new(test_device_cfg(.None, .Some(script.clone())))
+        let py_hang = "import os, socket, sys, time\nsp = sys.argv[1]\nif os.path.exists(sp): os.unlink(sp)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sp)\nsrv.listen(4)\nc, _ = srv.accept()\ntime.sleep(5)\nc.close()\nsrv.close()\n"
+        let pid = iosmux.sys.spawn_background(["python3", "-c", py_hang, sock_path.clone()], ".", "/dev/null", "/dev/null")
+        assert(pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(pid, iosmux.sys.SIGTERM) }
+        assert(vt_wait_for_path(sock_path))
+
+        let client = QmpClient.with_timeout_ms(sock_path, 150i32)
+        let timed_out = try {
+            let _ = client.execute("query-status")?
+            false
+        } catch {
+            iosmux.core.IosmuxError.Timeout { .. } => true
+            _ => false
+        }
+        assert(timed_out)
+    }
+}
+
+test "recover_and_force_stop_drive_qmp_protocol" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let dir = vt_make_short_dir("qrec")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+        let sock_path = std.path.join(dir, "qmp.sock")
+        let log_path = std.path.join(dir, "cmds.log")
+
+        let py_qmp = "import json, os, socket, sys\nsp, lp = sys.argv[1], sys.argv[2]\nif os.path.exists(sp): os.unlink(sp)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sp)\nsrv.listen(8)\nfor _ in range(3):\n    c, _ = srv.accept()\n    f = c.makefile('rwb', buffering=0)\n    f.write(b'{\"QMP\":{\"version\":{\"qemu\":{\"major\":9,\"minor\":0,\"micro\":0}}}}\\r\\n')\n    _ = f.readline()\n    f.write(b'{\"return\":{}}\\r\\n')\n    cmd_line = f.readline()\n    v = json.loads(cmd_line.decode().strip())\n    ex = v.get('execute', '')\n    with open(lp, 'a') as lf:\n        lf.write(ex + '\\n')\n        lf.flush()\n    if ex == 'query-status':\n        f.write(b'{\"event\":\"STOP\"}\\r\\n')\n        f.write(b'{\"return\":{\"running\":false,\"status\":\"paused\"}}\\r\\n')\n    else:\n        f.write(b'{\"return\":{}}\\r\\n')\n    c.close()\nsrv.close()\n"
+
+        let pid = iosmux.sys.spawn_background(["python3", "-c", py_qmp, sock_path.clone(), log_path.clone()], ".", "/dev/null", "/dev/null")
+        assert(pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(pid, iosmux.sys.SIGTERM) }
+        assert(vt_wait_for_path(sock_path))
+
+        let drv = VphoneDriver.new(vt_device_cfg(.Some(sock_path), .None))
+        let rec = drv.recover()?
+        assert(rec.recovered)
+        assert(rec.method == "qmp:cont")
+        drv.force_stop()?
+
+        let logged = std.sys.Fs.read_text(log_path)?
+        let cmds = logged.lines()
+        assert(cmds.len() == 3u64)
+        assert(cmds[0u64] == "query-status")
+        assert(cmds[1u64] == "cont")
+        assert(cmds[2u64] == "quit")
+    }
+}
+
+test "screenshot_rgb_uses_qmp_screendump_ppm_fast_path" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let dir = vt_make_short_dir("qppm")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+        let sock_path = std.path.join(dir, "qmp.sock")
+
+        let py_ppm = "import json, os, socket, sys\nsp = sys.argv[1]\nif os.path.exists(sp): os.unlink(sp)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sp)\nsrv.listen(4)\nc, _ = srv.accept()\nf = c.makefile('rwb', buffering=0)\nf.write(b'{\"QMP\":{\"version\":{}}}\\r\\n')\n_ = f.readline()\nf.write(b'{\"return\":{}}\\r\\n')\nv = json.loads(f.readline().decode().strip())\nassert v.get('execute') == 'screendump'\nfn = v['arguments']['filename']\nwith open(fn, 'wb') as out:\n    out.write(b'P6\\n2 1\\n255\\n' + bytes([12, 34, 56, 78, 90, 123]))\nf.write(b'{\"return\":{}}\\r\\n')\nc.close()\nsrv.close()\n"
+
+        let pid = iosmux.sys.spawn_background(["python3", "-c", py_ppm, sock_path.clone()], ".", "/dev/null", "/dev/null")
+        assert(pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(pid, iosmux.sys.SIGTERM) }
+        assert(vt_wait_for_path(sock_path))
+
+        // `vphone_cli = false` proves QMP screendump succeeded without invoking the CLI fallback.
+        let drv = VphoneDriver.new(vt_device_cfg(.Some(sock_path), .Some("false")))
+        let .Some(frame) = drv.screenshot_rgb()? else { assert(false); return }
+        assert(frame.width == 2u32)
+        assert(frame.height == 1u32)
+        assert(frame.rgb.len() == 6u64)
+        assert(frame.rgb[0u64] == 12u8 && frame.rgb[1u64] == 34u8 && frame.rgb[2u64] == 56u8)
+        assert(frame.rgb[3u64] == 78u8 && frame.rgb[4u64] == 90u8 && frame.rgb[5u64] == 123u8)
+    }
+}
+
+test "qmp_client_checks_capabilities_error_and_handles_burst_events" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let dir = vt_make_short_dir("qcaps")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+
+        // 1. Capabilities error must fail immediately.
+        let sock_err = std.path.join(dir, "qmp-err.sock")
+        let py_caps_err = "import os, socket, sys\nsp = sys.argv[1]\nif os.path.exists(sp): os.unlink(sp)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sp)\nsrv.listen(4)\nc, _ = srv.accept()\nf = c.makefile('rwb', buffering=0)\nf.write(b'{\"QMP\":{\"version\":{}}}\\r\\n')\n_ = f.readline()\nf.write(b'{\"error\":{\"class\":\"CommandNotFound\",\"desc\":\"caps disabled\"}}\\r\\n')\nc.close()\nsrv.close()\n"
+        let pid_err = iosmux.sys.spawn_background(["python3", "-c", py_caps_err, sock_err.clone()], ".", "/dev/null", "/dev/null")
+        assert(pid_err > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(pid_err, iosmux.sys.SIGTERM) }
+        assert(vt_wait_for_path(sock_err))
+
+        let err_msg = try {
+            let _ = QmpClient.new(sock_err).execute("query-status")?
+            ""
+        } catch {
+            e => e.to_string()
+        }
+        assert(err_msg.contains("qmp_capabilities"))
+
+        // 2. Burst of 12 async events before final `return` succeeds cleanly.
+        let sock_burst = std.path.join(dir, "qmp-burst.sock")
+        let py_burst = "import os, socket, sys\nsp = sys.argv[1]\nif os.path.exists(sp): os.unlink(sp)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sp)\nsrv.listen(4)\nc, _ = srv.accept()\nf = c.makefile('rwb', buffering=0)\nf.write(b'{\"QMP\":{\"version\":{}}}\\r\\n')\n_ = f.readline()\nf.write(b'{\"return\":{}}\\r\\n')\n_ = f.readline()\nfor _ in range(12):\n    f.write(b'{\"event\":\"RTC_CHANGE\"}\\r\\n')\nf.write(b'{\"return\":{\"running\":true,\"status\":\"running\"}}\\r\\n')\nc.close()\nsrv.close()\n"
+        let pid_burst = iosmux.sys.spawn_background(["python3", "-c", py_burst, sock_burst.clone()], ".", "/dev/null", "/dev/null")
+        assert(pid_burst > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(pid_burst, iosmux.sys.SIGTERM) }
+        assert(vt_wait_for_path(sock_burst))
+
+        let res = QmpClient.new(sock_burst).execute("query-status")?
+        let .Some(ret) = vt_json_field(res, "return") else { assert(false); return }
+        assert(iosmux.core.json_get_bool(ret, "running") == .Some(true))
+    }
+}
+
+// =============================================================================
+// Full End-to-End Transport A (macOS vphone.sock + launchpad CLI) & Transport B (Linux vphone CLI)
+// =============================================================================
+
+test "macos_vphone_sock_driver_uses_dynamic_geometry_input_type_rpc_and_pause_resume" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let dir = vt_make_short_dir("msock")?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+        let sock_path = std.path.join(dir, "vphone.sock")
+        let rec_path = std.path.join(dir, "req.jsonl")
+
+        // Generate a real 2x2 PNG via iosmux.sys.png_encode_rgb_fast + base64.
+        let sample_rgb: Vec<u8> = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8]
+        let .Some(sample_png) = iosmux.sys.png_encode_rgb_fast(2u32, 2u32, sample_rgb.view_of()) else {
+            assert(false)
+            return
+        }
+        let sample_b64 = iosmux.core.base64.encode(sample_png.view_of())
+
+        let py_srv = "import json, os, socket, sys\nsp, rp, png_b64 = sys.argv[1], sys.argv[2], sys.argv[3]\nif os.path.exists(sp): os.unlink(sp)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sp)\nsrv.listen(32)\nfor _ in range(16):\n    c, _ = srv.accept()\n    f = c.makefile('rwb', buffering=0)\n    line = f.readline()\n    if line:\n        req = json.loads(line.decode().strip())\n        with open(rp, 'a') as rf:\n            rf.write(json.dumps(req) + '\\n')\n            rf.flush()\n        t = req.get('t', '')\n        if t == 'ping': resp = {'ok': True, 't': 'pong'}\n        elif t == 'display.geometry': resp = {'ok': True, 'point_width': 1024, 'point_height': 1366, 'coordinate_scale': 2.0}\n        elif t == 'screenshot': resp = {'ok': True, 'data': png_b64}\n        elif t == 'rpc':\n            m = req.get('method', '')\n            if m == 'ui.tree':\n                resp = {'ok': True, 'result': {'bundle_id': 'com.example.PadApp', 'children': [{'path': '0/0', 'role': 'button', 'label': 'Save', 'frame': {'x': 100, 'y': 200, 'width': 80, 'height': 40}}]}}\n            elif m == 'apps.list':\n                resp = {'ok': True, 'result': [{'bundle_id': 'com.example.PadApp', 'name': 'PadApp', 'app_type': 'user'}]}\n            elif m == 'logs.crashes':\n                resp = {'ok': True, 'result': ['PadApp-2026-12-20.ips', 'Other-2026-12-19.ips']}\n            else:\n                resp = {'ok': True, 'result': {}}\n        else:\n            resp = {'ok': True}\n        f.write((json.dumps(resp) + '\\n').encode())\n    c.close()\nsrv.close()\n"
+
+        let srv_pid = iosmux.sys.spawn_background(
+            ["python3", "-c", py_srv, sock_path.clone(), rec_path.clone(), sample_b64],
+            ".",
+            "/dev/null",
+            "/dev/null",
+        )
+        assert(srv_pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(srv_pid, iosmux.sys.SIGTERM) }
+        assert(vt_wait_for_path(sock_path))
+
+        let drv = VphoneDriver.with_sock_path(vt_device_cfg(.None, .None), sock_path)
+        assert(drv.transport() == .MacosVphoneCli)
+
+        let health = drv.health_check()?
+        assert(health.status == .Ready)
+        let .Some(geom) = drv.cached_geometry() else { assert(false); return }
+        assert(vt_approx_f32(geom.point_width, 1024.0f32))
+        assert(vt_approx_f32(geom.point_height, 1366.0f32))
+        assert(vt_approx_f32(geom.coordinate_scale, 2.0f32))
+
+        // Snapshot inherits dynamic 1024x1366 viewport when ui.tree omits bounds.
+        let snap = drv.snapshot_ax()?
+        assert(vt_approx_f32(snap.point_width, 1024.0f32))
+        assert(vt_approx_f32(snap.point_height, 1366.0f32))
+        assert(snap.front_bundle_id == .Some("com.example.PadApp"))
+
+        // Tap scales coordinates by `coordinate_scale` (2.0).
+        drv.tap(100.0f32, 200.0f32)?
+        // Scroll uses 1024x1366 center (512) * scale (2.0) = 1024.
+        drv.scroll(.Down, 1.0f32)?
+        // Type text MUST use `input.type` RPC, never `{"t":"type"}`.
+        drv.type_text("real keyboard input", false)?
+        // Clipboard MUST use `{"t":"type"}`.
+        drv.clipboard_set("pasteboard value")?
+        // Semantic tap uses `ui.tap_element` RPC directly.
+        drv.tap_target(.Text { query: "Save" })?
+        // Apps list, open, location, crashes, screenshot_rgb, park, recover.
+        let apps = drv.list_apps()?
+        assert(apps.len() == 1u64 && apps[0u64].bundle_id == "com.example.PadApp")
+        drv.open("com.example.PadApp")?
+        drv.set_location(.Point { lat: 37.7749, lon: -122.4194 })?
+        let crashes = drv.crashes(.Some("padapp"), 5u64)?
+        assert(vt_json_u64_at(crashes, "count") == .Some(1u64))
+        let .Some(rgb) = drv.screenshot_rgb()? else { assert(false); return }
+        assert(rgb.width == 2u32 && rgb.height == 2u32)
+        drv.park()?
+        let rec = drv.recover()?
+        assert(rec.recovered)
+        assert(rec.method == "vphone.sock:resume")
+
+        let raw_rec = std.sys.Fs.read_text(rec_path)?
+        let lines = raw_rec.lines()
+        assert(lines.len() == 16u64)
+        let reqs: Vec<std.json.Value> = []
+        for i in 0u64..lines.len() {
+            let .Some(v) = iosmux.core.json_parse_opt(lines[i]) else { assert(false); return }
+            reqs.push(move v)
+        }
+
+        // Verify tap scaling (index 3: 0=ping, 1=display.geometry, 2=ui.tree, 3=tap).
+        assert(vt_json_str_at(reqs[3u64], "t") == .Some("tap"))
+        assert(vt_approx_f64(vt_json_f64_at(reqs[3u64], "x") ?? 0.0, 200.0))
+        assert(vt_approx_f64(vt_json_f64_at(reqs[3u64], "y") ?? 0.0, 400.0))
+
+        // Verify scroll swipe scaled to iPad 1024x1366 * 2.0 (index 4).
+        assert(vt_json_str_at(reqs[4u64], "t") == .Some("swipe"))
+        assert(vt_approx_f64(vt_json_f64_at(reqs[4u64], "x1") ?? 0.0, 1024.0))
+
+        // Verify type_text used `rpc input.type` (index 5) while clipboard_set used `t=type` (index 6).
+        assert(vt_json_str_at(reqs[5u64], "t") == .Some("rpc"))
+        assert(vt_json_str_at(reqs[5u64], "method") == .Some("input.type"))
+        assert(vt_json_str_at(reqs[6u64], "t") == .Some("type"))
+        assert(vt_json_str_at(reqs[6u64], "text") == .Some("pasteboard value"))
+
+        // Verify ui.tap_element direct RPC (index 7).
+        assert(vt_json_str_at(reqs[7u64], "method") == .Some("ui.tap_element"))
+
+        // Verify park -> pause (index 13) and recover -> resume (index 14) + geometry refresh (index 15).
+        assert(vt_json_str_at(reqs[13u64], "t") == .Some("pause"))
+        assert(vt_json_str_at(reqs[14u64], "t") == .Some("resume"))
+        assert(vt_json_str_at(reqs[15u64], "t") == .Some("display.geometry"))
+    }
+}
+
+test "macos_vphone_launchpad_cli_fallback_dispatches_guest_send_and_guest_rpc" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let td = std.r#test.TempDir.with_prefix("iosmux-vphone-lp-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let script = td.join("vphone-launchpad-cli")?
+        let src = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nif [ \"$1\" = \"--version\" ]; then\n  echo \"vphone-launchpad-cli 3.4.2\"\n  exit 0\nfi\nif [ \"$1\" = \"guest\" ] && [ \"$2\" = \"send\" ]; then\n  case \"$4\" in\n    *display.geometry*) echo '{\"ok\":true,\"point_width\":880,\"point_height\":956,\"coordinate_scale\":1.0}' ;;\n    *) echo '{\"ok\":true}' ;;\n  esac\n  exit 0\nfi\nif [ \"$1\" = \"guest\" ] && [ \"$2\" = \"rpc\" ]; then\n  echo '{\"ok\":true,\"result\":{}}'\n  exit 0\nfi\nexit 0\n"
+        vt_write_text_exec(script, src)?
+
+        let cfg = vt_device_cfg(.None, .Some(script.clone()))
+        cfg.udid = .Some("ios27-duo")
+        let drv = VphoneDriver.new(cfg)
+        assert(drv.transport() == .MacosVphoneCli)
+
+        let health = drv.health_check()?
+        assert(health.status == .Ready)
+        drv.type_text("via launchpad", false)?
+        drv.tap(10.0f32, 20.0f32)?
+        drv.park()?
+
+        let log_content = std.sys.Fs.read_text("$script.log")?
+        assert(log_content.contains("guest send ios27-duo {\"t\":\"ping\"}"))
+        assert(log_content.contains("guest send ios27-duo {\"t\":\"display.geometry\"}"))
+        assert(log_content.contains("guest rpc ios27-duo input.type {\"text\":\"via launchpad\"}"))
+        assert(log_content.contains("guest send ios27-duo {\"t\":\"pause\"}"))
+    }
+}
+
+test "linux_vphone_cli_dispatches_real_vphone_linux_subcommands" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let td = std.r#test.TempDir.with_prefix("iosmux-vphone-linux-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let script = td.join("vphone")?
+
+        let sample_rgb: Vec<u8> = [10u8, 20u8, 30u8]
+        let .Some(sample_png) = iosmux.sys.png_encode_rgb_fast(1u32, 1u32, sample_rgb.view_of()) else {
+            assert(false)
+            return
+        }
+        let sample_png_path = td.join("fixture.png")?
+        std.sys.Fs.write(sample_png_path, sample_png)?
+
+        let src = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nif [ \"$1\" = \"ui\" ]; then\n  echo '{\"bundle_id\":\"com.example.App\",\"children\":[{\"path\":\"0/0\",\"role\":\"button\",\"label\":\"Card\",\"frame\":{\"x\":10,\"y\":100,\"width\":100,\"height\":40}},{\"path\":\"0/1\",\"role\":\"button\",\"label\":\"Target\",\"frame\":{\"x\":200,\"y\":300,\"width\":80,\"height\":40}}]}'\n  exit 0\nfi\nif [ \"$1\" = \"shot\" ]; then\n  cp \"$sample_png_path\" \"$2\"\n  exit 0\nfi\nif [ \"$1\" = \"syslog\" ]; then\n  echo \"line1\"\n  echo \"line2\"\n  exit 0\nfi\nif [ \"$1\" = \"shell\" ] && [ \"$2\" = \"ls\" ]; then\n  echo \"DemoApp-2026-12-20.ips\"\n  echo \"OtherApp-2026-12-19.ips\"\n  exit 0\nfi\nif [ \"$1\" = \"clone\" ]; then\n  echo \"vphone-clone-1\"\n  exit 0\nfi\nexit 0\n"
+        vt_write_text_exec(script, src)?
+
+        let drv = VphoneDriver.new(vt_linux_device_cfg(.None, .Some(script.clone())))
+        assert(drv.transport() == .LinuxVphoneQemu)
+
+        drv.prepare()?
+        drv.open("com.example.App")?
+        drv.tap(15.0f32, 25.0f32)?
+        let shot_path = td.join("out.png")?
+        let meta = drv.screenshot(shot_path)?
+        assert(meta.width == 1u32 && meta.height == 1u32)
+
         drv.drag(.Text { query: "Card" }, .Text { query: "Target" }, 0u64, 400u64)?
         drv.long_press(.Point { x: 50.0f32, y: 60.0f32 }, 700u64)?
         drv.press_key(.Back)?
@@ -348,7 +885,7 @@ test "parity_ops_dispatch_expected_vphone_cli_invocations" {
         assert(logs_out == "line1\nline2")
 
         let crash_val = drv.crashes(.Some("demoapp"), 5u64)?
-        assert(iosmux.core.json_get_u64(crash_val, "count") == .Some(1u64))
+        assert(vt_json_u64_at(crash_val, "count") == .Some(1u64))
 
         let state_val = drv.app_state(.Some("com.example.App"))?
         assert(iosmux.core.json_get_bool(state_val, "is_foreground") == .Some(true))
@@ -356,14 +893,30 @@ test "parity_ops_dispatch_expected_vphone_cli_invocations" {
         let settle = drv.wait_still(2u32)?
         assert(settle.settled)
 
+        let cloned = drv.clone_device("vphone-clone-1")?
+        assert(cloned == "vphone-clone-1")
+        drv.erase_device()?
+        drv.park()?
+        drv.force_stop()?
+
         let log_content = std.sys.Fs.read_text("$script.log")?
-        assert(log_content.contains("input swipe 60.0 120.0 240.0 320.0 --duration 400"))
-        assert(log_content.contains("input long-press 50.0 60.0 700"))
-        assert(log_content.contains("input swipe 6 466 336 466"))
-        assert(log_content.contains("input swipe 395 12 395 420"))
+        assert(log_content.contains("resume"))
+        assert(log_content.contains("run com.example.App"))
+        assert(log_content.contains("tap 15.0 25.0"))
+        assert(log_content.contains("shot "))
+        assert(log_content.contains("ui --json"))
+        assert(log_content.contains("swipe 60.0 120.0 240.0 320.0 --duration 400"))
+        assert(log_content.contains("long-press 50.0 60.0 700"))
+        assert(log_content.contains("swipe 6 466 336 466"))
+        assert(log_content.contains("swipe 395 12 395 420"))
         assert(log_content.contains("orientation landscape-left"))
         assert(log_content.contains("push -- /tmp/a.txt /var/mobile/a.txt"))
         assert(log_content.contains("pull -- /var/mobile/b.txt "))
         assert(log_content.contains("syslog --lines 25 --process com.example.App"))
+        assert(log_content.contains("wait 2"))
+        assert(log_content.contains("clone vphone-clone-1"))
+        assert(log_content.contains("reset"))
+        assert(log_content.contains("save"))
+        assert(log_content.contains("stop"))
     }
 }

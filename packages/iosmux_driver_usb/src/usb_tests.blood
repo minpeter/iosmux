@@ -661,57 +661,208 @@ test "go-ios fallback parsers, DVT condition mapping, clipboard, alert, and ax_a
     assert(obj_get_str(ax_id.0, "identifier") == .Some("volumeSlider"))
 }
 
+test "enriches control_lock_not_held and control_locked errors with guidance" {
+    let raw_not_held = iosmux.core.IosmuxError.CommandFailed {
+        cmd: "agent-iphone tap",
+        stderr: "{\"ok\":false,\"error\":\"CONTROL_LOCK_NOT_HELD\",\"message\":\"Control lock required under strict policy\"}",
+    }
+    let upgraded = iosmux.driver.usb.commands.enrich_control_lock_error("usb-iphone", raw_not_held, false)
+    match upgraded {
+        .PhaseViolation { host, detail } => {
+            assert(host == "usb-iphone")
+            assert(detail.contains("CONTROL_LOCK_NOT_HELD"))
+            assert(detail.contains("bridge_control_lock = false"))
+            assert(detail.contains("agent-iphone lock status"))
+        }
+        _ => assert(false),
+    }
+
+    let raw_not_held_bridged = iosmux.core.IosmuxError.CommandFailed {
+        cmd: "agent-iphone tap",
+        stderr: "[CONTROL_LOCK_NOT_HELD] strict lock policy active",
+    }
+    let upgraded_bridged = iosmux.driver.usb.commands.enrich_control_lock_error("usb-iphone", raw_not_held_bridged, true)
+    match upgraded_bridged {
+        .PhaseViolation { host, detail } => {
+            assert(host == "usb-iphone")
+            assert(detail.contains("iosmux lease acquire usb-iphone"))
+            assert(!detail.contains("bridge_control_lock = false"))
+        }
+        _ => assert(false),
+    }
+
+    let raw_locked = iosmux.core.IosmuxError.PhaseViolation {
+        host: "usb-iphone",
+        detail: "agent-iphone CONTROL_LOCKED (external control_lock lease conflict): Control is held by claude-agent",
+    }
+    let enriched = iosmux.driver.usb.commands.enrich_control_lock_error("usb-iphone", raw_locked, true)
+    match enriched {
+        .PhaseViolation { host, detail } => {
+            assert(host == "usb-iphone")
+            assert(detail.contains("Control is held by claude-agent"))
+            assert(detail.contains("agent-iphone lock status"))
+            assert(detail.contains("iosmux lease list"))
+        }
+        _ => assert(false),
+    }
+}
+
 // ============================================================================
 // daemon.rs tests
 // ============================================================================
 
 test "socket resolution honors per-device and XDG runtime priority" {
-    let c1 = iosmux.driver.usb.daemon.resolve_agent_iphone_socket_candidates(
-        .Some("/run/user/1000/agent-iphone-ipad/daemon.sock"),
-        .Some("/run/user/1000/ignored"),
-        .Some("/tmp/env.sock"),
-        .Some("/tmp/env-rt"),
-        .Some("/run/user/1000"),
-        .Some("/home/u/.cache"),
-        .Some("/home/u"),
-    )
-    assert(c1 == ["/run/user/1000/agent-iphone-ipad/daemon.sock"])
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let c1 = iosmux.driver.usb.daemon.resolve_agent_iphone_socket_candidates(
+            .Some("/run/user/1000/agent-iphone-ipad/daemon.sock"),
+            .Some("/run/user/1000/ignored"),
+            .Some("00008140-000E49383A30801C"),
+            .Some("/tmp/env.sock"),
+            .Some("/tmp/env-rt"),
+            .Some("/run/user/1000"),
+            .Some("/home/u/.cache"),
+            .Some("/home/u"),
+        )
+        assert(c1 == ["/run/user/1000/agent-iphone-ipad/daemon.sock"])
 
-    let c2 = iosmux.driver.usb.daemon.resolve_agent_iphone_socket_candidates(
-        .None,
-        .Some("/run/user/1000/agent-iphone-ipad"),
-        .Some("/tmp/env.sock"),
-        .None,
-        .Some("/run/user/1000"),
-        .None,
-        .Some("/home/u"),
-    )
-    assert(c2 == ["/run/user/1000/agent-iphone-ipad/daemon.sock"])
+        let c2 = iosmux.driver.usb.daemon.resolve_agent_iphone_socket_candidates(
+            .None,
+            .Some("/run/user/1000/agent-iphone-ipad"),
+            .Some("00008140-000E49383A30801C"),
+            .Some("/tmp/env.sock"),
+            .None,
+            .Some("/run/user/1000"),
+            .None,
+            .Some("/home/u"),
+        )
+        assert(c2 == ["/run/user/1000/agent-iphone-ipad/daemon.sock"])
 
-    let c3 = iosmux.driver.usb.daemon.resolve_agent_iphone_socket_candidates(
-        .None,
-        .None,
-        .None,
-        .Some("/run/user/1000/custom-rt"),
-        .Some("/run/user/1000"),
-        .None,
-        .Some("/home/u"),
-    )
-    assert(c3 == ["/run/user/1000/custom-rt/daemon.sock"])
+        let c3 = iosmux.driver.usb.daemon.resolve_agent_iphone_socket_candidates(
+            .None,
+            .None,
+            .Some("00008140-000E49383A30801C"),
+            .None,
+            .Some("/run/user/1000/custom-rt"),
+            .Some("/run/user/1000"),
+            .None,
+            .Some("/home/u"),
+        )
+        assert(c3 == ["/run/user/1000/custom-rt/daemon.sock"])
 
-    let c4 = iosmux.driver.usb.daemon.resolve_agent_iphone_socket_candidates(
-        .None,
-        .None,
-        .None,
-        .None,
+        let c4 = iosmux.driver.usb.daemon.resolve_agent_iphone_socket_candidates(
+            .None,
+            .None,
+            .None,
+            .None,
+            .None,
+            .Some("/run/user/1000"),
+            .Some("/home/u/.cache"),
+            .Some("/home/u"),
+        )
+        assert(c4 == [
+            "/run/user/1000/agent-iphone/daemon.sock",
+            "/home/u/.cache/agent-iphone/daemon.sock",
+        ])
+    }
+}
+
+test "multi_instance socket discovery matches udid and isolates other devices" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let pid = iosmux.sys.getpid()
+        let seq = std.sync.next_unique_id()
+        let root = "/tmp/iosmux-multi-inst-$pid-$seq"
+        defer { try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} } }
+
+        let iphone_dir = std.path.join(root, "agent-iphone-iphone")
+        let ipad_dir = std.path.join(root, "agent-iphone-ipad")
+        std.sys.Fs.make_dir_all(std.path.join(iphone_dir, "devices/00008140-IPHONE"))?
+        std.sys.Fs.make_dir_all(std.path.join(ipad_dir, "devices/00008101-IPAD"))?
+        std.sys.Fs.write(std.path.join(iphone_dir, "daemon.sock"), str_to_bytes(""))?
+        std.sys.Fs.write(std.path.join(ipad_dir, "daemon.sock"), str_to_bytes(""))?
+
+        let iphone_sock = std.path.join(iphone_dir, "daemon.sock")
+        let ipad_sock = std.path.join(ipad_dir, "daemon.sock")
+        let default_sock = std.path.join(root, "agent-iphone/daemon.sock")
+
+        // Matching iPhone UDID discovers agent-iphone-iphone/daemon.sock first, never iPad's socket.
+        let c_iphone = iosmux.driver.usb.daemon.resolve_agent_iphone_socket_candidates(
+            .None,
+            .None,
+            .Some("00008140-IPHONE"),
+            .None,
+            .None,
+            .Some(root.clone()),
+            .None,
+            .None,
+        )
+        assert(c_iphone == [iphone_sock.clone(), default_sock.clone()])
+        assert(iosmux.driver.usb.daemon.pick_agent_iphone_socket(c_iphone) == .Some(iphone_sock))
+
+        // Matching iPad UDID discovers agent-iphone-ipad/daemon.sock only.
+        let c_ipad = iosmux.driver.usb.daemon.resolve_agent_iphone_socket_candidates(
+            .None,
+            .None,
+            .Some("00008101-IPAD"),
+            .None,
+            .None,
+            .Some(root.clone()),
+            .None,
+            .None,
+        )
+        assert(iosmux.driver.usb.daemon.pick_agent_iphone_socket(c_ipad) == .Some(ipad_sock))
+
+        // Unmatched UDID never crosses over to another device's socket.
+        let c_other = iosmux.driver.usb.daemon.resolve_agent_iphone_socket_candidates(
+            .None,
+            .None,
+            .Some("00009999-OTHER"),
+            .None,
+            .None,
+            .Some(root.clone()),
+            .None,
+            .None,
+        )
+        assert(c_other == [default_sock.clone()])
+
+        // Path traversal UDID is safely ignored.
+        let c_traversal = iosmux.driver.usb.daemon.resolve_agent_iphone_socket_candidates(
+            .None,
+            .None,
+            .Some("../agent-iphone-iphone"),
+            .None,
+            .None,
+            .Some(root.clone()),
+            .None,
+            .None,
+        )
+        assert(c_traversal == [default_sock])
+    }
+}
+
+test "usbmuxd socket candidates cover env instance xdg and system paths" {
+    let c1 = iosmux.driver.usb.daemon.resolve_usbmuxd_socket_candidates(
+        .Some("UNIX:/tmp/custom-usbmuxd.sock"),
+        .Some("/run/user/1000/agent-iphone-iphone/daemon.sock"),
         .Some("/run/user/1000"),
-        .Some("/home/u/.cache"),
-        .Some("/home/u"),
     )
-    assert(c4 == [
-        "/run/user/1000/agent-iphone/daemon.sock",
-        "/home/u/.cache/agent-iphone/daemon.sock",
-        "/home/u/.cache/agent-iphone/daemon.sock",
+    assert(c1 == [
+        "/tmp/custom-usbmuxd.sock",
+        "/run/user/1000/agent-iphone-iphone/usbmuxd.sock",
+        "/run/user/1000/agent-iphone/usbmuxd.sock",
+        "/var/run/usbmuxd",
+        "/run/usbmuxd",
+    ])
+
+    // TCP USBMUXD_SOCKET_ADDRESS is ignored as a filesystem path; duplicates are removed.
+    let c2 = iosmux.driver.usb.daemon.resolve_usbmuxd_socket_candidates(
+        .Some("127.0.0.1:27015"),
+        .Some("/run/user/1000/agent-iphone/daemon.sock"),
+        .Some("/run/user/1000"),
+    )
+    assert(c2 == [
+        "/run/user/1000/agent-iphone/usbmuxd.sock",
+        "/var/run/usbmuxd",
+        "/run/usbmuxd",
     ])
 }
 
@@ -1046,7 +1197,7 @@ test "control_lock CLI fallback forwards AGENT_IPHONE_SESSION and classifies con
             udid: .Some("00008140-CLI"),
             agent_iphone_cmd: .Some(script),
             agent_iphone_runtime_dir: .Some(dir.clone()),
-            bridge_control_lock: true,
+            bridge_control_lock: .Some(true),
         }
         let drv = iosmux.driver.usb.UsbDriver.new(cfg)
 
@@ -1067,5 +1218,107 @@ test "control_lock CLI fallback forwards AGENT_IPHONE_SESSION and classifies con
         assert(log.contains("SESSION=iosmux:usb-cli:owner-a ARGS=--allow-control --udid 00008140-CLI lock acquire --owner owner-a --reason cli:exec:tap --ttl 90"))
         assert(log.contains("SESSION=iosmux:usb-cli:owner-a ARGS=--allow-control --udid 00008140-CLI tap"))
         assert(log.contains("SESSION=iosmux:usb-cli:owner-a ARGS=--allow-control --udid 00008140-CLI lock release --owner owner-a"))
+    }
+}
+
+test "default omitted bridge_control_lock bridges usb and surfaces strict not_held guidance" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let pid = iosmux.sys.getpid()
+        let seq = std.sync.next_unique_id()
+        let dir = "/tmp/im-usb-dlock-$pid-$seq"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+
+        let sock_path = std.path.join(dir, "daemon.sock")
+        let rec_path = std.path.join(dir, "recorded.jsonl")
+
+        let py_script = "import json, os, socket, sys\nsock_p, rec_p = sys.argv[1], sys.argv[2]\nif os.path.exists(sock_p): os.unlink(sock_p)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sock_p)\nsrv.listen(8)\nfor _ in range(3):\n    c, _ = srv.accept()\n    f = c.makefile('rwb', buffering=0)\n    line = f.readline()\n    if line:\n        req = json.loads(line.decode().strip())\n        req_id = req.get('id', 1)\n        method = req.get('method', '')\n        params = req.get('params', {})\n        with open(rec_p, 'a') as rf:\n            rf.write(json.dumps({'method': method, 'params': params}) + '\\n')\n            rf.flush()\n        if method == 'act' and 'session_key' not in params:\n            resp = {'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32000, 'message': 'CONTROL_LOCK_NOT_HELD: strict lock policy active'}}\n        else:\n            resp = {'jsonrpc': '2.0', 'id': req_id, 'result': {'ok': True}}\n        f.write((json.dumps(resp) + '\\n').encode())\n    c.close()\nsrv.close()\n"
+
+        let srv_pid = iosmux.sys.spawn_background(
+            ["python3", "-c", py_script, sock_path.clone(), rec_path.clone()],
+            ".",
+            "/dev/null",
+            "/dev/null",
+        )
+        assert(srv_pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(srv_pid, iosmux.sys.SIGTERM) }
+
+        let ready = false
+        for _ in 0u64..200u64 {
+            if std.sys.Fs.exists(sock_path) ?? false {
+                ready = true
+                break
+            }
+            iosmux.sys.sleep_ms(50u64)
+        }
+        assert(ready)
+
+        // 1. Omitted `bridge_control_lock` defaults to true on USB devices -> attaches `session_key`.
+        let default_cfg = iosmux.core.DeviceConfig {
+            id: "usb-auto-lock",
+            driver: "usb",
+            kind: .PhysicalIphone,
+            udid: .Some("00008140-AUTO"),
+            agent_iphone_runtime_dir: .Some(dir.clone()),
+        }
+        assert(default_cfg.effective_bridge_control_lock())
+        let drv = iosmux.driver.usb.UsbDriver.new(default_cfg)
+        drv.prepare()?
+        drv.tap(10.0f32, 20.0f32)?
+
+        // 2. Explicit `bridge_control_lock = false` omits `session_key` and surfaces strict guidance.
+        let opt_out_cfg = iosmux.core.DeviceConfig {
+            id: "usb-optout-lock",
+            driver: "usb",
+            kind: .PhysicalIphone,
+            udid: .Some("00008140-OPT"),
+            bridge_control_lock: .Some(false),
+            agent_iphone_runtime_dir: .Some(dir.clone()),
+        }
+        assert(!opt_out_cfg.effective_bridge_control_lock())
+        let opt_drv = iosmux.driver.usb.UsbDriver.new(opt_out_cfg)
+        let opt_err_ok = try {
+            opt_drv.tap(10.0f32, 20.0f32)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.PhaseViolation { host, detail } => {
+                host == "usb-optout-lock"
+                    && detail.contains("CONTROL_LOCK_NOT_HELD")
+                    && detail.contains("bridge_control_lock = false")
+            }
+            _ => false
+        }
+        assert(opt_err_ok)
+
+        let raw_rec = std.sys.Fs.read_text(rec_path)?
+        let lines = raw_rec.lines()
+        assert(lines.len() == 3u64)
+        let .Some(r0) = iosmux.core.json_parse_opt(lines[0u64]) else { assert(false); return }
+        let .Some(r1) = iosmux.core.json_parse_opt(lines[1u64]) else { assert(false); return }
+        let .Some(r2) = iosmux.core.json_parse_opt(lines[2u64]) else { assert(false); return }
+
+        assert(obj_get_str(r0, "method") == .Some("control_lock"))
+        let r0_params: std.json.Value = match r0 {
+            .Object { keys, values } => {
+                let found = std.json.Value.Null
+                for i in 0u64..keys.len() {
+                    if keys[i] == "params" {
+                        found = values[i].clone()
+                    }
+                }
+                found
+            }
+            _ => std.json.Value.Null,
+        }
+        let .Some(p0) = iosmux.core.json_get_str(r0_params, "operation") else {
+            assert(false)
+            return
+        }
+        assert(p0 == "acquire")
+
+        assert(obj_get_str(r1, "method") == .Some("act"))
+        assert(lines[1u64].contains("\"session_key\""))
+        assert(obj_get_str(r2, "method") == .Some("act"))
+        assert(!lines[2u64].contains("\"session_key\""))
     }
 }

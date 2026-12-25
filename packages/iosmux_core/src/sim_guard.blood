@@ -6,8 +6,34 @@ pub const DEFAULT_MIN_FREE_RAM_PCT: u8 = 15u8
 /// Lightweight macOS shell snippet to collect total RAM + `vm_stat` page counts in a single exec.
 pub const MACOS_MEMORY_PROBE_SHELL: str = "sysctl -n hw.memsize 2>/dev/null || true; vm_stat 2>/dev/null || true"
 
-/// Lightweight macOS shell snippet to check CoreSimulator `dyld_shared_cache` files and optional `simslim measure` warnings.
-pub const MACOS_DYLD_CACHE_PROBE_SHELL: str = r#"cache_files=$(find "$HOME/Library/Developer/CoreSimulator/Caches/dyld" /Library/Developer/CoreSimulator/Caches/dyld -maxdepth 4 \( -name '*.dylddata' -o -name 'dyld_sim_shared_cache*' \) 2>/dev/null | head -n 5); if [ -n "$cache_files" ]; then echo "DYLD_CACHE_FILES=present"; else echo "DYLD_CACHE_FILES=missing"; fi; if command -v simslim >/dev/null 2>&1; then simslim measure 2>&1 | grep -Ei 'dyld|shared.?cache|unshared|10x|warn' | head -n 4 || true; fi"#
+/// Lightweight macOS shell snippet to check CoreSimulator `dyld_shared_cache` files
+/// (both legacy `CoreSimulator/Caches/dyld` and iOS 27+ prebuilt `RuntimeRoot/.../dyld_sim_shared_cache*`)
+/// and run `simslim measure <booted_udid> --json` when available.
+pub const MACOS_DYLD_CACHE_PROBE_SHELL: str = r#"cache_files=$(find "$HOME/Library/Developer/CoreSimulator/Caches/dyld" /Library/Developer/CoreSimulator/Caches/dyld -maxdepth 4 \( -name '*.dylddata' -o -name 'dyld_sim_shared_cache*' \) 2>/dev/null | head -n 5); if [ -z "$cache_files" ]; then cache_files=$(find /Library/Developer/CoreSimulator/Volumes /Library/Developer/CoreSimulator/Profiles/Runtimes /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes -path '*/RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*' 2>/dev/null | head -n 5); fi; if [ -n "$cache_files" ]; then echo "DYLD_CACHE_FILES=present"; else echo "DYLD_CACHE_FILES=missing"; fi; if command -v simslim >/dev/null 2>&1; then udid=$(xcrun simctl list devices booted 2>/dev/null | sed -n 's/.*(\([0-9A-Fa-f-]\{36\}\)).*/\1/p' | head -n 1); if [ -n "$udid" ]; then json_out=$(simslim measure "$udid" --json 2>/dev/null | tr '\n' ' ' || true); if [ -n "$json_out" ]; then echo "SIMSLIM_MEASURE_JSON=$json_out"; fi; fi; fi"#
+
+/// Build a parameterized macOS `dyld_shared_cache` probe shell command.
+///
+/// When `udid` is provided, runs `simslim measure <udid> --json` for that specific simulator
+/// (capturing `sharedCacheUnshared` and `dyldCacheMissing` flags introduced in `simslim v0.19.0`)
+/// alongside the legacy + iOS 27+ prebuilt `RuntimeRoot` cache file probe.
+pub fn build_macos_dyld_cache_probe_shell(udid: Option<str>) -> str {
+    let eff: Option<str> = match udid {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+    let .Some(u) = eff else {
+        return MACOS_DYLD_CACHE_PROBE_SHELL
+    }
+    let escaped = iosmux.core.shell.shell_escape(u)
+    let out: str = ""
+    out.push(r#"cache_files=$(find "$HOME/Library/Developer/CoreSimulator/Caches/dyld" /Library/Developer/CoreSimulator/Caches/dyld -maxdepth 4 \( -name '*.dylddata' -o -name 'dyld_sim_shared_cache*' \) 2>/dev/null | head -n 5); if [ -z "$cache_files" ]; then cache_files=$(find /Library/Developer/CoreSimulator/Volumes /Library/Developer/CoreSimulator/Profiles/Runtimes /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes -path '*/RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*' 2>/dev/null | head -n 5); fi; if [ -n "$cache_files" ]; then echo "DYLD_CACHE_FILES=present"; else echo "DYLD_CACHE_FILES=missing"; fi; if command -v simslim >/dev/null 2>&1; then json_out=$(simslim measure "#)
+    out.push(escaped)
+    out.push(r#" --json 2>/dev/null | tr '\n' ' ' || true); if [ -n "$json_out" ]; then echo "SIMSLIM_MEASURE_JSON=$json_out"; fi; fi"#)
+    out
+}
 
 /// Snapshot of host physical memory headroom.
 @derive(std.Eq, std.Json)
@@ -269,8 +295,117 @@ pub struct DyldCacheHealth {
     pub detail: str,
 }
 
-/// Analyze combined output of `MACOS_DYLD_CACHE_PROBE_SHELL` (or `simslim measure`) for missing/unshared `dyld_shared_cache`.
+priv fn json_has_key(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn json_get_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn json_first_nonempty_str(v: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for k in keys {
+        if iosmux.core.json_get_str(v, k) is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() { return .Some(t) }
+        }
+    }
+    .None
+}
+
+priv fn json_first_bool(v: std.json.Value, keys: Vec<str>) -> Option<bool> {
+    for k in keys {
+        if iosmux.core.json_get_bool(v, k) is .Some(b) {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+priv fn json_first_u64(v: std.json.Value, keys: Vec<str>) -> Option<u64> {
+    for k in keys {
+        if iosmux.core.json_get_u64(v, k) is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn extract_simslim_measure_json(probe_stdout: str) -> Option<std.json.Value> {
+    for line in probe_stdout.lines() {
+        let trimmed = line.trim()
+        if iosmux.core.strip_prefix_str(trimmed, "SIMSLIM_MEASURE_JSON=") is .Some(rest) {
+            if iosmux.core.json_parse_opt(rest.trim()) is .Some(v) {
+                return .Some(v.clone())
+            }
+        }
+    }
+    let trimmed = probe_stdout.trim()
+    if trimmed.starts_with("{") {
+        if iosmux.core.json_parse_opt(trimmed) is .Some(v) {
+            if json_has_key(v, "sharedCacheUnshared")
+                || json_has_key(v, "dyldCacheMissing")
+                || json_has_key(v, "shared_cache_unshared")
+                || json_has_key(v, "dyld_cache_missing")
+            {
+                return .Some(v.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Analyze combined output of `MACOS_DYLD_CACHE_PROBE_SHELL` / `build_macos_dyld_cache_probe_shell`
+/// (or raw `simslim measure <udid> --json`) for missing or unshared `dyld_shared_cache`.
 pub fn analyze_dyld_shared_cache_probe(probe_stdout: str) -> DyldCacheHealth {
+    if extract_simslim_measure_json(probe_stdout) is .Some(val) {
+        let shared_cache_unshared = json_first_bool(val, ["sharedCacheUnshared", "shared_cache_unshared"])
+        let dyld_cache_missing = json_first_bool(val, ["dyldCacheMissing", "dyld_cache_missing"])
+        let runtime_id = json_first_nonempty_str(val, ["runtimeId", "runtime_id", "runtime"])
+
+        if shared_cache_unshared == .Some(true) {
+            return DyldCacheHealth {
+                status: .MissingOrUnshared,
+                warning: .Some("WARNING: simslim measure reports `sharedCacheUnshared=true` — macOS 27.2.x 4x RAM __DATA_CONST unsharing bug (FB25870208); upgrade host to macOS 27.3+ or fall back to an iOS 26.5 simulator runtime"),
+                detail: "sharedCacheUnshared=true (macOS 27.2.x FB25870208 4x RAM __DATA_CONST bug)",
+            }
+        }
+        if dyld_cache_missing == .Some(true) {
+            let target = match runtime_id {
+                .Some(r) => r.clone(),
+                .None => "--all",
+            }
+            return DyldCacheHealth {
+                status: .MissingOrUnshared,
+                warning: .Some("WARNING: simslim measure reports `dyldCacheMissing=true` (~10x simulator RAM penalty); run `xcrun simctl runtime dyld_shared_cache update $target` on the macOS host"),
+                detail: "dyldCacheMissing=true (runtime=$target)",
+            }
+        }
+        if shared_cache_unshared == .Some(false) || dyld_cache_missing == .Some(false) {
+            return DyldCacheHealth {
+                status: .Ok,
+                warning: .None,
+                detail: "verified shared via simslim measure --json",
+            }
+        }
+    }
+
     let lower = iosmux.core.ascii_lower(probe_stdout)
     let explicit_missing = probe_stdout.contains("DYLD_CACHE_FILES=missing")
     let explicit_present = probe_stdout.contains("DYLD_CACHE_FILES=present")
@@ -284,7 +419,11 @@ pub fn analyze_dyld_shared_cache_probe(probe_stdout: str) -> DyldCacheHealth {
             || line.contains("no shared cache")
             || line.contains("not found")
             || line.contains("10x")
-        if mentions_dyld && bad_signal && !line.starts_with("dyld_cache_files=") {
+        if mentions_dyld
+            && bad_signal
+            && !line.starts_with("dyld_cache_files=")
+            && !line.starts_with("simslim_measure_json=")
+        {
             measure_warns_unshared = true
             break
         }
@@ -294,7 +433,7 @@ pub fn analyze_dyld_shared_cache_probe(probe_stdout: str) -> DyldCacheHealth {
         let detail = if measure_warns_unshared {
             "unshared/missing dyld_shared_cache reported by simslim measure"
         } else {
-            "no dyld_shared_cache map found in CoreSimulator/Caches/dyld"
+            "no dyld_shared_cache map found in CoreSimulator/Caches/dyld or RuntimeRoot"
         }
         return DyldCacheHealth {
             status: .MissingOrUnshared,
@@ -341,7 +480,9 @@ pub struct DaemonLogDiagnosis {
 priv struct DaemonSignatureRule {
     pub service_group: str,
     pub x86sim_need: Option<str>,
-    pub allow_simslim_except: bool,
+    /// Valid `simslim --except` category ID to recommend (`.None` if disabled/not managed by `simslim`,
+    /// e.g. `photos` on 16 GB VMs or `locationd` which `simslim` never disables).
+    pub simslim_except_category: Option<str>,
     pub patterns: Vec<str>,
     pub remediation: str,
 }
@@ -351,7 +492,7 @@ priv fn daemon_signature_rules() -> Vec<DaemonSignatureRule> {
         DaemonSignatureRule {
             service_group: "store",
             x86sim_need: .None,
-            allow_simslim_except: true,
+            simslim_except_category: .Some("store"),
             patterns: [
                 "com.apple.storekitd",
                 "storekitd",
@@ -364,7 +505,7 @@ priv fn daemon_signature_rules() -> Vec<DaemonSignatureRule> {
         DaemonSignatureRule {
             service_group: "push",
             x86sim_need: .None,
-            allow_simslim_except: true,
+            simslim_except_category: .Some("store"),
             patterns: [
                 "com.apple.apsd",
                 "com.apple.usernoted",
@@ -372,24 +513,24 @@ priv fn daemon_signature_rules() -> Vec<DaemonSignatureRule> {
                 "unerrordomain",
                 "apsd",
             ],
-            remediation: "Add `\"push\"` to `simslim_except` for UserNotifications / push delivery.",
+            remediation: "Add `\"store\"` to `simslim_except` (or use `simslim_mode = \"auto\"`) for UserNotifications / push delivery.",
         },
         DaemonSignatureRule {
             service_group: "location",
             x86sim_need: .Some("location"),
-            allow_simslim_except: true,
+            simslim_except_category: .None,
             patterns: [
                 "com.apple.locationd",
                 "locationd",
                 "kclerrordomain",
                 "corelocation",
             ],
-            remediation: "Add `\"location\"` to `simslim_except` (or pass `--needs location` on x86sim pool).",
+            remediation: "Pass `--needs location` on x86sim pool (note: `simslim` never disables `locationd`, so no `simslim_except` entry is needed).",
         },
         DaemonSignatureRule {
             service_group: "web",
             x86sim_need: .Some("safari"),
-            allow_simslim_except: true,
+            simslim_except_category: .Some("web"),
             patterns: [
                 "com.apple.safariservices",
                 "com.apple.webkit.networking",
@@ -402,14 +543,21 @@ priv fn daemon_signature_rules() -> Vec<DaemonSignatureRule> {
         DaemonSignatureRule {
             service_group: "widgets",
             x86sim_need: .Some("widgets"),
-            allow_simslim_except: true,
-            patterns: ["com.apple.chrono", "chronod", "widgetkit", "activitykit"],
-            remediation: "Add `\"widgets\"` to `simslim_except` for WidgetKit / Live Activities (`chronod`).",
+            simslim_except_category: .Some("widgets"),
+            patterns: [
+                "com.apple.chrono",
+                "chronod",
+                "com.apple.linkd",
+                "linkd",
+                "widgetkit",
+                "activitykit",
+            ],
+            remediation: "Add `\"widgets\"` to `simslim_except` for WidgetKit / Live Activities / AppIntents (`chronod`, `linkd`).",
         },
         DaemonSignatureRule {
             service_group: "icloud",
             x86sim_need: .None,
-            allow_simslim_except: true,
+            simslim_except_category: .Some("icloud"),
             patterns: [
                 "com.apple.cloudd",
                 "ckerrordomain",
@@ -421,7 +569,7 @@ priv fn daemon_signature_rules() -> Vec<DaemonSignatureRule> {
         DaemonSignatureRule {
             service_group: "pim",
             x86sim_need: .None,
-            allow_simslim_except: true,
+            simslim_except_category: .Some("pim"),
             patterns: [
                 "com.apple.contactsd",
                 "com.apple.calaccessd",
@@ -435,7 +583,7 @@ priv fn daemon_signature_rules() -> Vec<DaemonSignatureRule> {
         DaemonSignatureRule {
             service_group: "photos",
             x86sim_need: .Some("photos"),
-            allow_simslim_except: false,
+            simslim_except_category: .None,
             patterns: [
                 "phphotoserrordomain",
                 "com.apple.assetsd",
@@ -448,28 +596,28 @@ priv fn daemon_signature_rules() -> Vec<DaemonSignatureRule> {
         DaemonSignatureRule {
             service_group: "siri",
             x86sim_need: .None,
-            allow_simslim_except: true,
+            simslim_except_category: .Some("siri"),
             patterns: ["siriknowledged", "com.apple.siri", "inintent", "sirikit"],
             remediation: "Add `\"siri\"` to `simslim_except` if testing SiriKit / AppIntents.",
         },
         DaemonSignatureRule {
             service_group: "maps",
             x86sim_need: .Some("maps"),
-            allow_simslim_except: true,
+            simslim_except_category: .Some("apps"),
             patterns: ["com.apple.geod", "geoerrordomain", "mkerrordomain"],
-            remediation: "Add `\"maps\"` to `simslim_except` (or `--needs maps` on x86sim pool) for MapKit / GeoServices.",
+            remediation: "Add `\"apps\"` to `simslim_except` (or `--needs maps` on x86sim pool) for MapKit / GeoServices.",
         },
         DaemonSignatureRule {
             service_group: "assets",
             x86sim_need: .Some("assets"),
-            allow_simslim_except: false,
+            simslim_except_category: .None,
             patterns: ["com.apple.mobileassetd", "mobileassetd", "aserrordomain"],
             remediation: "Pass `--needs assets` on x86sim pool or keep asset daemons enabled for MobileAsset downloads.",
         },
         DaemonSignatureRule {
             service_group: "bgtask",
             x86sim_need: .Some("bgtask"),
-            allow_simslim_except: false,
+            simslim_except_category: .None,
             patterns: ["bgtaskscheduler", "com.apple.dasd", "duetexpertd"],
             remediation: "Pass `--needs bgtask` on x86sim pool or keep background scheduler daemons enabled.",
         },
@@ -569,11 +717,15 @@ pub fn diagnose_disabled_daemon_logs(
                     evidence_line: evidence,
                     remediation: rule.remediation.clone(),
                 })
-                if rule.allow_simslim_except && !existing_except.contains(rule.service_group) {
-                    rec_except.push(rule.service_group.clone())
+                if rule.simslim_except_category is .Some(cat) {
+                    if !existing_except.contains(cat) && !rec_except.contains(cat) {
+                        rec_except.push(cat.clone())
+                    }
                 }
                 if rule.x86sim_need is .Some(need) {
-                    rec_needs.push(need.clone())
+                    if !rec_needs.contains(need) {
+                        rec_needs.push(need.clone())
+                    }
                 }
             }
         }
@@ -604,5 +756,128 @@ pub fn diagnose_disabled_daemon_logs(
         recommended_simslim_except: rec_except,
         recommended_x86sim_needs: rec_needs,
         summary,
+    }
+}
+
+/// One ground-truth XPC daemon wakeup reported by `simslim auto report <udid> --since <N>s --json`.
+@derive(std.Eq, std.Json)
+pub struct SimslimAutoWakeup {
+    pub label: str,
+    @std.Json(omit_empty: true)
+    pub category: Option<str> = .None,
+    pub count: u64,
+    @std.Json(omit_empty: true)
+    pub last_seen: Option<str> = .None,
+}
+
+/// Parsed ground-truth daemon wakeup report from `simslim auto report <udid> --since <N>s --json`
+/// (`simslim v0.19.0+`).
+@derive(std.Eq, std.Json)
+pub struct SimslimAutoReport {
+    @std.Json(omit_empty: true)
+    pub udid: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub since_secs: Option<u64> = .None,
+    pub total_wakeups: u64,
+    pub wakeups: Vec<SimslimAutoWakeup>,
+    pub recommended_simslim_except: Vec<str>,
+}
+
+/// Build the `simslim auto report <udid> --since <N>s --json` command vector (`simslim v0.19.0+`).
+pub fn build_simslim_auto_report_command(udid: str, since_secs: u64) -> Vec<str> {
+    let eff_since = if since_secs < 1u64 { 1u64 } else { since_secs }
+    [
+        "simslim",
+        "auto",
+        "report",
+        udid.trim(),
+        "--since",
+        "${eff_since}s",
+        "--json",
+    ]
+}
+
+/// Parse JSON output from `simslim auto report <udid> --since <N>s --json` into a structured
+/// `SimslimAutoReport` surfacing ground-truth XPC daemon wakeups.
+pub fn parse_simslim_auto_report(raw: str) -> SimslimAutoReport fails { iosmux.core.IosmuxError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "simslim auto report",
+            detail: "empty output (expected JSON)",
+        }
+    }
+    let val = try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { .. } => fail iosmux.core.IosmuxError.Parse {
+            context: "simslim auto report",
+            detail: "malformed JSON",
+        }
+    }
+
+    let udid = json_first_nonempty_str(val, ["udid", "device"])
+    let since_secs = json_first_u64(val, ["sinceSecs", "since_secs", "windowSecs"])
+
+    let items_val_opt: Option<std.json.Value> = match val {
+        .List { .. } => .Some(val.clone()),
+        _ => {
+            let found: Option<std.json.Value> = .None
+            for k in ["wakeups", "daemons", "services", "events"] {
+                if json_get_field(val, k) is .Some(fv) {
+                    if fv is .List { .. } {
+                        found = .Some(fv.clone())
+                        break
+                    }
+                }
+            }
+            found
+        }
+    }
+    let .Some(items_val) = items_val_opt else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "simslim auto report",
+            detail: "missing wakeups/daemons/services array in JSON",
+        }
+    }
+
+    let wakeups: Vec<SimslimAutoWakeup> = []
+    let total_wakeups: u64 = 0u64
+    let rec_except: Vec<str> = []
+
+    if items_val is .List { items } {
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let .Some(label) = json_first_nonempty_str(item, ["label", "daemon", "service", "name"]) else {
+                continue
+            }
+            let category = json_first_nonempty_str(item, ["category", "group"])
+            let count = match json_first_u64(item, ["count", "wakeups", "hits"]) {
+                .Some(n) => n,
+                .None => 1u64,
+            }
+            let last_seen = json_first_nonempty_str(item, ["lastSeen", "last_seen", "timestamp"])
+
+            total_wakeups = sat_add_u64(total_wakeups, count)
+            if category is .Some(cat) {
+                let norm = iosmux.core.ascii_lower(cat)
+                // Never recommend `photos` in `simslim_except` on 16GB VMs.
+                if norm != "photos" && !rec_except.contains(norm) {
+                    rec_except.push(norm)
+                }
+            }
+            wakeups.push(SimslimAutoWakeup {
+                label: label.clone(),
+                category: category.clone(),
+                count,
+                last_seen: last_seen.clone(),
+            })
+        }
+    }
+
+    SimslimAutoReport {
+        udid,
+        since_secs,
+        total_wakeups,
+        wakeups,
+        recommended_simslim_except: rec_except,
     }
 }

@@ -12,6 +12,9 @@ pub const MAX_HTTP_HEADERS: u64 = 128u64
 /// Canonical MCP Streamable HTTP session header name.
 pub const HEADER_SESSION_ID: str = "Mcp-Session-Id"
 
+/// Canonical MCP Streamable HTTP protocol version header name (`2026-07-28`).
+pub const HEADER_PROTOCOL_VERSION: str = "Mcp-Protocol-Version"
+
 /// Default HTTP session idle timeout (seconds).
 pub const DEFAULT_SESSION_IDLE_TIMEOUT_SECS: u64 = 1800u64
 
@@ -466,8 +469,22 @@ pub fn handle_http_request(
         .Some(s) if !s.is_empty() => .Some(s),
         _ => .None,
     }
+    let header_proto: Option<str> = match hdrs.lookup("mcp-protocol-version") {
+        .Some(s) if !s.is_empty() => .Some(s),
+        _ => .None,
+    }
 
-    // 12a. `initialize` mints a fresh CSPRNG `Mcp-Session-Id`.
+    // 12a. Zero-handshake `server/discover` requires no session and mints no `Mcp-Session-Id`.
+    if req_method == "server/discover" {
+        let (ok, resp) = srv.handle_discover_request(req)
+        return if ok {
+            make_json_response(200u16, "OK", resp, [])
+        } else {
+            make_json_response(400u16, "Bad Request", resp, [])
+        }
+    }
+
+    // 12b. `initialize` mints a fresh CSPRNG `Mcp-Session-Id`.
     if req_method == "initialize" {
         if hdr_sid_opt is .Some(_) {
             return make_error_response(
@@ -488,7 +505,7 @@ pub fn handle_http_request(
         let .Some(new_sid) = srv.sessions.try_create_http_session(iosmux.mcp.session.MAX_SESSIONS) else {
             return make_error_response(503u16, "Service Unavailable", "too many active MCP sessions", [])
         }
-        let resp_opt = srv.handle_jsonrpc_value(new_sid, req)
+        let resp_opt = srv.handle_jsonrpc_value_with_protocol(new_sid, req, header_proto)
         match resp_opt {
             .Some(resp_val) => make_json_response(
                 200u16,
@@ -499,8 +516,80 @@ pub fn handle_http_request(
             .None => make_empty_response(202u16, "Accepted", [(HEADER_SESSION_ID, new_sid)]),
         }
     } else {
-        // 12b. Non-initialize requests require a valid active `Mcp-Session-Id`.
+        // 12c. Non-initialize requests: either stateful with `Mcp-Session-Id` or MCP 2026-07-28 stateless.
         let .Some(raw_sid) = hdr_sid_opt else {
+            // MCP 2026-07-28 stateless per-request execution without Mcp-Session-Id:
+            // permitted ONLY when `_meta["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"`
+            // OR header `Mcp-Protocol-Version: 2026-07-28` is set (and not overridden downward by `_meta`).
+            let meta_proto: Option<str> = match json_get_val(req, "params") {
+                .Some(p) => match json_get_val(p, "_meta") {
+                    .Some(m) => match json_get_str(m, "io.modelcontextprotocol/protocolVersion") {
+                        .Some(s) => {
+                            let t = s.trim()
+                            if t.is_empty() { .None } else { .Some(t) }
+                        }
+                        .None => .None,
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let effective_hint: Option<str> = match meta_proto {
+                .Some(mp) => .Some(mp),
+                .None => header_proto.clone(),
+            }
+            if effective_hint == .Some(MCP_PROTOCOL_VERSION_2026_07_28) {
+                let .Some(ephemeral_sid) = srv.sessions.try_create_http_session(iosmux.mcp.session.MAX_SESSIONS) else {
+                    let req_id = match json_get_val(req, "id") {
+                        .Some(v) => v,
+                        .None => std.json.Value.Null,
+                    }
+                    let max_s = iosmux.mcp.session.MAX_SESSIONS
+                    let err = jsonrpc_error_response(
+                        req_id,
+                        -32000i64,
+                        "maximum active MCP sessions ($max_s) reached",
+                    )
+                    return make_json_response(503u16, "Service Unavailable", err, [])
+                }
+                srv.sessions.set_ephemeral_stateless(
+                    ephemeral_sid,
+                    MCP_PROTOCOL_VERSION_2026_07_28,
+                    true,
+                )
+                let enter = srv.sessions.try_enter_or_create_session(ephemeral_sid, false)
+                if !(enter is .Entered) {
+                    let _ = srv.release_session(ephemeral_sid)
+                    return make_error_response(
+                        500u16,
+                        "Internal Server Error",
+                        "failed to initialize ephemeral stateless session",
+                        [],
+                    )
+                }
+                let resp_opt = srv.handle_jsonrpc_encoded_with_protocol(
+                    ephemeral_sid,
+                    req,
+                    .Some(MCP_PROTOCOL_VERSION_2026_07_28),
+                )
+                srv.sessions.finish_request(ephemeral_sid)
+                if !srv.tasks.has_active_task_for_session(ephemeral_sid) {
+                    let _ = srv.release_session(ephemeral_sid)
+                }
+                return match resp_opt {
+                    .Some(resp_str) => make_raw_json_response(
+                        200u16,
+                        "OK",
+                        resp_str,
+                        [(HEADER_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_2026_07_28)],
+                    ),
+                    .None => make_empty_response(
+                        202u16,
+                        "Accepted",
+                        [(HEADER_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_2026_07_28)],
+                    ),
+                }
+            }
             return make_error_response(400u16, "Bad Request", "missing Mcp-Session-Id header", [])
         }
         let .Some(sid) = iosmux.mcp.session.sanitize_session_id(raw_sid) else {
@@ -521,7 +610,7 @@ pub fn handle_http_request(
         if !(enter is .Entered) {
             return make_error_response(404u16, "Not Found", "unknown or expired MCP session", [])
         }
-        let resp_opt = srv.handle_jsonrpc_encoded(sid, req)
+        let resp_opt = srv.handle_jsonrpc_encoded_with_protocol(sid, req, header_proto)
         srv.sessions.finish_request(sid)
 
         match resp_opt {
@@ -581,6 +670,7 @@ priv fn is_singleton_security_header(lower_name: str) -> bool {
         || lower_name == "content-length"
         || lower_name == "transfer-encoding"
         || lower_name == "mcp-session-id"
+        || lower_name == "mcp-protocol-version"
         || lower_name == "content-type"
 }
 

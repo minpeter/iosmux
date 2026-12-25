@@ -1,0 +1,745 @@
+namespace iosmux.core.report
+
+/// Escape HTML special characters to prevent XSS in generated reports.
+pub fn escape_html(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b == 38u8 { out.push_str("&amp;") }
+        else if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else if b == 34u8 { out.push_str("&quot;") }
+        else if b == 39u8 { out.push_str("&#39;") }
+        else { out.push_byte(b) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Read an image from `path`, downscale to `max_dim`, and return an inline `data:image/jpeg;base64,...` URI.
+pub fn inline_jpeg_data_uri(path: str, max_dim: u32) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    let img = try { image.decode(raw, image.Caps.default())? } catch { _ => return .None }
+    let px_count = img.w.to_u64() * img.h.to_u64()
+    if px_count == 0u64 || img.pixels.len() < px_count * 4u64 {
+        return .None
+    }
+    let rgb = Vec.with_capacity<u8>(px_count * 3u64)
+    for i in 0u64..px_count {
+        let base = i * 4u64
+        rgb.push(img.pixels[base])
+        rgb.push(img.pixels[base + 1u64])
+        rgb.push(img.pixels[base + 2u64])
+    }
+    let (dw, dh, scaled_rgb) = iosmux.core.som.downscale_rgb(img.w, img.h, rgb, max_dim)
+    let out_px = dw.to_u64() * dh.to_u64()
+    if out_px == 0u64 || scaled_rgb.len() < out_px * 3u64 {
+        return .None
+    }
+    let rgba = Vec.with_capacity<u8>(out_px * 4u64)
+    for i in 0u64..out_px {
+        let base = i * 3u64
+        rgba.push(scaled_rgb[base])
+        rgba.push(scaled_rgb[base + 1u64])
+        rgba.push(scaled_rgb[base + 2u64])
+        rgba.push(255u8)
+    }
+    let out_img = image.Image { w: dw, h: dh, pixels: move rgba }
+    let jpg = try { image.jpeg_encode(out_img, 76u32)? } catch { _ => return .None }
+    let b64 = iosmux.core.base64.encode(jpg)
+    .Some("data:image/jpeg;base64,$b64")
+}
+
+const REPORT_CSS: str = r#"
+:root { --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --ok:#3fb950; --warn:#d29922; --err:#f85149; --accent:#58a6ff; }
+* { box-sizing:border-box; }
+body { margin:0; padding:24px; background:var(--bg); color:var(--fg); font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; line-height:1.45; }
+h1,h2,h3 { margin:0 0 12px; font-weight:600; }
+.meta { color:var(--muted); font-size:13px; margin-bottom:20px; }
+.kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:24px; }
+.kpi { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
+.kpi .label { font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+.kpi .val { font-size:24px; font-weight:700; margin-top:4px; }
+.ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); }
+.cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(310px,1fr)); gap:16px; margin-bottom:28px; }
+.card { background:var(--card); border:1px solid var(--border); border-radius:12px; overflow:hidden; display:flex; flex-direction:column; }
+.card-head { padding:12px 14px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; border:1px solid var(--border); }
+.badge.ok { background:rgba(63,185,80,.15); border-color:var(--ok); }
+.badge.warn { background:rgba(210,153,34,.15); border-color:var(--warn); }
+.badge.err { background:rgba(248,81,73,.15); border-color:var(--err); }
+.img-wrap { background:#010409; display:flex; justify-content:center; align-items:center; padding:10px; cursor:pointer; position:relative; }
+.img-wrap img { max-height:420px; max-width:100%; border-radius:8px; display:block; }
+.img-hint { position:absolute; bottom:14px; right:14px; background:rgba(13,17,23,.85); color:var(--fg); font-size:11px; padding:3px 8px; border-radius:6px; border:1px solid var(--border); }
+.card-body { padding:12px 14px; font-size:13px; }
+.issue-list { margin:8px 0 0; padding-left:18px; }
+.issue-list li { margin:4px 0; }
+table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--border); border-radius:10px; overflow:hidden; margin-bottom:24px; font-size:13px; }
+th,td { padding:10px 12px; border-bottom:1px solid var(--border); text-align:left; }
+th { background:#1c2128; color:var(--muted); font-weight:600; }
+pre { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; overflow-x:auto; font-size:12px; color:#c9d1d9; }
+"#
+
+const TOGGLE_JS: str = r#"
+<script>
+document.querySelectorAll('.img-wrap[data-alt-src]').forEach(el => {
+  el.addEventListener('click', () => {
+    const img = el.querySelector('img');
+    const hint = el.querySelector('.img-hint');
+    const cur = img.getAttribute('src');
+    const alt = el.getAttribute('data-alt-src');
+    img.setAttribute('src', alt);
+    el.setAttribute('data-alt-src', cur);
+    if (hint) hint.textContent = hint.textContent === 'SoM Overlay' ? 'Raw Frame' : 'SoM Overlay';
+  });
+});
+</script>
+"#
+
+const TRACE_CSS: str = r#"
+.trace-layout { display:grid; grid-template-columns:minmax(300px,420px) 1fr; gap:18px; align-items:start; }
+@media (max-width: 900px) { .trace-layout { grid-template-columns:1fr; } }
+.step-list { background:var(--card); border:1px solid var(--border); border-radius:12px; overflow:hidden; }
+.step-row { padding:10px 12px; border-bottom:1px solid var(--border); cursor:pointer; display:flex; flex-direction:column; gap:4px; }
+.step-row:hover { background:#1c2128; }
+.step-row.active { background:#1f2a3a; border-left:3px solid var(--accent); }
+.step-top { display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:13px; }
+.lat-bar { height:4px; background:#21262d; border-radius:2px; overflow:hidden; }
+.lat-fill { height:100%; background:var(--accent); }
+.stage { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; position:sticky; top:16px; }
+.stage-bar { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:12px; flex-wrap:wrap; }
+.btn { background:#21262d; color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:6px 12px; font-size:12px; cursor:pointer; }
+.btn:hover { background:#30363d; }
+.frame-box { position:relative; display:inline-block; background:#010409; border-radius:10px; overflow:hidden; max-width:100%; }
+.frame-box img { max-height:600px; max-width:100%; display:block; }
+.tap-dot { position:absolute; width:26px; height:26px; margin-left:-13px; margin-top:-13px; border:3px solid #f85149; border-radius:50%; background:rgba(248,81,73,.28); box-shadow:0 0 0 4px rgba(248,81,73,.22); pointer-events:none; }
+.tap-dot::after { content:''; position:absolute; left:50%; top:50%; width:4px; height:4px; margin:-2px 0 0 -2px; border-radius:50%; background:#fff; }
+.stage-center { display:flex; justify-content:center; align-items:center; min-height:240px; background:#010409; border-radius:10px; padding:12px; }
+.step-detail { margin-top:12px; font-size:13px; color:var(--muted); }
+"#
+
+const TRACE_STAGE_HTML: str = r#"<div class="stage">
+  <div class="stage-bar">
+    <div id="stage-title" style="font-weight:600">Select a step</div>
+    <div style="display:flex;gap:6px">
+      <button class="btn" id="btn-prev">← Prev</button>
+      <button class="btn" id="btn-play">▶ Replay</button>
+      <button class="btn" id="btn-next">Next →</button>
+      <button class="btn" id="btn-toggle" style="display:none">Show Before</button>
+    </div>
+  </div>
+  <div class="stage-center" id="stage-center"><span style="color:var(--muted)">No screenshot captured for this step.</span></div>
+  <div class="step-detail" id="stage-detail"></div>
+</div></div>"#
+
+const TRACE_SCRIPT_TAIL: str = r#";
+let cur = 0, showBefore = false, timer = null;
+const rows = Array.from(document.querySelectorAll('.step-row'));
+const titleEl = document.getElementById('stage-title');
+const centerEl = document.getElementById('stage-center');
+const detailEl = document.getElementById('stage-detail');
+const toggleBtn = document.getElementById('btn-toggle');
+const playBtn = document.getElementById('btn-play');
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function selectStep(i){
+  if(!STEPS.length) return;
+  const clamped = Math.max(0, Math.min(STEPS.length-1, i));
+  const s = STEPS[clamped];
+  showBefore = Boolean(s.tap_pct && s.before_uri);
+  render(clamped);
+}
+function render(i){
+  if(!STEPS.length) return;
+  cur = Math.max(0, Math.min(STEPS.length-1, i));
+  const s = STEPS[cur];
+  rows.forEach((r,idx)=>r.classList.toggle('active', idx===cur));
+  titleEl.textContent = '#' + s.index + ' ' + s.name + ' (' + s.op + ')';
+  const hasBoth = Boolean(s.before_uri && s.after_uri);
+  toggleBtn.style.display = hasBoth ? 'inline-block' : 'none';
+  toggleBtn.textContent = showBefore ? 'Show After' : 'Show Before';
+  const uri = (showBefore && s.before_uri) ? s.before_uri : (s.after_uri || s.before_uri);
+  if(uri){
+    let dot = '';
+    if(s.tap_pct && (showBefore || !s.before_uri)){
+      dot = '<div class="tap-dot" title="Tap ('+s.tap_pct[2].toFixed(0)+','+s.tap_pct[3].toFixed(0)+' pt)" style="left:'+s.tap_pct[0].toFixed(2)+'%;top:'+s.tap_pct[1].toFixed(2)+'%"></div>';
+    }
+    centerEl.innerHTML = '<div class="frame-box"><img src="'+uri+'">'+dot+'</div>';
+  } else {
+    centerEl.innerHTML = '<span style="color:var(--muted)">No screenshot captured for this step.</span>';
+  }
+  let info = 'Elapsed: <b>'+s.elapsed_ms+' ms</b> · Attempts: <b>'+s.attempts+'</b>';
+  if(s.screen_identity) info += ' · Screen: <code>'+esc(s.screen_identity)+'</code>';
+  if(s.tap_pct) info += ' · Tap: <code>('+s.tap_pct[2].toFixed(1)+', '+s.tap_pct[3].toFixed(1)+' pt)</code>';
+  if(s.error) info += '<div style="color:var(--err);margin-top:6px">Error: '+esc(s.error)+'</div>';
+  detailEl.innerHTML = info;
+}
+rows.forEach((r,idx)=>r.addEventListener('click',()=>selectStep(idx)));
+document.getElementById('btn-prev').addEventListener('click',()=>selectStep(cur-1));
+document.getElementById('btn-next').addEventListener('click',()=>selectStep(cur+1));
+toggleBtn.addEventListener('click',()=>{showBefore=!showBefore;render(cur);});
+playBtn.addEventListener('click',()=>{
+  if(timer){clearInterval(timer);timer=null;playBtn.textContent='▶ Replay';return;}
+  playBtn.textContent='⏸ Pause';
+  let idx = cur >= STEPS.length-1 ? 0 : cur;
+  selectStep(idx);
+  timer = setInterval(()=>{if(cur>=STEPS.length-1){clearInterval(timer);timer=null;playBtn.textContent='▶ Replay';return;} selectStep(cur+1);}, 900);
+});
+document.addEventListener('keydown',e=>{if(e.key==='ArrowLeft')selectStep(cur-1);if(e.key==='ArrowRight')selectStep(cur+1);});
+selectStep(0);
+</script></body></html>"#
+
+priv fn kpi(mut html: str, label: str, val: str, cls: str) {
+    let el = escape_html(label)
+    let ev = escape_html(val)
+    html.push("<div class=\"kpi\"><div class=\"label\">$el</div><div class=\"val $cls\">$ev</div></div>")
+}
+
+priv fn fmt_f64_fixed(v: f64, decimals: u8) -> str {
+    let s: str = ""
+    std.text.push_f64(mut s, v, decimals)
+    s
+}
+
+priv fn severity_label(sev: iosmux.core.audit.AuditSeverity) -> str {
+    match sev {
+        .Error => "Error",
+        .Warning => "Warning",
+        .Info => "Info",
+    }
+}
+
+priv fn escape_inline_script_json(raw: str) -> str {
+    let s = raw.replace("</", "<\\/").replace("<!--", "<\\!--")
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        if i + 2u64 < bs.len && bs[i] == 0xe2u8 && bs[i + 1u64] == 0x80u8 {
+            if bs[i + 2u64] == 0xa8u8 {
+                out.push_str("\\u2028")
+                i = i + 3u64
+                continue
+            }
+            if bs[i + 2u64] == 0xa9u8 {
+                out.push_str("\\u2029")
+                i = i + 3u64
+                continue
+            }
+        }
+        out.push_byte(bs[i])
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s }
+}
+
+/// Render a self-contained HTML dashboard for a `CrawlReport`.
+pub fn render_crawl_html(report: iosmux.core.crawler.CrawlReport) -> str needs { std.sys.Fs } {
+    let html: str = ""
+    let bid_esc = escape_html(report.bundle_id)
+    let dev_esc = escape_html(report.device_id)
+    let elapsed_s = fmt_f64_fixed(report.elapsed_ms.to_f64() / 1000.0, 1u8)
+
+    html.push("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    html.push("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    html.push("<title>iosmux Crawl Report — $bid_esc</title><style>")
+    html.push(REPORT_CSS)
+    html.push("</style></head><body>")
+    html.push("<h1>iosmux Exploratory Crawl Report</h1><div class=\"meta\">Device: <b>$dev_esc</b> · App: <b>$bid_esc</b> · Elapsed: ${elapsed_s}s</div>")
+
+    html.push("<div class=\"kpi-grid\">")
+    kpi(mut html, "Unique Screens", "${report.unique_screens}", "ok")
+    kpi(mut html, "Steps Executed", "${report.steps_executed}", "")
+    kpi(mut html, "HIG Errors", "${report.total_a11y_errors}", if report.total_a11y_errors > 0u64 { "err" } else { "ok" })
+    kpi(mut html, "WCAG Contrast Fails", "${report.total_contrast_failures}", if report.total_contrast_failures > 0u64 { "warn" } else { "ok" })
+    kpi(mut html, "Blank / Spinner", "${report.blank_or_spinner_screens}", if report.blank_or_spinner_screens > 0u64 { "warn" } else { "ok" })
+    kpi(mut html, "Unexpected Exits", "${report.unexpected_exits}", if report.unexpected_exits > 0u64 { "err" } else { "ok" })
+    html.push("</div>")
+
+    html.push("<h2>Discovered Screens (click thumbnail to toggle SoM / Raw)</h2><div class=\"cards\">")
+    for s in report.screens {
+        let raw_uri = inline_jpeg_data_uri(s.raw_png, 380u32)
+        let som_uri: Option<str> = match s.som_png {
+            .Some(p) => inline_jpeg_data_uri(p, 380u32),
+            .None => .None,
+        }
+        let badge_cls = if s.a11y_errors > 0u64 {
+            "err"
+        } else if s.a11y_warnings > 0u64 || s.contrast_failures > 0u64 {
+            "warn"
+        } else {
+            "ok"
+        }
+        let sid_esc = escape_html(s.screen_id)
+        let ident_esc = escape_html(s.screen_identity)
+        html.push("<div class=\"card\"><div class=\"card-head\">")
+        html.push("<div><b>$sid_esc</b> · <span style=\"color:var(--muted)\">$ident_esc</span></div>")
+        html.push("<span class=\"badge $badge_cls\">${s.a11y_errors} err / ${s.a11y_warnings} warn</span></div>")
+
+        let primary_opt: Option<str> = match som_uri {
+            .Some(u) => .Some(u.clone()),
+            .None => match raw_uri {
+                .Some(u) => .Some(u.clone()),
+                .None => .None,
+            },
+        }
+        if primary_opt is .Some(primary) {
+            let alt_attr = match som_uri {
+                .Some(_) => match raw_uri {
+                    .Some(raw) => " data-alt-src=\"$raw\"",
+                    .None => "",
+                },
+                .None => "",
+            }
+            let hint = if som_uri is .Some(_) { "SoM Overlay" } else { "Raw Frame" }
+            html.push("<div class=\"img-wrap\"$alt_attr><img src=\"$primary\" alt=\"$sid_esc\"><span class=\"img-hint\">$hint</span></div>")
+        }
+
+        let dh_esc = escape_html(s.dhash_hex)
+        let luma_s = fmt_f64_fixed(s.health.body_luma_std, 1u8)
+        html.push("<div class=\"card-body\">")
+        html.push("<div>dHash: <code>$dh_esc</code> · Interactive: <b>${s.interactive_nodes}</b> · Contrast fails: <b>${s.contrast_failures}</b> · Luma σ: $luma_s</div>")
+        if !s.audit.issues.is_empty() {
+            html.push("<ul class=\"issue-list\">")
+            let limit = if s.audit.issues.len() < 6u64 { s.audit.issues.len() } else { 6u64 }
+            for idx in 0u64..limit {
+                let iss = s.audit.issues[idx]
+                let sev_esc = escape_html(severity_label(iss.severity))
+                let rule_esc = escape_html(iss.rule)
+                let msg_esc = escape_html(iss.message)
+                html.push("<li><b>[$sev_esc]</b> $rule_esc: $msg_esc</li>")
+            }
+            html.push("</ul>")
+        }
+        html.push("</div></div>")
+    }
+    html.push("</div>")
+
+    if !report.transitions.is_empty() {
+        html.push("<h2>Navigation Transitions</h2><table><thead><tr><th>Step</th><th>From</th><th>Action</th><th>Target</th><th>To</th><th>Status</th><th>Time</th></tr></thead><tbody>")
+        for tr in report.transitions {
+            let fr_esc = escape_html(tr.from_screen)
+            let act_esc = escape_html(tr.action)
+            let tgt_esc = escape_html(tr.target_label)
+            let to_esc = escape_html(tr.to_screen)
+            let st_esc = escape_html(tr.status)
+            html.push("<tr><td>${tr.step}</td><td>$fr_esc</td><td>$act_esc</td><td>$tgt_esc</td><td>$to_esc</td><td>$st_esc</td><td>${tr.elapsed_ms} ms</td></tr>")
+        }
+        html.push("</tbody></table>")
+    }
+
+    html.push("<h2>State Graph (Mermaid)</h2><pre>")
+    html.push(escape_html(report.mermaid_graph))
+    html.push("</pre>")
+    html.push(TOGGLE_JS)
+    html.push("</body></html>")
+    html
+}
+
+priv fn json_get_array(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    match values[i] {
+                        .List { items } => {
+                            for j in 0u64..items.len() {
+                                out.push(items[j].clone())
+                            }
+                        }
+                        _ => {}
+                    }
+                    break
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Render a self-contained HTML dashboard for an `iosmux matrix` JSON report.
+pub fn render_matrix_html(matrix: std.json.Value) -> str needs { std.sys.Fs } {
+    let device_id = match iosmux.core.json_get_str(matrix, "device_id") { .Some(s) => s, .None => "unknown" }
+    let bundle_id = match iosmux.core.json_get_str(matrix, "bundle_id") { .Some(s) => s, .None => "unknown" }
+    let elapsed_ms = match iosmux.core.json_get_u64(matrix, "elapsed_ms") { .Some(n) => n, .None => 0u64 }
+    let cells = json_get_array(matrix, "cells")
+    let dm_checks = json_get_array(matrix, "dark_mode_checks")
+
+    let total_errors: u64 = 0u64
+    let total_warnings: u64 = 0u64
+    for c in cells {
+        if iosmux.core.json_get_u64(c, "a11y_errors") is .Some(n) {
+            total_errors = total_errors + n
+        }
+        if iosmux.core.json_get_u64(c, "a11y_warnings") is .Some(n) {
+            total_warnings = total_warnings + n
+        }
+    }
+    let dm_pass = !dm_checks.is_empty()
+    if dm_pass {
+        for d in dm_checks {
+            if iosmux.core.json_get_bool(d, "dark_mode_adapted") != .Some(true) {
+                dm_pass = false
+                break
+            }
+        }
+    }
+
+    let html: str = ""
+    let bid_esc = escape_html(bundle_id)
+    let dev_esc = escape_html(device_id)
+    let elapsed_s = fmt_f64_fixed(elapsed_ms.to_f64() / 1000.0, 1u8)
+
+    html.push("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    html.push("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    html.push("<title>iosmux QA Matrix — $bid_esc</title><style>")
+    html.push(REPORT_CSS)
+    html.push("</style></head><body>")
+    html.push("<h1>iosmux QA Matrix Report</h1><div class=\"meta\">Device: <b>$dev_esc</b> · App: <b>$bid_esc</b> · Elapsed: ${elapsed_s}s</div>")
+
+    html.push("<div class=\"kpi-grid\">")
+    kpi(mut html, "Matrix Cells", "${cells.len()}", "ok")
+    let dm_label = if dm_checks.is_empty() { "N/A" } else if dm_pass { "PASS" } else { "FAIL" }
+    let dm_cls = if dm_checks.is_empty() { "" } else if dm_pass { "ok" } else { "err" }
+    kpi(mut html, "Dark Mode Adaptation", dm_label, dm_cls)
+    kpi(mut html, "Total HIG Errors", "$total_errors", if total_errors > 0u64 { "err" } else { "ok" })
+    kpi(mut html, "Total HIG Warnings", "$total_warnings", if total_warnings > 0u64 { "warn" } else { "ok" })
+    html.push("</div>")
+
+    if !dm_checks.is_empty() {
+        html.push("<h2>Dark Mode Visual Adaptation Checks</h2><table><thead><tr><th>Orientation</th><th>Dynamic Type</th><th>Changed Pixels</th><th>Mean L1</th><th>Result</th></tr></thead><tbody>")
+        for dm in dm_checks {
+            let adapted = iosmux.core.json_get_bool(dm, "dark_mode_adapted") == .Some(true)
+            let orient = escape_html(match iosmux.core.json_get_str(dm, "orientation") { .Some(s) => s, .None => "-" })
+            let csz = escape_html(match iosmux.core.json_get_str(dm, "content_size") { .Some(s) => s, .None => "-" })
+            let cpct = fmt_f64_fixed(match iosmux.core.json_get_f64(dm, "changed_pct") { .Some(f) => f, .None => 0.0 }, 2u8)
+            let ml1 = fmt_f64_fixed(match iosmux.core.json_get_f64(dm, "mean_l1") { .Some(f) => f, .None => 0.0 }, 2u8)
+            let bcls = if adapted { "ok" } else { "err" }
+            let btxt = if adapted { "ADAPTED" } else { "UNADAPTED" }
+            html.push("<tr><td>$orient</td><td>$csz</td><td>$cpct%</td><td>$ml1</td><td><span class=\"badge $bcls\">$btxt</span></td></tr>")
+        }
+        html.push("</tbody></table>")
+    }
+
+    html.push("<h2>Captured Matrix Cells (click thumbnail to toggle SoM / Raw)</h2><div class=\"cards\">")
+    for cell in cells {
+        let cname = match iosmux.core.json_get_str(cell, "cell") { .Some(s) => s, .None => "cell" }
+        let errs = match iosmux.core.json_get_u64(cell, "a11y_errors") { .Some(n) => n, .None => 0u64 }
+        let warns = match iosmux.core.json_get_u64(cell, "a11y_warnings") { .Some(n) => n, .None => 0u64 }
+        let raw_uri: Option<str> = match iosmux.core.json_get_str(cell, "raw_png") {
+            .Some(p) => inline_jpeg_data_uri(p, 380u32),
+            .None => .None,
+        }
+        let som_uri: Option<str> = match iosmux.core.json_get_str(cell, "som_png") {
+            .Some(p) => inline_jpeg_data_uri(p, 380u32),
+            .None => .None,
+        }
+        let badge_cls = if errs > 0u64 { "err" } else if warns > 0u64 { "warn" } else { "ok" }
+        let cname_esc = escape_html(cname)
+
+        html.push("<div class=\"card\"><div class=\"card-head\">")
+        html.push("<b>$cname_esc</b>")
+        html.push("<span class=\"badge $badge_cls\">$errs err / $warns warn</span></div>")
+
+        let primary_opt: Option<str> = match som_uri {
+            .Some(u) => .Some(u.clone()),
+            .None => match raw_uri {
+                .Some(u) => .Some(u.clone()),
+                .None => .None,
+            },
+        }
+        if primary_opt is .Some(primary) {
+            let alt_attr = match som_uri {
+                .Some(_) => match raw_uri {
+                    .Some(raw) => " data-alt-src=\"$raw\"",
+                    .None => "",
+                },
+                .None => "",
+            }
+            let hint = if som_uri is .Some(_) { "SoM Overlay" } else { "Raw Frame" }
+            html.push("<div class=\"img-wrap\"$alt_attr><img src=\"$primary\" alt=\"$cname_esc\"><span class=\"img-hint\">$hint</span></div>")
+        }
+
+        html.push("<div class=\"card-body\">")
+        let issues = json_get_array(cell, "a11y_issues")
+        if !issues.is_empty() {
+            html.push("<ul class=\"issue-list\">")
+            let limit = if issues.len() < 6u64 { issues.len() } else { 6u64 }
+            for idx in 0u64..limit {
+                let iss = issues[idx]
+                let sev = escape_html(match iosmux.core.json_get_str(iss, "severity") { .Some(s) => s, .None => "info" })
+                let rule = escape_html(match iosmux.core.json_get_str(iss, "rule") { .Some(s) => s, .None => "" })
+                let msg = escape_html(match iosmux.core.json_get_str(iss, "message") { .Some(s) => s, .None => "" })
+                html.push("<li><b>[$sev]</b> $rule: $msg</li>")
+            }
+            html.push("</ul>")
+        } else {
+            html.push("<span class=\"ok\">No HIG accessibility issues detected.</span>")
+        }
+        html.push("</div></div>")
+    }
+    html.push("</div>")
+    html.push(TOGGLE_JS)
+    html.push("</body></html>")
+    html
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Render a self-contained, zero-CDN interactive timeline replay HTML for a `FlowRunReport`.
+pub fn render_flow_trace_html(report: iosmux.core.flow.FlowRunReport) -> str needs { std.sys.Fs } {
+    let pw = if report.point_width > 0.0f32 { report.point_width } else { 393.0f32 }
+    let ph = if report.point_height > 0.0f32 { report.point_height } else { 852.0f32 }
+    let max_step_ms: u64 = 1u64
+    let skipped_steps: u64 = 0u64
+    for s in report.steps {
+        if s.elapsed_ms > max_step_ms { max_step_ms = s.elapsed_ms }
+        if s.skipped { skipped_steps = skipped_steps + 1u64 }
+    }
+
+    let fn_esc = escape_html(report.flow_name)
+    let dev_esc = escape_html(report.device_id)
+    let pw_s = iosmux.core.fmt_f64_0(pw.to_f64())
+    let ph_s = iosmux.core.fmt_f64_0(ph.to_f64())
+    let elapsed_s = fmt_f64_fixed(report.elapsed_ms.to_f64() / 1000.0, 2u8)
+
+    let html: str = ""
+    html.push("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    html.push("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    html.push("<title>iosmux Flow Trace — $fn_esc</title><style>")
+    html.push(REPORT_CSS)
+    html.push(TRACE_CSS)
+    html.push("</style></head><body>")
+    html.push("<h1>iosmux Flow Trace Replay — $fn_esc</h1><div class=\"meta\">Device: <b>$dev_esc</b> · Screen: ${pw_s}×${ph_s} pt · Elapsed: ${elapsed_s}s</div>")
+
+    html.push("<div class=\"kpi-grid\">")
+    kpi(mut html, "Status", if report.passed { "PASS" } else { "FAIL" }, if report.passed { "ok" } else { "err" })
+    kpi(mut html, "Steps Passed", "${report.passed_steps} / ${report.total_steps}", if report.failed_steps == 0u64 { "ok" } else { "err" })
+    kpi(mut html, "Skipped", "$skipped_steps", "")
+    kpi(mut html, "Total Duration", "${report.elapsed_ms} ms", "")
+    html.push("</div>")
+
+    let step_payloads: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(report.steps.len())
+    html.push("<div class=\"trace-layout\"><div class=\"step-list\" id=\"step-list\">")
+    for i in 0u64..report.steps.len() {
+        let s = report.steps[i]
+        let badge_cls = if s.skipped { "warn" } else if s.passed { "ok" } else { "err" }
+        let badge_txt = if s.skipped { "SKIP" } else if s.passed { "PASS" } else { "FAIL" }
+        let lat_pct = clamp_f64((s.elapsed_ms.to_f64() / max_step_ms.to_f64()) * 100.0, 2.0, 100.0)
+        let lat_s = fmt_f64_fixed(lat_pct, 1u8)
+
+        let after_path: Option<str> = match s.after_screenshot {
+            .Some(p) => .Some(p.clone()),
+            .None => match s.failure_screenshot {
+                .Some(p) => .Some(p.clone()),
+                .None => .None,
+            },
+        }
+        let after_uri: Option<str> = match after_path {
+            .Some(p) => inline_jpeg_data_uri(p, 520u32),
+            .None => .None,
+        }
+        let before_uri: Option<str> = match s.before_screenshot {
+            .Some(p) => inline_jpeg_data_uri(p, 520u32),
+            .None => .None,
+        }
+
+        let b = std.json.object()
+        b.push("index", std.json.Value.from_u64(s.index))
+        b.push("name", iosmux.core.json_str(s.name))
+        b.push("op", iosmux.core.json_str(s.op))
+        b.push("passed", std.json.Value.Bool { value: s.passed })
+        b.push("skipped", std.json.Value.Bool { value: s.skipped })
+        b.push("attempts", std.json.Value.from_u64(s.attempts))
+        b.push("elapsed_ms", std.json.Value.from_u64(s.elapsed_ms))
+        match s.error {
+            .Some(e) => b.push("error", iosmux.core.json_str(e)),
+            .None => b.push("error", std.json.Value.Null),
+        }
+        match s.screen_identity {
+            .Some(sid) => b.push("screen_identity", iosmux.core.json_str(sid)),
+            .None => b.push("screen_identity", std.json.Value.Null),
+        }
+        match before_uri {
+            .Some(u) => b.push("before_uri", iosmux.core.json_str(u)),
+            .None => b.push("before_uri", std.json.Value.Null),
+        }
+        match after_uri {
+            .Some(u) => b.push("after_uri", iosmux.core.json_str(u)),
+            .None => b.push("after_uri", std.json.Value.Null),
+        }
+        let tap_val: std.json.Value = match s.tap_point {
+            .Some(pt) => if pt.len() >= 2u64 {
+                let x = pt[0u64].to_f64()
+                let y = pt[1u64].to_f64()
+                let xp = clamp_f64((x / pw.to_f64()) * 100.0, 0.0, 100.0)
+                let yp = clamp_f64((y / ph.to_f64()) * 100.0, 0.0, 100.0)
+                iosmux.core.json_arr([
+                    std.json.Value.from_f64(xp),
+                    std.json.Value.from_f64(yp),
+                    std.json.Value.from_f64(x),
+                    std.json.Value.from_f64(y),
+                ])
+            } else {
+                std.json.Value.Null
+            }
+            .None => std.json.Value.Null,
+        }
+        b.push("tap_pct", tap_val)
+        step_payloads.push(b.finish())
+
+        let active_cls = if i == 0u64 { " active" } else { "" }
+        let sname_esc = escape_html(s.name)
+        let sop_esc = escape_html(s.op)
+        html.push("<div class=\"step-row$active_cls\" data-idx=\"$i\"><div class=\"step-top\"><div><b>#${s.index}</b> $sname_esc <code style=\"color:var(--muted)\">$sop_esc</code></div><div><span style=\"color:var(--muted);margin-right:6px\">${s.elapsed_ms} ms</span><span class=\"badge $badge_cls\">$badge_txt</span></div></div><div class=\"lat-bar\"><div class=\"lat-fill\" style=\"width:$lat_s%\"></div></div></div>")
+    }
+    html.push("</div>")
+    html.push(TRACE_STAGE_HTML)
+
+    let steps_json_raw = iosmux.core.json_arr(step_payloads).encode()
+    let steps_json = escape_inline_script_json(steps_json_raw)
+    html.push("<script>\nconst STEPS = ")
+    html.push(steps_json)
+    html.push(TRACE_SCRIPT_TAIL)
+    html
+}
+
+/// Render a self-contained HTML summary dashboard for multi-device `iosmux run --json` reports.
+pub fn render_multi_flow_html(reports: Vec<iosmux.core.flow.FlowRunReport>) -> str {
+    let flow_name = if reports.is_empty() { "flow" } else { reports[0u64].flow_name.clone() }
+    let total_devices = reports.len()
+    let passed_devices: u64 = 0u64
+    let total_elapsed_ms: u64 = 0u64
+    for rep in reports {
+        if rep.passed { passed_devices = passed_devices + 1u64 }
+        total_elapsed_ms = total_elapsed_ms + rep.elapsed_ms
+    }
+    let failed_devices = if total_devices > passed_devices { total_devices - passed_devices } else { 0u64 }
+    let fn_esc = escape_html(flow_name)
+    let elapsed_s = fmt_f64_fixed(total_elapsed_ms.to_f64() / 1000.0, 1u8)
+
+    let html: str = ""
+    html.push("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    html.push("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    html.push("<title>iosmux Multi-Device Flow Report — $fn_esc</title><style>")
+    html.push(REPORT_CSS)
+    html.push("</style></head><body>")
+    html.push("<h1>iosmux Multi-Device Flow Report — $fn_esc</h1><div class=\"meta\">Devices: <b>$total_devices</b> · Passed: <b>$passed_devices</b> · Failed: <b>$failed_devices</b> · Combined Time: ${elapsed_s}s</div>")
+
+    html.push("<div class=\"kpi-grid\">")
+    kpi(mut html, "Devices", "$total_devices", "")
+    kpi(mut html, "Passed", "$passed_devices", if passed_devices == total_devices { "ok" } else { "warn" })
+    kpi(mut html, "Failed", "$failed_devices", if failed_devices == 0u64 { "ok" } else { "err" })
+    kpi(mut html, "Combined Time", "${elapsed_s}s", "")
+    html.push("</div>")
+
+    html.push("<h2>Per-Device Results</h2><table><thead><tr><th>Device</th><th>Status</th><th>Steps</th><th>Elapsed</th><th>First Error</th></tr></thead><tbody>")
+    for rep in reports {
+        let badge = if rep.passed { "<span class=\"badge ok\">PASS</span>" } else { "<span class=\"badge err\">FAIL</span>" }
+        let first_err = "—"
+        for s in rep.steps {
+            if s.error is .Some(e) {
+                first_err = e.clone()
+                break
+            }
+        }
+        let dev_esc = escape_html(rep.device_id)
+        let err_esc = escape_html(first_err)
+        let rep_s = fmt_f64_fixed(rep.elapsed_ms.to_f64() / 1000.0, 2u8)
+        html.push("<tr><td><b>$dev_esc</b></td><td>$badge</td><td>${rep.passed_steps}/${rep.total_steps}</td><td>${rep_s}s</td><td>$err_esc</td></tr>")
+    }
+    html.push("</tbody></table>")
+
+    for rep in reports {
+        let dev_esc = escape_html(rep.device_id)
+        html.push("<h2>$dev_esc — Step Breakdown</h2><table><thead><tr><th>#</th><th>Step</th><th>Op</th><th>Status</th><th>Elapsed</th><th>Error</th></tr></thead><tbody>")
+        for step in rep.steps {
+            let badge = if step.skipped {
+                "<span class=\"badge warn\">SKIP</span>"
+            } else if step.passed {
+                "<span class=\"badge ok\">PASS</span>"
+            } else {
+                "<span class=\"badge err\">FAIL</span>"
+            }
+            let sn_esc = escape_html(step.name)
+            let op_esc = escape_html(step.op)
+            let se_esc = escape_html(match step.error { .Some(e) => e.clone(), .None => "—" })
+            html.push("<tr><td>${step.index}</td><td>$sn_esc</td><td><code>$op_esc</code></td><td>$badge</td><td>${step.elapsed_ms} ms</td><td>$se_esc</td></tr>")
+        }
+        html.push("</tbody></table>")
+    }
+
+    html.push("</body></html>")
+    html
+}
+
+/// Auto-detect report JSON kind (`flow`, `flow-multi`, `crawl`, or `matrix`) and render a
+/// self-contained HTML dashboard.
+pub fn render_report_auto(
+    val: std.json.Value,
+) -> (str, str) needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    if val.get_view("flow_name") is .Some(_) {
+        if val.get_view("steps") is .Some(steps_v) {
+            if steps_v.is_array() {
+                let trace = try { std.json.decode<iosmux.core.flow.FlowRunReport>(val.encode())? } catch {
+                    e => fail iosmux.core.IosmuxError.Parse {
+                        context: "report",
+                        detail: "invalid FlowRunReport JSON (expected ${e.expected} at byte ${e.at})",
+                    }
+                }
+                return (render_flow_trace_html(trace), "flow")
+            }
+        }
+    }
+    if val.get_view("reports") is .Some(rep_v) {
+        if rep_v.is_array() {
+            let reports_arr = json_get_array(val, "reports")
+            if reports_arr.is_empty() {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "report",
+                    detail: "multi-device flow report contains an empty `reports` array",
+                }
+            }
+            let reports: Vec<iosmux.core.flow.FlowRunReport> = Vec.with_capacity<iosmux.core.flow.FlowRunReport>(reports_arr.len())
+            for item in reports_arr {
+                let r = try { std.json.decode<iosmux.core.flow.FlowRunReport>(item.encode())? } catch {
+                    e => fail iosmux.core.IosmuxError.Parse {
+                        context: "report",
+                        detail: "invalid FlowRunReport entry (expected ${e.expected} at byte ${e.at})",
+                    }
+                }
+                reports.push(move r)
+            }
+            if reports.len() == 1u64 {
+                return (render_flow_trace_html(reports[0u64]), "flow")
+            }
+            return (render_multi_flow_html(reports), "flow-multi")
+        }
+    }
+    if val.get_view("screens") is .Some(sc_v) {
+        if sc_v.is_array() {
+            if val.get_view("transitions") is .Some(tr_v) {
+                if tr_v.is_array() {
+                    let crawl = try { std.json.decode<iosmux.core.crawler.CrawlReport>(val.encode())? } catch {
+                        e => fail iosmux.core.IosmuxError.Parse {
+                            context: "report",
+                            detail: "invalid CrawlReport JSON (expected ${e.expected} at byte ${e.at})",
+                        }
+                    }
+                    return (render_crawl_html(crawl), "crawl")
+                }
+            }
+        }
+    }
+    if val.get_view("cells") is .Some(c_v) {
+        if c_v.is_array() {
+            return (render_matrix_html(val), "matrix")
+        }
+    }
+    fail iosmux.core.IosmuxError.Parse {
+        context: "report",
+        detail: "unrecognized report JSON: expected a FlowRunReport (`flow_name` + `steps`), multi-device `iosmux run --json` output (`reports`), CrawlReport (`screens` + `transitions`), or MatrixReport (`cells`)",
+    }
+}

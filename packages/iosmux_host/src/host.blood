@@ -1,0 +1,2357 @@
+namespace iosmux.host
+
+const CMD_TIMEOUT_SECS: u64 = 60u64
+const PROBE_TIMEOUT_SECS: u64 = 8u64
+const QMP_IO_TIMEOUT_SECS: u64 = 10u64
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum HostState {
+    Running,
+    Paused,
+    Stopped,
+    Unknown,
+}
+
+pub fn HostState.as_str(s: HostState) -> str {
+    match s {
+        .Running => "running",
+        .Paused => "paused",
+        .Stopped => "stopped",
+        .Unknown => "unknown",
+    }
+}
+
+impl std.Show for HostState {
+    fn show(x: Self, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct HostStatusReport {
+    pub host_id: str,
+    pub provider: iosmux.core.HostProviderKind,
+    pub state: HostState,
+    pub ssh_ready: Option<bool> = .None,
+    pub detail: str,
+    pub latency_ms: u64,
+    pub checked_at: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct HostActionResult {
+    pub host_id: str,
+    pub provider: iosmux.core.HostProviderKind,
+    pub action: str,
+    pub ok: bool,
+    pub detail: str,
+    pub elapsed_ms: u64,
+}
+
+/// Validate snapshot / clone / VM identifiers against shell or monitor injection.
+pub fn validate_safe_identifier(label: str, value: str) fails { iosmux.core.IosmuxError } {
+    let trimmed = value.trim()
+    if trimmed.is_empty() || trimmed.len() > 64u64 {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "$label must be 1..=64 characters, got `$value`",
+        }
+    }
+    let bs: [u8] = trimmed
+    for b in bs {
+        let ok = iosmux.core.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
+        if !ok {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "$label contains unsafe characters (allowed: A-Z, a-z, 0-9, '-', '_', '.'): `$value`",
+            }
+        }
+    }
+}
+
+pub fn shell_quote(s: str) -> str {
+    iosmux.core.shell.shell_escape(s)
+}
+
+priv fn elapsed_ms_since(start_ns: i64) -> u64 needs { iosmux.sys.Native } {
+    let diff = iosmux.sys.now_monotonic_ns() - start_ns
+    if diff <= 0i64 { 0u64 } else { (diff / 1_000_000i64).to_u64() }
+}
+
+priv fn non_blank(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => {
+            if s.trim().is_empty() { .None } else { .Some(s.clone()) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn run_cmd(
+    program: str,
+    args: Vec<str>,
+    timeout_secs: u64,
+) -> iosmux.core.shell.CmdOutput needs { std.sys.Process } fails { iosmux.core.IosmuxError } {
+    iosmux.core.shell.run_cmd_timeout(program, args, [], .None, timeout_secs)?
+}
+
+priv fn run_provider_shell(
+    provider_ssh: Option<str>,
+    script: str,
+    timeout_secs: u64,
+) -> iosmux.core.shell.CmdOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if non_blank(provider_ssh) is .Some(raw_target) {
+        let target = iosmux.core.shell.validate_ssh_host(raw_target)?
+        let control_dir = iosmux.core.shell.ensure_ssh_control_dir()
+        let args = iosmux.core.shell.build_ssh_multiplex_args(
+            control_dir,
+            target,
+            script,
+            iosmux.core.shell.DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        )
+        run_cmd("ssh", args, timeout_secs)?
+    } else {
+        run_cmd("sh", ["-c", script.clone()], timeout_secs)?
+    }
+}
+
+priv fn probe_ssh(
+    ssh_target: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let target = try { iosmux.core.shell.validate_ssh_host(ssh_target)? } catch {
+        _ => return false
+    }
+    let control_dir = iosmux.core.shell.ensure_ssh_control_dir()
+    let args = iosmux.core.shell.build_ssh_multiplex_args(control_dir, target, "true", 5u64)
+    try {
+        let out = run_cmd("ssh", args, PROBE_TIMEOUT_SECS)?
+        out.exit_code == 0i32
+    } catch {
+        _ => false
+    }
+}
+
+priv fn wait_for_ssh(
+    cfg: iosmux.core.HostConfig,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if !(cfg.transport is .Ssh) {
+        return true
+    }
+    let target = match cfg.ssh_target {
+        .Some(t) => t.clone(),
+        .None => return false,
+    }
+    let timeout_secs = if cfg.boot_timeout_secs < 10u64 { 10u64 } else { cfg.boot_timeout_secs }
+    let deadline_ns = iosmux.sys.now_monotonic_ns() + (timeout_secs * 1_000_000_000u64).to_i64()
+    while iosmux.sys.now_monotonic_ns() < deadline_ns {
+        if probe_ssh(target) {
+            return true
+        }
+        iosmux.sys.sleep_ms(2000u64)
+    }
+    fail iosmux.core.IosmuxError.Timeout {
+        cmd: "wait_for_ssh($target)",
+        timeout_secs,
+    }
+}
+
+priv fn output_summary(out: iosmux.core.shell.CmdOutput) -> str {
+    let stdout = out.stdout.trim()
+    let stderr = out.stderr.trim()
+    if !stdout.is_empty() && stderr.is_empty() {
+        stdout
+    } else if stdout.is_empty() && !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() && !stderr.is_empty() {
+        "$stdout | $stderr"
+    } else {
+        "exit ${out.exit_code}"
+    }
+}
+
+priv fn unsupported(driver: str, op: str) -> iosmux.core.IosmuxError {
+    iosmux.core.IosmuxError.Unsupported {
+        driver: driver.clone(),
+        op: op.clone(),
+    }
+}
+
+priv fn cmd_failed(cmd: str, out: iosmux.core.shell.CmdOutput) -> iosmux.core.IosmuxError {
+    iosmux.core.IosmuxError.CommandFailed {
+        cmd: cmd.clone(),
+        stderr: output_summary(out),
+    }
+}
+
+priv fn first_line(s: str) -> str {
+    let lines = s.lines()
+    if lines.is_empty() {
+        s.trim()
+    } else {
+        lines[0u64].trim()
+    }
+}
+
+// ============================================================================
+// QEMU Machine Protocol (QMP) client over Unix domain socket
+// ============================================================================
+
+pub struct QmpClient {
+    pub socket_path: str,
+    pub io_timeout_secs: u64 = QMP_IO_TIMEOUT_SECS,
+}
+
+pub fn QmpClient.new(socket_path: str) -> QmpClient {
+    QmpClient {
+        socket_path: socket_path.clone(),
+        io_timeout_secs: QMP_IO_TIMEOUT_SECS,
+    }
+}
+
+priv fn errno_desc(rc: i64) -> str {
+    let code = if rc < 0i64 { -rc } else { rc }
+    if code == 13i64 {
+        "Permission denied (os error 13)"
+    } else if code == 2i64 {
+        "No such file or directory (os error 2)"
+    } else if code == 111i64 {
+        "Connection refused (os error 111)"
+    } else if code == 110i64 || code == 11i64 {
+        "Timed out (os error $code)"
+    } else {
+        "os error $code"
+    }
+}
+
+priv fn qmp_read_line(
+    fd: i32,
+    mut buf: Vec<u8>,
+    deadline_ns: i64,
+    timeout_secs: u64,
+    cmd_tag: str,
+) -> str needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let chunk = iosmux.sys.zero_bytes(4096u64)
+    loop {
+        // Scan existing buffered bytes for '\n'
+        let nl_pos: Option<u64> = .None
+        for i in 0u64..buf.len() {
+            if buf[i] == 10u8 {
+                nl_pos = .Some(i)
+                break
+            }
+        }
+        if nl_pos is .Some(pos) {
+            let line_bytes: Vec<u8> = Vec.with_capacity<u8>(pos + 1u64)
+            for i in 0u64..(pos + 1u64) {
+                line_bytes.push(buf[i])
+            }
+            let rem_start = pos + 1u64
+            let rem: Vec<u8> = Vec.with_capacity<u8>(buf.len() - rem_start)
+            for i in rem_start..buf.len() {
+                rem.push(buf[i])
+            }
+            buf = move rem
+            let text = try { std.text.from_utf8(line_bytes)? } catch {
+                std.Malformed { .. } => fail iosmux.core.IosmuxError.Qmp {
+                    msg: "invalid UTF-8 reading $cmd_tag",
+                }
+            }
+            return text
+        }
+        if iosmux.sys.now_monotonic_ns() >= deadline_ns {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: cmd_tag.clone(),
+                timeout_secs,
+            }
+        }
+        let n = iosmux.sys.fd_read_some(fd, mut chunk)
+        if n == 0i64 {
+            if buf.is_empty() {
+                fail iosmux.core.IosmuxError.Qmp {
+                    msg: "EOF reading $cmd_tag",
+                }
+            }
+            let line_bytes = std.mem.replace(mut buf, [])
+            let text = try { std.text.from_utf8(line_bytes)? } catch {
+                std.Malformed { .. } => fail iosmux.core.IosmuxError.Qmp {
+                    msg: "invalid UTF-8 reading $cmd_tag",
+                }
+            }
+            return text
+        }
+        if n < 0i64 {
+            if n == -11i64 || n == -110i64 {
+                fail iosmux.core.IosmuxError.Timeout {
+                    cmd: cmd_tag.clone(),
+                    timeout_secs,
+                }
+            }
+            let desc = errno_desc(n)
+            fail iosmux.core.IosmuxError.Qmp {
+                msg: "read $cmd_tag: $desc",
+            }
+        }
+        let nu = n.to_u64()
+        for i in 0u64..nu {
+            buf.push(chunk[i])
+        }
+    }
+}
+
+priv fn qmp_read_response(
+    fd: i32,
+    mut buf: Vec<u8>,
+    deadline_ns: i64,
+    timeout_secs: u64,
+    cmd: str,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    loop {
+        let line = qmp_read_line(fd, mut buf, deadline_ns, timeout_secs, "qmp:$cmd:response")?
+        let trimmed = line.trim()
+        let val = try { std.json.Value.parse(trimmed)? } catch {
+            std.json.Bad { expected, .. } => fail iosmux.core.IosmuxError.Qmp {
+                msg: "invalid QMP JSON `$trimmed`: expected $expected",
+            }
+        }
+        if val.get_view("event") is .Some(_) {
+            continue
+        }
+        return val
+    }
+}
+
+priv fn qmp_write_str(
+    fd: i32,
+    payload: str,
+    timeout_secs: u64,
+    cmd_tag: str,
+) needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let bs: [u8] = payload
+    let rc = iosmux.sys.fd_write_all(fd, bs)
+    if rc < 0i64 {
+        if rc == -11i64 || rc == -110i64 {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: cmd_tag.clone(),
+                timeout_secs,
+            }
+        }
+        let desc = errno_desc(rc)
+        fail iosmux.core.IosmuxError.Qmp {
+            msg: "write $cmd_tag: $desc",
+        }
+    }
+}
+
+pub fn QmpClient.execute(
+    c: QmpClient,
+    command: str,
+    arguments: Option<std.json.Value>,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let timeout_secs = if c.io_timeout_secs == 0u64 { QMP_IO_TIMEOUT_SECS } else { c.io_timeout_secs }
+    let timeout_ms = (timeout_secs * 1000u64).to_i32()
+    let fd = iosmux.sys.unix_connect(c.socket_path, timeout_ms)
+    if fd < 0i32 {
+        if fd == -110i32 || fd == -11i32 {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: "qmp:$command:connect",
+                timeout_secs,
+            }
+        }
+        let desc = errno_desc(fd.to_i64())
+        fail iosmux.core.IosmuxError.Qmp {
+            msg: "connect ${c.socket_path}: $desc",
+        }
+    }
+    defer { let _ = iosmux.sys.close_raw(fd) }
+
+    let buf: Vec<u8> = []
+    let deadline_ns = iosmux.sys.now_monotonic_ns() + (timeout_secs * 1_000_000_000u64).to_i64()
+
+    // Read QMP greeting
+    let _greeting = qmp_read_line(fd, mut buf, deadline_ns, timeout_secs, "qmp:$command:greeting")?
+
+    // Negotiate qmp_capabilities
+    qmp_write_str(fd, "{\"execute\":\"qmp_capabilities\"}\r\n", timeout_secs, "qmp:$command:caps_write")?
+    let _caps_resp = qmp_read_response(fd, mut buf, deadline_ns, timeout_secs, "qmp_capabilities")?
+
+    // Send command
+    let req = match arguments {
+        .Some(args) => iosmux.core.json_obj([
+            ("execute", iosmux.core.json_str(command)),
+            ("arguments", args.clone()),
+        ]),
+        .None => iosmux.core.json_obj([
+            ("execute", iosmux.core.json_str(command)),
+        ]),
+    }
+    let payload = "${req.encode()}\r\n"
+    qmp_write_str(fd, payload, timeout_secs, "qmp:$command:write")?
+
+    let resp = qmp_read_response(fd, mut buf, deadline_ns, timeout_secs, command)?
+    if resp.get_view("error") is .Some(err_v) {
+        let err_txt = err_v.encode()
+        fail iosmux.core.IosmuxError.Qmp {
+            msg: "QMP $command error: $err_txt",
+        }
+    }
+    try { resp.get("return")? } catch {
+        std.NotFound { .. } => std.json.Value.Null
+    }
+}
+
+pub fn QmpClient.query_state(
+    c: QmpClient,
+) -> (HostState, str) needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let val = c.execute("query-status", .None)?
+    let running = iosmux.core.json_get_bool(val, "running") ?? false
+    let status = iosmux.core.json_get_str(val, "status") ?? "unknown"
+    let state = if running {
+        HostState.Running
+    } else if iosmux.core.eq_ignore_ascii_case(status, "paused")
+        || iosmux.core.eq_ignore_ascii_case(status, "suspended")
+        || iosmux.core.eq_ignore_ascii_case(status, "prelaunch")
+    {
+        HostState.Paused
+    } else if iosmux.core.eq_ignore_ascii_case(status, "shutdown") {
+        HostState.Stopped
+    } else {
+        HostState.Unknown
+    }
+    (state, "qmp status=$status running=$running")
+}
+
+pub fn QmpClient.hmp(
+    c: QmpClient,
+    command_line: str,
+) -> str needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args = iosmux.core.json_obj([
+        ("command-line", iosmux.core.json_str(command_line)),
+    ])
+    let val = c.execute("human-monitor-command", .Some(args))?
+    match val.as_str() {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+}
+
+// ============================================================================
+// 1. StaticHostProvider (bare-metal / pre-provisioned SSH or local host)
+// ============================================================================
+
+pub struct StaticHostProvider {
+    pub id: str,
+    pub cfg: iosmux.core.HostConfig,
+}
+
+pub fn StaticHostProvider.new(id: str, cfg: iosmux.core.HostConfig) -> StaticHostProvider {
+    StaticHostProvider { id: id.clone(), cfg: cfg.clone() }
+}
+
+pub fn StaticHostProvider.host_id(p: StaticHostProvider) -> str {
+    p.id.clone()
+}
+
+pub fn StaticHostProvider.kind(_p: StaticHostProvider) -> iosmux.core.HostProviderKind {
+    .Static
+}
+
+pub fn StaticHostProvider.status(
+    p: StaticHostProvider,
+) -> HostStatusReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let state: HostState = .Running
+    let ssh_ready: Option<bool> = .None
+    let detail: str = "local static host"
+    match p.cfg.transport {
+        .Local => {}
+        .Ssh => {
+            let target = match p.cfg.ssh_target {
+                .Some(t) => t.clone(),
+                .None => p.id.clone(),
+            }
+            let ok = probe_ssh(target)
+            state = if ok { .Running } else { .Stopped }
+            ssh_ready = .Some(ok)
+            detail = if ok { "ssh `$target` reachable" } else { "ssh `$target` unreachable" }
+        }
+    }
+    HostStatusReport {
+        host_id: p.id.clone(),
+        provider: .Static,
+        state,
+        ssh_ready,
+        detail,
+        latency_ms: elapsed_ms_since(started),
+        checked_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn StaticHostProvider.up(_p: StaticHostProvider, _wait_ssh: bool) -> HostActionResult fails { iosmux.core.IosmuxError } {
+    fail unsupported(
+        "static",
+        "host up (configure provider = \"proxmox\" | \"macbox\" | \"tart\" | \"qemu\" | \"custom\")",
+    )
+}
+
+pub fn StaticHostProvider.park(_p: StaticHostProvider) -> HostActionResult fails { iosmux.core.IosmuxError } {
+    fail unsupported("static", "host park")
+}
+
+pub fn StaticHostProvider.stop(_p: StaticHostProvider, _force: bool) -> HostActionResult fails { iosmux.core.IosmuxError } {
+    fail unsupported("static", "host stop")
+}
+
+pub fn StaticHostProvider.snapshot(_p: StaticHostProvider, _name: str) -> HostActionResult fails { iosmux.core.IosmuxError } {
+    fail unsupported("static", "host snapshot")
+}
+
+pub fn StaticHostProvider.rollback(_p: StaticHostProvider, _name: str) -> HostActionResult fails { iosmux.core.IosmuxError } {
+    fail unsupported("static", "host rollback")
+}
+
+pub fn StaticHostProvider.clone_from_template(_p: StaticHostProvider, _new_id: str) -> HostActionResult fails { iosmux.core.IosmuxError } {
+    fail unsupported("static", "host clone")
+}
+
+pub fn StaticHostProvider.destroy(_p: StaticHostProvider) -> HostActionResult fails { iosmux.core.IosmuxError } {
+    fail unsupported("static", "host destroy")
+}
+
+// ============================================================================
+// 2. ProxmoxHostProvider (Proxmox VE `qm` over SSH or local PVE node)
+// ============================================================================
+
+pub struct ProxmoxHostProvider {
+    pub id: str,
+    pub cfg: iosmux.core.HostConfig,
+}
+
+pub fn ProxmoxHostProvider.new(id: str, cfg: iosmux.core.HostConfig) -> ProxmoxHostProvider {
+    ProxmoxHostProvider { id: id.clone(), cfg: cfg.clone() }
+}
+
+pub fn ProxmoxHostProvider.host_id(p: ProxmoxHostProvider) -> str {
+    p.id.clone()
+}
+
+pub fn ProxmoxHostProvider.kind(_p: ProxmoxHostProvider) -> iosmux.core.HostProviderKind {
+    .Proxmox
+}
+
+priv fn proxmox_require_vmid(p: ProxmoxHostProvider) -> u32 fails { iosmux.core.IosmuxError } {
+    match p.cfg.vmid {
+        .Some(v) => v,
+        .None => fail iosmux.core.IosmuxError.Config {
+            msg: "proxmox host `${p.id}` requires `vmid`",
+        },
+    }
+}
+
+priv fn proxmox_run_qm(
+    p: ProxmoxHostProvider,
+    qm_args: str,
+) -> iosmux.core.shell.CmdOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_provider_shell(p.cfg.provider_ssh_target, "qm $qm_args", CMD_TIMEOUT_SECS)?
+}
+
+pub fn parse_proxmox_qm_status(stdout: str) -> HostState {
+    let lower = iosmux.core.ascii_lower(stdout)
+    if lower.contains("status: running") {
+        .Running
+    } else if lower.contains("status: paused") || lower.contains("status: suspended") {
+        .Paused
+    } else if lower.contains("status: stopped") {
+        .Stopped
+    } else {
+        .Unknown
+    }
+}
+
+pub fn ProxmoxHostProvider.status(
+    p: ProxmoxHostProvider,
+) -> HostStatusReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vmid = proxmox_require_vmid(p)?
+    let out = proxmox_run_qm(p, "status $vmid --verbose")?
+    let summary = output_summary(out)
+    let state = if out.exit_code == 0i32 {
+        parse_proxmox_qm_status(out.stdout)
+    } else {
+        HostState.Unknown
+    }
+    let ssh_ready: Option<bool> = if p.cfg.transport is .Ssh {
+        match p.cfg.ssh_target {
+            .Some(target) => .Some(state is .Running && probe_ssh(target)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let node_tag = match p.cfg.pve_node {
+        .Some(n) => "node=$n ",
+        .None => "",
+    }
+    let fl = first_line(summary)
+    HostStatusReport {
+        host_id: p.id.clone(),
+        provider: .Proxmox,
+        state,
+        ssh_ready,
+        detail: "${node_tag}vmid=$vmid ($fl)",
+        latency_ms: elapsed_ms_since(started),
+        checked_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn ProxmoxHostProvider.up(
+    p: ProxmoxHostProvider,
+    wait_ssh: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vmid = proxmox_require_vmid(p)?
+    let st = p.status()?
+    let ok: bool = true
+    let detail: str = ""
+    match st.state {
+        .Running => {
+            ok = true
+            detail = "vmid=$vmid already running"
+        }
+        .Paused => {
+            let out = proxmox_run_qm(p, "resume $vmid")?
+            ok = out.exit_code == 0i32
+            detail = output_summary(out)
+        }
+        _ => {
+            let out = proxmox_run_qm(p, "start $vmid")?
+            ok = out.exit_code == 0i32
+            detail = output_summary(out)
+        }
+    }
+    if !ok {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "qm start/resume $vmid",
+            stderr: detail,
+        }
+    }
+    if wait_ssh && p.cfg.transport is .Ssh {
+        let _ = wait_for_ssh(p.cfg)?
+        detail.push("; ssh ready")
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Proxmox,
+        action: "up",
+        ok: true,
+        detail,
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn ProxmoxHostProvider.park(
+    p: ProxmoxHostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vmid = proxmox_require_vmid(p)?
+    let args = if p.cfg.park_to_disk {
+        "suspend $vmid --todisk 1"
+    } else {
+        "suspend $vmid"
+    }
+    let out = proxmox_run_qm(p, args)?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("qm $args", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Proxmox,
+        action: "park",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn ProxmoxHostProvider.stop(
+    p: ProxmoxHostProvider,
+    force: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vmid = proxmox_require_vmid(p)?
+    let sub = if force { "stop" } else { "shutdown" }
+    let out = proxmox_run_qm(p, "$sub $vmid")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("qm $sub $vmid", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Proxmox,
+        action: "stop",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn ProxmoxHostProvider.snapshot(
+    p: ProxmoxHostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    validate_safe_identifier("snapshot", name)?
+    let vmid = proxmox_require_vmid(p)?
+    let out = proxmox_run_qm(p, "snapshot $vmid $name")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("qm snapshot $vmid $name", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Proxmox,
+        action: "snapshot:$name",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn ProxmoxHostProvider.rollback(
+    p: ProxmoxHostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    validate_safe_identifier("snapshot", name)?
+    let vmid = proxmox_require_vmid(p)?
+    let out = proxmox_run_qm(p, "rollback $vmid $name")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("qm rollback $vmid $name", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Proxmox,
+        action: "rollback:$name",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn ProxmoxHostProvider.clone_from_template(
+    p: ProxmoxHostProvider,
+    new_id: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let parsed_u64 = try { std.num.parse_u64(new_id.trim())? } catch {
+        _ => fail iosmux.core.IosmuxError.Config {
+            msg: "proxmox clone target `$new_id` must be a numeric VMID",
+        }
+    }
+    if parsed_u64 > 4294967295u64 {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "proxmox clone target `$new_id` must be a numeric VMID",
+        }
+    }
+    let new_vmid = parsed_u64.to_u32()
+    let template_vmid = match p.cfg.template_vmid {
+        .Some(v) => v,
+        .None => match p.cfg.vmid {
+            .Some(v) => v,
+            .None => fail iosmux.core.IosmuxError.Config {
+                msg: "proxmox host `${p.id}` requires `template_vmid` or `vmid` to clone",
+            },
+        },
+    }
+    let qname = shell_quote("${p.id}-$new_vmid")
+    let out = proxmox_run_qm(p, "clone $template_vmid $new_vmid --full 0 --name $qname")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("qm clone $template_vmid $new_vmid", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Proxmox,
+        action: "clone:$template_vmid->$new_vmid",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn ProxmoxHostProvider.destroy(
+    p: ProxmoxHostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vmid = proxmox_require_vmid(p)?
+    let out = proxmox_run_qm(p, "destroy $vmid --purge")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("qm destroy $vmid", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Proxmox,
+        action: "destroy",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+// ============================================================================
+// 3. MacboxHostProvider (local Docker + KVM `reims-ctl` macOS VM + QMP socket)
+// ============================================================================
+
+pub struct MacboxHostProvider {
+    pub id: str,
+    pub cfg: iosmux.core.HostConfig,
+}
+
+pub fn MacboxHostProvider.new(id: str, cfg: iosmux.core.HostConfig) -> MacboxHostProvider {
+    MacboxHostProvider { id: id.clone(), cfg: cfg.clone() }
+}
+
+pub fn MacboxHostProvider.host_id(p: MacboxHostProvider) -> str {
+    p.id.clone()
+}
+
+pub fn MacboxHostProvider.kind(_p: MacboxHostProvider) -> iosmux.core.HostProviderKind {
+    .Macbox
+}
+
+priv fn macbox_container_name(p: MacboxHostProvider) -> str {
+    match non_blank(p.cfg.container_name) {
+        .Some(c) => c,
+        .None => "macbox",
+    }
+}
+
+priv fn macbox_qmp_socket(p: MacboxHostProvider) -> Option<str> needs { std.sys.Env } {
+    if non_blank(p.cfg.qmp_socket) is .Some(sock) {
+        return .Some(sock)
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => .Some("$home/.local/share/macbox/home/.local/share/reims-ctl/vms/mac/qmp.sock"),
+        .None => .None,
+    }
+}
+
+priv fn macbox_docker_state(p: MacboxHostProvider) -> Option<str> needs { std.sys.Process } {
+    let cname = macbox_container_name(p)
+    try {
+        let out = run_cmd("docker", ["inspect", "-f", "{{.State.Status}}", cname], PROBE_TIMEOUT_SECS)?
+        if out.exit_code == 0i32 {
+            .Some(out.stdout.trim())
+        } else {
+            .None
+        }
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn MacboxHostProvider.status(
+    p: MacboxHostProvider,
+) -> HostStatusReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let details: Vec<str> = []
+    let state: HostState = .Unknown
+
+    if macbox_qmp_socket(p) is .Some(sock) {
+        if std.sys.Fs.exists(sock) ?? false {
+            try {
+                let (q_state, q_detail) = QmpClient.new(sock).query_state()?
+                state = q_state
+                details.push(move q_detail)
+            } catch {
+                e => {
+                    let msg = iosmux.core.IosmuxError.to_string(e)
+                    if msg.contains("Permission denied") {
+                        details.push("qmp=root-only")
+                    } else {
+                        details.push("qmp=$msg")
+                    }
+                }
+            }
+        }
+    }
+
+    if macbox_docker_state(p) is .Some(d_state) {
+        let cname = macbox_container_name(p)
+        details.push("docker($cname)=$d_state")
+        if state is .Unknown {
+            state = match d_state {
+                "running" => .Running,
+                "paused" => .Paused,
+                "exited" | "created" | "dead" => .Stopped,
+                _ => .Unknown,
+            }
+        }
+    }
+
+    let ssh_ready: Option<bool> = if p.cfg.transport is .Ssh {
+        match p.cfg.ssh_target {
+            .Some(target) => {
+                let ok = probe_ssh(target)
+                let label = if ok { "ok" } else { "down" }
+                details.push("ssh($target)=$label")
+                if state is .Unknown && ok {
+                    state = .Running
+                }
+                .Some(ok)
+            }
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let detail = if details.is_empty() {
+        "macbox container and qmp socket not detected"
+    } else {
+        std.text.join(details, " · ")
+    }
+
+    HostStatusReport {
+        host_id: p.id.clone(),
+        provider: .Macbox,
+        state,
+        ssh_ready,
+        detail,
+        latency_ms: elapsed_ms_since(started),
+        checked_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn MacboxHostProvider.up(
+    p: MacboxHostProvider,
+    wait_ssh: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let steps: Vec<str> = []
+    let cname = macbox_container_name(p)
+
+    if macbox_docker_state(p) is .Some(d_state) {
+        if d_state != "running" {
+            let subcmd = if d_state == "paused" { "unpause" } else { "start" }
+            let verb = if d_state == "paused" { "unpaused" } else { "started" }
+            let out = run_cmd("docker", [subcmd.clone(), cname.clone()], CMD_TIMEOUT_SECS)?
+            if out.exit_code != 0i32 {
+                fail cmd_failed("docker $subcmd $cname", out)
+            }
+            steps.push("docker $verb `$cname`")
+        }
+    }
+
+    if macbox_qmp_socket(p) is .Some(sock) {
+        if std.sys.Fs.exists(sock) ?? false {
+            let is_paused = try {
+                let (q_state, _q_detail) = QmpClient.new(sock).query_state()?
+                q_state is .Paused
+            } catch {
+                _ => false
+            }
+            if is_paused {
+                let _ = QmpClient.new(sock).execute("cont", .None)?
+                steps.push("qmp resumed (cont)")
+            }
+        }
+    }
+
+    if wait_ssh && p.cfg.transport is .Ssh {
+        let _ = wait_for_ssh(p.cfg)?
+        steps.push("ssh ready")
+    }
+
+    if steps.is_empty() {
+        steps.push("macbox already running")
+    }
+
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Macbox,
+        action: "up",
+        ok: true,
+        detail: std.text.join(steps, "; "),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn MacboxHostProvider.park(
+    p: MacboxHostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    if macbox_qmp_socket(p) is .Some(sock) {
+        if std.sys.Fs.exists(sock) ?? false {
+            let qmp_ok = try {
+                let _ = QmpClient.new(sock).execute("stop", .None)?
+                true
+            } catch {
+                e => {
+                    let msg = iosmux.core.IosmuxError.to_string(e)
+                    if msg.contains("Permission denied") {
+                        // Fall back to `docker pause` when the QMP socket is root-owned inside the container.
+                        false
+                    } else {
+                        fail e
+                    }
+                }
+            }
+            if qmp_ok {
+                return HostActionResult {
+                    host_id: p.id.clone(),
+                    provider: .Macbox,
+                    action: "park",
+                    ok: true,
+                    detail: "qmp VM paused via $sock",
+                    elapsed_ms: elapsed_ms_since(started),
+                }
+            }
+        }
+    }
+    let cname = macbox_container_name(p)
+    let out = run_cmd("docker", ["pause", cname.clone()], CMD_TIMEOUT_SECS)?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("docker pause $cname", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Macbox,
+        action: "park",
+        ok: true,
+        detail: "docker paused `$cname`",
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn MacboxHostProvider.stop(
+    p: MacboxHostProvider,
+    force: bool,
+) -> HostActionResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let sub = if force { "kill" } else { "stop" }
+    let cname = macbox_container_name(p)
+    let out = run_cmd("docker", [sub.clone(), cname.clone()], CMD_TIMEOUT_SECS)?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("docker $sub $cname", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Macbox,
+        action: "stop",
+        ok: true,
+        detail: "docker $sub `$cname`",
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn MacboxHostProvider.snapshot(
+    p: MacboxHostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    validate_safe_identifier("snapshot", name)?
+    let .Some(sock) = macbox_qmp_socket(p) else {
+        fail iosmux.core.IosmuxError.Qmp { msg: "macbox qmp_socket not configured" }
+    }
+    let out = QmpClient.new(sock).hmp("savevm $name")?
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Macbox,
+        action: "snapshot:$name",
+        ok: true,
+        detail: if out.is_empty() { "savevm `$name` complete" } else { out },
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn MacboxHostProvider.rollback(
+    p: MacboxHostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    validate_safe_identifier("snapshot", name)?
+    let .Some(sock) = macbox_qmp_socket(p) else {
+        fail iosmux.core.IosmuxError.Qmp { msg: "macbox qmp_socket not configured" }
+    }
+    let out = QmpClient.new(sock).hmp("loadvm $name")?
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Macbox,
+        action: "rollback:$name",
+        ok: true,
+        detail: if out.is_empty() { "loadvm `$name` complete" } else { out },
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn MacboxHostProvider.clone_from_template(_p: MacboxHostProvider, _new_id: str) -> HostActionResult fails { iosmux.core.IosmuxError } {
+    fail unsupported("macbox", "host clone (use Proxmox or Tart for template clones)")
+}
+
+pub fn MacboxHostProvider.destroy(_p: MacboxHostProvider) -> HostActionResult fails { iosmux.core.IosmuxError } {
+    fail unsupported("macbox", "host destroy (refusing to delete local macbox disk; remove manually)")
+}
+
+// ============================================================================
+// 4. TartHostProvider (Apple Silicon Virtualization.framework via Cirrus `tart`)
+// ============================================================================
+
+pub struct TartHostProvider {
+    pub id: str,
+    pub cfg: iosmux.core.HostConfig,
+}
+
+pub fn TartHostProvider.new(id: str, cfg: iosmux.core.HostConfig) -> TartHostProvider {
+    TartHostProvider { id: id.clone(), cfg: cfg.clone() }
+}
+
+pub fn TartHostProvider.host_id(p: TartHostProvider) -> str {
+    p.id.clone()
+}
+
+pub fn TartHostProvider.kind(_p: TartHostProvider) -> iosmux.core.HostProviderKind {
+    .Tart
+}
+
+priv fn tart_vm_name(p: TartHostProvider) -> str fails { iosmux.core.IosmuxError } {
+    match non_blank(p.cfg.vm_name) {
+        .Some(v) => v,
+        .None => fail iosmux.core.IosmuxError.Config {
+            msg: "tart host `${p.id}` requires `vm_name`",
+        },
+    }
+}
+
+priv fn tart_run(
+    p: TartHostProvider,
+    tart_args: str,
+) -> iosmux.core.shell.CmdOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_provider_shell(p.cfg.provider_ssh_target, "tart $tart_args", CMD_TIMEOUT_SECS)?
+}
+
+pub fn parse_tart_list_state(json_stdout: str, vm_name: str) -> Option<HostState> {
+    let .Some(val) = iosmux.core.json_parse_opt(json_stdout) else { return .None }
+    match val {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let .Some(name) = iosmux.core.json_get_str(item, "Name") else { continue }
+                if name == vm_name {
+                    let state_str = iosmux.core.ascii_lower(iosmux.core.json_get_str(item, "State") ?? "")
+                    let running = iosmux.core.json_get_bool(item, "Running") ?? false
+                    if running || state_str == "running" {
+                        return .Some(.Running)
+                    } else if state_str == "suspended" || state_str == "paused" {
+                        return .Some(.Paused)
+                    } else if state_str == "stopped" {
+                        return .Some(.Stopped)
+                    } else {
+                        return .Some(.Unknown)
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn TartHostProvider.status(
+    p: TartHostProvider,
+) -> HostStatusReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vm = tart_vm_name(p)?
+    let out = tart_run(p, "list --format json")?
+    let state = if out.exit_code == 0i32 {
+        parse_tart_list_state(out.stdout, vm) ?? HostState.Stopped
+    } else {
+        HostState.Unknown
+    }
+    let ssh_ready: Option<bool> = if p.cfg.transport is .Ssh {
+        match p.cfg.ssh_target {
+            .Some(target) => .Some(state is .Running && probe_ssh(target)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    HostStatusReport {
+        host_id: p.id.clone(),
+        provider: .Tart,
+        state,
+        ssh_ready,
+        detail: "tart vm `$vm` state=${state.as_str()}",
+        latency_ms: elapsed_ms_since(started),
+        checked_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn TartHostProvider.up(
+    p: TartHostProvider,
+    wait_ssh: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vm = tart_vm_name(p)?
+    validate_safe_identifier("vm_name", vm)?
+    let st = p.status()?
+    let detail = if st.state is .Running {
+        "tart vm `$vm` already running"
+    } else {
+        let qvm = shell_quote(vm)
+        let cmd = "nohup tart run --no-graphics $qvm </dev/null >/tmp/iosmux-tart-$vm.log 2>&1 &"
+        let out = run_provider_shell(p.cfg.provider_ssh_target, cmd, CMD_TIMEOUT_SECS)?
+        if out.exit_code != 0i32 {
+            fail cmd_failed(cmd, out)
+        }
+        "launched tart vm `$vm`"
+    }
+    if wait_ssh && p.cfg.transport is .Ssh {
+        let _ = wait_for_ssh(p.cfg)?
+        detail.push("; ssh ready")
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Tart,
+        action: "up",
+        ok: true,
+        detail,
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn TartHostProvider.park(
+    p: TartHostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vm = tart_vm_name(p)?
+    validate_safe_identifier("vm_name", vm)?
+    let qvm = shell_quote(vm)
+    let out = tart_run(p, "suspend $qvm")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("tart suspend $vm", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Tart,
+        action: "park",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn TartHostProvider.stop(
+    p: TartHostProvider,
+    _force: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vm = tart_vm_name(p)?
+    validate_safe_identifier("vm_name", vm)?
+    let qvm = shell_quote(vm)
+    let out = tart_run(p, "stop $qvm")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("tart stop $vm", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Tart,
+        action: "stop",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn TartHostProvider.snapshot(
+    p: TartHostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vm = tart_vm_name(p)?
+    validate_safe_identifier("vm_name", vm)?
+    validate_safe_identifier("snapshot", name)?
+    let snap_vm = "$vm-$name"
+    let qvm = shell_quote(vm)
+    let qsnap = shell_quote(snap_vm)
+    let out = tart_run(p, "clone $qvm $qsnap")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("tart clone $vm $snap_vm", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Tart,
+        action: "snapshot:$snap_vm",
+        ok: true,
+        detail: "APFS CoW clone created: `$snap_vm`",
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn TartHostProvider.rollback(
+    p: TartHostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vm = tart_vm_name(p)?
+    validate_safe_identifier("vm_name", vm)?
+    validate_safe_identifier("snapshot", name)?
+    let snap_vm = "$vm-$name"
+    let vm_q = shell_quote(vm)
+    let snap_q = shell_quote(snap_vm)
+    let script = "tart stop $vm_q >/dev/null 2>&1 || true; tart delete $vm_q && tart clone $snap_q $vm_q"
+    let out = run_provider_shell(p.cfg.provider_ssh_target, script, CMD_TIMEOUT_SECS)?
+    if out.exit_code != 0i32 {
+        fail cmd_failed(script, out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Tart,
+        action: "rollback:$snap_vm",
+        ok: true,
+        detail: "restored `$vm` from `$snap_vm`",
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn TartHostProvider.clone_from_template(
+    p: TartHostProvider,
+    new_id: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    validate_safe_identifier("new_id", new_id)?
+    let src = match non_blank(p.cfg.template_image) {
+        .Some(s) => s,
+        .None => match non_blank(p.cfg.vm_name) {
+            .Some(v) => v,
+            .None => fail iosmux.core.IosmuxError.Config {
+                msg: "tart host `${p.id}` requires `template_image` or `vm_name`",
+            },
+        },
+    }
+    let qsrc = shell_quote(src)
+    let qnew = shell_quote(new_id)
+    let out = tart_run(p, "clone $qsrc $qnew")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("tart clone $src $new_id", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Tart,
+        action: "clone:$src->$new_id",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn TartHostProvider.destroy(
+    p: TartHostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vm = tart_vm_name(p)?
+    validate_safe_identifier("vm_name", vm)?
+    let qvm = shell_quote(vm)
+    let out = tart_run(p, "delete $qvm")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("tart delete $vm", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Tart,
+        action: "destroy",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+// ============================================================================
+// 5. QemuHostProvider (direct QMP socket + optional launch_cmd: vphone/quickemu)
+// ============================================================================
+
+pub struct QemuHostProvider {
+    pub id: str,
+    pub cfg: iosmux.core.HostConfig,
+}
+
+pub fn QemuHostProvider.new(id: str, cfg: iosmux.core.HostConfig) -> QemuHostProvider {
+    QemuHostProvider { id: id.clone(), cfg: cfg.clone() }
+}
+
+pub fn QemuHostProvider.host_id(p: QemuHostProvider) -> str {
+    p.id.clone()
+}
+
+pub fn QemuHostProvider.kind(_p: QemuHostProvider) -> iosmux.core.HostProviderKind {
+    .Qemu
+}
+
+priv fn qemu_qmp_socket(p: QemuHostProvider) -> str fails { iosmux.core.IosmuxError } {
+    match non_blank(p.cfg.qmp_socket) {
+        .Some(s) => s,
+        .None => fail iosmux.core.IosmuxError.Config {
+            msg: "qemu host `${p.id}` requires `qmp_socket`",
+        },
+    }
+}
+
+priv fn launch_qemu_cold(
+    cfg: iosmux.core.HostConfig,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let .Some(cmd) = non_blank(cfg.launch_cmd) else {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "qemu VM is stopped and no `launch_cmd` is configured for cold start",
+        }
+    }
+    let out = run_provider_shell(cfg.provider_ssh_target, cmd, CMD_TIMEOUT_SECS)?
+    if out.exit_code != 0i32 {
+        fail cmd_failed(cmd, out)
+    }
+    let sum = output_summary(out)
+    "cold-launched via launch_cmd ($sum)"
+}
+
+pub fn QemuHostProvider.status(
+    p: QemuHostProvider,
+) -> HostStatusReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let sock = qemu_qmp_socket(p)?
+    let state: HostState = .Stopped
+    let detail: str = "qmp socket missing: $sock"
+    if std.sys.Fs.exists(sock) ?? false {
+        try {
+            let (q_state, q_detail) = QmpClient.new(sock).query_state()?
+            state = q_state
+            detail = q_detail
+        } catch {
+            e => {
+                let msg = iosmux.core.IosmuxError.to_string(e)
+                state = .Stopped
+                detail = "qmp unreachable: $msg"
+            }
+        }
+    }
+    let ssh_ready: Option<bool> = if p.cfg.transport is .Ssh {
+        match p.cfg.ssh_target {
+            .Some(target) => .Some(state is .Running && probe_ssh(target)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    HostStatusReport {
+        host_id: p.id.clone(),
+        provider: .Qemu,
+        state,
+        ssh_ready,
+        detail,
+        latency_ms: elapsed_ms_since(started),
+        checked_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn QemuHostProvider.up(
+    p: QemuHostProvider,
+    wait_ssh: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let sock = qemu_qmp_socket(p)?
+    let detail: str = ""
+    if std.sys.Fs.exists(sock) ?? false {
+        let qstate: Option<HostState> = try {
+            let (q_state, _q_detail) = QmpClient.new(sock).query_state()?
+            .Some(q_state)
+        } catch {
+            _ => .None
+        }
+        match qstate {
+            .Some(.Running) => {
+                detail = "qemu already running ($sock)"
+            }
+            .Some(.Paused) => {
+                let _ = QmpClient.new(sock).execute("cont", .None)?
+                detail = "qemu resumed via QMP cont ($sock)"
+            }
+            _ => {
+                detail = launch_qemu_cold(p.cfg)?
+            }
+        }
+    } else {
+        detail = launch_qemu_cold(p.cfg)?
+    }
+    if wait_ssh && p.cfg.transport is .Ssh {
+        let _ = wait_for_ssh(p.cfg)?
+        detail.push("; ssh ready")
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Qemu,
+        action: "up",
+        ok: true,
+        detail,
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn QemuHostProvider.park(
+    p: QemuHostProvider,
+) -> HostActionResult needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let sock = qemu_qmp_socket(p)?
+    let _ = QmpClient.new(sock).execute("stop", .None)?
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Qemu,
+        action: "park",
+        ok: true,
+        detail: "qemu paused via QMP stop ($sock)",
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn QemuHostProvider.stop(
+    p: QemuHostProvider,
+    force: bool,
+) -> HostActionResult needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let sock = qemu_qmp_socket(p)?
+    let cmd = if force { "quit" } else { "system_powerdown" }
+    let _ = QmpClient.new(sock).execute(cmd, .None)?
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Qemu,
+        action: "stop",
+        ok: true,
+        detail: "qemu `$cmd` sent ($sock)",
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn QemuHostProvider.snapshot(
+    p: QemuHostProvider,
+    name: str,
+) -> HostActionResult needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    validate_safe_identifier("snapshot", name)?
+    let sock = qemu_qmp_socket(p)?
+    let out = QmpClient.new(sock).hmp("savevm $name")?
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Qemu,
+        action: "snapshot:$name",
+        ok: true,
+        detail: if out.is_empty() { "savevm `$name` complete" } else { out },
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn QemuHostProvider.rollback(
+    p: QemuHostProvider,
+    name: str,
+) -> HostActionResult needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    validate_safe_identifier("snapshot", name)?
+    let sock = qemu_qmp_socket(p)?
+    let out = QmpClient.new(sock).hmp("loadvm $name")?
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Qemu,
+        action: "rollback:$name",
+        ok: true,
+        detail: if out.is_empty() { "loadvm `$name` complete" } else { out },
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn QemuHostProvider.clone_from_template(_p: QemuHostProvider, _new_id: str) -> HostActionResult fails { iosmux.core.IosmuxError } {
+    fail unsupported("qemu", "host clone (use qemu-img backing file or Proxmox/Tart)")
+}
+
+pub fn QemuHostProvider.destroy(
+    p: QemuHostProvider,
+) -> HostActionResult needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    p.stop(true)?
+}
+
+// ============================================================================
+// 6. CustomHostProvider (EC2 Mac, Orka, Corellium, Lume, UTM, Scaleway hooks)
+// ============================================================================
+
+pub struct CustomHostProvider {
+    pub id: str,
+    pub cfg: iosmux.core.HostConfig,
+}
+
+pub fn CustomHostProvider.new(id: str, cfg: iosmux.core.HostConfig) -> CustomHostProvider {
+    CustomHostProvider { id: id.clone(), cfg: cfg.clone() }
+}
+
+pub fn CustomHostProvider.host_id(p: CustomHostProvider) -> str {
+    p.id.clone()
+}
+
+pub fn CustomHostProvider.kind(_p: CustomHostProvider) -> iosmux.core.HostProviderKind {
+    .Custom
+}
+
+priv fn custom_render_hook(
+    p: CustomHostProvider,
+    template: str,
+    snapshot: Option<str>,
+    new_id: Option<str>,
+) -> str {
+    let s = template.replace("{host}", shell_quote(p.id))
+    if snapshot is .Some(snap) {
+        s = s.replace("{snapshot}", shell_quote(snap))
+    }
+    if new_id is .Some(nid) {
+        s = s.replace("{new_id}", shell_quote(nid))
+    }
+    s
+}
+
+priv fn custom_run_hook(
+    p: CustomHostProvider,
+    op: str,
+    template: Option<str>,
+    snapshot: Option<str>,
+    new_id: Option<str>,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let .Some(tmpl) = non_blank(template) else {
+        fail unsupported("custom", op)
+    }
+    let rendered = custom_render_hook(p, tmpl, snapshot, new_id)
+    let out = run_provider_shell(p.cfg.provider_ssh_target, rendered, CMD_TIMEOUT_SECS)?
+    if out.exit_code != 0i32 {
+        fail cmd_failed(rendered, out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Custom,
+        action: op.clone(),
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn CustomHostProvider.status(
+    p: CustomHostProvider,
+) -> HostStatusReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let state: HostState = .Unknown
+    let detail: str = "no status_cmd configured"
+    if p.cfg.status_cmd is .Some(tmpl) {
+        let rendered = custom_render_hook(p, tmpl, .None, .None)
+        let out = run_provider_shell(p.cfg.provider_ssh_target, rendered, PROBE_TIMEOUT_SECS)?
+        let text = output_summary(out)
+        let lower = iosmux.core.ascii_lower(text)
+        state = if out.exit_code != 0i32 {
+            .Stopped
+        } else if lower.contains("paused") || lower.contains("suspended") {
+            .Paused
+        } else if lower.contains("stopped") || lower.contains("terminated") {
+            .Stopped
+        } else {
+            .Running
+        }
+        detail = text
+    }
+    let ssh_ready: Option<bool> = if p.cfg.transport is .Ssh {
+        match p.cfg.ssh_target {
+            .Some(target) => .Some(probe_ssh(target)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    HostStatusReport {
+        host_id: p.id.clone(),
+        provider: .Custom,
+        state,
+        ssh_ready,
+        detail,
+        latency_ms: elapsed_ms_since(started),
+        checked_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn CustomHostProvider.up(
+    p: CustomHostProvider,
+    wait_ssh: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let res = custom_run_hook(p, "up", p.cfg.up_cmd, .None, .None)?
+    if wait_ssh && p.cfg.transport is .Ssh {
+        let _ = wait_for_ssh(p.cfg)?
+        res.detail.push("; ssh ready")
+    }
+    res
+}
+
+pub fn CustomHostProvider.park(
+    p: CustomHostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    custom_run_hook(p, "park", p.cfg.park_cmd, .None, .None)?
+}
+
+pub fn CustomHostProvider.stop(
+    p: CustomHostProvider,
+    _force: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    custom_run_hook(p, "stop", p.cfg.stop_cmd, .None, .None)?
+}
+
+pub fn CustomHostProvider.snapshot(
+    p: CustomHostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    validate_safe_identifier("snapshot", name)?
+    custom_run_hook(p, "snapshot", p.cfg.snapshot_cmd, .Some(name.clone()), .None)?
+}
+
+pub fn CustomHostProvider.rollback(
+    p: CustomHostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    validate_safe_identifier("snapshot", name)?
+    custom_run_hook(p, "rollback", p.cfg.rollback_cmd, .Some(name.clone()), .None)?
+}
+
+pub fn CustomHostProvider.clone_from_template(
+    p: CustomHostProvider,
+    new_id: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    validate_safe_identifier("new_id", new_id)?
+    custom_run_hook(p, "clone", p.cfg.clone_cmd, .None, .Some(new_id.clone()))?
+}
+
+pub fn CustomHostProvider.destroy(
+    p: CustomHostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    custom_run_hook(p, "destroy", p.cfg.destroy_cmd, .None, .None)?
+}
+
+// ============================================================================
+// 7. LumeHostProvider (`trycua/lume` Apple Silicon macOS/Linux VM manager)
+// ============================================================================
+
+pub struct LumeHostProvider {
+    pub id: str,
+    pub cfg: iosmux.core.HostConfig,
+}
+
+pub fn LumeHostProvider.new(id: str, cfg: iosmux.core.HostConfig) -> LumeHostProvider {
+    LumeHostProvider { id: id.clone(), cfg: cfg.clone() }
+}
+
+pub fn LumeHostProvider.host_id(p: LumeHostProvider) -> str {
+    p.id.clone()
+}
+
+pub fn LumeHostProvider.kind(_p: LumeHostProvider) -> iosmux.core.HostProviderKind {
+    .Lume
+}
+
+priv fn lume_vm_name(p: LumeHostProvider) -> str fails { iosmux.core.IosmuxError } {
+    match non_blank(p.cfg.vm_name) {
+        .Some(v) => v,
+        .None => fail iosmux.core.IosmuxError.Config {
+            msg: "lume host `${p.id}` requires `vm_name`",
+        },
+    }
+}
+
+priv fn lume_run(
+    p: LumeHostProvider,
+    args: str,
+) -> iosmux.core.shell.CmdOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_provider_shell(p.cfg.provider_ssh_target, "lume $args", CMD_TIMEOUT_SECS)?
+}
+
+pub fn parse_lume_ls_state(raw: str, vm_name: str) -> Option<HostState> {
+    let .Some(val) = iosmux.core.json_parse_opt(raw) else { return .None }
+    match val {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let name = iosmux.core.json_get_str(item, "name") ?? ""
+                if name == vm_name {
+                    let status = iosmux.core.ascii_lower(iosmux.core.json_get_str(item, "status") ?? "")
+                    return .Some(match status {
+                        "running" => HostState.Running,
+                        "paused" | "suspended" => HostState.Paused,
+                        "stopped" => HostState.Stopped,
+                        _ => HostState.Unknown,
+                    })
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn LumeHostProvider.status(
+    p: LumeHostProvider,
+) -> HostStatusReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vm = lume_vm_name(p)?
+    let out = lume_run(p, "ls --format json")?
+    let state = parse_lume_ls_state(out.stdout, vm) ?? HostState.Unknown
+    let ssh_ready: Option<bool> = if p.cfg.transport is .Ssh {
+        match p.cfg.ssh_target {
+            .Some(target) => .Some(state is .Running && probe_ssh(target)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    HostStatusReport {
+        host_id: p.id.clone(),
+        provider: .Lume,
+        state,
+        ssh_ready,
+        detail: "lume vm `$vm` -> ${state.as_str()}",
+        latency_ms: elapsed_ms_since(started),
+        checked_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn LumeHostProvider.up(
+    p: LumeHostProvider,
+    wait_ssh: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vm = lume_vm_name(p)?
+    validate_safe_identifier("vm_name", vm)?
+    let st = p.status()?
+    let detail = if st.state is .Running {
+        "lume vm `$vm` already running"
+    } else {
+        let qvm = shell_quote(vm)
+        let cmd = "nohup lume run $qvm --no-display </dev/null >/dev/null 2>&1 &"
+        let out = run_provider_shell(p.cfg.provider_ssh_target, cmd, CMD_TIMEOUT_SECS)?
+        if out.exit_code != 0i32 {
+            fail cmd_failed(cmd, out)
+        }
+        "launched lume vm `$vm`"
+    }
+    if wait_ssh && p.cfg.transport is .Ssh {
+        let _ = wait_for_ssh(p.cfg)?
+        detail.push("; ssh ready")
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Lume,
+        action: "up",
+        ok: true,
+        detail,
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn LumeHostProvider.park(
+    p: LumeHostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    p.stop(false)?
+}
+
+pub fn LumeHostProvider.stop(
+    p: LumeHostProvider,
+    _force: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vm = lume_vm_name(p)?
+    validate_safe_identifier("vm_name", vm)?
+    let qvm = shell_quote(vm)
+    let out = lume_run(p, "stop $qvm")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("lume stop $vm", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Lume,
+        action: "stop",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn LumeHostProvider.snapshot(
+    p: LumeHostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vm = lume_vm_name(p)?
+    validate_safe_identifier("vm_name", vm)?
+    validate_safe_identifier("snapshot", name)?
+    let qvm = shell_quote(vm)
+    let qname = shell_quote(name)
+    let out = lume_run(p, "clone $qvm $qname")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("lume clone $vm $name", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Lume,
+        action: "snapshot:$name",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn LumeHostProvider.rollback(p: LumeHostProvider, name: str) -> HostActionResult fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported {
+        driver: "lume:${p.id}",
+        op: "rollback($name) - clone from saved Lume image instead",
+    }
+}
+
+pub fn LumeHostProvider.clone_from_template(
+    p: LumeHostProvider,
+    new_id: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    validate_safe_identifier("new_id", new_id)?
+    let src = match non_blank(p.cfg.template_image) {
+        .Some(s) => s,
+        .None => match non_blank(p.cfg.vm_name) {
+            .Some(v) => v,
+            .None => fail iosmux.core.IosmuxError.Config {
+                msg: "lume host `${p.id}` requires `vm_name`",
+            },
+        },
+    }
+    let qsrc = shell_quote(src)
+    let qnew = shell_quote(new_id)
+    let out = lume_run(p, "clone $qsrc $qnew")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("lume clone $src $new_id", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Lume,
+        action: "clone:$src->$new_id",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn LumeHostProvider.destroy(
+    p: LumeHostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let vm = lume_vm_name(p)?
+    validate_safe_identifier("vm_name", vm)?
+    let qvm = shell_quote(vm)
+    let out = lume_run(p, "delete $qvm --force")?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("lume delete $vm", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .Lume,
+        action: "destroy",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+// ============================================================================
+// 8. AgentSimHostProvider (`Developing-Gamer/agent-sim` GPU-less Linux VM)
+// ============================================================================
+
+pub struct AgentSimHostProvider {
+    pub id: str,
+    pub cfg: iosmux.core.HostConfig,
+}
+
+pub fn AgentSimHostProvider.new(id: str, cfg: iosmux.core.HostConfig) -> AgentSimHostProvider {
+    AgentSimHostProvider { id: id.clone(), cfg: cfg.clone() }
+}
+
+pub fn AgentSimHostProvider.host_id(p: AgentSimHostProvider) -> str {
+    p.id.clone()
+}
+
+pub fn AgentSimHostProvider.kind(_p: AgentSimHostProvider) -> iosmux.core.HostProviderKind {
+    .AgentSim
+}
+
+priv fn agent_sim_run(
+    p: AgentSimHostProvider,
+    args: str,
+) -> iosmux.core.shell.CmdOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_provider_shell(p.cfg.provider_ssh_target, "agent-sim $args", CMD_TIMEOUT_SECS)?
+}
+
+/// Parse tab-separated `agent-sim status` output (`<name>\t<state>\t<model>`).
+pub fn parse_agent_sim_status(output: str, device_filter: Option<str>) -> HostState {
+    let filter = non_blank(device_filter)
+    let saw_any: bool = false
+    let saw_tabular: bool = false
+    let saw_running: bool = false
+    let saw_paused: bool = false
+
+    for line in output.lines() {
+        let cols = line.split("\t")
+        if cols.len() < 2u64 {
+            continue
+        }
+        saw_tabular = true
+        let col0 = cols[0u64].trim()
+        if filter is .Some(target) {
+            if col0 != target.trim() {
+                continue
+            }
+        }
+        saw_any = true
+        let st = iosmux.core.ascii_lower(cols[1u64].trim())
+        if st.contains("running") || st.contains("booted") || st.contains("ready") || st == "on" {
+            saw_running = true
+        } else if st.contains("paused") || st.contains("frozen") {
+            saw_paused = true
+        }
+    }
+
+    if saw_running {
+        .Running
+    } else if saw_paused {
+        .Paused
+    } else if saw_any {
+        .Stopped
+    } else if filter is .Some(_) || saw_tabular {
+        // Never fall back to scanning raw output when a specific device was requested
+        // (or tabular output was already parsed), so another device's state cannot leak.
+        .Stopped
+    } else {
+        let low = iosmux.core.ascii_lower(output)
+        if low.contains("running") || low.contains("ready") {
+            .Running
+        } else if low.contains("paused") {
+            .Paused
+        } else {
+            .Stopped
+        }
+    }
+}
+
+pub fn AgentSimHostProvider.status(
+    p: AgentSimHostProvider,
+) -> HostStatusReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let state: HostState = .Unknown
+    let detail: str = ""
+    try {
+        let o = agent_sim_run(p, "status")?
+        if o.exit_code == 0i32 {
+            let txt = o.stdout.trim()
+            state = parse_agent_sim_status(txt, p.cfg.vm_name)
+            detail = txt
+        } else {
+            state = .Stopped
+            detail = output_summary(o)
+        }
+    } catch {
+        e => {
+            state = .Unknown
+            detail = iosmux.core.IosmuxError.to_string(e)
+        }
+    }
+    HostStatusReport {
+        host_id: p.id.clone(),
+        provider: .AgentSim,
+        state,
+        ssh_ready: .None,
+        detail,
+        latency_ms: elapsed_ms_since(started),
+        checked_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn AgentSimHostProvider.up(
+    p: AgentSimHostProvider,
+    wait_ssh: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let args = match non_blank(p.cfg.vm_name) {
+        .Some(dev) => {
+            validate_safe_identifier("vm_name", dev)?
+            let qd = shell_quote(dev)
+            "-d $qd up"
+        }
+        .None => "up",
+    }
+    let out = agent_sim_run(p, args)?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("agent-sim $args", out)
+    }
+    let detail = output_summary(out)
+    if wait_ssh && p.cfg.transport is .Ssh {
+        let _ = wait_for_ssh(p.cfg)?
+        detail.push("; ssh ready")
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .AgentSim,
+        action: "up",
+        ok: true,
+        detail,
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn AgentSimHostProvider.park(
+    p: AgentSimHostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    p.stop(false)?
+}
+
+pub fn AgentSimHostProvider.stop(
+    p: AgentSimHostProvider,
+    _force: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let args = match non_blank(p.cfg.vm_name) {
+        .Some(dev) => {
+            validate_safe_identifier("vm_name", dev)?
+            let qd = shell_quote(dev)
+            "-d $qd down"
+        }
+        .None => "down",
+    }
+    let out = agent_sim_run(p, args)?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("agent-sim $args", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .AgentSim,
+        action: "stop",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn AgentSimHostProvider.snapshot(
+    p: AgentSimHostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    validate_safe_identifier("snapshot", name)?
+    let qn = shell_quote(name)
+    let args = match non_blank(p.cfg.vm_name) {
+        .Some(dev) => {
+            validate_safe_identifier("vm_name", dev)?
+            let qd = shell_quote(dev)
+            "snapshot-phone -d $qd save $qn"
+        }
+        .None => "snapshot-phone save $qn",
+    }
+    let out = agent_sim_run(p, args)?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("agent-sim $args", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .AgentSim,
+        action: "snapshot:$name",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn AgentSimHostProvider.rollback(
+    p: AgentSimHostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    validate_safe_identifier("snapshot", name)?
+    let qn = shell_quote(name)
+    let args = match non_blank(p.cfg.vm_name) {
+        .Some(dev) => {
+            validate_safe_identifier("vm_name", dev)?
+            let qd = shell_quote(dev)
+            "snapshot-phone -d $qd restore $qn"
+        }
+        .None => "snapshot-phone restore $qn",
+    }
+    let out = agent_sim_run(p, args)?
+    if out.exit_code != 0i32 {
+        fail cmd_failed("agent-sim $args", out)
+    }
+    HostActionResult {
+        host_id: p.id.clone(),
+        provider: .AgentSim,
+        action: "rollback:$name",
+        ok: true,
+        detail: output_summary(out),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+pub fn AgentSimHostProvider.clone_from_template(
+    p: AgentSimHostProvider,
+    new_id: str,
+) -> HostActionResult fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported {
+        driver: "agent-sim:${p.id}",
+        op: "clone($new_id) - use agent-sim setup --device $new_id",
+    }
+}
+
+pub fn AgentSimHostProvider.destroy(
+    p: AgentSimHostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    p.stop(true)?
+}
+
+// ============================================================================
+// Unified HostProvider (replaces Rust `Box<dyn HostProvider>`)
+// ============================================================================
+
+pub struct HostProvider {
+    pub id: str,
+    pub cfg: iosmux.core.HostConfig,
+}
+
+/// Construct the concrete `HostProvider` for a configured `[hosts.<host_id>]` entry.
+pub fn build_host_provider(host_id: str, cfg: iosmux.core.HostConfig) -> HostProvider {
+    HostProvider { id: host_id.clone(), cfg: cfg.clone() }
+}
+
+pub fn HostProvider.host_id(p: HostProvider) -> str {
+    p.id.clone()
+}
+
+pub fn HostProvider.kind(p: HostProvider) -> iosmux.core.HostProviderKind {
+    p.cfg.provider
+}
+
+pub fn HostProvider.status(
+    p: HostProvider,
+) -> HostStatusReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match p.cfg.provider {
+        .Static => StaticHostProvider.new(p.id, p.cfg).status()?,
+        .Proxmox => ProxmoxHostProvider.new(p.id, p.cfg).status()?,
+        .Macbox => MacboxHostProvider.new(p.id, p.cfg).status()?,
+        .Tart => TartHostProvider.new(p.id, p.cfg).status()?,
+        .Lume => LumeHostProvider.new(p.id, p.cfg).status()?,
+        .AgentSim => AgentSimHostProvider.new(p.id, p.cfg).status()?,
+        .Qemu => QemuHostProvider.new(p.id, p.cfg).status()?,
+        .Custom => CustomHostProvider.new(p.id, p.cfg).status()?,
+    }
+}
+
+pub fn HostProvider.up(
+    p: HostProvider,
+    wait_ssh: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match p.cfg.provider {
+        .Static => StaticHostProvider.new(p.id, p.cfg).up(wait_ssh)?,
+        .Proxmox => ProxmoxHostProvider.new(p.id, p.cfg).up(wait_ssh)?,
+        .Macbox => MacboxHostProvider.new(p.id, p.cfg).up(wait_ssh)?,
+        .Tart => TartHostProvider.new(p.id, p.cfg).up(wait_ssh)?,
+        .Lume => LumeHostProvider.new(p.id, p.cfg).up(wait_ssh)?,
+        .AgentSim => AgentSimHostProvider.new(p.id, p.cfg).up(wait_ssh)?,
+        .Qemu => QemuHostProvider.new(p.id, p.cfg).up(wait_ssh)?,
+        .Custom => CustomHostProvider.new(p.id, p.cfg).up(wait_ssh)?,
+    }
+}
+
+pub fn HostProvider.park(
+    p: HostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match p.cfg.provider {
+        .Static => StaticHostProvider.new(p.id, p.cfg).park()?,
+        .Proxmox => ProxmoxHostProvider.new(p.id, p.cfg).park()?,
+        .Macbox => MacboxHostProvider.new(p.id, p.cfg).park()?,
+        .Tart => TartHostProvider.new(p.id, p.cfg).park()?,
+        .Lume => LumeHostProvider.new(p.id, p.cfg).park()?,
+        .AgentSim => AgentSimHostProvider.new(p.id, p.cfg).park()?,
+        .Qemu => QemuHostProvider.new(p.id, p.cfg).park()?,
+        .Custom => CustomHostProvider.new(p.id, p.cfg).park()?,
+    }
+}
+
+pub fn HostProvider.stop(
+    p: HostProvider,
+    force: bool,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match p.cfg.provider {
+        .Static => StaticHostProvider.new(p.id, p.cfg).stop(force)?,
+        .Proxmox => ProxmoxHostProvider.new(p.id, p.cfg).stop(force)?,
+        .Macbox => MacboxHostProvider.new(p.id, p.cfg).stop(force)?,
+        .Tart => TartHostProvider.new(p.id, p.cfg).stop(force)?,
+        .Lume => LumeHostProvider.new(p.id, p.cfg).stop(force)?,
+        .AgentSim => AgentSimHostProvider.new(p.id, p.cfg).stop(force)?,
+        .Qemu => QemuHostProvider.new(p.id, p.cfg).stop(force)?,
+        .Custom => CustomHostProvider.new(p.id, p.cfg).stop(force)?,
+    }
+}
+
+pub fn HostProvider.snapshot(
+    p: HostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match p.cfg.provider {
+        .Static => StaticHostProvider.new(p.id, p.cfg).snapshot(name)?,
+        .Proxmox => ProxmoxHostProvider.new(p.id, p.cfg).snapshot(name)?,
+        .Macbox => MacboxHostProvider.new(p.id, p.cfg).snapshot(name)?,
+        .Tart => TartHostProvider.new(p.id, p.cfg).snapshot(name)?,
+        .Lume => LumeHostProvider.new(p.id, p.cfg).snapshot(name)?,
+        .AgentSim => AgentSimHostProvider.new(p.id, p.cfg).snapshot(name)?,
+        .Qemu => QemuHostProvider.new(p.id, p.cfg).snapshot(name)?,
+        .Custom => CustomHostProvider.new(p.id, p.cfg).snapshot(name)?,
+    }
+}
+
+pub fn HostProvider.rollback(
+    p: HostProvider,
+    name: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match p.cfg.provider {
+        .Static => StaticHostProvider.new(p.id, p.cfg).rollback(name)?,
+        .Proxmox => ProxmoxHostProvider.new(p.id, p.cfg).rollback(name)?,
+        .Macbox => MacboxHostProvider.new(p.id, p.cfg).rollback(name)?,
+        .Tart => TartHostProvider.new(p.id, p.cfg).rollback(name)?,
+        .Lume => LumeHostProvider.new(p.id, p.cfg).rollback(name)?,
+        .AgentSim => AgentSimHostProvider.new(p.id, p.cfg).rollback(name)?,
+        .Qemu => QemuHostProvider.new(p.id, p.cfg).rollback(name)?,
+        .Custom => CustomHostProvider.new(p.id, p.cfg).rollback(name)?,
+    }
+}
+
+pub fn HostProvider.clone_from_template(
+    p: HostProvider,
+    new_id: str,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match p.cfg.provider {
+        .Static => StaticHostProvider.new(p.id, p.cfg).clone_from_template(new_id)?,
+        .Proxmox => ProxmoxHostProvider.new(p.id, p.cfg).clone_from_template(new_id)?,
+        .Macbox => MacboxHostProvider.new(p.id, p.cfg).clone_from_template(new_id)?,
+        .Tart => TartHostProvider.new(p.id, p.cfg).clone_from_template(new_id)?,
+        .Lume => LumeHostProvider.new(p.id, p.cfg).clone_from_template(new_id)?,
+        .AgentSim => AgentSimHostProvider.new(p.id, p.cfg).clone_from_template(new_id)?,
+        .Qemu => QemuHostProvider.new(p.id, p.cfg).clone_from_template(new_id)?,
+        .Custom => CustomHostProvider.new(p.id, p.cfg).clone_from_template(new_id)?,
+    }
+}
+
+pub fn HostProvider.destroy(
+    p: HostProvider,
+) -> HostActionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match p.cfg.provider {
+        .Static => StaticHostProvider.new(p.id, p.cfg).destroy()?,
+        .Proxmox => ProxmoxHostProvider.new(p.id, p.cfg).destroy()?,
+        .Macbox => MacboxHostProvider.new(p.id, p.cfg).destroy()?,
+        .Tart => TartHostProvider.new(p.id, p.cfg).destroy()?,
+        .Lume => LumeHostProvider.new(p.id, p.cfg).destroy()?,
+        .AgentSim => AgentSimHostProvider.new(p.id, p.cfg).destroy()?,
+        .Qemu => QemuHostProvider.new(p.id, p.cfg).destroy()?,
+        .Custom => CustomHostProvider.new(p.id, p.cfg).destroy()?,
+    }
+}

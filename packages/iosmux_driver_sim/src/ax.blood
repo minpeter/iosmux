@@ -1,0 +1,532 @@
+/// Simulator accessibility tree parsing and screen geometry helpers.
+namespace iosmux.driver.sim.ax
+
+pub fn default_point_size_for_kind(kind: iosmux.core.DeviceKind) -> (f32, f32) {
+    if kind.is_ipad() {
+        (1032.0f32, 1376.0f32)
+    } else {
+        (402.0f32, 874.0f32)
+    }
+}
+
+pub fn ax_source_label(source: iosmux.core.AxSource) -> str {
+    match source {
+        .AgentDevice => "AgentDevice",
+        .Baguette => "Baguette",
+        .SimUse => "SimUse",
+        .Axe => "Axe",
+        .X86Sim => "X86Sim",
+        .VphoneUiTree => "VphoneUiTree",
+        .CoreDeviceZeroWda => "CoreDeviceZeroWda",
+        .Wda => "Wda",
+        .OcrFallback => "OcrFallback",
+    }
+}
+
+pub fn json_value_to_string(v: std.json.Value) -> Option<str> {
+    match v {
+        .Null => .None,
+        .Str { value } => .Some(value.clone()),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        .Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+pub fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_pointer(v: std.json.Value, path: Vec<str>) -> Option<std.json.Value> {
+    let cur = v.clone()
+    for seg in path {
+        let .Some(next) = json_get(cur, seg) else { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+pub fn json_as_array(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                out.push(items[i].clone())
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn json_opt_f64(opt: Option<std.json.Value>) -> Option<f64> {
+    match opt {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+priv fn json_opt_str(opt: Option<std.json.Value>) -> Option<str> {
+    match opt {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn json_opt_nonempty_str(opt: Option<std.json.Value>) -> Option<str> {
+    let .Some(s) = json_opt_str(opt) else { return .None }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn json_opt_bool(opt: Option<std.json.Value>) -> Option<bool> {
+    match opt {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn first_some_val(candidates: Vec<Option<std.json.Value>>) -> Option<std.json.Value> {
+    for c in candidates {
+        if c is .Some(v) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn first_some_f64(candidates: Vec<Option<std.json.Value>>) -> Option<f64> {
+    for c in candidates {
+        if json_opt_f64(c) is .Some(f) {
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+priv fn first_some_nonempty_str(candidates: Vec<Option<std.json.Value>>) -> Option<str> {
+    for c in candidates {
+        if json_opt_nonempty_str(c) is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn first_some_str(candidates: Vec<Option<std.json.Value>>) -> Option<str> {
+    for c in candidates {
+        if json_opt_str(c) is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn first_some_bool(candidates: Vec<Option<std.json.Value>>) -> Option<bool> {
+    for c in candidates {
+        if json_opt_bool(c) is .Some(b) {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+priv fn parse_frame(item: std.json.Value) -> iosmux.core.RectF32 {
+    let f_opt: Option<std.json.Value> = match json_get(item, "rect") {
+        .Some(v) => .Some(v),
+        .None => json_get(item, "frame"),
+    }
+    let .Some(f) = f_opt else {
+        return iosmux.core.RectF32.default()
+    }
+    if json_as_array(f) is .Some(arr) {
+        if arr.len() >= 4u64 {
+            let x = match arr[0u64].as_f64() { .Some(v) => v.to_f32(), .None => 0.0f32 }
+            let y = match arr[1u64].as_f64() { .Some(v) => v.to_f32(), .None => 0.0f32 }
+            let w = match arr[2u64].as_f64() { .Some(v) => v.to_f32(), .None => 0.0f32 }
+            let h = match arr[3u64].as_f64() { .Some(v) => v.to_f32(), .None => 0.0f32 }
+            return iosmux.core.RectF32 { x, y, w, h }
+        }
+    }
+    let x = match json_opt_f64(json_get(f, "x")) { .Some(v) => v.to_f32(), .None => 0.0f32 }
+    let y = match json_opt_f64(json_get(f, "y")) { .Some(v) => v.to_f32(), .None => 0.0f32 }
+    let w = match first_some_f64([json_get(f, "width"), json_get(f, "w")]) {
+        .Some(v) => v.to_f32(),
+        .None => 0.0f32,
+    }
+    let h = match first_some_f64([json_get(f, "height"), json_get(f, "h")]) {
+        .Some(v) => v.to_f32(),
+        .None => 0.0f32,
+    }
+    iosmux.core.RectF32 { x, y, w, h }
+}
+
+priv fn parse_activation_point(item: std.json.Value) -> Option<Vec<f32>> {
+    let ap_opt: Option<std.json.Value> = match json_get(item, "activationPoint") {
+        .Some(v) => .Some(v),
+        .None => json_get(item, "activation_point"),
+    }
+    let .Some(ap) = ap_opt else { return .None }
+    if json_as_array(ap) is .Some(arr) {
+        if arr.len() >= 2u64 {
+            let .Some(x) = arr[0u64].as_f64() else { return .None }
+            let .Some(y) = arr[1u64].as_f64() else { return .None }
+            return .Some([x.to_f32(), y.to_f32()])
+        }
+    }
+    let .Some(x) = json_opt_f64(json_get(ap, "x")) else { return .None }
+    let .Some(y) = json_opt_f64(json_get(ap, "y")) else { return .None }
+    .Some([x.to_f32(), y.to_f32()])
+}
+
+/// Resolve a well-known iOS Simulator system / Apple built-in app display name
+/// (as reported on the root `AXApplication` `AXLabel` by `axe describe-ui`) to its
+/// canonical `CFBundleIdentifier`.
+pub fn well_known_apple_bundle_id(app_label: str) -> Option<str> {
+    match iosmux.core.ascii_lower(app_label.trim()) {
+        "settings" | "preferences" => .Some("com.apple.Preferences"),
+        "contacts" => .Some("com.apple.MobileAddressBook"),
+        "calendar" => .Some("com.apple.mobilecal"),
+        "reminders" => .Some("com.apple.reminders"),
+        "photos" => .Some("com.apple.mobileslideshow"),
+        "safari" => .Some("com.apple.mobilesafari"),
+        "messages" => .Some("com.apple.MobileSMS"),
+        "files" => .Some("com.apple.DocumentsApp"),
+        "maps" => .Some("com.apple.Maps"),
+        "notes" => .Some("com.apple.mobilenotes"),
+        "springboard" | "home screen" => .Some("com.apple.springboard"),
+        "shortcuts" => .Some("com.apple.shortcuts"),
+        "health" => .Some("com.apple.Health"),
+        "wallet" => .Some("com.apple.Passbook"),
+        "app store" => .Some("com.apple.AppStore"),
+        "clock" => .Some("com.apple.mobiletimer"),
+        "news" => .Some("com.apple.news"),
+        "mail" => .Some("com.apple.mobilemail"),
+        "watch" => .Some("com.apple.Bridge"),
+        "passwords" => .Some("com.apple.Passwords"),
+        "fitness" => .Some("com.apple.Fitness"),
+        "stocks" => .Some("com.apple.stocks"),
+        "books" => .Some("com.apple.iBooks"),
+        "music" => .Some("com.apple.Music"),
+        "podcasts" => .Some("com.apple.podcasts"),
+        "tv" => .Some("com.apple.tv"),
+        "freeform" => .Some("com.apple.freeform"),
+        "journal" => .Some("com.apple.journal"),
+        "translate" => .Some("com.apple.Translate"),
+        "voice memos" => .Some("com.apple.VoiceMemos"),
+        "calculator" => .Some("com.apple.calculator"),
+        "weather" => .Some("com.apple.weather"),
+        "camera" => .Some("com.apple.camera"),
+        "phone" => .Some("com.apple.mobilephone"),
+        "facetime" => .Some("com.apple.facetime"),
+        "find my" => .Some("com.apple.findmy"),
+        "home" => .Some("com.apple.Home"),
+        "tips" => .Some("com.apple.tips"),
+        "compass" => .Some("com.apple.compass"),
+        "measure" => .Some("com.apple.measure"),
+        _ => .None,
+    }
+}
+
+/// Extract the foreground application display label from a parsed simulator AX snapshot.
+///
+/// Inspects the root `AXApplication`/`Application` node's non-empty label, and detects
+/// SpringBoard Home Screen snapshots where `axe` emits a blank root label alongside
+/// `"Home screen icons"`.
+pub fn extract_root_app_label(snap: iosmux.core.AxSnapshot) -> Option<str> {
+    let saw_blank_app_root = false
+    for node in snap.nodes {
+        let is_app = iosmux.core.eq_ignore_ascii_case(node.role, "AXApplication")
+            || iosmux.core.eq_ignore_ascii_case(node.role, "Application")
+        if is_app {
+            let trimmed = node.label.trim()
+            if !trimmed.is_empty() {
+                return .Some(trimmed)
+            }
+            saw_blank_app_root = true
+        }
+    }
+    if saw_blank_app_root {
+        for n in snap.nodes {
+            if iosmux.core.eq_ignore_ascii_case(n.id, "Home screen icons")
+                || iosmux.core.eq_ignore_ascii_case(n.label, "Home screen icons")
+            {
+                return .Some("SpringBoard")
+            }
+        }
+    }
+    .None
+}
+
+pub fn parse_sim_ax(
+    raw: str,
+    source: iosmux.core.AxSource,
+    default_w: f32,
+    default_h: f32,
+) -> iosmux.core.AxSnapshot fails { iosmux.core.IosmuxError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return iosmux.core.AxSnapshot {
+            source,
+            point_width: default_w,
+            point_height: default_h,
+            front_bundle_id: .None,
+            rev: "",
+            screen_identity: "",
+            nodes: [],
+        }.finalize()
+    }
+
+    let ctx = "${ax_source_label(source)} AX snapshot"
+    let val = iosmux.driver.sim.commands.parse_sim_json_tolerant(trimmed, ctx)?
+
+    if !val.is_object() && !val.is_array() {
+        fail iosmux.core.IosmuxError.Parse {
+            context: ctx,
+            detail: "expected JSON object or array, got `$trimmed`",
+        }
+    }
+
+    let ok_false = json_opt_bool(json_get(val, "ok")) == .Some(false)
+    let success_false = json_opt_bool(json_get(val, "success")) == .Some(false)
+    if ok_false || success_false {
+        let msg = match first_some_str([json_get(val, "error"), json_get(val, "message")]) {
+            .Some(m) => m,
+            .None => "backend reported snapshot failure",
+        }
+        fail iosmux.core.IosmuxError.Parse {
+            context: ctx,
+            detail: msg,
+        }
+    }
+
+    let pw = default_w
+    let ph = default_h
+    if first_some_f64([
+        json_pointer(val, ["viewport", "width"]),
+        json_pointer(val, ["data", "viewport", "width"]),
+        json_pointer(val, ["screen", "width"]),
+        json_get(val, "point_width"),
+        json_get(val, "width"),
+    ]) is .Some(w) {
+        if w > 0.0 { pw = w.to_f32() }
+    }
+    if first_some_f64([
+        json_pointer(val, ["viewport", "height"]),
+        json_pointer(val, ["data", "viewport", "height"]),
+        json_pointer(val, ["screen", "height"]),
+        json_get(val, "point_height"),
+        json_get(val, "height"),
+    ]) is .Some(h) {
+        if h > 0.0 { ph = h.to_f32() }
+    }
+
+    let front_bundle_id = first_some_nonempty_str([
+        json_get(val, "front_bundle_id"),
+        json_get(val, "bundleId"),
+        json_get(val, "bundle_id"),
+        json_get(val, "appPackage"),
+        json_pointer(val, ["data", "bundleId"]),
+        json_pointer(val, ["data", "bundle_id"]),
+        json_pointer(val, ["data", "appPackage"]),
+        json_pointer(val, ["app", "bundleId"]),
+        json_pointer(val, ["data", "app", "bundleId"]),
+    ])
+
+    let items: Option<Vec<std.json.Value>> = if json_as_array(val) is .Some(arr) {
+        .Some(arr)
+    } else {
+        let non_empty_entries: Option<std.json.Value> = match json_pointer(val, ["data", "entries"]) {
+            .Some(ev) => match json_as_array(ev) {
+                .Some(ea) => if !ea.is_empty() { .Some(ev) } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let chosen = first_some_val([
+            json_get(val, "nodes"),
+            json_get(val, "elements"),
+            json_pointer(val, ["data", "nodes"]),
+            json_pointer(val, ["data", "elements"]),
+            non_empty_entries,
+            json_pointer(val, ["data", "raw"]),
+            json_pointer(val, ["data", "entries"]),
+        ])
+        match chosen {
+            .Some(cv) => json_as_array(cv),
+            .None => .None,
+        }
+    }
+
+    if items.is_none() && json_get(val, "error").is_some() {
+        let msg = match json_opt_str(json_get(val, "error")) {
+            .Some(m) => m,
+            .None => "unexpected error object in AX snapshot",
+        }
+        fail iosmux.core.IosmuxError.Parse {
+            context: ctx,
+            detail: msg,
+        }
+    }
+
+    let nodes: Vec<iosmux.core.AxNode> = []
+    if items is .Some(arr) {
+        collect_sim_ax_nodes(arr, mut nodes)
+    }
+
+    let snap = iosmux.core.AxSnapshot {
+        source,
+        point_width: pw,
+        point_height: ph,
+        front_bundle_id,
+        rev: "",
+        screen_identity: "",
+        nodes: move nodes,
+    }
+    if snap.front_bundle_id.is_none() {
+        if extract_root_app_label(snap) is .Some(app_label) {
+            if well_known_apple_bundle_id(app_label) is .Some(bundle_id) {
+                snap.front_bundle_id = .Some(bundle_id)
+            }
+        }
+    }
+    snap.finalize()
+}
+
+priv fn collect_sim_ax_nodes(items: Vec<std.json.Value>, mut nodes: Vec<iosmux.core.AxNode>) {
+    for item in items {
+        let idx = nodes.len()
+        let ref_id = first_some_nonempty_str([
+            json_get(item, "ref"),
+            json_get(item, "ref_id"),
+        ])
+        let id = match first_some_nonempty_str([
+            json_get(item, "id"),
+            json_get(item, "identifier"),
+            json_get(item, "uniqueId"),
+            json_get(item, "AXUniqueId"),
+            json_get(item, "ref"),
+        ]) {
+            .Some(s) => s,
+            .None => "e$idx",
+        }
+        let role = match first_some_str([
+            json_get(item, "role"),
+            json_get(item, "type"),
+        ]) {
+            .Some(s) => s,
+            .None => "unknown",
+        }
+        let label = match first_some_str([
+            json_get(item, "label"),
+            json_get(item, "AXLabel"),
+            json_get(item, "name"),
+            json_get(item, "title"),
+            json_get(item, "AXTitle"),
+        ]) {
+            .Some(s) => s,
+            .None => "",
+        }
+        let value_raw: Option<std.json.Value> = match json_get(item, "value") {
+            .Some(v) => .Some(v),
+            .None => json_get(item, "AXValue"),
+        }
+        let value: Option<str> = match value_raw {
+            .Some(v) => json_value_to_string(v),
+            .None => .None,
+        }
+        let frame = parse_frame(item)
+
+        let disabled_in_states = false
+        if json_get(item, "states") is .Some(sv) {
+            if json_as_array(sv) is .Some(sarr) {
+                for s in sarr {
+                    if s.as_str() is .Some(st) {
+                        if iosmux.core.eq_ignore_ascii_case(st, "disabled") {
+                            disabled_in_states = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let clickable = match first_some_bool([
+            json_get(item, "clickable"),
+            json_get(item, "hittable"),
+            json_get(item, "actionable"),
+            json_get(item, "enabled"),
+        ]) {
+            .Some(b) => b,
+            .None => !disabled_in_states,
+        }
+        let hidden_content_below = match first_some_bool([
+            json_get(item, "hiddenContentBelow"),
+            json_get(item, "hidden_content_below"),
+        ]) {
+            .Some(b) => b,
+            .None => false,
+        }
+        let occluded = match first_some_bool([
+            json_get(item, "occluded"),
+            json_get(item, "covered"),
+        ]) {
+            .Some(b) => b,
+            .None => false,
+        }
+        let under = first_some_nonempty_str([
+            json_get(item, "under"),
+            json_get(item, "coveredBy"),
+            json_get(item, "covered_by"),
+        ])
+        let activation_point = parse_activation_point(item)
+        let is_secure = match first_some_bool([
+            json_get(item, "isSecure"),
+            json_get(item, "is_secure"),
+            json_get(item, "secure"),
+        ]) {
+            .Some(b) => b,
+            .None => false,
+        }
+
+        let children_val = json_get(item, "children")
+        let children_arr: Option<Vec<std.json.Value>> = match children_val {
+            .Some(cv) => json_as_array(cv),
+            .None => .None,
+        }
+        let has_children = match children_arr {
+            .Some(ca) => !ca.is_empty(),
+            .None => false,
+        }
+        let is_container_noise = label.is_empty()
+            && ((iosmux.core.eq_ignore_ascii_case(role, "Application") && children_val.is_some())
+                || (role == "unknown" && frame.w == 0.0f32 && frame.h == 0.0f32 && has_children))
+        if !is_container_noise {
+            nodes.push(iosmux.core.AxNode {
+                id,
+                ref_id,
+                role,
+                label,
+                value,
+                clickable,
+                frame,
+                hidden_content_below,
+                occluded,
+                under,
+                activation_point,
+                is_secure,
+            })
+        }
+        if children_arr is .Some(ca) {
+            collect_sim_ax_nodes(ca, mut nodes)
+        }
+    }
+}

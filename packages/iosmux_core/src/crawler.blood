@@ -1,0 +1,258 @@
+namespace iosmux.core.crawler
+
+/// Configuration for an autonomous exploratory app crawl.
+@derive(std.Eq, std.Json)
+pub struct CrawlOptions {
+    pub bundle_id: str = "",
+    pub out_dir: str = "./iosmux-crawl",
+    pub max_steps: u64 = 12u64,
+    pub max_screens: u64 = 10u64,
+    pub settle_secs: u32 = 3u32,
+    pub dhash_dup_threshold: u32 = 4u32,
+    pub save_som: bool = true,
+    pub check_contrast: bool = true,
+    pub allow_destructive: bool = false,
+}
+
+pub fn CrawlOptions.default() -> CrawlOptions {
+    CrawlOptions {}
+}
+
+/// One unique screen discovered during exploration.
+@derive(std.Eq, std.Json)
+pub struct CrawledScreen {
+    pub screen_id: str,
+    pub screen_identity: str,
+    pub rev: str,
+    pub dhash_hex: str,
+    @std.Json(omit_empty: true)
+    pub front_bundle_id: Option<str> = .None,
+    pub raw_png: str,
+    @std.Json(omit_empty: true)
+    pub som_png: Option<str> = .None,
+    pub interactive_nodes: u64,
+    pub a11y_errors: u64,
+    pub a11y_warnings: u64,
+    pub contrast_failures: u64,
+    pub health: iosmux.core.vision.ScreenHealthHeuristic,
+    pub audit: iosmux.core.audit.AxAuditReport,
+    pub contrast_findings: Vec<iosmux.core.vision.ContrastFinding> = [],
+}
+
+/// A directed UI state transition edge observed during the crawl.
+@derive(std.Eq, std.Json)
+pub struct CrawlTransition {
+    pub step: u64,
+    pub from_screen: str,
+    pub action: str,
+    pub target_label: str,
+    pub to_screen: str,
+    pub elapsed_ms: u64,
+    pub status: str,
+}
+
+/// Complete report returned by autonomous app crawling.
+@derive(std.Eq, std.Json)
+pub struct CrawlReport {
+    pub device_id: str,
+    pub bundle_id: str,
+    pub elapsed_ms: u64,
+    pub steps_executed: u64,
+    pub unique_screens: u64,
+    pub total_a11y_errors: u64,
+    pub total_a11y_warnings: u64,
+    pub total_contrast_failures: u64,
+    pub blank_or_spinner_screens: u64,
+    pub unexpected_exits: u64,
+    pub alerts_dismissed: u64,
+    pub screens: Vec<CrawledScreen> = [],
+    pub transitions: Vec<CrawlTransition> = [],
+    pub mermaid_graph: str = "",
+}
+
+/// Build the composite key stored in the `tried` set for `(screen_id, action_key)`.
+pub fn crawl_tried_key(screen_id: str, action_key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(screen_id.len() + action_key.len() + 1u64)
+    out.push_str(screen_id)
+    out.push_byte(31u8)
+    out.push_str(action_key)
+    try { out.to_str()? } catch { std.Malformed { .. } => "$screen_id|$action_key" }
+}
+
+/// Returns `true` if a control label looks destructive (should be skipped during unattended crawl).
+pub fn is_destructive_label(label: str) -> bool {
+    let l = iosmux.core.ascii_lower(label.trim())
+    if l.is_empty() {
+        return false
+    }
+    let blocked: Vec<str> = [
+        "delete",
+        "erase",
+        "reset",
+        "sign out",
+        "log out",
+        "logout",
+        "remove",
+        "purchase",
+        "buy now",
+        "pay ",
+        "factory",
+        "deactivate",
+        "unsubscribe",
+        "삭제",
+        "초기화",
+        "로그아웃",
+        "탈퇴",
+        "결제",
+    ]
+    for kw in blocked {
+        if l.contains(kw) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if a control label looks like a back/close navigation button.
+pub fn is_back_label(label: str) -> bool {
+    let l = iosmux.core.ascii_lower(label.trim())
+    match l {
+        "back" | "close" | "cancel" | "done" | "dismiss" | "뒤로" | "닫기" | "취소" => true,
+        _ => l.starts_with("back "),
+    }
+}
+
+/// Detect common iOS permission/alert accept labels to dismiss non-blocking OS prompts.
+pub fn find_os_alert_dismiss_target(snap: iosmux.core.AxSnapshot) -> Option<str> {
+    let is_springboard = match snap.front_bundle_id {
+        .Some(b) => iosmux.core.eq_ignore_ascii_case(b, "com.apple.springboard"),
+        .None => false,
+    }
+    if !is_springboard {
+        return .None
+    }
+    let allow_labels: Vec<str> = [
+        "Allow While Using App",
+        "Allow Once",
+        "Allow",
+        "OK",
+        "Continue",
+        "Not Now",
+        "허용",
+        "확인",
+    ]
+    for wanted in allow_labels {
+        for n in snap.nodes {
+            if n.clickable && !n.occluded && iosmux.core.eq_ignore_ascii_case(n.label, wanted) {
+                return .Some(n.label.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Select the next unexplored, non-destructive, visible clickable element on the current screen.
+///
+/// `tried` is keyed by `crawl_tried_key(screen_id, action_key)`.
+pub fn pick_next_crawl_candidate(
+    snap: iosmux.core.AxSnapshot,
+    screen_id: str,
+    tried: Map<str, bool>,
+    allow_destructive: bool,
+) -> Option<(u64, iosmux.core.AxNode, str)> {
+    for idx in 0u64..snap.nodes.len() {
+        let node = snap.nodes[idx]
+        if !node.clickable || node.occluded {
+            continue
+        }
+        // Skip top status-bar chrome.
+        if node.frame.y < 54.0f32 && node.frame.h <= 44.0f32 {
+            continue
+        }
+        let label = node.label.trim()
+        if label.is_empty() {
+            continue
+        }
+        if is_back_label(label) {
+            continue
+        }
+        if !allow_destructive && is_destructive_label(label) {
+            continue
+        }
+        // Skip text/search input fields in pure tap exploration.
+        let role_l = iosmux.core.ascii_lower(node.role)
+        if role_l.contains("textfield") || role_l.contains("searchfield") {
+            continue
+        }
+        let label_l = iosmux.core.ascii_lower(label)
+        let key = "$role_l:$label_l"
+        let tried_k = crawl_tried_key(screen_id, key)
+        if tried.contains(tried_k) {
+            continue
+        }
+        return .Some((idx, node.clone(), key))
+    }
+    .None
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        count += 1u64
+    }
+    count
+}
+
+priv fn sanitize_mermaid_title(raw: str) -> str {
+    let s1 = std.text.replace(raw, "\"", "'")
+    let s2 = std.text.replace(s1, "[", " ")
+    let s3 = std.text.replace(s2, "]", " ")
+    let s4 = std.text.replace(s3, "(", " ")
+    std.text.replace(s4, ")", " ")
+}
+
+priv fn sanitize_mermaid_edge_label(raw: str) -> str {
+    let s1 = std.text.replace(raw, "\"", "'")
+    let s2 = std.text.replace(s1, "|", "/")
+    iosmux.core.take_chars(s2, 28u64)
+}
+
+/// Render a Mermaid `flowchart LR` state transition diagram for the crawled screens.
+pub fn render_mermaid_graph(
+    screens: Vec<CrawledScreen>,
+    transitions: Vec<CrawlTransition>,
+) -> str {
+    let out: str = "flowchart LR"
+    for s in screens {
+        let title = sanitize_mermaid_title(s.screen_identity)
+        let short = if count_chars(title) > 36u64 {
+            let head = iosmux.core.take_chars(title, 33u64)
+            "$head..."
+        } else {
+            title
+        }
+        let badge = if s.a11y_errors > 0u64 {
+            " [${s.a11y_errors} err]"
+        } else {
+            ""
+        }
+        out.push("\n  ${s.screen_id}[\"${s.screen_id}: $short$badge\"]")
+    }
+    let seen_edges: Map<str, bool> = Map.new<str, bool>()
+    for tr in transitions {
+        if tr.from_screen.is_empty() || tr.to_screen.is_empty() {
+            continue
+        }
+        let lbl = sanitize_mermaid_edge_label(tr.target_label)
+        let k1 = crawl_tried_key(tr.from_screen, tr.to_screen)
+        let key = crawl_tried_key(k1, lbl)
+        if !seen_edges.contains(key) {
+            seen_edges.insert(key, true)
+            out.push("\n  ${tr.from_screen} -->|\"$lbl\"| ${tr.to_screen}")
+        }
+    }
+    out
+}

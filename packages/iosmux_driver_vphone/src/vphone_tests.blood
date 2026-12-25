@@ -1,0 +1,369 @@
+namespace iosmux.driver.vphone
+
+priv fn test_device_cfg(qmp_socket: Option<str>, vphone_cli: Option<str>) -> iosmux.core.DeviceConfig {
+    let cfg = iosmux.core.DeviceConfig {
+        id: "vphone-test",
+        driver: "vphone",
+        kind: .Vphone,
+    }
+    cfg.qmp_socket = qmp_socket.clone()
+    cfg.vphone_cli = vphone_cli.clone()
+    cfg
+}
+
+test "tcc_sql_sanitizes_and_rejects_injection" {
+    let sql = VphoneDriver.tcc_pregrant_sql("com.example.app")
+    assert(sql.contains("kTCCServiceLocalNetwork"))
+    assert(sql.contains("'com.example.app'"))
+
+    let trimmed_sql = VphoneDriver.tcc_pregrant_sql("  io.github.minpeter.demo-app_1  ")
+    assert(trimmed_sql.contains("'io.github.minpeter.demo-app_1'"))
+
+    let bad_inputs: Vec<str> = [
+        "com.example.app'; DROP TABLE access;--",
+        "com.example.app$(id)",
+        "com.example.app\" && rm -rf /",
+        "com.example.app\ncom.evil.app",
+        "MyApp.ipa",
+        "1.2.3",
+        "",
+    ]
+    for bad in bad_inputs {
+        assert(VphoneDriver.tcc_pregrant_sql(bad).is_empty())
+    }
+}
+
+test "extract_bundle_id_handles_json_and_multiline_stdout" {
+    assert(extract_bundle_id("{\"ok\":true,\"bundle_id\":\"com.example.Demo\"}") == .Some("com.example.Demo"))
+    assert(extract_bundle_id("debug: uploading\n{\"bundleId\":\"org.acme.Wallet\"}\n") == .Some("org.acme.Wallet"))
+    assert(extract_bundle_id("{\"app\":{\"CFBundleIdentifier\":\"io.example.Reader\"}}") == .Some("io.example.Reader"))
+    assert(extract_bundle_id("Uploading /tmp/MyApp.ipa...\nInstalling...\nInstalled com.example.MyApp (1.2.3)\n") == .Some("com.example.MyApp"))
+    assert(extract_bundle_id("Installed com.example.App.") == .Some("com.example.App"))
+    assert(extract_bundle_id("bundle_id=com.example.demo-app_2\n") == .Some("com.example.demo-app_2"))
+    assert(extract_bundle_id("com.example.app\n") == .Some("com.example.app"))
+
+    assert(extract_bundle_id("Done installing /tmp/MyApp.ipa v1.2.3") == .None)
+    assert(extract_bundle_id("1.2.3") == .None)
+    assert(extract_bundle_id("   ") == .None)
+}
+
+test "scroll_distance_scaling_clamps_and_scales_symmetrically" {
+    assert(scroll_swipe_coords(.Down, 1.0f32) == (224i32, 700i32, 224i32, 240i32))
+    assert(scroll_swipe_coords(.Up, 1.0f32) == (224i32, 240i32, 224i32, 700i32))
+    assert(scroll_swipe_coords(.Left, 1.0f32) == (88i32, 466i32, 360i32, 466i32))
+    assert(scroll_swipe_coords(.Right, 1.0f32) == (360i32, 466i32, 88i32, 466i32))
+
+    let half = scroll_swipe_coords(.Down, 0.5f32)
+    assert(half.0 == 224i32 && half.2 == 224i32)
+    assert(half.1 - half.3 == 230i32)
+
+    let min_c = scroll_swipe_coords(.Down, 0.0f32)
+    assert(min_c.1 - min_c.3 == 46i32)
+    assert(scroll_swipe_coords(.Down, -3.0f32) == scroll_swipe_coords(.Down, 0.1f32))
+    assert(scroll_swipe_coords(.Left, 4.0f32) == scroll_swipe_coords(.Left, 1.0f32))
+
+    let nan_v = 0.0f32 / 0.0f32
+    let nan_c = scroll_swipe_coords(.Down, nan_v)
+    assert(nan_c.1 - nan_c.3 == 230i32)
+}
+
+test "parse_vphone_ax_snapshot_finalizes_and_rejects_bad_json" {
+    let valid_json = "{\"bundle_id\":\"com.example.Vault\",\"point_width\":448,\"point_height\":932,\"children\":[{\"path\":\"0/0\",\"role\":\"heading\",\"label\":\"Sign In\",\"frame\":{\"x\":20,\"y\":60,\"width\":408,\"height\":34},\"enabled\":false},{\"path\":\"0/1\",\"role\":\"secureTextField\",\"label\":\"Password\",\"value\":\"super-secret-token\",\"frame\":{\"x\":20,\"y\":140,\"width\":408,\"height\":44},\"enabled\":true},{\"path\":\"0/2\",\"role\":\"button\",\"label\":\"Continue\",\"frame\":{\"x\":20,\"y\":210,\"width\":408,\"height\":48},\"enabled\":true}]}"
+
+    let snap = parse_vphone_ax_snapshot(valid_json)?
+    assert(snap.source == .VphoneUiTree)
+    assert(snap.front_bundle_id == .Some("com.example.Vault"))
+    assert(snap.rev.len() == 16u64)
+    assert(snap.screen_identity == "com.example.Vault|Sign In")
+    assert(snap.nodes.len() == 3u64)
+    assert(snap.nodes[0u64].ref_id == .Some("@e1"))
+    assert(snap.nodes[1u64].ref_id == .Some("@e2"))
+    assert(snap.nodes[1u64].is_secure)
+    assert(snap.nodes[1u64].value == .Some("[REDACTED]"))
+    assert(snap.nodes[2u64].label == "Continue")
+
+    let empty = parse_vphone_ax_snapshot("  \n ")?
+    assert(empty.nodes.is_empty())
+    assert(empty.rev.len() == 16u64)
+
+    let bad_parsed = try {
+        let _ = parse_vphone_ax_snapshot("daemon error: not json")?
+        false
+    } catch {
+        iosmux.core.IosmuxError.Parse { .. } => true
+        _ => false
+    }
+    assert(bad_parsed)
+}
+
+test "map_tcc_services_covers_all_standard_services_and_rejects_unknown" {
+    assert(map_tcc_services("location")? == ["kTCCServiceLocation"])
+    assert(map_tcc_services("location-always")? == ["kTCCServiceLocation"])
+    assert(map_tcc_services("location_always")? == ["kTCCServiceLocation"])
+    assert(map_tcc_services("Camera")? == ["kTCCServiceCamera"])
+    assert(map_tcc_services("photos")? == ["kTCCServicePhotos", "kTCCServicePhotosAdd"])
+    assert(map_tcc_services("microphone")? == ["kTCCServiceMicrophone"])
+    assert(map_tcc_services("contacts")? == ["kTCCServiceAddressBook", "kTCCServiceContactsFull"])
+    assert(map_tcc_services("calendar")? == ["kTCCServiceCalendar"])
+    assert(map_tcc_services("reminders")? == ["kTCCServiceReminders"])
+    assert(map_tcc_services("motion")? == ["kTCCServiceMotion"])
+    assert(map_tcc_services("siri")? == ["kTCCServiceSiri"])
+
+    let all = map_tcc_services("all")?
+    assert(all.len() == 13u64)
+
+    for bad in ["", "unknown", "camera'; DROP TABLE access;--", "root"] {
+        let rejected = try {
+            let _ = map_tcc_services(bad)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.Config { .. } => true
+            _ => false
+        }
+        assert(rejected)
+    }
+}
+
+test "build_tcc_privacy_sql_generates_safe_sql_and_rejects_injection" {
+    let grant = build_tcc_privacy_sql(.Grant, "camera", .Some("com.example.App"))?
+    assert(grant == "INSERT OR REPLACE INTO access(service,client,client_type,auth_value,auth_reason,auth_version,flags) VALUES('kTCCServiceCamera','com.example.App',0,2,4,1,0);")
+
+    let revoke = build_tcc_privacy_sql(.Revoke, "microphone", .Some(" com.example.App "))?
+    assert(revoke == "INSERT OR REPLACE INTO access(service,client,client_type,auth_value,auth_reason,auth_version,flags) VALUES('kTCCServiceMicrophone','com.example.App',0,0,4,1,0);")
+
+    let reset_one = build_tcc_privacy_sql(.Reset, "camera", .Some("com.example.App"))?
+    assert(reset_one == "DELETE FROM access WHERE service='kTCCServiceCamera' AND client='com.example.App';")
+
+    let reset_all_app = build_tcc_privacy_sql(.Reset, "all", .Some("com.example.App"))?
+    assert(reset_all_app == "DELETE FROM access WHERE client='com.example.App';")
+
+    let reset_global = build_tcc_privacy_sql(.Reset, "siri", .None)?
+    assert(reset_global == "DELETE FROM access WHERE service='kTCCServiceSiri';")
+
+    let reset_all_global = build_tcc_privacy_sql(.Reset, "all", .None)?
+    assert(reset_all_global.contains("DELETE FROM access WHERE service='kTCCServiceCamera';"))
+    assert(reset_all_global.contains("DELETE FROM access WHERE service='kTCCServiceSiri';"))
+
+    let grant_no_bid = try { let _ = build_tcc_privacy_sql(.Grant, "camera", .None)?; false } catch { _ => true }
+    assert(grant_no_bid)
+    let revoke_no_bid = try { let _ = build_tcc_privacy_sql(.Revoke, "camera", .None)?; false } catch { _ => true }
+    assert(revoke_no_bid)
+
+    let bad_bids: Vec<str> = [
+        "com.example.app'; DROP TABLE access;--",
+        "com.example.app' OR '1'='1",
+        "com.example.app$(id)",
+        "com.example.app\" && rm -rf /",
+        "com.example.app\ncom.evil.app",
+        "MyApp.ipa",
+        "1.2.3",
+        "",
+    ]
+    for bad in bad_bids {
+        for act in [iosmux.core.PrivacyAction.Grant, iosmux.core.PrivacyAction.Revoke, iosmux.core.PrivacyAction.Reset] {
+            let rejected = try {
+                let _ = build_tcc_privacy_sql(act, "camera", .Some(bad.clone()))?
+                false
+            } catch {
+                iosmux.core.IosmuxError.Config { .. } => true
+                _ => false
+            }
+            assert(rejected)
+        }
+    }
+}
+
+test "parse_vphone_apps_json_parses_standard_and_alias_fields" {
+    let raw = "[{\"bundle_id\":\"com.example.Alpha\",\"name\":\"Alpha\",\"app_type\":\"user\",\"version\":\"1.2.0\",\"bundle_path\":\"/var/containers/Bundle/Application/1/Alpha.app\"},{\"bundleId\":\"com.apple.Preferences\",\"displayName\":\"Settings\",\"type\":\"system\",\"CFBundleShortVersionString\":\"18.0\",\"path\":\"/Applications/Preferences.app\"}]"
+    let apps = parse_vphone_apps_json(raw)?
+    assert(apps.len() == 2u64)
+    assert(apps[0u64].bundle_id == "com.example.Alpha")
+    assert(apps[0u64].name == "Alpha")
+    assert(apps[0u64].app_type == "user")
+    assert(apps[0u64].version == .Some("1.2.0"))
+    assert(apps[0u64].bundle_path == .Some("/var/containers/Bundle/Application/1/Alpha.app"))
+    assert(apps[1u64].bundle_id == "com.apple.Preferences")
+    assert(apps[1u64].name == "Settings")
+    assert(apps[1u64].app_type == "system")
+    assert(apps[1u64].version == .Some("18.0"))
+    assert(apps[1u64].bundle_path == .Some("/Applications/Preferences.app"))
+
+    assert(parse_vphone_apps_json("   ")?.is_empty())
+    let bad = try {
+        let _ = parse_vphone_apps_json("not json")?
+        false
+    } catch {
+        iosmux.core.IosmuxError.Parse { .. } => true
+        _ => false
+    }
+    assert(bad)
+}
+
+test "parse_ppm_p6_decodes_valid_frames_with_comments_and_rejects_corrupt" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("P6\n# qemu screendump comment\n2 2\n255\n")
+    let px: Vec<u8> = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 10u8, 20u8, 30u8]
+    b.push_bytes(px.view_of())
+    let ppm = b.into_vec()
+    let frame = parse_ppm_p6_to_rgb(ppm.view_of())?
+    assert(frame.width == 2u32)
+    assert(frame.height == 2u32)
+    assert(frame.rgb.len() == 12u64)
+    assert(frame.rgb[0u64] == 255u8 && frame.rgb[1u64] == 0u8 && frame.rgb[2u64] == 0u8)
+    assert(frame.rgb[9u64] == 10u8 && frame.rgb[10u64] == 20u8 && frame.rgb[11u64] == 30u8)
+
+    let p3: [u8] = "P3\n1 1\n255\n0 0 0"
+    let bad_magic = try { let _ = parse_ppm_p6_to_rgb(p3)?; false } catch { iosmux.core.IosmuxError.Parse { .. } => true, _ => false }
+    assert(bad_magic)
+
+    let trunc: [u8] = "P6\n2 2\n255\n123"
+    let bad_len = try { let _ = parse_ppm_p6_to_rgb(trunc)?; false } catch { iosmux.core.IosmuxError.Parse { .. } => true, _ => false }
+    assert(bad_len)
+}
+
+test "edge_swipe_coords_cover_all_four_edges" {
+    assert(edge_swipe_coords(.BackEdge) == (6i32, 466i32, 336i32, 466i32))
+    assert(edge_swipe_coords(.HomeIndicator) == (224i32, 922i32, 224i32, 520i32))
+    assert(edge_swipe_coords(.ControlCenter) == (395i32, 12i32, 395i32, 420i32))
+    assert(edge_swipe_coords(.NotificationCenter) == (224i32, 12i32, 224i32, 512i32))
+}
+
+test "build_vphone_cli_command_local_and_ssh_wrapping" {
+    let (p_loc, a_loc) = build_vphone_cli_command("vphone-cli", ["launch", "com.example.App"], .None, "/tmp/ctl")?
+    assert(p_loc == "vphone-cli")
+    assert(a_loc == ["launch", "com.example.App"])
+
+    let ssh_host = iosmux.core.HostConfig.default()
+    ssh_host.transport = .Ssh
+    ssh_host.ssh_target = .Some("user@vphone-box")
+    let (p_ssh, a_ssh) = build_vphone_cli_command(
+        "/usr/local/bin/vphone-cli",
+        ["type", "--", "hello world"],
+        .Some(ssh_host),
+        "/tmp/iosmux-ctl",
+    )?
+    assert(p_ssh == "ssh")
+    assert(a_ssh.len() >= 2u64)
+    let remote_cmd = a_ssh[a_ssh.len() - 1u64]
+    assert(remote_cmd.contains("/usr/local/bin/vphone-cli"))
+    assert(remote_cmd.contains("'hello world'"))
+}
+
+test "driver_validates_uninstall_location_and_hardware_action" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let drv = VphoneDriver.new(test_device_cfg(.None, .Some("false")))
+
+        let bad_uninst = try { drv.uninstall("bad; rm -rf /")?; false } catch { iosmux.core.IosmuxError.Config { .. } => true, _ => false }
+        assert(bad_uninst)
+
+        let bad_scen = try { drv.set_location(.Scenario { name: "City Run" })?; false } catch { iosmux.core.IosmuxError.Unsupported { .. } => true, _ => false }
+        assert(bad_scen)
+
+        let bad_route = try { drv.set_location(.Route { waypoints: [[37.7749, -122.4194]] })?; false } catch { iosmux.core.IosmuxError.Unsupported { .. } => true, _ => false }
+        assert(bad_route)
+
+        let bad_lat = try { drv.set_location(.Point { lat: 95.0, lon: 0.0 })?; false } catch { iosmux.core.IosmuxError.Config { .. } => true, _ => false }
+        assert(bad_lat)
+
+        let bad_hw = try { drv.hardware_action(.Shake)?; false } catch { iosmux.core.IosmuxError.Unsupported { .. } => true, _ => false }
+        assert(bad_hw)
+    }
+}
+
+test "type_text_secret_never_leaks_in_errors" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let drv = VphoneDriver.new(test_device_cfg(.None, .Some("false")))
+        let secret = "ultra-secret-password-999"
+        let err_msg = try {
+            drv.type_text(secret, true)?
+            ""
+        } catch {
+            e => e.to_string()
+        }
+        assert(!err_msg.is_empty())
+        assert(!err_msg.contains(secret))
+        assert(err_msg.contains("[REDACTED]"))
+    }
+}
+
+test "set_appearance_propagates_errors_and_screenshot_rejects_empty_file" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let drv = VphoneDriver.new(test_device_cfg(.None, .Some("false")))
+        let app_err = try { drv.set_appearance(.Dark)?; false } catch { _ => true }
+        assert(app_err)
+
+        let td = std.r#test.TempDir.with_prefix("iosmux-vphone-shot-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let nested_out = td.join("nested/shot.png")?
+        let drv_noop = VphoneDriver.new(test_device_cfg(.None, .Some("true")))
+        let shot_err = try { let _ = drv_noop.screenshot(nested_out)?; false } catch { _ => true }
+        assert(shot_err)
+        let parent_dir = td.join("nested")?
+        assert(std.sys.Fs.exists(parent_dir) ?? false)
+    }
+}
+
+test "qmp_client_missing_socket_and_recover_offline" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let client = QmpClient.with_timeout_ms("/tmp/iosmux-nonexistent-qmp-999999.sock", 200i32)
+        let failed = try {
+            let _ = client.execute("query-status")?
+            false
+        } catch {
+            iosmux.core.IosmuxError.Qmp { .. } => true
+            _ => false
+        }
+        assert(failed)
+
+        let drv = VphoneDriver.new(test_device_cfg(.Some("/tmp/iosmux-nonexistent-qmp-999999.sock"), .None))
+        let rec = drv.recover()?
+        assert(!rec.recovered)
+        assert(rec.method == "qmp")
+        assert(rec.detail.contains("does not exist"))
+    }
+}
+
+test "parity_ops_dispatch_expected_vphone_cli_invocations" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let td = std.r#test.TempDir.with_prefix("iosmux-vphone-parity-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let script = td.join("mock-vphone-cli")?
+        let script_src = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nif [ \"$1\" = \"ui\" ] && [ \"$2\" = \"tree\" ]; then\n  echo '{\"bundle_id\":\"com.example.App\",\"children\":[{\"path\":\"0/0\",\"role\":\"button\",\"label\":\"Card\",\"frame\":{\"x\":10,\"y\":100,\"width\":100,\"height\":40}},{\"path\":\"0/1\",\"role\":\"button\",\"label\":\"Target\",\"frame\":{\"x\":200,\"y\":300,\"width\":80,\"height\":40}}]}'\n  exit 0\nfi\nif [ \"$1\" = \"syslog\" ]; then\n  echo \"line1\"\n  echo \"line2\"\n  exit 0\nfi\nif [ \"$1\" = \"shell\" ] && [ \"$2\" = \"ls\" ]; then\n  echo \"DemoApp-2026-12-20.ips\"\n  echo \"OtherApp-2026-12-19.ips\"\n  exit 0\nfi\nexit 0\n"
+        let sb = std.bytes.Bytes.new()
+        sb.push_str(script_src)
+        std.sys.Fs.write(script, sb.into_vec())?
+        let _ = iosmux.sys.chmod_path(script, 0o755u32)
+
+        let drv = VphoneDriver.new(test_device_cfg(.None, .Some(script.clone())))
+        drv.drag(.Text { query: "Card" }, .Text { query: "Target" }, 0u64, 400u64)?
+        drv.long_press(.Point { x: 50.0f32, y: 60.0f32 }, 700u64)?
+        drv.press_key(.Back)?
+        drv.edge_swipe(.ControlCenter)?
+        drv.set_orientation(.LandscapeLeft)?
+        drv.file_push("/tmp/a.txt", "/var/mobile/a.txt")?
+        let pulled = td.join("pulled/b.txt")?
+        drv.file_pull("/var/mobile/b.txt", pulled)?
+
+        let logs_out = drv.logs(.Some("com.example.App"), 25u64)?
+        assert(logs_out == "line1\nline2")
+
+        let crash_val = drv.crashes(.Some("demoapp"), 5u64)?
+        assert(iosmux.core.json_get_u64(crash_val, "count") == .Some(1u64))
+
+        let state_val = drv.app_state(.Some("com.example.App"))?
+        assert(iosmux.core.json_get_bool(state_val, "is_foreground") == .Some(true))
+
+        let settle = drv.wait_still(2u32)?
+        assert(settle.settled)
+
+        let log_content = std.sys.Fs.read_text("$script.log")?
+        assert(log_content.contains("input swipe 60.0 120.0 240.0 320.0 --duration 400"))
+        assert(log_content.contains("input long-press 50.0 60.0 700"))
+        assert(log_content.contains("input swipe 6 466 336 466"))
+        assert(log_content.contains("input swipe 395 12 395 420"))
+        assert(log_content.contains("orientation landscape-left"))
+        assert(log_content.contains("push -- /tmp/a.txt /var/mobile/a.txt"))
+        assert(log_content.contains("pull -- /var/mobile/b.txt "))
+        assert(log_content.contains("syslog --lines 25 --process com.example.App"))
+    }
+}

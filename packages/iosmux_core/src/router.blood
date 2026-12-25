@@ -1,0 +1,387 @@
+namespace iosmux.core.router
+
+/// Small affinity bonus so an agent sticks to a simulator/device it already leases.
+pub const SAME_OWNER_LEASE_AFFINITY_BONUS: i32 = 15i32
+
+/// Pure driver metadata used by the router without requiring `dyn Trait`.
+@derive(std.Eq, std.Json)
+pub struct DriverSummary {
+    pub id: str,
+    pub kind: iosmux.core.DeviceKind,
+    @std.Json(omit_empty: true)
+    pub host_name: Option<str> = .None,
+    pub capabilities: iosmux.core.DriverCapabilities = iosmux.core.DriverCapabilities {},
+}
+
+/// Pure lease projection used by the router (`remaining_secs <= 0` is treated as stale/expired).
+@derive(std.Eq, std.Json)
+pub struct RouterLease {
+    pub lease_id: str,
+    pub device_id: str,
+    pub owner: str,
+    pub remaining_secs: i64,
+}
+
+pub fn RouterLease.is_active(l: RouterLease) -> bool {
+    l.remaining_secs > 0i64
+}
+
+/// Find a driver summary by `id`.
+pub fn find_driver_summary(drivers: Vec<DriverSummary>, id: str) -> Option<DriverSummary> {
+    for d in drivers {
+        if d.id == id {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+/// Pure routing entry point over `DriverSummary` entries.
+pub fn route_summaries(
+    req: iosmux.core.RouteRequest,
+    drivers: Vec<DriverSummary>,
+) -> iosmux.core.RouteDecision fails { iosmux.core.IosmuxError } {
+    let empty_health: Map<str, iosmux.core.HealthReport> = Map.new<str, iosmux.core.HealthReport>()
+    let empty_leases: Vec<RouterLease> = []
+    route_summaries_with_health_and_leases(req, drivers, empty_health, empty_leases, .None)?
+}
+
+/// Route a target while optionally factoring in live device health reports.
+pub fn route_summaries_with_health(
+    req: iosmux.core.RouteRequest,
+    drivers: Vec<DriverSummary>,
+    health: Map<str, iosmux.core.HealthReport>,
+) -> iosmux.core.RouteDecision fails { iosmux.core.IosmuxError } {
+    let empty_leases: Vec<RouterLease> = []
+    route_summaries_with_health_and_leases(req, drivers, health, empty_leases, .None)?
+}
+
+/// Route a target while respecting active device leases.
+pub fn route_summaries_with_leases(
+    req: iosmux.core.RouteRequest,
+    drivers: Vec<DriverSummary>,
+    active_leases: Vec<RouterLease>,
+    caller_owner: Option<str>,
+) -> iosmux.core.RouteDecision fails { iosmux.core.IosmuxError } {
+    let empty_health: Map<str, iosmux.core.HealthReport> = Map.new<str, iosmux.core.HealthReport>()
+    route_summaries_with_health_and_leases(req, drivers, empty_health, active_leases, caller_owner)?
+}
+
+priv fn matches_form_factor(ff: str, kind: iosmux.core.DeviceKind) -> bool {
+    let low = iosmux.core.ascii_lower(ff)
+    match low {
+        "ipad" | "ipados" => kind.is_ipad(),
+        "watch" | "watchos" => kind.is_watch(),
+        "vision" | "visionos" | "xros" => kind.is_vision(),
+        "tv" | "tvos" => kind.is_tv(),
+        "duo" | "foldable" => kind.is_duo(),
+        "iphone" | "ios" => kind is .IphoneSim | .X86Sim | .Vphone | .PhysicalIphone,
+        _ => true,
+    }
+}
+
+priv fn sort_candidates(mut xs: Vec<iosmux.core.RouteCandidate>) {
+    let n = xs.len()
+    if n < 2u64 {
+        return
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let should_swap = if xs[j - 1u64].score < xs[j].score {
+                true
+            } else if xs[j - 1u64].score == xs[j].score && xs[j - 1u64].device_id > xs[j].device_id {
+                true
+            } else {
+                false
+            }
+            if !should_swap {
+                break
+            }
+            xs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Route a target while factoring in both live device health reports and active device leases.
+pub fn route_summaries_with_health_and_leases(
+    req: iosmux.core.RouteRequest,
+    drivers: Vec<DriverSummary>,
+    health: Map<str, iosmux.core.HealthReport>,
+    active_leases: Vec<RouterLease>,
+    caller_owner: Option<str>,
+) -> iosmux.core.RouteDecision fails { iosmux.core.IosmuxError } {
+    let artifact: iosmux.core.AppArtifact = match req.artifact {
+        .Some(a) => a.clone(),
+        .None => iosmux.core.AppArtifact.BundleId { id: "com.apple.Preferences" },
+    }
+
+    let lane: str = match artifact {
+        .IpaFile { .. } => "ipa_lane",
+        .SourceRepo { .. } | .AppBundle { .. } => "fast_sim_lane",
+        .BundleId { id } => {
+            if id.starts_with("com.apple.") {
+                "fast_sim_lane"
+            } else {
+                "hybrid_lane"
+            }
+        }
+    }
+
+    let caller: Option<str> = match caller_owner {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+
+    let active_lease_map: Map<str, RouterLease> = Map.new<str, RouterLease>()
+    for lease in active_leases {
+        if lease.is_active() {
+            active_lease_map.insert(lease.device_id.clone(), lease.clone())
+        }
+    }
+
+    let candidates: Vec<iosmux.core.RouteCandidate> = []
+    let rejected: Vec<Vec<str>> = []
+    let leased_out: Vec<(str, str, i64)> = []
+
+    for drv in drivers {
+        let id = drv.id.clone()
+        let kind = drv.kind
+        let caps = drv.capabilities
+
+        if !req.driver_override.is_empty() {
+            let matched = false
+            for ov in req.driver_override {
+                if ov == id {
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                rejected.push([id, "filtered by --driver override"])
+                continue
+            }
+        }
+
+        if !req.form_factors.is_empty() {
+            let ff_match = false
+            for ff in req.form_factors {
+                if matches_form_factor(ff, kind) {
+                    ff_match = true
+                    break
+                }
+            }
+            if !ff_match {
+                let kind_name = kind.as_str()
+                rejected.push([id, "form factor mismatch ($kind_name)"])
+                continue
+            }
+        }
+
+        if req.require_native_ax && !caps.native_ax_tree {
+            rejected.push([id, "native AX required but unavailable"])
+            continue
+        }
+
+        // Artifact compatibility check
+        let compat_err: Option<str> = match artifact {
+            .IpaFile { .. } => {
+                if !caps.supports_arm64_ipa {
+                    .Some("cannot execute ARM64 .ipa binary")
+                } else {
+                    .None
+                }
+            }
+            .SourceRepo { .. } => {
+                if !caps.supports_source_build {
+                    .Some("does not support Xcode source build")
+                } else {
+                    .None
+                }
+            }
+            .AppBundle { .. } => {
+                if !caps.supports_simulator_app {
+                    .Some("does not support simulator .app bundle")
+                } else {
+                    .None
+                }
+            }
+            .BundleId { .. } => .None,
+        }
+        if compat_err is .Some(reason) {
+            rejected.push([id, reason])
+            continue
+        }
+
+        // Lease isolation check
+        let same_owner_lease: Option<str> = .None
+        if active_lease_map.get_view(id) is .Some(lease) {
+            let is_same = match caller {
+                .Some(c) => c == lease.owner,
+                .None => false,
+            }
+            if is_same {
+                same_owner_lease = .Some(lease.owner.clone())
+            } else {
+                let rem = lease.remaining_secs
+                rejected.push([
+                    id.clone(),
+                    "skipped: leased by `${lease.owner}` (${rem}s remaining, lease_id=${lease.lease_id})",
+                ])
+                leased_out.push((id, lease.owner.clone(), rem))
+                continue
+            }
+        }
+
+        // Score eligible driver by quality & speed signals
+        let score: i32 = 0i32
+        let reasons: Vec<str> = []
+
+        if same_owner_lease is .Some(owner) {
+            score += SAME_OWNER_LEASE_AFFINITY_BONUS
+            reasons.push("lease affinity: already leased by `$owner`")
+        }
+
+        match artifact {
+            .IpaFile { .. } => match kind {
+                .PhysicalIphone | .PhysicalIpad => {
+                    score += 100i32
+                    reasons.push("native A-series silicon + real .ipa")
+                }
+                .MacCatalystIpa => {
+                    score += 85i32
+                    reasons.push("Apple Silicon PlayCover/Catalyst native .ipa")
+                }
+                .X86Sim | .X86SimWatch | .X86SimVision | .X86SimTv | .X86SimDuo => {
+                    score += 75i32
+                    reasons.push("x86sim ARM64-to-x86_64 AOT .ipa translation")
+                }
+                .Vphone => {
+                    score += 60i32
+                    reasons.push("QEMU vresearch101 ARM64 .ipa runtime")
+                }
+                _ => {
+                    score += 20i32
+                }
+            },
+            .SourceRepo { .. } | .AppBundle { .. } | .BundleId { .. } => match kind {
+                .IphoneSim | .IpadSim | .WatchSim | .VisionSim | .TvSim | .DuoSim => {
+                    score += 100i32
+                    reasons.push("macbox/macOS Simulator (fast KVM / native)")
+                }
+                .X86Sim | .X86SimWatch | .X86SimVision | .X86SimTv | .X86SimDuo => {
+                    score += 95i32
+                    let plat = kind.platform()
+                    reasons.push("Linux VM-less x86sim $plat 27.2 Simulator")
+                }
+                .PhysicalIphone | .PhysicalIpad => {
+                    score += 70i32
+                    reasons.push("physical device fallback")
+                }
+                .Vphone => {
+                    score += 40i32
+                    reasons.push("vphone fallback")
+                }
+                .MacCatalystIpa => {
+                    score += 50i32
+                }
+            },
+        }
+
+        if caps.native_ax_tree {
+            score += 20i32
+            reasons.push("native AX tree")
+        }
+        if caps.zero_wda {
+            score += 15i32
+            reasons.push("zero-WDA fast path")
+        }
+        if caps.deterministic_status_bar {
+            score += 10i32
+            reasons.push("9:41 status bar")
+        }
+        if caps.instant_appearance {
+            score += 10i32
+            reasons.push("instant Light/Dark")
+        }
+        if caps.split_view {
+            score += 5i32
+            reasons.push("iPad SplitView")
+        }
+
+        // Live health adjustment
+        if health.get_view(id) is .Some(rep) {
+            match rep.status {
+                .Ready => {
+                    score += 20i32
+                    reasons.push("live: ready")
+                }
+                .Parked => {
+                    score += 10i32
+                    reasons.push("live: parked")
+                }
+                .Degraded => {
+                    score -= 30i32
+                    reasons.push("live: degraded (${rep.summary})")
+                }
+                .Unavailable => {
+                    score -= 120i32
+                    reasons.push("live: unavailable (${rep.summary})")
+                }
+            }
+        }
+
+        candidates.push(iosmux.core.RouteCandidate {
+            device_id: id,
+            kind,
+            score,
+            reasons: move reasons,
+        })
+    }
+
+    sort_candidates(mut candidates)
+
+    if candidates.is_empty() {
+        if !leased_out.is_empty() {
+            let holders: str = ""
+            for i in 0u64..leased_out.len() {
+                if i > 0u64 {
+                    holders.push(", ")
+                }
+                holders.push("${leased_out[i].0} (leased by `${leased_out[i].1}`, ${leased_out[i].2}s remaining)")
+            }
+            let cnt = leased_out.len()
+            let desc = artifact.describe()
+            fail iosmux.core.IosmuxError.PhaseViolation {
+                host: "router",
+                detail: "all $cnt eligible device(s) for `$desc` are currently leased by other owners: $holders; wait for release or use the lease wait queue",
+            }
+        }
+        let reason_str: str = ""
+        for i in 0u64..rejected.len() {
+            if i > 0u64 {
+                reason_str.push("; ")
+            }
+            if rejected[i].len() >= 2u64 {
+                reason_str.push("${rejected[i][0u64]}: ${rejected[i][1u64]}")
+            }
+        }
+        fail iosmux.core.IosmuxError.NoEligibleDriver {
+            target: artifact.describe(),
+            reason: reason_str,
+        }
+    }
+
+    iosmux.core.RouteDecision {
+        target: artifact.describe(),
+        lane,
+        selected: move candidates,
+        rejected: move rejected,
+    }
+}

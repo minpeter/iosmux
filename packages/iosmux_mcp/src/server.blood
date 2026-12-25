@@ -1,0 +1,1109 @@
+namespace iosmux.mcp
+
+pub const MCP_SERVER_NAME: str = "iosmux"
+pub const MCP_SERVER_VERSION: str = "0.14.0"
+
+pub const SUPPORTED_PROTOCOL_VERSIONS: [str; 4] = [
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+]
+
+/// Structured MCP tool return payload supporting text + inline multimodal image blocks.
+pub struct ToolOutput {
+    pub content: Vec<std.json.Value>,
+}
+
+pub fn ToolOutput.text(s: str) -> ToolOutput {
+    let block = std.json.object()
+    block.push("type", iosmux.core.json_str("text"))
+    block.push("text", iosmux.core.json_str(s))
+    ToolOutput { content: [block.finish()] }
+}
+
+pub fn ToolOutput.json_val(v: std.json.Value) -> ToolOutput {
+    ToolOutput.text(v.encode())
+}
+
+pub fn ToolOutput.text_and_image(text: str, b64_data: str, mime: str) -> ToolOutput {
+    let text_block = std.json.object()
+    text_block.push("type", iosmux.core.json_str("text"))
+    text_block.push("text", iosmux.core.json_str(text))
+
+    let img_block = std.json.object()
+    img_block.push("type", iosmux.core.json_str("image"))
+    img_block.push("data", iosmux.core.json_str(b64_data))
+    img_block.push("mimeType", iosmux.core.json_str(mime))
+
+    ToolOutput {
+        content: [text_block.finish(), img_block.finish()],
+    }
+}
+
+/// Outcome returned by sibling tool dispatch modules (`tools_core`, `tools_ops`, `tools_qa`).
+pub enum ToolOutcome {
+    Ok { out: ToolOutput },
+    Err { msg: str },
+}
+
+/// MCP tool disclosure profile (`Agent` = 15 organic core tools, `Full` = all 49 tools).
+@derive(std.Eq, Copy)
+pub enum McpProfile {
+    Agent,
+    Full,
+}
+
+pub fn McpProfile.parse(s: str) -> McpProfile fails { iosmux.core.IosmuxError } {
+    match iosmux.mcp.prompts.McpProfile.parse(s) {
+        .Ok(p) => match p {
+            .Agent => .Agent,
+            .Full => .Full,
+        },
+        .Err(msg) => fail iosmux.core.IosmuxError.Config { msg },
+    }
+}
+
+/// The 15 organic core tools advertised in `McpProfile.Agent`.
+pub const AGENT_CORE_TOOLS: [str; 15] = [
+    "iosmux_dev",
+    "iosmux_observe",
+    "iosmux_tap",
+    "iosmux_type",
+    "iosmux_key",
+    "iosmux_scroll",
+    "iosmux_gesture",
+    "iosmux_wait_for",
+    "iosmux_assert",
+    "iosmux_batch",
+    "iosmux_flow",
+    "iosmux_service",
+    "iosmux_devices",
+    "iosmux_session",
+    "iosmux_exec",
+]
+
+/// Convenience vector copy of `AGENT_CORE_TOOLS`.
+pub fn agent_core_tools() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(15u64)
+    for t in AGENT_CORE_TOOLS {
+        out.push(t.clone())
+    }
+    out
+}
+
+/// Mutation classification for every MCP tool, driving centralized lease enforcement.
+@derive(std.Eq, Copy)
+pub enum ToolMutationKind {
+    ReadOnly,
+    MutatingDevice,
+    HostLevel,
+}
+
+/// Explicitly classify every MCP tool invocation as `ReadOnly`, `MutatingDevice`, or `HostLevel`.
+pub fn classify_tool_mutation(tool_name: str, args: std.json.Value) -> ToolMutationKind {
+    match iosmux.mcp.prompts.classify_tool_mutation(tool_name, args) {
+        .ReadOnly => .ReadOnly,
+        .MutatingDevice => .MutatingDevice,
+        .HostLevel => .HostLevel,
+    }
+}
+
+/// Fence untrusted device/app-originated text (AX trees, syslog streams, alert labels)
+/// to mitigate indirect prompt injection from arbitrary app content.
+pub fn fence_untrusted_text(source: str, text: str) -> str {
+    iosmux.mcp.prompts.fence_untrusted_text(source, text)
+}
+
+// =============================================================================
+// JSON argument helpers shared with sibling tool dispatch modules
+// =============================================================================
+
+pub fn json_get_val(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_get_str(v: std.json.Value, key: str) -> Option<str> {
+    iosmux.core.json_get_str(v, key)
+}
+
+pub fn json_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    iosmux.core.json_get_bool(v, key)
+}
+
+pub fn json_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    iosmux.core.json_get_u64(v, key)
+}
+
+pub fn json_get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    iosmux.core.json_get_f64(v, key)
+}
+
+pub fn json_get_str_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(field) = json_get_val(v, key) else { return out }
+    match field {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if items[i] is .Str { value } {
+                    out.push(value.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn parse_tap_target_from_json(args: std.json.Value) -> Option<iosmux.core.TapTarget> {
+    if json_get_str(args, "ref_id") is .Some(r) {
+        let trimmed = r.trim()
+        if !trimmed.is_empty() {
+            return .Some(iosmux.core.TapTarget.Ref { ref_id: trimmed })
+        }
+    }
+    if json_get_str(args, "text") is .Some(t) {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() {
+            return .Some(iosmux.core.TapTarget.Text { query: trimmed })
+        }
+    }
+    if json_get_f64(args, "x") is .Some(x) {
+        if json_get_f64(args, "y") is .Some(y) {
+            return .Some(iosmux.core.TapTarget.Point {
+                x: x.to_f32(),
+                y: y.to_f32(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn sanitize_filename_segment(raw: str) -> str {
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if iosmux.core.is_ascii_alnum(b) || b == 45u8 || b == 95u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    if out.len() == 0u64 {
+        return "dev"
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "dev" }
+}
+
+/// Capture an inline downscaled JPEG (base64 + mime + dims) directly from `drv`,
+/// optionally burning Set-of-Mark (`@eN`) overlays from `annotate_snap`.
+pub fn capture_inline_image_for_mcp(
+    mut drv: iosmux.drivers.Driver,
+    dev_id: str,
+    max_width: u32,
+    annotate_snap: Option<iosmux.core.AxSnapshot>,
+) -> (str, str, u32, u32) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let clamped_max = if max_width < 64u32 {
+        64u32
+    } else if max_width > 2160u32 {
+        2160u32
+    } else {
+        max_width
+    }
+
+    let src_w: u32 = 0u32
+    let src_h: u32 = 0u32
+    let src_rgb: Vec<u8> = []
+
+    if drv.screenshot_rgb()? is .Some(frame) {
+        src_w = frame.width
+        src_h = frame.height
+        src_rgb = move frame.rgb
+    } else {
+        let tmp_dir = match std.sys.Env.var("TMPDIR") {
+            .Some(d) if !d.trim().is_empty() => d.trim(),
+            _ => "/tmp",
+        }
+        let safe_id = sanitize_filename_segment(dev_id)
+        let pid = iosmux.sys.getpid()
+        let seq = std.sync.next_unique_id()
+        let tmp_path = std.path.join(tmp_dir, "iosmux-mcp-$safe_id-$pid-$seq.png")
+        let _ = drv.screenshot(tmp_path)?
+        defer {
+            let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        }
+        let raw = try { std.sys.Fs.read(tmp_path)? } catch {
+            std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+                msg: "failed to read screenshot `$tmp_path`: $kind",
+            }
+        }
+        let img = try { image.decode(raw, image.Caps.default())? } catch {
+            _ => fail iosmux.core.IosmuxError.Io {
+                msg: "failed to decode screenshot image for `$dev_id`",
+            }
+        }
+        let px_count = img.w.to_u64() * img.h.to_u64()
+        if px_count == 0u64 || img.pixels.len() < px_count * 4u64 {
+            fail iosmux.core.IosmuxError.Io {
+                msg: "decoded screenshot for `$dev_id` has empty pixel buffer",
+            }
+        }
+        let rgb = Vec.with_capacity<u8>(px_count * 3u64)
+        for i in 0u64..px_count {
+            let base = i * 4u64
+            rgb.push(img.pixels[base])
+            rgb.push(img.pixels[base + 1u64])
+            rgb.push(img.pixels[base + 2u64])
+        }
+        src_w = img.w
+        src_h = img.h
+        src_rgb = move rgb
+    }
+
+    let (dw, dh, scaled_rgb) = iosmux.core.som.downscale_rgb(src_w, src_h, src_rgb, clamped_max)
+    if annotate_snap is .Some(snap) {
+        iosmux.core.som.render_som_overlay(dw, dh, mut scaled_rgb, snap, false)
+    }
+
+    let out_px = dw.to_u64() * dh.to_u64()
+    if out_px == 0u64 || scaled_rgb.len() < out_px * 3u64 {
+        fail iosmux.core.IosmuxError.Io {
+            msg: "failed to prepare scaled RGB frame for `$dev_id`",
+        }
+    }
+    let rgba = Vec.with_capacity<u8>(out_px * 4u64)
+    for i in 0u64..out_px {
+        let base = i * 3u64
+        rgba.push(scaled_rgb[base])
+        rgba.push(scaled_rgb[base + 1u64])
+        rgba.push(scaled_rgb[base + 2u64])
+        rgba.push(255u8)
+    }
+    let out_img = image.Image { w: dw, h: dh, pixels: move rgba }
+    let jpg = try { image.jpeg_encode(out_img, 80u32)? } catch {
+        _ => fail iosmux.core.IosmuxError.Io {
+            msg: "failed to encode inline JPEG for `$dev_id`",
+        }
+    }
+    let b64 = iosmux.core.base64.encode(jpg)
+    (b64, "image/jpeg", dw, dh)
+}
+
+// =============================================================================
+// McpServer core state, constructors, resolution & lifecycle helpers
+// =============================================================================
+
+pub struct McpServer {
+    pub cfg: iosmux.core.IosmuxConfig,
+    pub drivers: Vec<iosmux.drivers.Driver>,
+    pub phase_mgr: iosmux.core.phase_lock.HostPhaseManager,
+    pub lease_mgr: iosmux.core.lease.LeaseManager,
+    pub sessions: iosmux.mcp.session.SessionRegistry,
+    pub profile: McpProfile,
+    pub enabled_groups: Vec<str>,
+    pub record_path: Option<str>,
+    pub trajectory_dir: Option<str>,
+    pub default_device_id: Option<str>,
+}
+
+pub fn McpServer.new(
+    cfg: iosmux.core.IosmuxConfig,
+    drivers: Vec<iosmux.drivers.Driver>,
+) -> McpServer needs { std.sys.Env, std.sys.Fs } {
+    let phase_mgr = iosmux.core.phase_lock.HostPhaseManager.new()
+    for kv in cfg.hosts.entries() {
+        phase_mgr.register_host(kv.0, kv.1.max_concurrent_sims)
+    }
+    let lease_mgr = iosmux.core.lease.LeaseManager.default_store()
+    let sessions = iosmux.mcp.session.SessionRegistry.new()
+    let traj_dir: Option<str> = match iosmux.core.trajectory.TrajectoryConfig.from_env() {
+        .Some(tcfg) => {
+            sessions.default_trajectory_root = .Some(tcfg.root_dir.clone())
+            .Some(tcfg.root_dir)
+        }
+        .None => .None,
+    }
+    McpServer {
+        cfg: cfg.clone(),
+        drivers: drivers.clone(),
+        phase_mgr,
+        lease_mgr,
+        sessions,
+        profile: .Full,
+        enabled_groups: [],
+        record_path: .None,
+        trajectory_dir: traj_dir,
+        default_device_id: .None,
+    }
+}
+
+pub fn McpServer.with_profile(mut srv: McpServer, profile: McpProfile) -> McpServer {
+    srv.profile = profile
+    srv.clone()
+}
+
+pub fn McpServer.with_tool_groups(mut srv: McpServer, groups: Vec<str>) -> McpServer {
+    let normalized: Vec<str> = []
+    for g in groups {
+        let low = iosmux.core.ascii_lower(g.trim())
+        if !low.is_empty() && !normalized.contains(low) {
+            normalized.push(low)
+        }
+    }
+    srv.enabled_groups = move normalized
+    srv.clone()
+}
+
+pub fn McpServer.with_record_path(mut srv: McpServer, path: Option<str>) -> McpServer {
+    srv.record_path = match path {
+        .Some(p) => {
+            let t = p.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+    srv.clone()
+}
+
+pub fn McpServer.with_trajectory_dir(mut srv: McpServer, dir: Option<str>) -> McpServer {
+    let cleaned: Option<str> = match dir {
+        .Some(d) => {
+            let t = d.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+    srv.trajectory_dir = cleaned.clone()
+    srv.sessions.default_trajectory_root = cleaned
+    srv.clone()
+}
+
+pub fn McpServer.find_driver_idx(srv: McpServer, dev_id: str) -> Option<u64> {
+    for i in 0u64..srv.drivers.len() {
+        if srv.drivers[i].id() == dev_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn McpServer.resolve_target_device_id(
+    srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> str fails { iosmux.core.IosmuxError } {
+    if json_get_str(args, "device_id") is .Some(d) {
+        let t = d.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    let sid = match iosmux.mcp.session.sanitize_session_id(session_id) {
+        .Some(s) => s,
+        .None => iosmux.mcp.session.DEFAULT_SESSION_ID,
+    }
+    if srv.sessions.get_session(sid) is .Some(st) {
+        if st.device_id is .Some(d) {
+            let t = d.trim()
+            if !t.is_empty() {
+                return t
+            }
+        }
+    }
+    if srv.default_device_id is .Some(d) {
+        let t = d.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    if srv.drivers.len() == 1u64 {
+        return srv.drivers[0u64].id()
+    }
+    fail iosmux.core.IosmuxError.DeviceNotFound {
+        device: "missing required `device_id` (pass `device_id`, bind one via `iosmux_session`, or configure a single device)",
+    }
+}
+
+pub fn McpServer.resolve_driver_idx(
+    srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> u64 fails { iosmux.core.IosmuxError } {
+    let dev_id = srv.resolve_target_device_id(session_id, args)?
+    match srv.find_driver_idx(dev_id) {
+        .Some(idx) => idx,
+        .None => fail iosmux.core.IosmuxError.DeviceNotFound {
+            device: "device `$dev_id` not found",
+        },
+    }
+}
+
+pub fn McpServer.resolve_bundle_id(
+    srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> Option<str> {
+    if json_get_str(args, "bundle_id") is .Some(b) {
+        let t = b.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    let sid = match iosmux.mcp.session.sanitize_session_id(session_id) {
+        .Some(s) => s,
+        .None => iosmux.mcp.session.DEFAULT_SESSION_ID,
+    }
+    if srv.sessions.get_session(sid) is .Some(st) {
+        if st.bundle_id is .Some(b) {
+            let t = b.trim()
+            if !t.is_empty() {
+                return .Some(t)
+            }
+        }
+    }
+    .None
+}
+
+pub fn McpServer.run_doctor(
+    mut srv: McpServer,
+) -> Vec<iosmux.core.HealthReport> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    iosmux.drivers.run_doctor_reports(mut srv.drivers)
+}
+
+pub fn McpServer.notify_driver_lease_acquired(
+    mut srv: McpServer,
+    device_id: str,
+    owner: str,
+    ttl_secs: u64,
+    reason: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let .Some(idx) = srv.find_driver_idx(device_id) else { return }
+    let drv = srv.drivers[idx].clone()
+    let _ = try { drv.on_lease_acquired(owner, ttl_secs, reason)? } catch { _ => () }
+    srv.drivers[idx] = move drv
+}
+
+pub fn McpServer.notify_driver_lease_renewed(
+    mut srv: McpServer,
+    device_id: str,
+    owner: str,
+    ttl_secs: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let .Some(idx) = srv.find_driver_idx(device_id) else { return }
+    let drv = srv.drivers[idx].clone()
+    let _ = try { drv.on_lease_renewed(owner, ttl_secs)? } catch { _ => () }
+    srv.drivers[idx] = move drv
+}
+
+pub fn McpServer.notify_driver_lease_released(
+    mut srv: McpServer,
+    device_id: str,
+    owner: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let .Some(idx) = srv.find_driver_idx(device_id) else { return }
+    let drv = srv.drivers[idx].clone()
+    let _ = try { drv.on_lease_released(owner)? } catch { _ => () }
+    srv.drivers[idx] = move drv
+}
+
+pub fn McpServer.release_session(
+    mut srv: McpServer,
+    session_id: str,
+) -> iosmux.mcp.session.SessionReleaseReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let rep = srv.sessions.release_session(session_id)
+    for dev in rep.released_devices {
+        let _ = try {
+            let _ = srv.lease_mgr.release(dev, .Some(rep.owner.clone()), false)?
+        } catch {
+            _ => ()
+        }
+        srv.notify_driver_lease_released(dev, rep.owner)
+    }
+    rep
+}
+
+// =============================================================================
+// Tool catalog filtering (McpProfile + enabled_groups)
+// =============================================================================
+
+priv fn McpServer.is_tool_enabled(srv: McpServer, name: str) -> bool {
+    let profile_ok = match srv.profile {
+        .Full => true,
+        .Agent => iosmux.mcp.prompts.is_agent_core_tool(name),
+    }
+    if !profile_ok {
+        return false
+    }
+    if srv.enabled_groups.is_empty() {
+        return true
+    }
+    let grp = iosmux.mcp.schema.tool_group_for(name)
+    srv.enabled_groups.contains(grp)
+}
+
+pub fn McpServer.list_tools_for_profile(srv: McpServer) -> Vec<std.json.Value> {
+    let all = iosmux.mcp.schema.all_tool_definitions()
+    let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(all.len())
+    for tool in all {
+        if json_get_str(tool, "name") is .Some(name) {
+            if srv.is_tool_enabled(name) {
+                out.push(tool.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn McpServer.is_configured_device(srv: McpServer, dev_id: str) -> bool {
+    for d in srv.cfg.devices {
+        if d.id == dev_id {
+            return true
+        }
+    }
+    false
+}
+
+// =============================================================================
+// JSON-RPC 2.0 protocol helpers & dispatch
+// =============================================================================
+
+priv fn json_i64_val(n: i64) -> std.json.Value {
+    let s: str = ""
+    std.text.push_i64(mut s, n)
+    std.json.Value.Number { value: std.json.Number { text: s } }
+}
+
+priv fn is_valid_jsonrpc_id(v: std.json.Value) -> bool {
+    match v {
+        .Str { .. } | .Number { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_notification_method(method: str) -> bool {
+    method.starts_with("notifications/") || method == "initialized"
+}
+
+priv fn jsonrpc_ok_response(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let b = std.json.object()
+    b.push("jsonrpc", iosmux.core.json_str("2.0"))
+    b.push("id", id.clone())
+    b.push("result", result)
+    b.finish()
+}
+
+pub fn jsonrpc_error_response(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let err_obj = std.json.object()
+    err_obj.push("code", json_i64_val(code))
+    err_obj.push("message", iosmux.core.json_str(message))
+
+    let b = std.json.object()
+    b.push("jsonrpc", iosmux.core.json_str("2.0"))
+    b.push("id", id.clone())
+    b.push("error", err_obj.finish())
+    b.finish()
+}
+
+priv fn negotiate_protocol_version(params: std.json.Value) -> str {
+    if json_get_str(params, "protocolVersion") is .Some(req_ver) {
+        let trimmed = req_ver.trim()
+        for supported in SUPPORTED_PROTOCOL_VERSIONS {
+            if supported == trimmed {
+                return supported.clone()
+            }
+        }
+    }
+    SUPPORTED_PROTOCOL_VERSIONS[0u64]
+}
+
+priv fn build_initialize_result(params: std.json.Value) -> std.json.Value {
+    let version = negotiate_protocol_version(params)
+
+    let caps = std.json.object()
+    caps.push("tools", std.json.object().finish())
+    caps.push("resources", std.json.object().finish())
+    caps.push("prompts", std.json.object().finish())
+
+    let info = std.json.object()
+    info.push("name", iosmux.core.json_str(MCP_SERVER_NAME))
+    info.push("version", iosmux.core.json_str(MCP_SERVER_VERSION))
+
+    let res = std.json.object()
+    res.push("protocolVersion", iosmux.core.json_str(version))
+    res.push("capabilities", caps.finish())
+    res.push("serverInfo", info.finish())
+    res.finish()
+}
+
+priv fn tool_error_result_envelope(err_json_text: str) -> std.json.Value {
+    let block = std.json.object()
+    block.push("type", iosmux.core.json_str("text"))
+    block.push("text", iosmux.core.json_str(err_json_text))
+
+    let res = std.json.object()
+    res.push("content", iosmux.core.json_arr([block.finish()]))
+    res.push("isError", std.json.Value.Bool { value: true })
+    res.finish()
+}
+
+priv fn tool_ok_result_envelope(out: ToolOutput) -> std.json.Value {
+    let res = std.json.object()
+    res.push("content", iosmux.core.json_arr(out.content))
+    res.push("isError", std.json.Value.Bool { value: false })
+    res.finish()
+}
+
+priv fn append_jsonl_safe(path: str, line: str) needs { std.sys.Fs, iosmux.sys.Native } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { _ => () }
+        }
+    }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+    if st_opt is .Some(st) {
+        if st.kind is .Symlink { return }
+    }
+    let flags = iosmux.sys.OPEN_RDWR | iosmux.sys.OPEN_CREAT | iosmux.sys.OPEN_NOFOLLOW | iosmux.sys.OPEN_APPEND
+    let fd = iosmux.sys.open_raw(path, flags, 0o600u32)
+    if fd < 0i32 { return }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(line.len() + 1u64)
+    buf.push_str(line)
+    buf.push_byte(10u8)
+    let _ = iosmux.sys.fd_write_all(fd, buf)
+    let _ = iosmux.sys.close_raw(fd)
+}
+
+priv fn McpServer.record_tool_invocation(
+    srv: McpServer,
+    session_id: str,
+    tool_name: str,
+    args: std.json.Value,
+    ok: bool,
+    err_msg: Option<str>,
+    duration_ms: u64,
+) needs { std.sys.Fs, iosmux.sys.Native } {
+    let sess_opt = srv.sessions.get_session(session_id)
+    let eff_record_path: Option<str> = match sess_opt {
+        .Some(st) => match st.record_path {
+            .Some(p) => .Some(p.clone()),
+            .None => srv.record_path.clone(),
+        },
+        .None => srv.record_path.clone(),
+    }
+    let eff_traj_dir: Option<str> = match sess_opt {
+        .Some(st) => match st.trajectory_dir {
+            .Some(d) => .Some(d.clone()),
+            .None => srv.trajectory_dir.clone(),
+        },
+        .None => srv.trajectory_dir.clone(),
+    }
+
+    if eff_record_path is .None && eff_traj_dir is .None {
+        return
+    }
+
+    let san_args = iosmux.core.trajectory.sanitize_json_value(args, false)
+    let ts_utc = iosmux.core.now_rfc3339_utc()
+
+    if eff_record_path is .Some(rp) {
+        let rec = std.json.object()
+        rec.push("ts", iosmux.core.json_str(ts_utc))
+        rec.push("session_id", iosmux.core.json_str(session_id))
+        rec.push("tool", iosmux.core.json_str(tool_name))
+        rec.push("args", san_args.clone())
+        rec.push("ok", std.json.Value.Bool { value: ok })
+        if err_msg is .Some(em) {
+            rec.push("error", iosmux.core.json_str(em))
+        }
+        append_jsonl_safe(rp, rec.finish().encode())
+    }
+
+    if eff_traj_dir is .Some(tdir) {
+        let _ = try { std.sys.Fs.make_dir_all(tdir)? } catch { _ => () }
+        let _ = iosmux.sys.chmod_path(tdir, 0o700u32)
+        let ev = std.json.object()
+        ev.push("ts_utc", iosmux.core.json_str(ts_utc))
+        ev.push("duration_ms", json_i64_val(duration_ms.to_i64()))
+        ev.push("source", iosmux.core.json_str("mcp"))
+        ev.push("method", iosmux.core.json_str(tool_name))
+        ev.push("request", san_args)
+        ev.push("ok", std.json.Value.Bool { value: ok })
+        if err_msg is .Some(em) {
+            ev.push("error_message", iosmux.core.json_str(em))
+        }
+        let events_path = std.path.join(tdir, "events.jsonl")
+        append_jsonl_safe(events_path, ev.finish().encode())
+    }
+}
+
+priv fn McpServer.handle_tool_call(
+    mut srv: McpServer,
+    session_id: str,
+    name: str,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let sid = srv.sessions.get_or_create_session(session_id)
+
+    let all_defs = iosmux.mcp.schema.all_tool_definitions()
+    let known_names: Vec<str> = Vec.with_capacity<str>(all_defs.len())
+    let matched_def: Option<std.json.Value> = .None
+    for def in all_defs {
+        if json_get_str(def, "name") is .Some(n) {
+            known_names.push(n.clone())
+            if n == name {
+                matched_def = .Some(def.clone())
+            }
+        }
+    }
+
+    let .Some(tool_def) = matched_def else {
+        let err = iosmux.mcp.validator.ToolError.unknown_tool(name, known_names)
+        return tool_error_result_envelope(err.to_mcp_json_string())
+    }
+
+    if !srv.is_tool_enabled(name) {
+        let err = iosmux.mcp.validator.ToolError.hidden_tool(name)
+        return tool_error_result_envelope(err.to_mcp_json_string())
+    }
+
+    if json_get_val(tool_def, "inputSchema") is .Some(input_schema) {
+        let val_err: Option<iosmux.mcp.validator.ToolError> = try {
+            iosmux.mcp.validator.validate_tool_arguments(name, input_schema, args)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        if val_err is .Some(ve) {
+            return tool_error_result_envelope(ve.to_mcp_json_string())
+        }
+    }
+
+    // Centralized session-scoped auto-lease enforcement for mutating device operations.
+    // (`iosmux_dev` manages its own post-build lease acquisition.)
+    let mutation_kind = classify_tool_mutation(name, args)
+    if mutation_kind is .MutatingDevice && name != "iosmux_dev" && iosmux.core.lease.LeaseManager.auto_lease_enabled() {
+        let dev_opt: Option<str> = try {
+            .Some(srv.resolve_target_device_id(sid, args)?)
+        } catch {
+            _ => .None
+        }
+        if dev_opt is .Some(dev_id) && srv.is_configured_device(dev_id) {
+            let owner = srv.sessions.lease_owner_for(sid)
+            let expected_tok = srv.sessions.fencing_token(sid, dev_id)
+            let lease_err: Option<str> = .None
+            let lease_opt: Option<iosmux.core.lease.DeviceLease> = try {
+                srv.lease_mgr.ensure_auto_lease_fenced(
+                    dev_id,
+                    owner,
+                    expected_tok,
+                    iosmux.core.lease.DEFAULT_AUTO_LEASE_TTL_SECS,
+                    .Some("auto-lease for $name"),
+                )?
+            } catch {
+                e => {
+                    lease_err = .Some(e.to_string())
+                    .None
+                }
+            }
+            if lease_err is .Some(lmsg) {
+                let err = iosmux.mcp.validator.classify_runtime_error(name, lmsg)
+                return tool_error_result_envelope(err.to_mcp_json_string())
+            }
+            if lease_opt is .Some(lease) {
+                let _ = srv.sessions.record_lease_if_active(sid, dev_id, lease.fencing_token)
+                srv.notify_driver_lease_acquired(
+                    dev_id,
+                    owner,
+                    iosmux.core.lease.DEFAULT_AUTO_LEASE_TTL_SECS,
+                    "auto-lease for $name",
+                )
+            }
+        }
+    }
+
+    let start_ns = iosmux.sys.now_monotonic_ns()
+
+    let outcome: ToolOutcome = if dispatch_core_tool(mut srv, sid, name, args) is .Some(o) {
+        o
+    } else if dispatch_ops_tool(mut srv, sid, name, args) is .Some(o) {
+        o
+    } else if dispatch_qa_tool(mut srv, sid, name, args) is .Some(o) {
+        o
+    } else {
+        ToolOutcome.Err { msg: "unimplemented tool `$name`" }
+    }
+
+    let end_ns = iosmux.sys.now_monotonic_ns()
+    let dur_ms: u64 = if end_ns > start_ns {
+        ((end_ns - start_ns) / 1_000_000i64).to_u64()
+    } else {
+        0u64
+    }
+
+    match outcome {
+        .Ok { out } => {
+            srv.record_tool_invocation(sid, name, args, true, .None, dur_ms)
+            tool_ok_result_envelope(out)
+        }
+        .Err { msg } => {
+            srv.record_tool_invocation(sid, name, args, false, .Some(msg.clone()), dur_ms)
+            let err = iosmux.mcp.validator.classify_runtime_error(name, msg)
+            tool_error_result_envelope(err.to_mcp_json_string())
+        }
+    }
+}
+
+/// Process a single decoded JSON-RPC 2.0 request or notification value for `session_id`.
+/// Returns `.None` for notifications (no response should be sent on the wire).
+pub fn McpServer.handle_jsonrpc_value(
+    mut srv: McpServer,
+    session_id: str,
+    req: std.json.Value,
+) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    if !req.is_object() {
+        return .Some(jsonrpc_error_response(std.json.Value.Null, -32600i64, "Invalid Request: expected JSON object"))
+    }
+
+    let id_opt = json_get_val(req, "id")
+    let err_id = match id_opt {
+        .Some(v) => v.clone(),
+        .None => std.json.Value.Null,
+    }
+
+    let jrpc_ok = match json_get_str(req, "jsonrpc") {
+        .Some(v) => v == "2.0",
+        .None => false,
+    }
+    if !jrpc_ok {
+        return .Some(jsonrpc_error_response(err_id, -32600i64, "Invalid Request: `jsonrpc` must be \"2.0\""))
+    }
+
+    let .Some(method) = json_get_str(req, "method") else {
+        return .Some(jsonrpc_error_response(err_id, -32600i64, "Invalid Request: missing string `method`"))
+    }
+    if method.trim().is_empty() {
+        return .Some(jsonrpc_error_response(err_id, -32600i64, "Invalid Request: empty `method`"))
+    }
+
+    if is_notification_method(method) {
+        return .None
+    }
+
+    let .Some(id) = id_opt else {
+        return .Some(jsonrpc_error_response(std.json.Value.Null, -32600i64, "Invalid Request: missing `id`"))
+    }
+    if !is_valid_jsonrpc_id(id) {
+        return .Some(jsonrpc_error_response(std.json.Value.Null, -32600i64, "Invalid Request: `id` must be a string or number"))
+    }
+
+    let params = match json_get_val(req, "params") {
+        .Some(p) => p,
+        .None => std.json.object().finish(),
+    }
+
+    match method {
+        "initialize" => {
+            .Some(jsonrpc_ok_response(id, build_initialize_result(params)))
+        }
+        "ping" => {
+            .Some(jsonrpc_ok_response(id, std.json.object().finish()))
+        }
+        "tools/list" => {
+            let tools = srv.list_tools_for_profile()
+            let res = std.json.object()
+            res.push("tools", iosmux.core.json_arr(tools))
+            .Some(jsonrpc_ok_response(id, res.finish()))
+        }
+        "tools/call" => {
+            if !params.is_object() {
+                return .Some(jsonrpc_error_response(id, -32602i64, "Invalid params: expected object"))
+            }
+            let .Some(tool_name) = json_get_str(params, "name") else {
+                return .Some(jsonrpc_error_response(id, -32602i64, "Invalid params: missing string `name`"))
+            }
+            if tool_name.trim().is_empty() {
+                return .Some(jsonrpc_error_response(id, -32602i64, "Invalid params: empty tool `name`"))
+            }
+            let args = match json_get_val(params, "arguments") {
+                .Some(a) => a,
+                .None => std.json.object().finish(),
+            }
+            let result = srv.handle_tool_call(session_id, tool_name, args)
+            .Some(jsonrpc_ok_response(id, result))
+        }
+        "resources/list" => {
+            let resources = srv.list_resources()
+            let res = std.json.object()
+            res.push("resources", iosmux.core.json_arr(resources))
+            .Some(jsonrpc_ok_response(id, res.finish()))
+        }
+        "resources/read" => {
+            if !params.is_object() {
+                return .Some(jsonrpc_error_response(id, -32602i64, "Invalid params: expected object"))
+            }
+            let .Some(uri) = json_get_str(params, "uri") else {
+                return .Some(jsonrpc_error_response(id, -32602i64, "Invalid params: missing string `uri`"))
+            }
+            let trimmed_uri = uri.trim()
+            if trimmed_uri.is_empty() {
+                return .Some(jsonrpc_error_response(id, -32602i64, "Invalid params: empty resource `uri`"))
+            }
+            let read_res: Result<Vec<std.json.Value>, ResourceReadError> = try {
+                .Ok(srv.read_resource(session_id, trimmed_uri)?)
+            } catch {
+                e => .Err(e)
+            }
+            match read_res {
+                .Ok(contents) => {
+                    let res = std.json.object()
+                    res.push("contents", iosmux.core.json_arr(contents))
+                    .Some(jsonrpc_ok_response(id, res.finish()))
+                }
+                .Err(rerr) => match rerr {
+                    .NotFound { msg } => .Some(jsonrpc_error_response(id, -32002i64, msg)),
+                    .Internal { msg } => .Some(jsonrpc_error_response(id, -32603i64, msg)),
+                },
+            }
+        }
+        "prompts/list" => {
+            let res = std.json.object()
+            res.push("prompts", iosmux.mcp.prompts.prompt_schemas())
+            .Some(jsonrpc_ok_response(id, res.finish()))
+        }
+        "prompts/get" => {
+            if !params.is_object() {
+                return .Some(jsonrpc_error_response(id, -32602i64, "Invalid params: expected object"))
+            }
+            let .Some(pname) = json_get_str(params, "name") else {
+                return .Some(jsonrpc_error_response(id, -32602i64, "Invalid params: missing string `name`"))
+            }
+            let pargs = match json_get_val(params, "arguments") {
+                .Some(a) => a,
+                .None => std.json.object().finish(),
+            }
+            match iosmux.mcp.prompts.render_prompt(pname, pargs) {
+                .Ok(rendered) => .Some(jsonrpc_ok_response(id, rendered)),
+                .Err(msg) => .Some(jsonrpc_error_response(id, -32602i64, msg)),
+            }
+        }
+        _ => {
+            .Some(jsonrpc_error_response(id, -32601i64, "Method not found: `$method`"))
+        }
+    }
+}
+
+// =============================================================================
+// Stdio JSON-RPC 2.0 NDJSON transport
+// =============================================================================
+
+priv fn extract_stdio_session_id(req: std.json.Value) -> str {
+    if json_get_val(req, "params") is .Some(params) {
+        if json_get_str(params, "_session_id") is .Some(raw) {
+            if iosmux.mcp.session.sanitize_session_id(raw) is .Some(sid) {
+                return sid
+            }
+        }
+        if json_get_val(params, "_meta") is .Some(meta) {
+            if json_get_str(meta, "session_id") is .Some(raw) {
+                if iosmux.mcp.session.sanitize_session_id(raw) is .Some(sid) {
+                    return sid
+                }
+            }
+        }
+    }
+    iosmux.mcp.session.DEFAULT_SESSION_ID
+}
+
+priv fn write_jsonrpc_line_stdout(val: std.json.Value) needs { std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    let encoded = val.encode()
+    let buf: Vec<u8> = Vec.with_capacity<u8>(encoded.len() + 1u64)
+    buf.push_str(encoded)
+    buf.push_byte(10u8)
+    try {
+        std.sys.Stdio.write_out(buf)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+            msg: "failed to write MCP stdio response: $kind",
+        }
+    }
+}
+
+priv fn process_stdio_line(
+    mut srv: McpServer,
+    line: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return }
+    let req_opt = iosmux.core.json_parse_opt(trimmed)
+    let .Some(req) = req_opt else {
+        let err = jsonrpc_error_response(std.json.Value.Null, -32700i64, "Parse error: invalid JSON")
+        write_jsonrpc_line_stdout(err)?
+        return
+    }
+    let sid = extract_stdio_session_id(req)
+    let resp_opt = srv.handle_jsonrpc_value(sid, req)
+    if resp_opt is .Some(resp) {
+        write_jsonrpc_line_stdout(resp)?
+    }
+}
+
+/// Run the MCP server over newline-delimited JSON-RPC 2.0 on stdin/stdout until EOF.
+pub fn McpServer.run_stdio(
+    mut srv: McpServer,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let pending: Vec<u8> = []
+    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+
+    while true {
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+                msg: "failed reading MCP stdio input: $kind",
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        let chunk_vec = std.bytes.Bytes.into_vec(move chunk)
+        chunk = std.bytes.Bytes.with_capacity(8192u64)
+        for b in chunk_vec {
+            if b == 10u8 {
+                let lb = std.bytes.Bytes.with_capacity(pending.len())
+                let ps: [u8] = pending
+                lb.push_bytes(ps)
+                pending.clear()
+                let line = try { lb.to_str()? } catch { std.Malformed { .. } => "" }
+                process_stdio_line(mut srv, line)?
+            } else {
+                pending.push(b)
+            }
+        }
+    }
+
+    if !pending.is_empty() {
+        let lb = std.bytes.Bytes.with_capacity(pending.len())
+        let ps: [u8] = pending
+        lb.push_bytes(ps)
+        let line = try { lb.to_str()? } catch { std.Malformed { .. } => "" }
+        process_stdio_line(mut srv, line)?
+    }
+
+    // Release all active sessions and their leases cleanly on EOF.
+    let active_ids = srv.sessions.all_session_ids()
+    for sid in active_ids {
+        let _ = srv.release_session(sid)
+    }
+}

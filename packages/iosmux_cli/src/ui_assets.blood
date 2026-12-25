@@ -1,0 +1,1901 @@
+namespace iosmux.cli.ui_assets
+
+// Mission Control Web UI SPA assets, HTTP/1.1 parser/serializer, SSE framing,
+// Host/Origin/Bearer security middleware, and overview/lock JSON builders
+// ported from `crates/iosmux-cli/src/ui.rs`.
+
+pub const UI_VERSION: str = "0.14.0"
+pub const MAX_HEADER_BYTES: u64 = 32768u64
+pub const MAX_BODY_BYTES: u64 = 2097152u64
+pub const MAX_HEADERS: u64 = 64u64
+pub const MAX_CONCURRENT_CONNS: u64 = 256u64
+pub const REQUEST_TOTAL_TIMEOUT_SECS: u64 = 10u64
+
+pub fn is_loopback_host(host_or_authority: str) -> bool {
+    iosmux.core.http_util.is_loopback_host(host_or_authority)
+}
+
+@derive(std.Eq)
+pub struct UiServerOptions {
+    pub allow_insecure_remote: bool = false,
+    pub bearer_token: Option<str> = .None,
+    pub allowed_hosts: Vec<str> = [],
+}
+
+pub fn UiServerOptions.default() -> UiServerOptions {
+    UiServerOptions {}
+}
+
+/// Security configuration shared with request middleware.
+@derive(std.Eq)
+pub struct UiSecurityPolicy {
+    pub loopback_bind: bool = true,
+    pub bearer_token: Option<str> = .None,
+    pub allowed_hosts: Vec<str> = [],
+}
+
+pub fn UiSecurityPolicy.from_bind_and_options(bind: str, opts: UiServerOptions) -> UiSecurityPolicy {
+    UiSecurityPolicy {
+        loopback_bind: iosmux.core.http_util.is_loopback_host(bind),
+        bearer_token: match opts.bearer_token { .Some(t) => .Some(t.clone()), .None => .None },
+        allowed_hosts: iosmux.core.http_util.normalize_allowed_hosts(opts.allowed_hosts),
+    }
+}
+
+/// Guard non-loopback binds without authentication (matches `serve_mission_control_ui`).
+pub fn validate_bind_policy(bind: str, opts: UiServerOptions) -> Result<(), str> {
+    let loopback = iosmux.core.http_util.is_loopback_host(bind)
+    if !loopback && opts.bearer_token is .None && !opts.allow_insecure_remote {
+        return .Err("refusing to bind Mission Control UI on non-loopback address `$bind` without authentication; pass `--bearer-token-env <ENV>` or `--allow-insecure-remote`")
+    }
+    .Ok(())
+}
+
+pub fn default_point_size_for_kind(kind: iosmux.core.DeviceKind) -> (f32, f32) {
+    match kind {
+        .IpadSim | .PhysicalIpad => (1032.0f32, 1376.0f32),
+        .X86SimWatch => (205.0f32, 251.0f32),
+        .X86SimVision => (1280.0f32, 720.0f32),
+        .X86SimTv => (1920.0f32, 1080.0f32),
+        _ => (402.0f32, 874.0f32),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 request/response parsing, query parsing, validation, and SSE framing
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq)
+pub struct ParsedHttpRequest {
+    pub method: str,
+    pub path: str,
+    pub query: Map<str, str>,
+    pub headers: Map<str, str>,
+    pub body: Vec<u8>,
+}
+
+@derive(std.Eq)
+pub struct HttpErrorSpec {
+    pub status: u16,
+    pub reason: str,
+    pub message: str,
+}
+
+@derive(std.Eq)
+pub enum HeaderCheckOutcome {
+    Incomplete,
+    Ready { header_end: u64, content_length: u64 },
+    Error { spec: HttpErrorSpec },
+}
+
+/// Parse a URL query string (`a=1&b=hello%20world&flag`) into a decoded `Map<str, str>`.
+pub fn parse_query_string(query_str: str) -> Map<str, str> {
+    let query = Map.new<str, str>()
+    if query_str.is_empty() {
+        return query
+    }
+    let pairs = query_str.split("&")
+    for pair in pairs {
+        if pair.is_empty() { continue }
+        match iosmux.core.split_once_str(pair, "=") {
+            .Some(kv) => {
+                let k = iosmux.core.http_util.percent_decode(kv.0)
+                let v = iosmux.core.http_util.percent_decode(kv.1)
+                query.insert(k, v)
+            }
+            .None => {
+                let k = iosmux.core.http_util.percent_decode(pair)
+                query.insert(k, "1")
+            }
+        }
+    }
+    query
+}
+
+/// Inspect incremental raw HTTP bytes for header completion, header count/size caps,
+/// `Transfer-Encoding` rejection, and `Content-Length` consistency.
+pub fn inspect_http_headers(raw: [u8]) -> HeaderCheckOutcome {
+    let sep: [u8; 4] = b"\r\n\r\n"
+    let pos = std.bytes.find(raw, 0u64, raw.len, sep)
+    if pos >= raw.len {
+        if raw.len > MAX_HEADER_BYTES {
+            return .Error {
+                spec: HttpErrorSpec {
+                    status: 431u16,
+                    reason: "Request Header Fields Too Large",
+                    message: "request headers exceed limit",
+                },
+            }
+        }
+        return .Incomplete
+    }
+    if pos > MAX_HEADER_BYTES {
+        return .Error {
+            spec: HttpErrorSpec {
+                status: 431u16,
+                reason: "Request Header Fields Too Large",
+                message: "request headers exceed limit",
+            },
+        }
+    }
+    let head = try {
+        std.text.from_utf8_slice(raw[0u64..pos])?
+    } catch {
+        std.Malformed { .. } => {
+            return .Error {
+                spec: HttpErrorSpec {
+                    status: 400u16,
+                    reason: "Bad Request",
+                    message: "invalid UTF-8 in headers",
+                },
+            }
+        }
+    }
+    let lines = head.split("\n")
+    let seen_cl: Option<u64> = .None
+    let content_len: u64 = 0u64
+    let header_count: u64 = 0u64
+    for idx in 1u64..lines.len() {
+        let line = iosmux.core.trim_end_byte(lines[idx], 13u8)
+        header_count = header_count + 1u64
+        if header_count > MAX_HEADERS {
+            return .Error {
+                spec: HttpErrorSpec {
+                    status: 431u16,
+                    reason: "Request Header Fields Too Large",
+                    message: "too many request headers",
+                },
+            }
+        }
+        let .Some(kv) = iosmux.core.split_once_str(line, ":") else {
+            return .Error {
+                spec: HttpErrorSpec {
+                    status: 400u16,
+                    reason: "Bad Request",
+                    message: "malformed HTTP header",
+                },
+            }
+        }
+        let k = kv.0.trim()
+        let v = kv.1.trim()
+        if iosmux.core.eq_ignore_ascii_case(k, "transfer-encoding") {
+            return .Error {
+                spec: HttpErrorSpec {
+                    status: 501u16,
+                    reason: "Not Implemented",
+                    message: "Transfer-Encoding is not supported",
+                },
+            }
+        }
+        if iosmux.core.eq_ignore_ascii_case(k, "content-length") {
+            let parsed = try {
+                std.num.parse_u64(v)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    return .Error {
+                        spec: HttpErrorSpec {
+                            status: 400u16,
+                            reason: "Bad Request",
+                            message: "invalid Content-Length",
+                        },
+                    }
+                }
+            }
+            if seen_cl is .Some(prev) {
+                if prev != parsed {
+                    return .Error {
+                        spec: HttpErrorSpec {
+                            status: 400u16,
+                            reason: "Bad Request",
+                            message: "conflicting Content-Length headers",
+                        },
+                    }
+                }
+            }
+            if parsed > MAX_BODY_BYTES {
+                return .Error {
+                    spec: HttpErrorSpec {
+                        status: 413u16,
+                        reason: "Payload Too Large",
+                        message: "request body too large",
+                    },
+                }
+            }
+            seen_cl = .Some(parsed)
+            content_len = parsed
+        }
+    }
+    .Ready { header_end: pos, content_length: content_len }
+}
+
+/// Minimal HTTP/1.1 request parser supporting GET/POST + Content-Length payloads.
+pub fn parse_http_request(raw: [u8]) -> Option<ParsedHttpRequest> {
+    let sep: [u8; 4] = b"\r\n\r\n"
+    let header_end = std.bytes.find(raw, 0u64, raw.len, sep)
+    if header_end >= raw.len {
+        return .None
+    }
+    let head = try {
+        std.text.from_utf8_slice(raw[0u64..header_end])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let lines = head.split("\n")
+    if lines.len() == 0u64 {
+        return .None
+    }
+    let req_line = iosmux.core.trim_end_byte(lines[0u64], 13u8)
+    let parts = iosmux.core.split_whitespace(req_line)
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let method = parts[0u64].clone()
+    let full_target = parts[1u64].clone()
+    let path: str = ""
+    let query_str: str = ""
+    match iosmux.core.split_once_str(full_target, "?") {
+        .Some(pq) => {
+            path = pq.0
+            query_str = pq.1
+        }
+        .None => {
+            path = full_target
+        }
+    }
+    let query = parse_query_string(query_str)
+    let headers = Map.new<str, str>()
+    for idx in 1u64..lines.len() {
+        let line = iosmux.core.trim_end_byte(lines[idx], 13u8)
+        if iosmux.core.split_once_str(line, ":") is .Some(kv) {
+            headers.insert(iosmux.core.ascii_lower(kv.0.trim()), kv.1.trim())
+        }
+    }
+    let body_start = header_end + 4u64
+    let body: Vec<u8> = Vec.with_capacity<u8>(raw.len - body_start)
+    for i in body_start..raw.len {
+        body.push(raw[i])
+    }
+    .Some(ParsedHttpRequest { method, path, query, headers, body })
+}
+
+/// Build an HTTP/1.1 response with optional extra headers (`(name, value)` pairs).
+pub fn build_http_response_with_headers(
+    status: u16,
+    reason: str,
+    content_type: str,
+    extra_headers: Vec<(str, str)>,
+    body: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64 + body.len)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_str(" ")
+    out.push_str(reason)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len)
+    out.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n")
+    for hdr in extra_headers {
+        out.push_str(hdr.0)
+        out.push_str(": ")
+        out.push_str(hdr.1)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_http_response(status: u16, reason: str, content_type: str, body: [u8]) -> Vec<u8> {
+    build_http_response_with_headers(status, reason, content_type, [], body)
+}
+
+pub fn json_response(status: u16, reason: str, val: std.json.Value) -> Vec<u8> {
+    let encoded = std.json.Value.encode(val)
+    build_http_response(status, reason, "application/json; charset=utf-8", encoded)
+}
+
+pub fn json_error_response(status: u16, reason: str, msg: str) -> Vec<u8> {
+    let b = std.json.object()
+    b.push("error", iosmux.core.json_str(msg))
+    json_response(status, reason, b.finish())
+}
+
+pub fn build_index_html_response() -> Vec<u8> {
+    let html = index_html()
+    build_http_response(200u16, "OK", "text/html; charset=utf-8", html)
+}
+
+pub fn build_healthz_response() -> Vec<u8> {
+    let b = std.json.object()
+    b.push("status", iosmux.core.json_str("ok"))
+    b.push("service", iosmux.core.json_str("iosmux-ui"))
+    b.push("version", iosmux.core.json_str(UI_VERSION))
+    json_response(200u16, "OK", b.finish())
+}
+
+/// Build HTTP/1.1 response headers for a Server-Sent Events (`text/event-stream`) connection.
+pub fn build_sse_headers(extra_headers: Vec<(str, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n")
+    for hdr in extra_headers {
+        out.push_str(hdr.0)
+        out.push_str(": ")
+        out.push_str(hdr.1)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Format a single Server-Sent Events (SSE) frame with optional `id`, `event`, `retry_ms`, and multi-line `data`.
+pub fn format_sse_event(
+    event: Option<str>,
+    data: str,
+    id: Option<str>,
+    retry_ms: Option<u64>,
+) -> str {
+    let out: str = ""
+    if id is .Some(i) {
+        out.push("id: ")
+        out.push(i)
+        out.push("\n")
+    }
+    if event is .Some(ev) {
+        out.push("event: ")
+        out.push(ev)
+        out.push("\n")
+    }
+    if retry_ms is .Some(ms) {
+        out.push("retry: ")
+        std.text.push_u64(mut out, ms)
+        out.push("\n")
+    }
+    let lines = data.split("\n")
+    for line in lines {
+        let clean = iosmux.core.trim_end_byte(line, 13u8)
+        out.push("data: ")
+        out.push(clean)
+        out.push("\n")
+    }
+    out.push("\n")
+    out
+}
+
+/// Format an SSE keepalive comment (`: <comment>\n\n`).
+pub fn format_sse_comment(comment: str) -> str {
+    ": $comment\n\n"
+}
+
+// ---------------------------------------------------------------------------
+// Host / Origin / Content-Type / Bearer security middleware
+// ---------------------------------------------------------------------------
+
+/// Check DNS-rebinding `Host`, CSRF `Origin`, POST `Content-Type: application/json`, and `Authorization: Bearer`.
+/// Returns `.Some(http_error_response)` if rejected, or `.None` if allowed.
+pub fn check_request_security(policy: UiSecurityPolicy, req: ParsedHttpRequest) -> Option<Vec<u8>> {
+    let host_hdr: Option<str> = req.headers.lookup("host")
+    if host_hdr is .Some(host) {
+        if !iosmux.core.http_util.is_allowed_host_header_with_allowlist(host, policy.loopback_bind, policy.allowed_hosts) {
+            return .Some(json_error_response(403u16, "Forbidden", "forbidden Host header for loopback UI server"))
+        }
+    }
+    if req.headers.get_view("origin") is .Some(origin) {
+        if !iosmux.core.http_util.is_allowed_origin_with_allowlist(
+            origin,
+            host_hdr,
+            policy.loopback_bind,
+            policy.allowed_hosts,
+        ) {
+            return .Some(json_error_response(403u16, "Forbidden", "cross-origin request rejected"))
+        }
+    }
+    if req.method == "POST" && req.path.starts_with("/api/") && !req.body.is_empty() {
+        let is_json = match req.headers.get_view("content-type") {
+            .Some(ct) => {
+                let mime = match iosmux.core.split_once_str(ct, ";") {
+                    .Some(pair) => pair.0.trim(),
+                    .None => ct.trim(),
+                }
+                iosmux.core.eq_ignore_ascii_case(mime, "application/json")
+            }
+            .None => false,
+        }
+        if !is_json {
+            return .Some(json_error_response(
+                415u16,
+                "Unsupported Media Type",
+                "POST API endpoints require Content-Type: application/json",
+            ))
+        }
+    }
+    if policy.bearer_token is .Some(expected) {
+        if req.path.starts_with("/api/") && !iosmux.core.http_util.check_bearer_auth(req.headers, expected) {
+            return .Some(build_http_response_with_headers(
+                401u16,
+                "Unauthorized",
+                "application/json; charset=utf-8",
+                [("WWW-Authenticate", "Bearer")],
+                "{\"error\":\"missing or invalid Bearer token\"}",
+            ))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Route parsing helpers & JSON builders for Mission Control status endpoints
+// ---------------------------------------------------------------------------
+
+/// Parse `/api/devices/:id/<action>` into `(percent_decoded_id, action)`.
+pub fn match_device_route(path: str) -> Option<(str, str)> {
+    let .Some(rest) = iosmux.core.strip_prefix_str(path, "/api/devices/") else {
+        return .None
+    }
+    let .Some(pair) = iosmux.core.split_once_str(rest, "/") else {
+        return .None
+    }
+    .Some((iosmux.core.http_util.percent_decode(pair.0), pair.1))
+}
+
+/// Format `X-Screen-Point-Width` and `X-Screen-Point-Height` response headers (1 decimal place).
+pub fn screen_point_headers(point_width: f32, point_height: f32) -> Vec<(str, str)> {
+    let pw: str = ""
+    std.text.push_f32(mut pw, point_width, 1u8)
+    let ph: str = ""
+    std.text.push_f32(mut ph, point_height, 1u8)
+    [("X-Screen-Point-Width", pw), ("X-Screen-Point-Height", ph)]
+}
+
+/// Parse and validate `POST /api/devices/:id/tap` JSON body `{ "x": ..., "y": ... }`.
+pub fn parse_tap_coords(body: [u8]) -> Result<(f32, f32), str> {
+    let raw = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed { .. } => return .Err("tap requires finite non-negative x and y"),
+    }
+    let .Some(val) = iosmux.core.json_parse_opt(raw) else {
+        return .Err("tap requires finite non-negative x and y")
+    }
+    let x = match iosmux.core.json_get_f64(val, "x") { .Some(v) => v.to_f32(), .None => -1.0f32 }
+    let y = match iosmux.core.json_get_f64(val, "y") { .Some(v) => v.to_f32(), .None => -1.0f32 }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || x < 0.0f32 || y < 0.0f32 {
+        return .Err("tap requires finite non-negative x and y")
+    }
+    .Ok((x, y))
+}
+
+/// Parse `POST /api/leases/release` JSON body `{ "device_id": "..." }`.
+pub fn parse_lease_release_device_id(body: [u8]) -> Result<str, str> {
+    let raw = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed { .. } => return .Err("missing device_id"),
+    }
+    let .Some(val) = iosmux.core.json_parse_opt(raw) else {
+        return .Err("missing device_id")
+    }
+    match iosmux.core.json_get_str(val, "device_id") {
+        .Some(id) => .Ok(id),
+        .None => .Err("missing device_id"),
+    }
+}
+
+/// Parse `POST /api/services/stop` JSON body `{ "id": "..." }` (defaults to `"all"`).
+pub fn parse_service_stop_id(body: [u8]) -> str {
+    let raw = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed { .. } => return "all",
+    }
+    let .Some(val) = iosmux.core.json_parse_opt(raw) else {
+        return "all"
+    }
+    iosmux.core.json_get_str(val, "id") ?? "all"
+}
+
+/// Parse `POST /api/services/start` JSON body and resolve defaults from `IosmuxConfig`.
+/// Returns `Result<ServiceStartSpec, HttpErrorSpec>` matching `crates/iosmux-cli/src/ui.rs`.
+pub fn parse_service_start_spec(
+    body: [u8],
+    config: iosmux.core.IosmuxConfig,
+) -> Result<iosmux.core.sessions.ServiceStartSpec, HttpErrorSpec> {
+    let val = try {
+        let raw = std.text.from_utf8_slice(body)?
+        iosmux.core.json_parse_opt(raw) ?? std.json.Value.Null
+    } catch {
+        std.Malformed { .. } => std.json.Value.Null,
+    }
+    let backend_str = iosmux.core.json_get_str(val, "backend") ?? "serve-sim"
+    let .Some(backend) = iosmux.core.sessions.ServiceBackend.parse_str(backend_str) else {
+        return .Err(HttpErrorSpec {
+            status: 400u16,
+            reason: "Bad Request",
+            message: "unknown service backend `$backend_str`",
+        })
+    }
+    let device_id = iosmux.core.json_get_str(val, "device_id")
+    let dcfg: Option<iosmux.core.DeviceConfig> = if device_id is .Some(id) {
+        let found: Option<iosmux.core.DeviceConfig> = .None
+        for d in config.devices {
+            if d.id == id {
+                found = .Some(d.clone())
+                break
+            }
+        }
+        if found is .None {
+            return .Err(HttpErrorSpec {
+                status: 404u16,
+                reason: "Not Found",
+                message: "device `$id` not found",
+            })
+        }
+        found
+    } else {
+        .None
+    }
+    let port: Option<u16> = if val.get_view("port") is .Some(pv) {
+        match pv {
+            std.json.Value.Null => match dcfg { .Some(d) => d.stream_port, .None => .None },
+            _ => match iosmux.core.json_get_u64(val, "port") {
+                .Some(p) if p > 0u64 && p <= 65535u64 => .Some(p.to_u16()),
+                _ => {
+                    return .Err(HttpErrorSpec {
+                        status: 400u16,
+                        reason: "Bad Request",
+                        message: "port must be an integer in 1..=65535",
+                    })
+                }
+            },
+        }
+    } else {
+        match dcfg { .Some(d) => d.stream_port, .None => .None }
+    }
+    let ssh_host: Option<str> = match iosmux.core.json_get_str(val, "ssh_host") {
+        .Some(s) => .Some(s),
+        .None => match dcfg {
+            .Some(d) => match d.host {
+                .Some(hname) => match config.hosts.get_view(hname) {
+                    .Some(hc) if hc.transport is .Ssh => match hc.ssh_target {
+                        .Some(t) => .Some(t.clone()),
+                        .None => .None,
+                    },
+                    _ => .None,
+                },
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+    let udid: Option<str> = match iosmux.core.json_get_str(val, "udid") {
+        .Some(u) => .Some(u),
+        .None => match dcfg {
+            .Some(d) => match d.udid { .Some(u) => .Some(u.clone()), .None => .None },
+            .None => .None,
+        },
+    }
+    .Ok(iosmux.core.sessions.ServiceStartSpec {
+        backend,
+        id: iosmux.core.json_get_str(val, "id"),
+        port,
+        remote_port: .None,
+        udid,
+        project_dir: iosmux.core.json_get_str(val, "project_dir"),
+        ssh_host,
+        extra_args: [],
+        log_path: .None,
+        no_tunnel: false,
+    })
+}
+
+priv fn to_json_value<T: std.Json>(item: T) -> std.json.Value {
+    let s = std.json.encode<T>(item)
+    iosmux.core.json_parse_opt(s) ?? std.json.Value.Null
+}
+
+priv fn health_status_pascal(s: iosmux.core.HealthStatus) -> str {
+    match s {
+        .Ready => "Ready",
+        .Parked => "Parked",
+        .Degraded => "Degraded",
+        .Unavailable => "Unavailable",
+    }
+}
+
+/// Build detailed JSON lock snapshots (Phase A, Phase B crawl slots, Upload, ColdBoot, holder info)
+/// for all configured hosts in deterministic host-name order.
+pub fn build_host_locks_json(
+    config: iosmux.core.IosmuxConfig,
+    phase_manager: iosmux.core.phase_lock.HostPhaseManager,
+) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let host_names: Vec<str> = []
+    let ks = config.hosts.keys_view()
+    for k in ks {
+        host_names.push(k.clone())
+    }
+    iosmux.core.sort_strings(mut host_names)
+
+    let out: Vec<std.json.Value> = []
+    for name in host_names {
+        let .Some(hc) = config.hosts.get_view(name) else { continue }
+        let inspection: Option<iosmux.core.phase_lock.HostLockInspection> = try {
+            .Some(phase_manager.inspect_host_locks(name)?)
+        } catch {
+            _ => .None,
+        }
+        let phase_state = match inspection {
+            .Some(i) => i.phase_state.clone(),
+            .None => phase_manager.probe_host_lock_local(name).state,
+        }
+        let cold_boot_state = match inspection {
+            .Some(i) => i.cold_boot_state.clone(),
+            .None => phase_manager.probe_cold_boot_lock_local(name).state,
+        }
+        let upload_state = match inspection {
+            .Some(i) => i.upload_state.clone(),
+            .None => phase_manager.probe_upload_lock_local(name).state,
+        }
+        let active_slots_json: Vec<std.json.Value> = []
+        let locks_json: Vec<std.json.Value> = []
+        let holders_json: Vec<std.json.Value> = []
+        if inspection is .Some(insp) {
+            for sl in insp.active_crawl_slots {
+                active_slots_json.push(std.json.Value.from_u64(sl))
+            }
+            for lf in insp.locks {
+                locks_json.push(to_json_value(lf))
+                if lf.holder is .Some(h) {
+                    let hb = std.json.object()
+                    hb.push("lock_name", iosmux.core.json_str(lf.lock_name))
+                    hb.push("active_flock", std.json.Value.Bool { value: lf.active_flock })
+                    hb.push("stale", std.json.Value.Bool { value: lf.stale })
+                    hb.push("pid", std.json.Value.from_u64(h.pid.to_u64()))
+                    hb.push("host", iosmux.core.json_str(h.host))
+                    hb.push("op", iosmux.core.json_str(h.op))
+                    hb.push("phase", iosmux.core.json_str(h.phase))
+                    let slot_v = match h.slot {
+                        .Some(sv) => std.json.Value.from_u64(sv),
+                        .None => std.json.Value.Null,
+                    }
+                    hb.push("slot", slot_v)
+                    hb.push("acquired_at", iosmux.core.json_str(h.acquired_at))
+                    hb.push("expires_at", iosmux.core.json_str(h.expires_at))
+                    holders_json.push(hb.finish())
+                }
+            }
+        }
+        let row = std.json.object()
+        row.push("host", iosmux.core.json_str(name))
+        row.push("transport", to_json_value(hc.transport))
+        let ssh_v = match hc.ssh_target {
+            .Some(t) => iosmux.core.json_str(t.clone()),
+            .None => std.json.Value.Null,
+        }
+        row.push("ssh_target", ssh_v)
+        row.push("memory_budget_gb", std.json.Value.from_u64(hc.memory_budget_gb.to_u64()))
+        row.push("enforce_two_phase", std.json.Value.Bool { value: hc.enforce_two_phase })
+        row.push("max_concurrent_sims", std.json.Value.from_u64(hc.max_concurrent_sims))
+        row.push("remote_lock", std.json.Value.Bool { value: iosmux.core.HostConfig.uses_remote_lock(hc) })
+        row.push("lock_state", iosmux.core.json_str(phase_state))
+        row.push("phase_state", iosmux.core.json_str(phase_state))
+        row.push("cold_boot_state", iosmux.core.json_str(cold_boot_state))
+        row.push("upload_state", iosmux.core.json_str(upload_state))
+        row.push("active_crawl_slots", iosmux.core.json_arr(active_slots_json))
+        row.push("locks", iosmux.core.json_arr(locks_json))
+        row.push("holders", iosmux.core.json_arr(holders_json))
+        out.push(row.finish())
+    }
+    out
+}
+
+/// Build the `devices` array for `GET /api/overview`.
+pub fn build_devices_overview_json(
+    config: iosmux.core.IosmuxConfig,
+    health: Vec<iosmux.core.HealthReport>,
+    point_dims: Map<str, (f32, f32)>,
+) -> Vec<std.json.Value> {
+    let health_map = Map.new<str, iosmux.core.HealthReport>()
+    for h in health {
+        health_map.insert(h.device_id.clone(), h.clone())
+    }
+    let out: Vec<std.json.Value> = []
+    for d in config.devices {
+        let dims = match point_dims.get_view(d.id) {
+            .Some(pt) => (pt.0, pt.1),
+            .None => default_point_size_for_kind(d.kind),
+        }
+        let status_str: str = "Unknown"
+        let summary_str: str = ""
+        let details_json: Vec<std.json.Value> = []
+        if health_map.get_view(d.id) is .Some(hr) {
+            status_str = health_status_pascal(hr.status)
+            summary_str = hr.summary.clone()
+            for det in hr.details {
+                details_json.push(iosmux.core.json_str(det.clone()))
+            }
+        }
+        let row = std.json.object()
+        row.push("id", iosmux.core.json_str(d.id))
+        row.push("driver", iosmux.core.json_str(d.driver))
+        row.push("kind", to_json_value(d.kind))
+        row.push("enabled", std.json.Value.Bool { value: d.enabled })
+        row.push("host", match d.host { .Some(v) => iosmux.core.json_str(v), .None => std.json.Value.Null })
+        row.push("udid", match d.udid { .Some(v) => iosmux.core.json_str(v), .None => std.json.Value.Null })
+        row.push("sim_backend", to_json_value(d.sim_backend))
+        row.push("point_width", std.json.Value.from_f64(dims.0.to_f64()))
+        row.push("point_height", std.json.Value.from_f64(dims.1.to_f64()))
+        row.push("status", iosmux.core.json_str(status_str))
+        row.push("summary", iosmux.core.json_str(summary_str))
+        row.push("details", iosmux.core.json_arr(details_json))
+        out.push(row.finish())
+    }
+    out
+}
+
+/// Build the complete `GET /api/overview` JSON payload.
+pub fn build_overview_json(
+    devices: Vec<std.json.Value>,
+    host_locks: Vec<std.json.Value>,
+    leases: Vec<iosmux.core.lease.DeviceLease>,
+    services: Vec<iosmux.core.sessions.ManagedService>,
+    ecosystem: Option<iosmux.core.ecosystem.EcosystemReport>,
+) -> std.json.Value {
+    let leases_json: Vec<std.json.Value> = []
+    for l in leases {
+        leases_json.push(to_json_value(l))
+    }
+    let services_json: Vec<std.json.Value> = []
+    for s in services {
+        services_json.push(to_json_value(s))
+    }
+    let eco_json = match ecosystem {
+        .Some(e) => to_json_value(e),
+        .None => std.json.Value.Null,
+    }
+    let root = std.json.object()
+    root.push("version", iosmux.core.json_str(UI_VERSION))
+    root.push("devices", iosmux.core.json_arr(devices))
+    root.push("host_locks", iosmux.core.json_arr(host_locks))
+    root.push("leases", iosmux.core.json_arr(leases_json))
+    root.push("services", iosmux.core.json_arr(services_json))
+    root.push("ecosystem", eco_json)
+    root.finish()
+}
+
+/// Build the `GET /api/devices/:id/ax` JSON payload.
+pub fn build_ax_response_json(device_id: str, snap: iosmux.core.AxSnapshot) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("device_id", iosmux.core.json_str(device_id))
+    obj.push("point_width", std.json.Value.from_f64(snap.point_width.to_f64()))
+    obj.push("point_height", std.json.Value.from_f64(snap.point_height.to_f64()))
+    obj.push("node_count", std.json.Value.from_u64(snap.nodes.len()))
+    obj.push("compact", iosmux.core.json_str(snap.to_compact_text(false, .Some(80u64))))
+    obj.finish()
+}
+
+/// Build the `POST /api/devices/:id/tap` success JSON payload.
+pub fn build_tap_ok_json(x: f32, y: f32) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: true })
+    obj.push("x", std.json.Value.from_f64(x.to_f64()))
+    obj.push("y", std.json.Value.from_f64(y.to_f64()))
+    obj.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Embedded Mission Control dark-mode SPA HTML/CSS/JS asset
+// (split on `"#` so every raw string literal uses single-hash `r#"..."#`)
+// ---------------------------------------------------------------------------
+
+priv const INDEX_HTML_PART_0: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="dark" />
+<title>iosmux · Mission Control</title>
+<style>
+  :root {
+    --obsidian: #05080f;
+    --navy: #121e2f;
+    --seam: rgba(164, 198, 232, 0.18);
+    --hair: rgba(164, 198, 232, 0.10);
+    --hair-strong: rgba(164, 198, 232, 0.22);
+    --ink: #f4f9ff;
+    --text: #d9e6f3;
+    --quiet: #9fb6cf;
+    --faint: #85a0bd;
+    --ice: #9cc3ea;
+    --ready: #a4d0fa;
+    --parked: #e2b66d;
+    --frame: #e6f0fc;
+    --serif: 'DejaVu Serif', Georgia, serif;
+    --sans: 'Geist', 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    --mono: 'Geist Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    background: var(--obsidian);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+  button { font: inherit; color: inherit; }
+  :focus { outline: none; }
+  :focus-visible { outline: 2px solid var(--ice); outline-offset: 2px; }
+
+  /* ---------------------------------------------------------------- 43 / 57 split */
+  .shell {
+    display: grid;
+    grid-template-columns: 43fr 57fr;
+    min-height: 100vh;
+  }
+
+  /* ---------------------------------------------------------------- left · obsidian editorial column */
+  .control {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    background: var(--obsidian);
+    display: flex;
+    flex-direction: column;
+    padding: clamp(22px, 3.4vh, 46px) clamp(24px, 3.6vw, 52px) clamp(18px, 2.6vh, 30px);
+    min-width: 0;
+  }
+  /* sapphire fluted-glass light — explicit multi-stop beams, no repeating pattern, no grain */
+  .beams {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: min(78vh, 720px);
+    z-index: -1;
+    pointer-events: none;
+    background:
+      linear-gradient(82deg,
+        rgba(10, 22, 42, 0) 0%,
+        rgba(30, 62, 108, 0.200) 2.1%,
+        rgba(150, 196, 240, 0.300) 3.0%,
+        rgba(10, 22, 42, 0) 3.7%,
+        rgba(10, 22, 42, 0) 5.3%,
+        rgba(30, 62, 108, 0.182) 9.6%,
+        rgba(150, 196, 240, 0.273) 10.5%,
+        rgba(10, 22, 42, 0) 11.2%,
+        rgba(10, 22, 42, 0) 12.8%,
+        rgba(30, 62, 108, 0.164) 17.1%,
+        rgba(150, 196, 240, 0.246) 18.0%,
+        rgba(10, 22, 42, 0) 18.7%,
+        rgba(10, 22, 42, 0) 20.3%,
+        rgba(30, 62, 108, 0.146) 24.6%,
+        rgba(150, 196, 240, 0.219) 25.5%,
+        rgba(10, 22, 42, 0) 26.2%,
+        rgba(10, 22, 42, 0) 27.8%,
+        rgba(30, 62, 108, 0.128) 32.1%,
+        rgba(150, 196, 240, 0.192) 33.0%,
+        rgba(10, 22, 42, 0) 33.7%,
+        rgba(10, 22, 42, 0) 35.8%,
+        rgba(30, 62, 108, 0.110) 40.1%,
+        rgba(150, 196, 240, 0.165) 41.0%,
+        rgba(10, 22, 42, 0) 41.7%,
+        rgba(10, 22, 42, 0) 43.8%,
+        rgba(30, 62, 108, 0.092) 48.1%,
+        rgba(150, 196, 240, 0.138) 49.0%,
+        rgba(10, 22, 42, 0) 49.7%,
+        rgba(10, 22, 42, 0) 52.3%,
+        rgba(30, 62, 108, 0.074) 56.6%,
+        rgba(150, 196, 240, 0.111) 57.5%,
+        rgba(10, 22, 42, 0) 58.2%,
+        rgba(10, 22, 42, 0) 60.8%,
+        rgba(30, 62, 108, 0.056) 65.1%,
+        rgba(150, 196, 240, 0.084) 66.0%,
+        rgba(10, 22, 42, 0) 66.7%,
+        rgba(10, 22, 42, 0) 100%),
+      radial-gradient(ellipse 80% 60% at 6% 0%, rgba(40, 84, 146, 0.30) 0%, rgba(18, 42, 82, 0.10) 46%, rgba(5, 8, 15, 0) 74%);
+    -webkit-mask-image: linear-gradient(180deg, #000 0%, rgba(0, 0, 0, 0.78) 26%, rgba(0, 0, 0, 0.28) 52%, rgba(0, 0, 0, 0) 76%);
+            mask-image: linear-gradient(180deg, #000 0%, rgba(0, 0, 0, 0.78) 26%, rgba(0, 0, 0, 0.28) 52%, rgba(0, 0, 0, 0) 76%);
+  }
+  .kicker {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 13px;
+    letter-spacing: 0.14em;
+    color: #a9cdf0;
+    line-height: 1.2;
+  }
+  .wordmark {
+    margin: 12px 0 0;
+    font-family: var(--serif);
+    font-weight: 400;
+    font-size: clamp(32px, 4.4vh, 42px);
+    letter-spacing: -0.035em;
+    line-height: 1;
+    color: var(--ink);
+  }
+  .summary {
+    margin: 10px 0 0;
+    font-size: 14.5px;
+    letter-spacing: -0.011em;
+    color: #c9dbee;
+  }
+  .sec-title {
+    margin: 0 0 8px;
+    font-family: var(--mono);
+    font-weight: 400;
+    font-size: 12.5px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--faint);
+  }
+  .targets-sec { margin-top: clamp(18px, 2.8vh, 32px); }
+
+  /* targets — flush hairline list */
+  .targets { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--hair); max-height: min(36vh, 330px); overflow-y: auto; }
+  .targets li { border-bottom: 1px solid var(--hair); }
+  .target {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 16px;
+    row-gap: 2px;
+    width: 100%;
+    min-height: 50px;
+    padding: 8px 4px 8px 16px;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    text-align: left;
+    cursor: pointer;
+    position: relative;
+    color: var(--text);
+    transition: background-color 160ms ease, color 160ms ease;
+  }
+  .target::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 10px;
+    bottom: 10px;
+    width: 2px;
+    background: transparent;
+    transition: background-color 160ms ease;
+  }
+  .target:hover { background: rgba(156, 195, 234, 0.035); }
+  .target[aria-pressed="true"] { color: var(--ink); background: linear-gradient(90deg, rgba(156, 195, 234, 0.07) 0%, rgba(156, 195, 234, 0) 70%); }
+  .target[aria-pressed="true"]::before { background: var(--ice); box-shadow: 0 0 10px rgba(156, 195, 234, 0.45); }
+  .t-id { font-family: var(--mono); font-size: 14px; letter-spacing: 0.01em; color: inherit; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .t-state { grid-row: 1 / span 2; grid-column: 2; align-self: center; font-family: var(--mono); font-weight: 400; font-size: 13px; letter-spacing: 0.14em; color: var(--quiet); }
+  .t-state.is-ready { color: var(--ready); }
+  .t-state.is-parked { color: var(--parked); }
+  .t-spec { font-size: 13.5px; color: var(--quiet); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .target[aria-pressed="true"] .t-spec { color: #c3d6ea; }
+
+  /* runtime ledger */
+  .ledger-sec { margin-top: clamp(16px, 2.4vh, 26px); }
+  .ledger { margin: 0; border-top: 1px solid var(--hair); }
+  .lrow {
+    display: grid;
+    grid-template-columns: 104px minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 14px;
+    min-height: 46px;
+    padding: 6px 0 6px 16px;
+    border-bottom: 1px solid var(--hair);
+  }
+  .lrow dt { font-family: var(--mono); font-size: 13px; letter-spacing: 0.14em; color: var(--faint); }
+  .lrow dd { margin: 0; min-width: 0; font-family: var(--mono); font-size: 13.5px; color: var(--text); overflow-wrap: anywhere; }
+  .lrow dd .sub { display: block; margin-top: 2px; font-size: 13px; color: var(--quiet); }
+  .lrow .act { justify-self: end; }
+
+  /* square architectural buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 44px;
+    padding: 0 14px;
+    font-family: var(--mono);
+    font-size: 13px;
+    letter-spacing: 0.04em;
+    color: var(--text);
+    background: transparent;
+    border: 1px solid var(--hair-strong);
+    border-radius: 2px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 160ms ease, color 160ms ease, background-color 160ms ease;
+  }
+  .btn:hover { border-color: var(--ice); color: var(--ink); background: rgba(156, 195, 234, 0.06); }
+  .btn[disabled] { opacity: 0.45; cursor: not-allowed; }
+  .btn[hidden] { display: none; }
+  .btn-primary {
+    min-height: 44px;
+    padding: 0 22px;
+    color: var(--ink);
+    border-color: var(--ice);
+    background: rgba(156, 195, 234, 0.14);
+    box-shadow: inset 0 0 0 1px rgba(156, 195, 234, 0.10), 0 0 18px rgba(156, 195, 234, 0.10);
+  }
+  .btn-primary:hover { background: rgba(156, 195, 234, 0.24); }
+  .btn-hair { min-height: 44px; padding: 0 18px; }
+
+  .strip {
+    margin-top: auto;
+    padding-top: 18px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+  }
+  .sync { font-family: var(--mono); font-size: 12.5px; letter-spacing: 0.02em; color: var(--quiet); min-height: 36px; display: inline-flex; align-items: center; margin-left: 4px; max-width: 100%; overflow-wrap: anywhere; }
+
+  /* ---------------------------------------------------------------- right · blueprint drafting stage */
+  .stage {
+    position: relative;
+    background: var(--navy);
+    background-image: radial-gradient(ellipse 60% 52% at 50% 46%, rgba(156, 195, 234, 0.055) 0%, rgba(18, 30, 47, 0) 70%);
+    border-left: 1px solid var(--seam);
+    display: grid;
+    grid-template-rows: auto 1fr auto auto;
+    min-width: 0;
+    padding: 20px clamp(24px, 3vw, 44px) 18px;
+  }
+  .reg { position: absolute; width: 16px; height: 16px; border: 0 solid rgba(164, 198, 232, 0.5); pointer-events: none; }
+  .reg.tl { left: 14px; top: 14px; border-top-width: 1px; border-left-width: 1px; }
+  .reg.tr { right: 14px; top: 14px; border-top-width: 1px; border-right-width: 1px; }
+  .reg.bl { left: 14px; bottom: 14px; border-bottom-width: 1px; border-left-width: 1px; }
+  .reg.br { right: 14px; bottom: 14px; border-bottom-width: 1px; border-right-width: 1px; }
+  .stage-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px 24px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 13px;
+    letter-spacing: 0.12em;
+    color: var(--faint);
+    min-height: 20px;
+  }
+  .stage-bar .hi { color: #c8dcf0; font-weight: 400; }
+  .figure {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 0;
+    padding: 14px 0 4px;
+  }
+  .elev-wrap { position: relative; padding: 24px 64px 0 64px; }
+  .elev {
+    position: relative;
+    height: min(56vh, 560px);
+    aspect-ratio: 490 / 924;
+    cursor: pointer;
+    border-radius: 4px;
+  }
+  .elev svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; overflow: visible; }
+  .ruler {
+    position: absolute;
+    font-family: var(--mono);
+    font-size: 13px;
+    letter-spacing: 0.04em;
+    color: var(--faint);
+    white-space: nowrap;
+    pointer-events: none;
+    line-height: 1;
+  }
+  .ruler.top { transform: translate(-50%, calc(-100% - 7px)); }
+  .ruler.side { transform: translate(9px, -50%); }
+  /* screen slot sits exactly on the SVG display rect (x 0..393, y 0..852 inside a -40/-44 490×924 viewBox) */
+  .slot {
+    position: absolute;
+    left: 8.1633%;
+    top: 4.7619%;
+    width: 80.2041%;
+    height: 92.2078%;
+    border-radius: 13.99% / 6.455%;
+    overflow: hidden;
+  }
+  .slot img { position: absolute; left: 0; top: 0; width: 100%; height: 100%; object-fit: contain; display: block; background: var(--obsidian); cursor: crosshair; user-select: none; -webkit-user-drag: none; }
+  .callout {
+    position: absolute;
+    left: 7%;
+    right: 7%;
+    top: 66%;
+    text-align: center;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.5;
+    letter-spacing: 0.02em;
+    color: var(--ice);
+    pointer-events: none;
+  }
+  .callout i { display: block; font-style: normal; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .callout .cid { display: block; color: var(--ink); letter-spacing: 0.05em; margin-bottom: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .callout .hint { display: block; margin-top: 10px; color: var(--faint); white-space: nowrap; }
+  .stage[data-mode="live"] .callout { display: none; }
+  .reticle { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; opacity: 0; transition: opacity 120ms ease; }
+  .slot.tracking .reticle { opacity: 1; }
+  .reticle .rx, .reticle .ry { position: absolute; background: rgba(164, 208, 250, 0.55); }
+  .reticle .rx { left: 0; right: 0; height: 1px; }
+  .reticle .ry { top: 0; bottom: 0; width: 1px; }
+  .reticle .rc { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; border: 1px solid var(--ready); border-radius: 50%; }
+  .reticle .rt { position: absolute; margin: 12px 0 0 12px; padding: 3px 6px; font-family: var(--mono); font-size: 13px; color: var(--ink); background: rgba(5, 8, 15, 0.82); border: 1px solid var(--hair-strong); border-radius: 2px; white-space: nowrap; }
+  .ping { position: absolute; width: 28px; height: 28px; margin: -14px 0 0 -14px; border: 1.5px solid var(--ready); border-radius: 50%; pointer-events: none; animation: ping 520ms ease-out forwards; }
+  @keyframes ping { from { transform: scale(0.5); opacity: 1; } to { transform: scale(2.2); opacity: 0; } }
+
+  .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; padding: 12px 0 2px; }
+  .stage-foot { margin-top: 10px; }
+
+  /* ---------------------------------------------------------------- dialogs */
+  dialog {
+    width: min(92vw, 880px);
+    max-height: 88vh;
+    padding: 0;
+    color: var(--text);
+    background: #0a111c;
+    border: 1px solid var(--seam);
+    border-radius: 2px;
+    box-shadow: 0 40px 120px rgba(0, 0, 0, 0.6);
+  }
+  dialog::backdrop { background: rgba(3, 6, 12, 0.72); }
+  .dlg-head {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 16px 28px;
+    background: #0a111c;
+    border-bottom: 1px solid var(--hair);
+  }
+  .dlg-title { margin: 0; font-family: var(--serif); font-weight: 400; font-size: 26px; letter-spacing: -0.03em; color: var(--ink); }
+  .dlg-body { padding: 4px 28px 28px; }
+  .dlg-sec { padding-top: 18px; scroll-margin-top: 80px; }
+  .dlg-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; margin-bottom: 10px; }
+  .dlg-sec-head .sec-title { margin: 0; }
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; }
+  .hl { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--hair); }
+  .hl li {
+    display: grid;
+    grid-template-columns: 180px minmax(0, 1fr) 96px;
+    align-items: center;
+    gap: 6px 16px;
+    min-height: 52px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--hair);
+    font-size: 13.5px;
+  }
+  .hl li > :last-child:not(.empty) { justify-self: end; }
+  .hl .k { font-family: var(--mono); color: var(--ink); overflow-wrap: anywhere; }
+  .hl .m { font-family: var(--mono); font-size: 13px; color: var(--quiet); overflow-wrap: anywhere; }
+  .hl .m a { display: inline-flex; align-items: center; min-height: 44px; color: var(--ready); text-decoration: none; }
+  .hl .m a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .hl .empty { grid-column: 1 / -1; color: var(--faint); font-family: var(--mono); font-size: 13px; }
+  .tag { font-family: var(--mono); font-size: 13px; letter-spacing: 0.12em; }
+  .tag.ok { color: var(--ready); }
+  .tag.warn { color: var(--parked); }
+  .eco-sum { margin: 0 0 14px; font-family: var(--mono); font-size: 13px; color: var(--quiet); }
+  .eco { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 28px; }
+  .eco h4 { margin: 0 0 8px; font-family: var(--mono); font-weight: 400; font-size: 13px; letter-spacing: 0.14em; color: var(--faint); }
+  .eco ul { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--hair); }
+  .eco li { padding: 10px 0; border-bottom: 1px solid var(--hair); }
+  .eco .k { display: block; font-family: var(--mono); font-size: 13.5px; color: var(--ink); }
+  .eco .m { display: block; margin-top: 2px; font-size: 13px; color: var(--quiet); }
+  .eco .w { display: block; margin-top: 2px; font-family: var(--mono); font-size: 13px; color: var(--ice); overflow-wrap: anywhere; }
+  .eco .miss .k { color: var(--quiet); }
+  pre.ax {
+    margin: 0;
+    padding: 20px 28px 28px;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.6;
+    color: #cfe0f1;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  /* ---------------------------------------------------------------- responsive */
+  @media (max-width: 959.98px) {
+    .shell { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+    .strip-sep { display: none; }
+    .strip { padding-top: 32px; }
+    .control { padding: 40px 22px 32px; }
+    .beams { height: 520px; }
+    .stage { border-left: 0; border-top: 1px solid var(--seam); padding: 32px 18px 34px; }
+    .elev-wrap { padding: 26px 58px 0 6px; }
+    .elev { height: auto; width: min(60vw, 320px); }
+    .lrow { grid-template-columns: minmax(0, 1fr) auto; padding-left: 14px; row-gap: 4px; }
+    .lrow dt { grid-column: 1 / -1; }
+    .target { padding-left: 14px; }
+    .hl li { grid-template-columns: minmax(0, 1fr) auto; }
+    .hl li .m { grid-column: 1 / 2; }
+    .eco { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+    .dlg-head, .dlg-body { padding-left: 18px; padding-right: 18px; }
+    pre.ax { padding: 18px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+  }
+</style>
+</head>
+<body>
+<main class="shell">
+  <section class="control" aria-label="Mission control">
+    <div class="beams" aria-hidden="true"></div>
+    <header>
+      <p class="kicker" id="ver">MISSION CONTROL</p>
+      <h1 class="wordmark">iosmux</h1>
+      <p class="summary" id="summary">Reading targets…</p>
+    </header>
+
+    <section class="targets-sec" aria-labelledby="targets-h">
+      <h2 class="sec-title" id="targets-h">Targets</h2>
+      <ul class="targets" id="targets" aria-label="Device targets"></ul>
+    </section>
+
+    <section class="ledger-sec" aria-labelledby="ledger-h">
+      <h2 class="sec-title" id="ledger-h">Active runtime</h2>
+      <dl class="ledger" id="ledger">
+        <div class="lrow"><dt>HOST LOCK</dt><dd>—</dd></div>
+        <div class="lrow"><dt>LEASE</dt><dd>—</dd></div>
+        <div class="lrow"><dt>SERVICES</dt><dd>—</dd></div>
+      </dl>
+    </section>
+
+    <div class="strip">
+      <button type="button" class="btn" data-act="refresh">Refresh</button>
+      <button type="button" class="btn" data-act="tools" id="tools-btn" aria-haspopup="dialog">Tools (–/–)</button>
+      <span class="sync" id="sync" role="status" aria-live="polite">Syncing…</span>
+    </div>
+  </section>
+
+  <section class="stage" id="stage" data-mode="idle" aria-label="Device stage">
+    <i class="reg tl" aria-hidden="true"></i><i class="reg tr" aria-hidden="true"></i><i class="reg bl" aria-hidden="true"></i><i class="reg br" aria-hidden="true"></i>
+
+    <div class="stage-bar">
+      <div>FRONT ELEVATION · <b class="hi" id="elev-id">—</b></div>
+      <div id="elev-driver">—</div>
+    </div>
+
+    <div class="figure">
+      <div class="elev-wrap">
+        <div class="elev" id="elev" role="button" tabindex="0" aria-label="Capture frame from selected target">
+          <svg data-gestalt-domain-medium="true" viewBox="-40 -44 490 924" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+            <g fill="none" stroke-linejoin="round" stroke-linecap="round">
+              <!-- dimension lines -->
+              <g stroke="#
+
+priv const INDEX_HTML_PART_1: str = r#"9cc3ea" stroke-width="0.9" opacity="0.75">
+                <line x1="0" y1="-30" x2="393" y2="-30" />
+                <line x1="0" y1="-38" x2="0" y2="-18" stroke-dasharray="2 3" />
+                <line x1="393" y1="-38" x2="393" y2="-18" stroke-dasharray="2 3" />
+                <line x1="196.5" y1="-34" x2="196.5" y2="-26" />
+                <line x1="428" y1="0" x2="428" y2="852" />
+                <line x1="414" y1="0" x2="436" y2="0" stroke-dasharray="2 3" />
+                <line x1="414" y1="852" x2="436" y2="852" stroke-dasharray="2 3" />
+                <line x1="424" y1="426" x2="432" y2="426" />
+              </g>
+              <!-- side buttons: action + volume (left) · side button (right) -->
+              <g stroke="#
+
+priv const INDEX_HTML_PART_2: str = r#"e6f0fc" stroke-width="1.4" fill="#
+
+priv const INDEX_HTML_PART_3: str = r#"121e2f">
+                <rect x="-16.5" y="112" width="5" height="34" rx="2.2" />
+                <rect x="-16.5" y="176" width="5" height="62" rx="2.2" />
+                <rect x="-16.5" y="252" width="5" height="62" rx="2.2" />
+                <rect x="404.5" y="198" width="5" height="100" rx="2.2" />
+              </g>
+              <!-- camera control (sapphire, flush) -->
+              <rect x="400.5" y="520" width="7" height="62" rx="3.5" stroke="#
+
+priv const INDEX_HTML_PART_4: str = r#"9cc3ea" stroke-width="1.1" fill="#
+
+priv const INDEX_HTML_PART_5: str = r#"16263c" />
+              <!-- titanium frame -->
+              <rect x="-12" y="-12" width="417" height="876" rx="66" stroke="#
+
+priv const INDEX_HTML_PART_6: str = r#"e6f0fc" stroke-width="2" fill="#
+
+priv const INDEX_HTML_PART_7: str = r#"132136" />
+              <rect x="-7" y="-7" width="407" height="866" rx="61" stroke="#
+
+priv const INDEX_HTML_PART_8: str = r#"9cc3ea" stroke-width="0.8" opacity="0.65" />
+              <!-- display -->
+              <rect x="0" y="0" width="393" height="852" rx="55" stroke="#
+
+priv const INDEX_HTML_PART_9: str = r#"c5dff6" stroke-width="1.1" fill="#
+
+priv const INDEX_HTML_PART_10: str = r#"0d1828" />
+              <!-- corner-radius centres -->
+              <path d="M51 55h8M55 51v8M334 55h8M338 51v8M51 797h8M55 793v8M334 797h8M338 793v8" stroke="#
+
+priv const INDEX_HTML_PART_11: str = r#"9cc3ea" stroke-width="0.7" opacity="0.6" />
+              <!-- architectural crosshairs -->
+              <g stroke="#
+
+priv const INDEX_HTML_PART_12: str = r#"9cc3ea" stroke-width="0.7" opacity="0.42" stroke-dasharray="3 7">
+                <line x1="196.5" y1="72" x2="196.5" y2="820" />
+                <line x1="18" y1="426" x2="375" y2="426" />
+              </g>
+              <!-- MagSafe calibration rings (hidden line, rear) -->
+              <g stroke="#
+
+priv const INDEX_HTML_PART_13: str = r#"9cc3ea">
+                <circle cx="196.5" cy="426" r="92" stroke-width="0.9" stroke-dasharray="7 5" opacity="0.7" />
+                <circle cx="196.5" cy="426" r="78" stroke-width="0.7" opacity="0.4" />
+                <circle cx="196.5" cy="426" r="46" stroke-width="0.7" opacity="0.32" />
+                <path d="M196.5 334v-10M196.5 518v10M104.5 426h-10M288.5 426h10M131.4 360.9l-6.4-6.4M261.6 360.9l6.4-6.4M131.4 491.1l-6.4 6.4M261.6 491.1l6.4 6.4" stroke-width="0.9" opacity="0.7" />
+                <rect x="190" y="536" width="13" height="40" rx="6.5" stroke-width="0.8" stroke-dasharray="3 3" opacity="0.6" />
+              </g>
+              <!-- dynamic island -->
+              <rect x="133.5" y="11" width="126" height="37" rx="18.5" stroke="#
+
+priv const INDEX_HTML_PART_14: str = r#"e6f0fc" stroke-width="1.3" fill="#
+
+priv const INDEX_HTML_PART_15: str = r#"05080f" />
+              <circle cx="238" cy="29.5" r="7.5" stroke="#
+
+priv const INDEX_HTML_PART_16: str = r#"9cc3ea" stroke-width="0.9" />
+              <circle cx="238" cy="29.5" r="3" stroke="#
+
+priv const INDEX_HTML_PART_17: str = r#"9cc3ea" stroke-width="0.7" opacity="0.7" />
+              <!-- home indicator -->
+              <rect x="131.5" y="831" width="130" height="5" rx="2.5" stroke="#
+
+priv const INDEX_HTML_PART_18: str = r#"9cc3ea" stroke-width="0.8" opacity="0.6" />
+            </g>
+          </svg>
+          <i class="ruler top" style="left:8.1633%;top:1.5152%">0</i>
+          <i class="ruler top" id="ruler-mid-x" style="left:48.2653%;top:1.5152%">201</i>
+          <i class="ruler top" id="ruler-max-x" style="left:88.3673%;top:1.5152%">402 pt</i>
+          <i class="ruler side" style="left:97.1429%;top:4.7619%">0</i>
+          <i class="ruler side" id="ruler-max-y" style="left:97.1429%;top:96.9697%">874 pt</i>
+          <div class="slot" id="slot">
+            <div class="callout" id="callout"><b class="cid">—</b></div>
+            <div class="reticle" aria-hidden="true"><div class="rx"></div><div class="ry"></div><div class="rc"></div><div class="rt"></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button type="button" class="btn btn-primary" data-act="capture">Capture Frame</button>
+      <button type="button" class="btn btn-hair" data-act="ax" aria-haspopup="dialog">AX Tree</button>
+      <button type="button" class="btn btn-hair" data-act="stream" id="stream-btn" hidden>Stream</button>
+    </div>
+
+    <div class="stage-bar stage-foot">
+      <div id="pointer">POINTER — · —</div>
+      <div id="frame-state">IDLE ELEVATION</div>
+    </div>
+  </section>
+</main>
+
+<dialog id="tools-modal" aria-labelledby="tools-title">
+  <div class="dlg-head">
+    <h2 class="dlg-title" id="tools-title">Sessions &amp; Tools</h2>
+    <button type="button" class="btn" data-act="close">Close</button>
+  </div>
+  <div class="dlg-body">
+    <section class="dlg-sec" id="sec-services" aria-labelledby="svc-h">
+      <div class="dlg-sec-head">
+        <h3 class="sec-title" id="svc-h">Managed services</h3>
+        <div class="btns">
+          <button type="button" class="btn" data-act="start" data-backend="webkit">+ WebKit CDP</button>
+          <button type="button" class="btn" data-act="start" data-backend="x86sim-hub">+ x86sim Hub</button>
+          <button type="button" class="btn" data-act="stop" data-id="all">Stop All</button>
+        </div>
+      </div>
+      <ul class="hl" id="svc-list"></ul>
+    </section>
+    <section class="dlg-sec" aria-labelledby="lock-h">
+      <div class="dlg-sec-head"><h3 class="sec-title" id="lock-h">Host locks</h3></div>
+      <ul class="hl" id="lock-list"></ul>
+    </section>
+    <section class="dlg-sec" aria-labelledby="lease-h">
+      <div class="dlg-sec-head"><h3 class="sec-title" id="lease-h">Leases</h3></div>
+      <ul class="hl" id="lease-list"></ul>
+    </section>
+    <section class="dlg-sec" id="sec-eco" aria-labelledby="eco-h">
+      <div class="dlg-sec-head"><h3 class="sec-title" id="eco-h">Ecosystem matrix</h3></div>
+      <p class="eco-sum" id="eco-sum"></p>
+      <div class="eco" id="eco"></div>
+    </section>
+  </div>
+</dialog>
+
+<dialog id="ax-modal" aria-labelledby="ax-title">
+  <div class="dlg-head">
+    <h2 class="dlg-title" id="ax-title">Accessibility tree</h2>
+    <button type="button" class="btn" data-act="close">Close</button>
+  </div>
+  <pre class="ax" id="ax-body">Loading…</pre>
+</dialog>
+
+<script>
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    data: null,
+    sel: null,
+    live: false,
+    img: null,
+    imgUrl: null,
+    pointW: 402,
+    pointH: 874,
+    captureSeq: 0,
+    overviewInFlight: false,
+    lastTargetsJson: null,
+    lastLedgerJson: null,
+    lastToolsJson: null,
+    statusHoldUntil: 0
+  };
+
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+  function safeHref(u) {
+    try {
+      const x = new URL(String(u), window.location.href);
+      return (x.protocol === 'http:' || x.protocol === 'https:') ? x.href : '#';
+    } catch (e) { return '#'; }
+  }
+  function port(u) { try { const x = new URL(String(u)); return x.port || (x.protocol === 'https:' ? '443' : '80'); } catch (e) { return ''; } }
+  function clock() { return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }); }
+  function say(msg, holdMs) {
+    if (holdMs) state.statusHoldUntil = Date.now() + holdMs;
+    $('sync').textContent = msg;
+  }
+  function formatOwner(raw) {
+    return String(raw || '').replace(/\s*\((pid\s+\d+)\)/i, ' · $1').trim();
+  }
+  function stateClass(s) { const k = String(s || '').toLowerCase(); return k === 'ready' ? 'is-ready' : (k === 'parked' ? 'is-parked' : ''); }
+  function device() { return ((state.data && state.data.devices) || []).find((d) => d.id === state.sel) || null; }
+  function formatPt(v) { return Number.isInteger(v) ? String(v) : String(Math.round(v * 10) / 10); }
+  function updateRulers(pw, ph) {
+    if (!(pw > 0 && ph > 0)) return;
+    state.pointW = pw;
+    state.pointH = ph;
+    $('ruler-mid-x').textContent = formatPt(pw / 2);
+    $('ruler-max-x').textContent = `${formatPt(pw)} pt`;
+    $('ruler-max-y').textContent = `${formatPt(ph)} pt`;
+  }
+
+  async function post(path, body, label) {
+    say(label + '…', 6000);
+    try {
+      const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (!r.ok) {
+        let detail = 'HTTP ' + r.status;
+        try {
+          const errJson = await r.json();
+          if (errJson && errJson.error) detail = errJson.error;
+        } catch (_) {}
+        throw new Error(detail);
+      }
+      state.statusHoldUntil = 0;
+      return true;
+    } catch (e) {
+      say(label + ' failed · ' + (e && e.message ? e.message : 'offline'), 6000);
+      return false;
+    }
+  }
+
+  /* ------------------------------------------------------------ render */
+  function renderTargets(d) {
+    const devs = d.devices || [];
+    $('targets').innerHTML = devs.length ? devs.map((dev) => `
+      <li><button type="button" class="target" data-act="select" data-id="${esc(dev.id)}" aria-pressed="${dev.id === state.sel}">
+        <span class="t-id">${esc(dev.id)}</span>
+        <b class="t-state ${stateClass(dev.status)}">${esc(String(dev.status || 'unknown').toUpperCase())}</b>
+        <span class="t-spec">${esc(dev.driver)} · ${esc(dev.kind)}</span>
+      </button></li>`).join('') : '<li><p class="t-spec" style="padding:16px 18px;margin:0">No targets discovered yet.</p></li>';
+  }
+
+  function formatLockDetail(h) {
+    const slots = Array.isArray(h.active_crawl_slots) ? h.active_crawl_slots.length : 0;
+    const maxSims = h.max_concurrent_sims || 2;
+    const parts = [`slots ${slots}/${maxSims}`];
+    if (h.upload_state && h.upload_state !== 'idle') parts.push(`upload:${h.upload_state}`);
+    if (h.cold_boot_state && h.cold_boot_state !== 'idle') parts.push(`boot:${h.cold_boot_state}`);
+    if (h.remote_lock) parts.push('remote-ssh');
+    const activeHolders = (h.holders || []).filter((x) => x.active_flock || x.stale);
+    if (activeHolders.length) {
+      const h0 = activeHolders[0];
+      parts.push(`${h0.op} pid ${h0.pid}${h0.slot != null ? ` #${h0.slot}` : ''}${h0.stale ? ' [stale]' : ''}`);
+    }
+    return parts.join(' · ');
+  }
+
+  function renderLedger(d) {
+    const locks = d.host_locks || [], leases = d.leases || [], svcs = (d.services || []).filter((s) => s.alive);
+    const lk = locks[0], ls = leases[0];
+    const lockSub = lk ? formatLockDetail(lk) : '';
+    const lockTxt = lk ? `${esc(lk.host)} · ${esc(lk.memory_budget_gb)} GB · ${esc(lk.phase_state || lk.lock_state)}${locks.length > 1 ? ` · +${locks.length - 1}` : ''}${lockSub ? `<span class="sub">${esc(lockSub)}</span>` : ''}` : 'no remote hosts';
+    const leaseSub = ls ? `${formatOwner(ls.owner)}${ls.pid ? ` · pid ${ls.pid}` : ''}${ls.fencing_token ? ` · #${ls.fencing_token}` : ''}` : '';
+    const leaseTxt = ls ? `${esc(ls.device_id)}${leases.length > 1 ? ` · +${leases.length - 1}` : ''}${leaseSub ? `<span class="sub">${esc(leaseSub)}</span>` : ''}` : 'none held';
+    const svcSub = svcs.map((s) => `${esc(s.backend)} :${esc(port(s.url))}`).join(' · ');
+    $('ledger').innerHTML = `
+      <div class="lrow"><dt>HOST LOCK</dt><dd>${lockTxt}</dd></div>
+      <div class="lrow"><dt>LEASE</dt><dd>${leaseTxt}</dd>${ls ? `<button type="button" class="btn act" data-act="release" data-id="${esc(ls.device_id)}">Release</button>` : ''}</div>
+      <div class="lrow"><dt>SERVICES</dt><dd>${svcs.length} alive${svcSub ? `<span class="sub">${svcSub}</span>` : ''}</dd><button type="button" class="btn act" data-act="manage" aria-haspopup="dialog">Manage</button></div>`;
+  }
+
+  function renderStage() {
+    const dev = device();
+    $('elev-id').textContent = dev ? dev.id : '—';
+    $('elev-driver').textContent = dev ? `${dev.driver} · ${dev.host || 'local'}`.toUpperCase() : '—';
+    const pw = dev && dev.point_width > 0 ? dev.point_width : state.pointW;
+    const ph = dev && dev.point_height > 0 ? dev.point_height : state.pointH;
+    updateRulers(pw, ph);
+    const rawSummary = dev ? String(dev.summary || '').split(' · ')[0] : '';
+    const perf = rawSummary.replace(/\s*\([0-9A-Fa-f-]{12,}\)/g, '').trim();
+    $('callout').innerHTML = dev
+      ? `<b class="cid">${esc(dev.id)}</b><i>${formatPt(pw)} × ${formatPt(ph)} pt</i>${perf ? `<i title="${esc(rawSummary)}">${esc(perf)}</i>` : ''}<em class="hint">click to capture</em>`
+      : '<b class="cid">no target</b>';
+    const canStream = Boolean(dev && (dev.driver === 'sim' || dev.driver === 'x86sim'));
+    $('stream-btn').hidden = !canStream;
+    $('stream-btn').textContent = dev && dev.driver === 'x86sim' ? 'Hub Stream' : 'Stream';
+    $('elev').setAttribute('aria-label', dev ? `Capture frame from ${dev.id}` : 'No target selected');
+  }
+
+  function renderTools(d) {
+    const svcs = d.services || [], locks = d.host_locks || [], leases = d.leases || [];
+    $('svc-list').innerHTML = svcs.length ? svcs.map((s) => {
+      const href = safeHref(s.url);
+      const link = href !== '#' ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(s.url)}</a>` : esc(s.url || '—');
+      return `<li><span class="k">${esc(s.id)}</span><span class="m">${esc(s.backend)} · <b class="tag ${s.alive ? 'ok' : 'warn'}">${s.alive ? 'ALIVE' : 'STOPPED'}</b> · ${link} · ${esc(s.ssh_host || 'local')}</span><button type="button" class="btn" data-act="stop" data-id="${esc(s.id)}">Stop</button></li>`;
+    }).join('') : '<li><span class="empty">No managed services running.</span></li>';
+    $('lock-list').innerHTML = locks.length ? locks.map((h) => {
+      const state = h.phase_state || h.lock_state || 'idle';
+      const busy = state !== 'idle' || (h.upload_state && h.upload_state !== 'idle') || (h.cold_boot_state && h.cold_boot_state !== 'idle');
+      const badge = state !== 'idle' ? state : (h.upload_state && h.upload_state !== 'idle' ? h.upload_state : (h.cold_boot_state && h.cold_boot_state !== 'idle' ? h.cold_boot_state : 'idle'));
+      return `<li><span class="k">${esc(h.host)}</span><span class="m">${esc(h.ssh_target || h.transport)} · ${esc(h.memory_budget_gb)} GB · ${esc(formatLockDetail(h))}</span><b class="tag ${busy ? 'warn' : 'ok'}">${esc(String(badge).toUpperCase())}</b></li>`;
+    }).join('') : '<li><span class="empty">No remote hosts configured.</span></li>';
+    $('lease-list').innerHTML = leases.length ? leases.map((l) => `<li><span class="k">${esc(l.device_id)}</span><span class="m">${esc(formatOwner(l.owner))}${l.pid ? ` · pid ${esc(l.pid)}` : ''}${l.fencing_token ? ` · token #${esc(l.fencing_token)}` : ''}${(l.note || l.purpose) ? ` · ${esc(l.note || l.purpose)}` : ''}</span><button type="button" class="btn" data-act="release" data-id="${esc(l.device_id)}">Release</button></li>`).join('') : '<li><span class="empty">No active device leases.</span></li>';
+    const eco = d.ecosystem || { tools: [], probed_hosts: [] };
+    const tools = eco.tools || [];
+    const hasRemote = (t) => Object.keys(t.remote_paths || {}).length > 0;
+    const local = tools.filter((t) => t.installed);
+    const remote = tools.filter((t) => !t.installed && hasRemote(t));
+    const missing = tools.filter((t) => !t.installed && !hasRemote(t));
+    $('eco-sum').textContent = `${eco.available_anywhere_count ?? '–'} of ${eco.total ?? '–'} reachable · ${eco.installed_count ?? '–'} local · probed ${(eco.probed_hosts || []).join(', ') || '—'}`;
+    const col = (title, list, kind) => `<div><h4>${title} · ${list.length}</h4><ul>${list.length ? list.map((t) => {
+      const where = kind === 'remote' ? Object.entries(t.remote_paths || {}).map(([h, p]) => `${h}:${p}`).join(' · ') : '';
+      return `<li class="${kind === 'miss' ? 'miss' : ''}"><span class="k">${esc(t.id)}</span><span class="m">${esc(t.summary)}</span>${where ? `<span class="w">${esc(where)}</span>` : ''}</li>`;
+    }).join('') : '<li><span class="m">—</span></li>'}</ul></div>`;
+    $('eco').innerHTML = col('Local', local, 'local') + col('Remote', remote, 'remote') + col('Not installed', missing, 'miss');
+    $('tools-btn').textContent = `Tools (${eco.available_anywhere_count ?? '–'}/${eco.total ?? '–'})`;
+  }
+
+  function focusKey(el) {
+    if (!el || !el.dataset || !el.dataset.act) return null;
+    return [el.dataset.act, el.dataset.id || '', el.dataset.backend || ''];
+  }
+  function restoreFocus(key) {
+    if (!key) return;
+    const [act, id, backend] = key;
+    const sel = `[data-act="${CSS.escape(act)}"]${id ? `[data-id="${CSS.escape(id)}"]` : ''}${backend ? `[data-backend="${CSS.escape(backend)}"]` : ''}`;
+    const el = document.querySelector(sel);
+    if (el) el.focus({ preventScroll: true });
+  }
+
+  async function loadOverview(force) {
+    if (state.overviewInFlight && !force) return;
+    state.overviewInFlight = true;
+    if (force) {
+      state.statusHoldUntil = 0;
+      say('Refreshing…');
+    } else if (!state.data) {
+      say('Syncing…');
+    }
+    try {
+      const r = await fetch(`/api/overview${force ? '?refresh=1' : ''}`);
+      if (!r.ok) {
+        let detail = `HTTP ${r.status}`;
+        try {
+          const errJson = await r.json();
+          if (errJson && errJson.error) detail = errJson.error;
+        } catch (_) {}
+        throw new Error(detail);
+      }
+      const d = await r.json();
+      state.data = d;
+      const activeKey = focusKey(document.activeElement);
+      const devs = d.devices || [];
+      const prevSel = state.sel;
+      if (!devs.some((x) => x.id === state.sel)) state.sel = devs.length ? devs[0].id : null;
+      const ready = devs.filter((x) => String(x.status).toLowerCase() === 'ready').length;
+      const nl = (d.leases || []).length;
+      $('ver').textContent = `MISSION CONTROL · V${String(d.version || '').toUpperCase()}`;
+      $('summary').textContent = `${ready} of ${devs.length} targets ready · ${nl} ${nl === 1 ? 'lease' : 'leases'} held`;
+
+      const targetsJson = JSON.stringify({ sel: state.sel, devs: devs.map((x) => [x.id, x.status, x.driver, x.kind]) });
+      if (targetsJson !== state.lastTargetsJson) {
+        state.lastTargetsJson = targetsJson;
+        renderTargets(d);
+      }
+      const ledgerJson = JSON.stringify({ locks: d.host_locks, leases: d.leases, svcs: (d.services || []).filter((s) => s.alive) });
+      if (ledgerJson !== state.lastLedgerJson) {
+        state.lastLedgerJson = ledgerJson;
+        renderLedger(d);
+      }
+      const toolsJson = JSON.stringify({ locks: d.host_locks, leases: d.leases, svcs: d.services, eco: d.ecosystem });
+      if (toolsJson !== state.lastToolsJson) {
+        state.lastToolsJson = toolsJson;
+        renderTools(d);
+      }
+      if (!state.live || prevSel !== state.sel) renderStage();
+      if (activeKey && document.activeElement === document.body) restoreFocus(activeKey);
+      if (force || Date.now() >= state.statusHoldUntil) say(`Synced ${clock()}`);
+    } catch (e) {
+      if (force || Date.now() >= state.statusHoldUntil) say(`Sync failed · ${e && e.message ? e.message : e}`);
+    } finally {
+      state.overviewInFlight = false;
+    }
+  }
+
+  /* ------------------------------------------------------------ live frame + click-to-tap */
+  function toIdle() {
+    state.live = false;
+    state.captureSeq += 1;
+    if (state.img) { state.img.remove(); state.img = null; }
+    if (state.imgUrl) { URL.revokeObjectURL(state.imgUrl); state.imgUrl = null; }
+    $('stage').dataset.mode = 'idle';
+    $('slot').classList.remove('tracking');
+    $('frame-state').textContent = 'IDLE ELEVATION';
+    $('pointer').textContent = 'POINTER — · —';
+    renderStage();
+  }
+
+  async function capture() {
+    const id = state.sel;
+    if (!id) return;
+    const seq = ++state.captureSeq;
+    say(`Capturing ${id}…`, 6000);
+    try {
+      const r = await fetch(`/api/devices/${encodeURIComponent(id)}/screen.jpg?t=${Date.now()}`);
+      if (!r.ok) {
+        let detail = `HTTP ${r.status}`;
+        try {
+          const errJson = await r.json();
+          if (errJson && errJson.error) detail = errJson.error;
+        } catch (_) {}
+        throw new Error(detail);
+      }
+      const hdrW = parseFloat(r.headers.get('X-Screen-Point-Width') || '');
+      const hdrH = parseFloat(r.headers.get('X-Screen-Point-Height') || '');
+      const blob = await r.blob();
+      if (state.sel !== id || state.captureSeq !== seq) return;
+      const objUrl = URL.createObjectURL(blob);
+      const img = new Image();
+      img.alt = `Live frame · ${id}`;
+      img.draggable = false;
+      img.onload = () => {
+        if (state.sel !== id || state.captureSeq !== seq) {
+          URL.revokeObjectURL(objUrl);
+          return;
+        }
+        if (hdrW > 0 && hdrH > 0) updateRulers(hdrW, hdrH);
+        if (state.img && state.img !== img) state.img.remove();
+        if (state.imgUrl) URL.revokeObjectURL(state.imgUrl);
+        state.img = img;
+        state.imgUrl = objUrl;
+        state.live = true;
+        $('slot').insertBefore(img, $('slot').firstChild);
+        $('stage').dataset.mode = 'live';
+        $('frame-state').textContent = `FRAME ${clock()} · ${formatPt(state.pointW)}×${formatPt(state.pointH)} pt (${img.naturalWidth}×${img.naturalHeight} px)`;
+        say(`Frame ${id} · ${clock()}`, 6000);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        if (state.sel === id && state.captureSeq === seq) say(`Frame decode failed · ${id}`, 6000);
+      };
+      img.src = objUrl;
+    } catch (e) {
+      if (state.sel === id && state.captureSeq === seq) {
+        say(`Frame unavailable · ${id} (${e && e.message ? e.message : 'offline'})`, 6000);
+      }
+    }
+  }
+
+  function pointFromEvent(ev) {
+    const img = state.img;
+    if (!img || !img.naturalWidth || !img.naturalHeight) return null;
+    const r = $('slot').getBoundingClientRect();
+    const s = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+    const dispW = img.naturalWidth * s, dispH = img.naturalHeight * s;
+    const ox = (r.width - dispW) / 2, oy = (r.height - dispH) / 2;
+    const px = ev.clientX - r.left, py = ev.clientY - r.top;
+    const u = (px - ox) / dispW, v = (py - oy) / dispH;
+    if (u < 0 || v < 0 || u > 1 || v > 1) return null;
+    const x = Math.round(u * state.pointW * 10) / 10;
+    const y = Math.round(v * state.pointH * 10) / 10;
+    return { x, y, px, py, u, v };
+  }
+
+  function track(ev) {
+    if (!state.live) return;
+    const p = pointFromEvent(ev);
+    const slot = $('slot');
+    if (!p) { slot.classList.remove('tracking'); return; }
+    slot.classList.add('tracking');
+    const ret = slot.querySelector('.reticle');
+    ret.querySelector('.rx').style.top = p.py + 'px';
+    ret.querySelector('.ry').style.left = p.px + 'px';
+    const rc = ret.querySelector('.rc'); rc.style.left = p.px + 'px'; rc.style.top = p.py + 'px';
+    const rt = ret.querySelector('.rt');
+    rt.style.left = p.px + 'px';
+    rt.style.top = p.py + 'px';
+    rt.style.transform = `translate(${p.u > 0.5 ? 'calc(-100% - 10px)' : '10px'}, ${p.v > 0.85 ? 'calc(-100% - 10px)' : '10px'})`;
+    rt.textContent = `${formatPt(p.x)}, ${formatPt(p.y)} pt`;
+    $('pointer').textContent = `POINTER X ${formatPt(p.x)} · Y ${formatPt(p.y)} pt`;
+  }
+
+  async function tap(ev) {
+    const p = pointFromEvent(ev);
+    const id = state.sel;
+    if (!p || !id) return;
+    const ping = document.createElement('span');
+    ping.className = 'ping';
+    ping.style.left = p.px + 'px';
+    ping.style.top = p.py + 'px';
+    $('slot').appendChild(ping);
+    setTimeout(() => ping.remove(), 600);
+    const ok = await post(`/api/devices/${encodeURIComponent(id)}/tap`, { x: p.x, y: p.y }, `Tap ${formatPt(p.x)}, ${formatPt(p.y)} pt`);
+    if (ok) { say(`Tapped ${formatPt(p.x)}, ${formatPt(p.y)} pt · ${clock()}`, 6000); setTimeout(capture, 380); }
+  }
+
+  async function inspectAx() {
+    const id = state.sel;
+    if (!id) return;
+    $('ax-title').textContent = `Accessibility tree · ${id}`;
+    $('ax-body').textContent = 'Fetching accessibility hierarchy…';
+    $('ax-modal').showModal();
+    try {
+      const r = await fetch(`/api/devices/${encodeURIComponent(id)}/ax`);
+      const d = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+      if (!r.ok) {
+        $('ax-body').textContent = `AX tree unavailable · ${d.error || `HTTP ${r.status}`}`;
+        return;
+      }
+      if (d.point_width > 0 && d.point_height > 0 && state.sel === id) {
+        updateRulers(d.point_width, d.point_height);
+      }
+      $('ax-body').textContent = d.compact || d.error || JSON.stringify(d, null, 2);
+    } catch (e) {
+      $('ax-body').textContent = `AX tree unavailable · ${e && e.message ? e.message : e}`;
+    }
+  }
+
+  function openTools() {
+    const dlg = $('tools-modal');
+    if (!dlg.open) dlg.showModal();
+    dlg.scrollTop = 0;
+  }
+
+  /* ------------------------------------------------------------ events */
+  document.addEventListener('click', async (ev) => {
+    const el = ev.target.closest('[data-act]');
+    if (!el) return;
+    const act = el.dataset.act, id = el.dataset.id;
+    switch (act) {
+      case 'select':
+        if (id !== state.sel) { state.sel = id; toIdle(); renderTargets(state.data || {}); }
+        break;
+      case 'refresh': loadOverview(true); break;
+      case 'tools': openTools(); break;
+      case 'manage': openTools(); break;
+      case 'capture': capture(); break;
+      case 'ax': inspectAx(); break;
+      case 'stream': {
+        const cur = device();
+        const streamBackend = cur && cur.driver === 'x86sim' ? 'x86sim-hub' : 'serve-sim';
+        if (await post('/api/services/start', { backend: streamBackend, device_id: state.sel }, `Starting ${streamBackend}`)) loadOverview(false);
+        break;
+      }
+      case 'start':
+        if (await post('/api/services/start', { backend: el.dataset.backend, device_id: null }, `Starting ${el.dataset.backend}`)) loadOverview(false);
+        break;
+      case 'stop':
+        if (await post('/api/services/stop', { id }, id === 'all' ? 'Stopping all services' : `Stopping ${id}`)) loadOverview(false);
+        break;
+      case 'release':
+        if (await post('/api/leases/release', { device_id: id }, `Releasing ${id}`)) loadOverview(false);
+        break;
+      case 'close': el.closest('dialog').close(); break;
+    }
+  });
+
+  const elev = $('elev');
+  elev.addEventListener('click', (ev) => {
+    if (ev.target.closest('[data-act]')) return;
+    if (state.live) tap(ev); else capture();
+  });
+  elev.addEventListener('keydown', (ev) => {
+    if ((ev.key === 'Enter' || ev.key === ' ') && !state.live) { ev.preventDefault(); capture(); }
+  });
+  $('slot').addEventListener('pointermove', track);
+  $('slot').addEventListener('pointerleave', () => { $('slot').classList.remove('tracking'); if (state.live) $('pointer').textContent = 'POINTER — · —'; });
+  document.querySelectorAll('dialog').forEach((dlg) => dlg.addEventListener('click', (ev) => { if (ev.target === dlg) dlg.close(); }));
+
+  loadOverview(false);
+  setInterval(() => { if (!document.hidden) loadOverview(false); }, 15000);
+})();
+</script>
+</body>
+</html>
+"#
+
+/// Return the complete self-contained Mission Control Web UI HTML document.
+pub fn index_html() -> str {
+    let out = std.text.with_capacity(46837u64)
+    out.push(INDEX_HTML_PART_0)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_1)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_2)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_3)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_4)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_5)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_6)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_7)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_8)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_9)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_10)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_11)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_12)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_13)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_14)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_15)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_16)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_17)
+    out.push("\"#")
+    out.push(INDEX_HTML_PART_18)
+    out
+}

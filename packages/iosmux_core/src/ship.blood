@@ -1,0 +1,1805 @@
+namespace iosmux.core.ship
+
+/// Host phase lock strategy for `run_ship_pipeline`.
+@derive(std.Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ShipLockPhase {
+    /// Automatically pick the minimal safe lock:
+    /// - Phase A (`BuildPermit`) for macOS `codesign` / archive work
+    /// - `UploadPermit` for TestFlight `altool` uploads (does not disturb running simulators)
+    Auto,
+    /// Explicitly hold Phase A (`BuildPermit`) across the signing/distribution pipeline.
+    Build,
+    /// Explicitly hold `UploadPermit` (`<host>.upload.lock`) across the ship operation.
+    Upload,
+    /// Skip host phase/upload locking (caller already holds lock or isolated local operation).
+    None,
+}
+
+pub fn ShipLockPhase.parse_str(s: str) -> Option<ShipLockPhase> {
+    match iosmux.core.ascii_lower(s.trim()) {
+        "auto" => .Some(.Auto),
+        "build" | "phase_a" | "phase-a" => .Some(.Build),
+        "upload" | "testflight" => .Some(.Upload),
+        "none" | "off" => .Some(.None),
+        _ => .None,
+    }
+}
+
+pub fn ShipLockPhase.as_str(p: ShipLockPhase) -> str {
+    match p {
+        .Auto => "auto",
+        .Build => "build",
+        .Upload => "upload",
+        .None => "none",
+    }
+}
+
+@derive(std.Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum ShipDestination {
+    LocalIpa,
+    Usb {
+        udid: Option<str> = .None,
+    },
+    TestFlight {
+        ssh_host: Option<str> = .None,
+        api_key_id: Option<str> = .None,
+        api_issuer: Option<str> = .None,
+    },
+}
+
+pub struct ShipOptions {
+    pub input: str = "",
+    pub output_ipa: Option<str> = .None,
+    pub p12_path: Option<str> = .None,
+    /// Name of the environment variable holding the `.p12` password (never written to logs/JSON).
+    pub p12_password_env: Option<str> = .None,
+    pub mobileprovision_path: Option<str> = .None,
+    pub bundle_id_override: Option<str> = .None,
+    pub codesign_identity: Option<str> = .None,
+    pub destination: ShipDestination = .LocalIpa,
+    /// When `false` (default safe mode), builds the full verified plan without running destructive uploads/installs.
+    pub execute: bool = false,
+    /// Host phase lock strategy (`Auto`, `Build`, `Upload`, `None`).
+    pub lock_phase: ShipLockPhase = .Auto,
+    /// Optional logical host name for phase/upload locking (inferred from TestFlight `ssh_host` or `"local"`).
+    pub host_name: Option<str> = .None,
+    /// Optional `HostConfig` configuring remote SSH locks and deadlines.
+    pub host_config: Option<iosmux.core.HostConfig> = .None,
+    /// Optional shared `HostPhaseManager`.
+    pub phase_manager: Option<iosmux.core.phase_lock.HostPhaseManager> = .None,
+    /// Optional override for lock acquisition deadline in seconds.
+    pub lock_timeout_secs: Option<u64> = .None,
+    /// Optional configured `iosmux` device ID for USB destination auto-lease enforcement.
+    pub device_id: Option<str> = .None,
+    /// Optional explicit lease owner for USB destination auto-lease enforcement.
+    pub lease_owner: Option<str> = .None,
+    /// Whether to enforce device auto-lease before USB installation (defaults to `true`).
+    pub enforce_device_lease: bool = true,
+    /// Optional fencing token for a device lease already held by the caller (e.g. MCP session).
+    pub lease_fencing_token: Option<u64> = .None,
+}
+
+pub fn ShipOptions.default() -> ShipOptions {
+    ShipOptions {}
+}
+
+/// Summary of the host phase/upload lock acquired (or planned) by `run_ship_pipeline` / `run_archive_pipeline`.
+@derive(std.Eq, std.Json)
+pub struct ShipHostLockInfo {
+    pub host: str,
+    pub phase: str,
+    pub acquired: bool,
+    @std.Json(omit_empty: true)
+    pub remote_lock_id: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ShipStageResult {
+    pub stage: str,
+    pub ok: bool,
+    pub executed: bool,
+    @std.Json(omit_empty: true)
+    pub command: Option<str> = .None,
+    pub detail: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ShipReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub input: str,
+    @std.Json(omit_empty: true)
+    pub final_artifact: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub artifact_report: Option<iosmux.core.artifact.ArtifactPipelineReport> = .None,
+    @std.Json(omit_empty: true)
+    pub host_lock: Option<ShipHostLockInfo> = .None,
+    @std.Json(omit_empty: true)
+    pub device_lease: Option<iosmux.core.lease.DeviceLease> = .None,
+    pub stages: Vec<ShipStageResult> = [],
+    pub next_steps: Vec<str> = [],
+}
+
+/// Options for first-class `xcodebuild archive` (and optional `-exportArchive`) under Phase A lock.
+pub struct ArchiveOptions {
+    /// Local path to `.xcodeproj`, `.xcworkspace`, or project directory.
+    pub project_path: str = "",
+    /// Optional Xcode scheme name (auto-discovered via `xcodebuild -list -json` when omitted).
+    pub scheme: Option<str> = .None,
+    /// Build configuration (`Release` by default for archives).
+    pub configuration: str = "Release",
+    /// Apple SDK (`iphoneos` by default for archives).
+    pub sdk: str = "iphoneos",
+    /// Optional explicit `-destination` (defaults to `generic/platform=iOS` for `iphoneos`).
+    pub destination: Option<str> = .Some("generic/platform=iOS"),
+    /// Local output `.xcarchive` path (for remote SSH builds, archive is pulled back to this path).
+    pub archive_path: str = "build/App.xcarchive",
+    /// Optional `ExportOptions.plist` path; when provided, also runs `xcodebuild -exportArchive`.
+    pub export_options_plist: Option<str> = .None,
+    /// Optional output directory for `-exportArchive` `.ipa` output.
+    pub export_path: Option<str> = .None,
+    /// Logical host name for Phase A locking (`"local"` or configured SSH host such as `"macbox"`).
+    pub host_name: str = "local",
+    /// Optional SSH destination (`.None` runs locally on macOS).
+    pub ssh_target: Option<str> = .None,
+    /// Optional `HostConfig` configuring remote SSH locks, `enforce_two_phase`, and timeouts.
+    pub host_config: Option<iosmux.core.HostConfig> = .None,
+    /// Optional shared `HostPhaseManager`.
+    pub phase_manager: Option<iosmux.core.phase_lock.HostPhaseManager> = .None,
+    /// Optional override for Phase A lock acquisition deadline in seconds.
+    pub lock_timeout_secs: Option<u64> = .None,
+    /// Optional override for `xcodebuild archive` timeout in seconds.
+    pub build_timeout_secs: Option<u64> = .None,
+    /// Optional session/agent differentiator isolating remote staging & DerivedData directories.
+    pub session_id: Option<str> = .None,
+    /// Parallel build jobs (`-jobs N`, respects host RAM budget).
+    pub build_jobs: u32 = 2u32,
+    /// Enforce 2-Phase Isolation (`xcrun simctl shutdown all` inside Phase A lock before archiving).
+    pub enforce_two_phase: bool = true,
+    /// Extra raw `xcodebuild` arguments.
+    pub extra_args: Vec<str> = [],
+    /// Safe by default (`false` = dry-run plan; `true` = execute under Phase A lock).
+    pub execute: bool = false,
+}
+
+pub fn ArchiveOptions.default() -> ArchiveOptions {
+    ArchiveOptions {}
+}
+
+pub fn ArchiveOptions.from_host_config(
+    project_path: str,
+    archive_path: str,
+    host_name: str,
+    host: iosmux.core.HostConfig,
+) -> ArchiveOptions {
+    let ssh_target: Option<str> = match host.transport {
+        .Ssh => host.ssh_target.clone(),
+        .Local => .None,
+    }
+    let jobs = if host.build_jobs < 1u32 { 1u32 } else { host.build_jobs }
+    ArchiveOptions {
+        project_path: project_path.clone(),
+        archive_path: archive_path.clone(),
+        host_name: host_name.clone(),
+        ssh_target,
+        host_config: .Some(host.clone()),
+        lock_timeout_secs: host.lock_timeout_secs,
+        build_timeout_secs: host.build_timeout_secs,
+        build_jobs: jobs,
+        enforce_two_phase: host.enforce_two_phase,
+    }
+}
+
+pub fn ArchiveOptions.effective_lock_timeout_ms(opts: ArchiveOptions) -> u64 {
+    let from_opt = opts.lock_timeout_secs
+    let from_cfg: Option<u64> = match opts.host_config {
+        .Some(h) => h.lock_timeout_secs,
+        .None => .None,
+    }
+    let secs = match from_opt {
+        .Some(v) => v,
+        .None => match from_cfg {
+            .Some(v) => v,
+            .None => iosmux.core.DEFAULT_LOCK_TIMEOUT_SECS,
+        },
+    }
+    let clamped = if secs < 1u64 { 1u64 } else { secs }
+    clamped * 1000u64
+}
+
+pub fn ArchiveOptions.effective_build_timeout_secs(opts: ArchiveOptions) -> u64 {
+    let from_opt = opts.build_timeout_secs
+    let from_cfg: Option<u64> = match opts.host_config {
+        .Some(h) => h.build_timeout_secs,
+        .None => .None,
+    }
+    let secs = match from_opt {
+        .Some(v) => v,
+        .None => match from_cfg {
+            .Some(v) => v,
+            .None => iosmux.core.DEFAULT_BUILD_TIMEOUT_SECS,
+        },
+    }
+    if secs < 1u64 { 1u64 } else { secs }
+}
+
+pub fn ArchiveOptions.effective_host_config(opts: ArchiveOptions) -> iosmux.core.HostConfig {
+    match opts.host_config {
+        .Some(cfg) => {
+            let merged = cfg.clone()
+            if opts.lock_timeout_secs is .Some(_) {
+                merged.lock_timeout_secs = opts.lock_timeout_secs
+            }
+            if opts.build_timeout_secs is .Some(_) {
+                merged.build_timeout_secs = opts.build_timeout_secs
+            }
+            merged
+        }
+        .None => {
+            let transport = match opts.ssh_target {
+                .Some(_) => iosmux.core.HostTransport.Ssh,
+                .None => iosmux.core.HostTransport.Local,
+            }
+            let jobs = if opts.build_jobs < 1u32 { 1u32 } else { opts.build_jobs }
+            iosmux.core.HostConfig {
+                transport,
+                ssh_target: opts.ssh_target.clone(),
+                enforce_two_phase: opts.enforce_two_phase,
+                build_jobs: jobs,
+                lock_timeout_secs: opts.lock_timeout_secs,
+                build_timeout_secs: opts.build_timeout_secs,
+            }
+        }
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct ArchiveReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    @std.Json(omit_empty: true)
+    pub scheme: Option<str> = .None,
+    pub archive_path: str,
+    @std.Json(omit_empty: true)
+    pub export_path: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub host_lock: Option<ShipHostLockInfo> = .None,
+    pub stages: Vec<ShipStageResult> = [],
+    pub elapsed_ms: u64 = 0u64,
+}
+
+/// Build the `xcodebuild archive` command vector cleanly (first-class archive vs test).
+pub fn build_archive_command(
+    project_flag: str,
+    project_path: str,
+    scheme: str,
+    configuration: str,
+    sdk: str,
+    archive_path: str,
+    destination: Option<str>,
+    derived_data_path: Option<str>,
+    build_jobs: u32,
+    extra_args: Vec<str>,
+) -> Vec<str> {
+    let jobs = if build_jobs < 1u32 { 1u32 } else { build_jobs }
+    let cmd: Vec<str> = [
+        "xcodebuild",
+        project_flag.clone(),
+        project_path.clone(),
+        "-scheme",
+        scheme.clone(),
+        "-configuration",
+        configuration.clone(),
+        "-sdk",
+        sdk.clone(),
+        "-archivePath",
+        archive_path.clone(),
+        "-jobs",
+        "$jobs",
+    ]
+    if destination is .Some(dest) {
+        if !dest.trim().is_empty() {
+            cmd.push("-destination")
+            cmd.push(dest.clone())
+        }
+    }
+    if derived_data_path is .Some(dd) {
+        if !dd.trim().is_empty() {
+            cmd.push("-derivedDataPath")
+            cmd.push(dd.clone())
+        }
+    }
+    for extra in extra_args {
+        cmd.push(extra.clone())
+    }
+    cmd.push("archive")
+    cmd
+}
+
+/// Build the `xcodebuild -exportArchive` command vector for exporting an `.xcarchive` to an `.ipa`.
+pub fn build_export_archive_command(
+    archive_path: str,
+    export_path: str,
+    export_options_plist: str,
+) -> Vec<str> {
+    [
+        "xcodebuild",
+        "-exportArchive",
+        "-archivePath",
+        archive_path.clone(),
+        "-exportPath",
+        export_path.clone(),
+        "-exportOptionsPlist",
+        export_options_plist.clone(),
+    ]
+}
+
+/// Build the `xcrun altool` upload command vector for App Store Connect / TestFlight.
+pub fn build_testflight_upload_command(
+    ipa_path: str,
+    api_key_id: Option<str>,
+    api_issuer: Option<str>,
+) -> Vec<str> {
+    let cmd: Vec<str> = [
+        "xcrun",
+        "altool",
+        "--upload-app",
+        "-f",
+        ipa_path.clone(),
+        "-t",
+        "ios",
+    ]
+    if api_key_id is .Some(k) {
+        if !k.trim().is_empty() {
+            cmd.push("--apiKey")
+            cmd.push(k.clone())
+        }
+    }
+    if api_issuer is .Some(i) {
+        if !i.trim().is_empty() {
+            cmd.push("--apiIssuer")
+            cmd.push(i.clone())
+        }
+    }
+    cmd
+}
+
+/// Build the best available Linux/macOS physical USB `.ipa` install command (`xtool` -> `ios` -> `agent-iphone`).
+pub fn build_usb_install_command(
+    ipa_path: str,
+    udid: Option<str>,
+) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs } {
+    if iosmux.core.ecosystem.find_binary_in_path("xtool") is .Some(_) {
+        let cmd: Vec<str> = ["xtool", "install", ipa_path.clone()]
+        if udid is .Some(u) {
+            if !u.trim().is_empty() {
+                cmd.push("--udid")
+                cmd.push(u.clone())
+            }
+        }
+        return .Some(("xtool", cmd))
+    }
+    if iosmux.core.ecosystem.find_binary_in_path("ios") is .Some(_) {
+        let cmd: Vec<str> = ["ios", "install", "--path=$ipa_path"]
+        if udid is .Some(u) {
+            if !u.trim().is_empty() {
+                cmd.push("--udid=$u")
+            }
+        }
+        return .Some(("go-ios", cmd))
+    }
+    if iosmux.core.ecosystem.find_binary_in_path("agent-iphone") is .Some(_) {
+        let cmd: Vec<str> = ["agent-iphone"]
+        if udid is .Some(u) {
+            if !u.trim().is_empty() {
+                cmd.push("--udid")
+                cmd.push(u.clone())
+            }
+        }
+        cmd.push("install")
+        cmd.push(ipa_path.clone())
+        return .Some(("agent-iphone", cmd))
+    }
+    .None
+}
+
+priv fn sh_quote(s: str) -> str {
+    let escaped = iosmux.core.replace_all_str(s, "'", "'\\''")
+    "'$escaped'"
+}
+
+priv fn join_spaces(parts: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0u64..parts.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn join_quoted_cmd(parts: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0u64..parts.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(sh_quote(parts[i]))
+    }
+    out
+}
+
+priv fn format_vec_debug(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push("\"")
+        out.push(items[i])
+        out.push("\"")
+    }
+    out.push("]")
+    out
+}
+
+priv fn elapsed_since_ms(start_ns: i64) -> u64 needs { iosmux.sys.Native } {
+    let now = iosmux.sys.now_monotonic_ns()
+    if now <= start_ns { 0u64 } else { ((now - start_ns) / 1_000_000i64).to_u64() }
+}
+
+priv fn path_file_name_fallback(raw: str) -> str {
+    let bs: [u8] = raw
+    let end = bs.len
+    while end > 0u64 && bs[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return raw.clone()
+    }
+    let trimmed = iosmux.core.slice_str(raw, 0u64, end)
+    match iosmux.core.rfind_byte(trimmed, 47u8) {
+        .Some(pos) => iosmux.core.slice_str(trimmed, pos + 1u64, end),
+        .None => trimmed,
+    }
+}
+
+priv fn path_file_stem(path: str, fallback: str) -> str {
+    let fname = path_file_name_fallback(path)
+    if fname.is_empty() { return fallback.clone() }
+    match iosmux.core.rfind_byte(fname, 46u8) {
+        .Some(dot) if dot > 0u64 => iosmux.core.slice_str(fname, 0u64, dot),
+        _ => fname,
+    }
+}
+
+priv fn path_parent_or_dot(path: str) -> str {
+    let parent = try { std.path.parent(path)? } catch { _ => "." }
+    if parent.is_empty() { "." } else { parent }
+}
+
+priv fn path_with_extension(path: str, ext: str) -> str {
+    try { std.path.with_extension(path, ext)? } catch { _ => "$path.$ext" }
+}
+
+priv fn trim_dot_underscore(s: str) -> str {
+    let bs: [u8] = s
+    let lo = 0u64
+    while lo < bs.len && (bs[lo] == 46u8 || bs[lo] == 95u8) {
+        lo += 1u64
+    }
+    let hi = bs.len
+    while hi > lo && (bs[hi - 1u64] == 46u8 || bs[hi - 1u64] == 95u8) {
+        hi -= 1u64
+    }
+    iosmux.core.slice_str(s, lo, hi)
+}
+
+/// Sanitize a filename component before interpolating into remote `/tmp/...` paths.
+///
+/// Strips directory prefixes, path traversal (`..`), whitespace, and shell metacharacters,
+/// leaving only `[A-Za-z0-9._-]` while preserving a safe extension when present.
+pub fn sanitize_remote_filename(raw: str, fallback: str) -> str {
+    let base = path_file_name_fallback(raw)
+    let bs: [u8] = base
+    let buf = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8
+            || b == 45u8
+            || b == 95u8
+        if ok {
+            buf.push_byte(b)
+        } else {
+            buf.push_byte(95u8)
+        }
+    }
+    let cleaned = std.text.from_utf8_lossy(buf.view_of())
+    while iosmux.core.contains_str(cleaned, "..") {
+        cleaned = iosmux.core.replace_all_str(cleaned, "..", "_")
+    }
+    let trimmed = trim_dot_underscore(cleaned)
+    if trimmed.is_empty() {
+        return fallback.clone()
+    }
+    if trimmed.len() <= 128u64 {
+        return trimmed
+    }
+    match iosmux.core.rfind_byte(trimmed, 46u8) {
+        .Some(dot) => {
+            let stem = iosmux.core.slice_str(trimmed, 0u64, dot)
+            let ext = iosmux.core.slice_str(trimmed, dot + 1u64, trimmed.len())
+            if !ext.is_empty() && ext.len() <= 16u64 {
+                let need = ext.len() + 1u64
+                let max_stem = if 128u64 > need { 128u64 - need } else { 0u64 }
+                let take = if stem.len() < max_stem { stem.len() } else { max_stem }
+                let prefix = iosmux.core.slice_str(stem, 0u64, take)
+                return "$prefix.$ext"
+            }
+            iosmux.core.slice_str(trimmed, 0u64, 128u64)
+        }
+        .None => iosmux.core.slice_str(trimmed, 0u64, 128u64),
+    }
+}
+
+priv fn resolve_ship_host_name(opts: ShipOptions) -> Option<str> {
+    if opts.host_name is .Some(h) {
+        let trimmed = h.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    if opts.destination is .TestFlight { ssh_host: .Some(ssh), .. } {
+        let trimmed = ssh.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    let explicit_phase = match opts.lock_phase {
+        .Build | .Upload => true,
+        _ => false,
+    }
+    if opts.codesign_identity is .Some(_) || explicit_phase {
+        return .Some("local")
+    }
+    .None
+}
+
+priv fn resolve_ship_host_config(opts: ShipOptions) -> iosmux.core.HostConfig {
+    if opts.host_config is .Some(cfg) {
+        let merged = cfg.clone()
+        if opts.lock_timeout_secs is .Some(_) {
+            merged.lock_timeout_secs = opts.lock_timeout_secs
+        }
+        return merged
+    }
+    if opts.destination is .TestFlight { ssh_host: .Some(ssh), .. } {
+        return iosmux.core.HostConfig {
+            transport: .Ssh,
+            ssh_target: .Some(ssh.clone()),
+            lock_timeout_secs: opts.lock_timeout_secs,
+        }
+    }
+    iosmux.core.HostConfig {
+        transport: .Local,
+        lock_timeout_secs: opts.lock_timeout_secs,
+    }
+}
+
+priv fn resolve_ship_lock_timeout_ms(opts: ShipOptions) -> u64 {
+    let from_opt = opts.lock_timeout_secs
+    let from_cfg: Option<u64> = match opts.host_config {
+        .Some(h) => h.lock_timeout_secs,
+        .None => .None,
+    }
+    let secs = match from_opt {
+        .Some(v) => v,
+        .None => match from_cfg {
+            .Some(v) => v,
+            .None => iosmux.core.DEFAULT_LOCK_TIMEOUT_SECS,
+        },
+    }
+    let clamped = if secs < 1u64 { 1u64 } else { secs }
+    clamped * 1000u64
+}
+
+priv fn configure_ship_phase_manager(
+    opts: ShipOptions,
+    host: str,
+) -> (iosmux.core.phase_lock.HostPhaseManager, iosmux.core.HostConfig) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let cfg = resolve_ship_host_config(opts)
+    match opts.phase_manager {
+        .Some(existing) => {
+            let mgr = existing.clone()
+            mgr.ensure_host_configured(host, cfg)
+            (mgr, cfg)
+        }
+        .None => {
+            let mgr = iosmux.core.phase_lock.HostPhaseManager.new()
+            mgr.configure_host(host, cfg)
+            (mgr, cfg)
+        }
+    }
+}
+
+priv fn release_build_permit_safe(
+    move permit: iosmux.core.phase_lock.BuildPermit,
+    remote_lock: Option<iosmux.core.remote_lock.RemoteHostLock>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    match remote_lock {
+        .Some(rl) => {
+            let rl_mut = rl.clone()
+            try {
+                permit.release_with_remote(mut rl_mut)?
+            } catch {
+                _ => ()
+            }
+        }
+        .None => permit.release(),
+    }
+}
+
+priv fn release_upload_permit_safe(
+    move permit: iosmux.core.phase_lock.UploadPermit,
+    remote_lock: Option<iosmux.core.remote_lock.RemoteHostLock>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    match remote_lock {
+        .Some(rl) => {
+            let rl_mut = rl.clone()
+            try {
+                permit.release_with_remote(mut rl_mut)?
+            } catch {
+                _ => ()
+            }
+        }
+        .None => permit.release(),
+    }
+}
+
+priv fn release_opt_build_permit(
+    move opt: Option<iosmux.core.phase_lock.BuildPermit>,
+    remote_lock: Option<iosmux.core.remote_lock.RemoteHostLock>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    match move opt {
+        .Some(p) => release_build_permit_safe(move p, remote_lock),
+        .None => (),
+    }
+}
+
+priv fn release_opt_upload_permit(
+    move opt: Option<iosmux.core.phase_lock.UploadPermit>,
+    remote_lock: Option<iosmux.core.remote_lock.RemoteHostLock>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    match move opt {
+        .Some(p) => release_upload_permit_safe(move p, remote_lock),
+        .None => (),
+    }
+}
+
+/// Enforce (or extend via fenced renewal) the USB destination device lease right before install.
+pub fn enforce_usb_ship_device_lease(
+    opts: ShipOptions,
+    lease_mgr: iosmux.core.lease.LeaseManager,
+) -> Option<iosmux.core.lease.DeviceLease> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if !opts.execute || !opts.enforce_device_lease {
+        return .None
+    }
+    let dev_id = match opts.device_id {
+        .Some(d) => {
+            let t = d.trim()
+            if t.is_empty() { return .None }
+            t
+        }
+        .None => return .None,
+    }
+    let owner = match opts.lease_owner {
+        .Some(o) if !o.trim().is_empty() => o.clone(),
+        _ => iosmux.core.lease.LeaseManager.default_owner("iosmux-ship"),
+    }
+    match opts.lease_fencing_token {
+        .Some(expected_token) => .Some(lease_mgr.renew_fenced(dev_id, owner, expected_token, 300u64)?),
+        .None => lease_mgr.ensure_auto_lease(dev_id, owner, 300u64, .Some("ship:usb"))?,
+    }
+}
+
+/// Execute (or dry-run plan) the full `iosmux ship` pipeline.
+pub fn run_ship_pipeline(
+    opts: ShipOptions,
+) -> ShipReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let lease_mgr = iosmux.core.lease.LeaseManager.default_store()
+    run_ship_pipeline_with_lease_manager(opts, lease_mgr)?
+}
+
+/// Testable entry point for `run_ship_pipeline` accepting an explicit `LeaseManager`.
+pub fn run_ship_pipeline_with_lease_manager(
+    opts: ShipOptions,
+    lease_mgr: iosmux.core.lease.LeaseManager,
+) -> ShipReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if !(std.sys.Fs.exists(opts.input) ?? false) {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "ship artifact `${opts.input}` does not exist",
+        }
+    }
+
+    let resolved_host = resolve_ship_host_name(opts)
+    let lock_timeout_ms = resolve_ship_lock_timeout_ms(opts)
+    let global_lock_host = match resolved_host {
+        .Some(h) => h.clone(),
+        .None => "local",
+    }
+
+    let host_lock_info: Option<ShipHostLockInfo> = .None
+    let global_build_permit: Option<iosmux.core.phase_lock.BuildPermit> = .None
+    let global_build_rl: Option<iosmux.core.remote_lock.RemoteHostLock> = .None
+    let global_upload_permit: Option<iosmux.core.phase_lock.UploadPermit> = .None
+    let global_upload_rl: Option<iosmux.core.remote_lock.RemoteHostLock> = .None
+
+    match opts.lock_phase {
+        .Build => {
+            if opts.execute {
+                let (mgr, _) = configure_ship_phase_manager(opts, global_lock_host)
+                let guard = mgr.guard_for(global_lock_host)
+                let permit = guard.acquire_build_for_op("ship", lock_timeout_ms)?
+                let remote_id: Option<str> = match permit.remote_lease() {
+                    .Some(r) => .Some(r.lock_id()),
+                    .None => .None,
+                }
+                host_lock_info = .Some(ShipHostLockInfo {
+                    host: global_lock_host.clone(),
+                    phase: "build",
+                    acquired: true,
+                    remote_lock_id: remote_id,
+                })
+                global_build_rl = guard.remote_lock.clone()
+                global_build_permit = .Some(move permit)
+            } else {
+                host_lock_info = .Some(ShipHostLockInfo {
+                    host: global_lock_host.clone(),
+                    phase: "build",
+                    acquired: false,
+                    remote_lock_id: .None,
+                })
+            }
+        }
+        .Upload => {
+            if opts.execute {
+                let (mgr, _) = configure_ship_phase_manager(opts, global_lock_host)
+                let guard = mgr.guard_for(global_lock_host)
+                let permit = guard.acquire_upload_for_op("ship-upload", lock_timeout_ms)?
+                let remote_id: Option<str> = match permit.remote_lease() {
+                    .Some(r) => .Some(r.lock_id()),
+                    .None => .None,
+                }
+                host_lock_info = .Some(ShipHostLockInfo {
+                    host: global_lock_host.clone(),
+                    phase: "upload",
+                    acquired: true,
+                    remote_lock_id: remote_id,
+                })
+                global_upload_rl = guard.remote_lock.clone()
+                global_upload_permit = .Some(move permit)
+            } else {
+                host_lock_info = .Some(ShipHostLockInfo {
+                    host: global_lock_host.clone(),
+                    phase: "upload",
+                    acquired: false,
+                    remote_lock_id: .None,
+                })
+            }
+        }
+        .Auto | .None => ()
+    }
+
+    // Run pipeline body and unconditionally release any global permit before propagating errors.
+    let res_ok: Option<ShipReport> = .None
+    let res_err: Option<iosmux.core.IosmuxError> = try {
+        let rep = run_ship_pipeline_body(
+            opts,
+            lease_mgr,
+            resolved_host,
+            lock_timeout_ms,
+            host_lock_info,
+        )?
+        res_ok = .Some(rep)
+        .None
+    } catch {
+        e => .Some(e)
+    }
+
+    let build_lost = match global_build_permit {
+        .Some(p) => p.is_remote_lock_lost(),
+        .None => false,
+    }
+    let upload_lost = match global_upload_permit {
+        .Some(p) => p.is_remote_lock_lost(),
+        .None => false,
+    }
+
+    release_opt_build_permit(move global_build_permit, global_build_rl)
+    release_opt_upload_permit(move global_upload_permit, global_upload_rl)
+
+    if build_lost || upload_lost {
+        fail iosmux.core.IosmuxError.PhaseViolation {
+            host: global_lock_host,
+            detail: "remote host lock was lost during ship pipeline execution",
+        }
+    }
+    if res_err is .Some(err) {
+        fail err
+    }
+    match res_ok {
+        .Some(r) => r,
+        .None => fail iosmux.core.IosmuxError.Io { msg: "ship pipeline produced no report" },
+    }
+}
+
+priv fn run_ship_pipeline_body(
+    opts: ShipOptions,
+    lease_mgr: iosmux.core.lease.LeaseManager,
+    resolved_host: Option<str>,
+    lock_timeout_ms: u64,
+    initial_host_lock: Option<ShipHostLockInfo>,
+) -> ShipReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let stages: Vec<ShipStageResult> = []
+    let next_steps: Vec<str> = []
+    let host_lock_info = initial_host_lock.clone()
+    let device_lease: Option<iosmux.core.lease.DeviceLease> = .None
+
+    // Stage 1: Inspect input artifact
+    let initial_report = iosmux.core.artifact.inspect_artifact_for_lanes(opts.input)?
+    let is_sim_binary = match initial_report.macho {
+        .Some(m) => match m.platform {
+            .Some(p) => p == "ios-simulator",
+            .None => false,
+        },
+        .None => false,
+    }
+    let prov_summary = match initial_report.provisioning {
+        .Some(p) if p.expired => "expired",
+        .Some(p) if p.short_lived_7day => {
+            let days = match p.days_until_expiry {
+                .Some(d) => d,
+                .None => 0i64,
+            }
+            "7d-short(${days}d-left)"
+        }
+        .Some(p) => {
+            let days = match p.days_until_expiry {
+                .Some(d) => d,
+                .None => 0i64,
+            }
+            "ok(${days}d-left)"
+        }
+        .None => if initial_report.has_embedded_mobileprovision { "present" } else { "none" },
+    }
+    let bundle_id_str = match initial_report.bundle_id {
+        .Some(b) => b.clone(),
+        .None => "-",
+    }
+    let archs_vec: Vec<str> = match initial_report.macho {
+        .Some(m) => m.architectures.clone(),
+        .None => [],
+    }
+    let plat_str = match initial_report.macho {
+        .Some(m) => match m.platform {
+            .Some(p) => p.clone(),
+            .None => "unknown",
+        },
+        .None => "unknown",
+    }
+    stages.push(ShipStageResult {
+        stage: "inspect",
+        ok: true,
+        executed: true,
+        command: .None,
+        detail: "format=${initial_report.format} bundle_id=$bundle_id_str signed=${initial_report.has_code_signature} provision=$prov_summary fairplay_sinf=${initial_report.has_sc_info_sinf} archs=${format_vec_debug(archs_vec)} platform=$plat_str",
+    })
+
+    if initial_report.has_sc_info_sinf {
+        next_steps.push("Artifact contains App Store FairPlay `SC_Info/*.sinf` metadata; it can only run on devices authorized for the purchasing Apple ID unless decrypted.")
+    }
+    if initial_report.provisioning is .Some(prov) {
+        if prov.expired {
+            let exp_date = match prov.expiration_date {
+                .Some(d) => d.clone(),
+                .None => "unknown date",
+            }
+            next_steps.push("Embedded provisioning profile expired ($exp_date); re-sign with a fresh `.mobileprovision` before USB install.")
+        } else if prov.short_lived_7day {
+            let days = match prov.days_until_expiry {
+                .Some(d) => d,
+                .None => 0i64,
+            }
+            let team = match prov.team_name {
+                .Some(t) => t.clone(),
+                .None => "unknown",
+            }
+            next_steps.push("Embedded provisioning profile is a short-lived 7-day profile (~${days}d remaining, team: $team); refresh or use a paid developer/LiveContainer workflow before expiry.")
+        }
+    }
+
+    let is_local_ipa = match opts.destination {
+        .LocalIpa => true,
+        _ => false,
+    }
+    if is_sim_binary && !is_local_ipa {
+        next_steps.push("Input binary is an `ios-simulator` slice; rebuild with `iosmux dev <proj> --sdk iphoneos --configuration Release` before shipping to USB/TestFlight.")
+    }
+
+    // Stage 2: Pack `.app` -> `.ipa` if needed.
+    // When Apple `codesign` is requested on a `.app`, keep the `.app` unpacked so Stage 3
+    // signs the `.app` bundle FIRST and then packs the signed `.app` into the output `.ipa`.
+    let current_ipa = opts.input.clone()
+    let defer_pack_for_codesign =
+        initial_report.format == "app" && (opts.codesign_identity is .Some(_))
+    if initial_report.format == "app" && !defer_pack_for_codesign {
+        let out_ipa = match opts.output_ipa {
+            .Some(o) => o.clone(),
+            .None => {
+                let stem = path_file_stem(opts.input, "App")
+                let parent = path_parent_or_dot(opts.input)
+                std.path.join(parent, "$stem.ipa")
+            }
+        }
+        if opts.execute {
+            let packed = iosmux.core.artifact.pack_app_to_ipa(opts.input, out_ipa)?
+            current_ipa = packed.clone()
+            stages.push(ShipStageResult {
+                stage: "pack_ipa",
+                ok: true,
+                executed: true,
+                command: .Some("iosmux artifact pack ${opts.input} --out $packed"),
+                detail: "packed `.app` -> `$packed`",
+            })
+        } else {
+            current_ipa = out_ipa.clone()
+            stages.push(ShipStageResult {
+                stage: "pack_ipa",
+                ok: true,
+                executed: false,
+                command: .Some("iosmux artifact pack ${opts.input} --out $out_ipa"),
+                detail: "dry-run: would pack `.app` -> `$out_ipa`",
+            })
+        }
+    }
+
+    // Stage 3: Re-sign if credentials or codesign identity supplied
+    let wants_resign = (opts.p12_path is .Some(_))
+        || (opts.mobileprovision_path is .Some(_))
+        || (opts.codesign_identity is .Some(_))
+    if wants_resign {
+        let signer = if opts.codesign_identity is .Some(_) {
+            "codesign"
+        } else if iosmux.core.ecosystem.find_binary_in_path("zsign") is .Some(_) {
+            "zsign"
+        } else {
+            "zsign (not installed)"
+        }
+        let signed_out = match opts.output_ipa {
+            .Some(o) => o.clone(),
+            .None => {
+                let stem = path_file_stem(current_ipa, "App")
+                let parent = path_parent_or_dot(current_ipa)
+                std.path.join(parent, "$stem-signed.ipa")
+            }
+        }
+        if opts.execute {
+            let sign_host = match resolved_host {
+                .Some(h) => h.clone(),
+                .None => "local",
+            }
+            let auto_sign_permit: Option<iosmux.core.phase_lock.BuildPermit> = .None
+            let auto_sign_rl: Option<iosmux.core.remote_lock.RemoteHostLock> = .None
+            if opts.lock_phase == .Auto && (opts.codesign_identity is .Some(_)) {
+                let (mgr, _) = configure_ship_phase_manager(opts, sign_host)
+                let guard = mgr.guard_for(sign_host)
+                let permit = guard.acquire_build_for_op("codesign", lock_timeout_ms)?
+                let remote_id: Option<str> = match permit.remote_lease() {
+                    .Some(r) => .Some(r.lock_id()),
+                    .None => .None,
+                }
+                host_lock_info = .Some(ShipHostLockInfo {
+                    host: sign_host.clone(),
+                    phase: "build",
+                    acquired: true,
+                    remote_lock_id: remote_id,
+                })
+                auto_sign_rl = guard.remote_lock.clone()
+                auto_sign_permit = .Some(move permit)
+            }
+
+            let p12_password: Option<str> = match opts.p12_password_env {
+                .Some(var_name) => std.sys.Env.var(var_name),
+                .None => .None,
+            }
+            let resign_opts = iosmux.core.artifact.ResignOptions {
+                input_path: current_ipa.clone(),
+                output_path: signed_out.clone(),
+                p12_path: opts.p12_path.clone(),
+                p12_password,
+                mobileprovision_path: opts.mobileprovision_path.clone(),
+                bundle_id_override: opts.bundle_id_override.clone(),
+                bundle_name_override: .None,
+                codesign_identity: opts.codesign_identity.clone(),
+                zsign_bin: .None,
+            }
+
+            let resign_ok: Option<iosmux.core.artifact.ResignResult> = .None
+            let resign_err: Option<iosmux.core.IosmuxError> = try {
+                let r = iosmux.core.artifact.resign_artifact(resign_opts)?
+                resign_ok = .Some(r)
+                .None
+            } catch {
+                e => .Some(e)
+            }
+
+            let sign_lost = match auto_sign_permit {
+                .Some(p) => p.is_remote_lock_lost(),
+                .None => false,
+            }
+            release_opt_build_permit(move auto_sign_permit, auto_sign_rl)
+
+            if sign_lost {
+                fail iosmux.core.IosmuxError.PhaseViolation {
+                    host: sign_host,
+                    detail: "remote Phase A build lock was lost during codesign",
+                }
+            }
+            if resign_err is .Some(err) {
+                fail err
+            }
+            let res = match resign_ok {
+                .Some(r) => r,
+                .None => fail iosmux.core.IosmuxError.Io { msg: "resign produced no result" },
+            }
+            current_ipa = res.output_path.clone()
+            let detail = if res.detail.is_empty() {
+                "re-signed with `${res.tool}` -> `${res.output_path}`"
+            } else {
+                res.detail.clone()
+            }
+            stages.push(ShipStageResult {
+                stage: "resign",
+                ok: true,
+                executed: true,
+                command: .Some("${res.tool} -> ${res.output_path}"),
+                detail,
+            })
+        } else {
+            if opts.lock_phase == .Auto && (opts.codesign_identity is .Some(_)) {
+                let sign_host = match resolved_host {
+                    .Some(h) => h.clone(),
+                    .None => "local",
+                }
+                host_lock_info = .Some(ShipHostLockInfo {
+                    host: sign_host,
+                    phase: "build",
+                    acquired: false,
+                    remote_lock_id: .None,
+                })
+            }
+            let detail = if signer == "zsign (not installed)" {
+                "dry-run: `zsign` binary not found in PATH (install zsign or run on macOS with --codesign-identity)"
+            } else {
+                "dry-run: would re-sign `$current_ipa` -> `$signed_out` via `$signer`"
+            }
+            stages.push(ShipStageResult {
+                stage: "resign",
+                ok: signer != "zsign (not installed)",
+                executed: false,
+                command: .Some("$signer -> $signed_out"),
+                detail,
+            })
+            current_ipa = signed_out
+        }
+    } else {
+        stages.push(ShipStageResult {
+            stage: "resign",
+            ok: true,
+            executed: false,
+            command: .None,
+            detail: "skipped (no --p12 / --profile / --codesign-identity supplied)",
+        })
+    }
+
+    // Stage 4: Distribution
+    match opts.destination {
+        .LocalIpa => {
+            stages.push(ShipStageResult {
+                stage: "distribute",
+                ok: true,
+                executed: opts.execute,
+                command: .None,
+                detail: "local artifact ready at `$current_ipa`",
+            })
+        }
+        .Usb { udid } => {
+            // Enforce device auto-lease before installing to a configured USB device.
+            if opts.device_id is .Some(raw_dev) {
+                let dev_id = raw_dev.trim()
+                if !dev_id.is_empty() {
+                    if opts.execute {
+                        device_lease = enforce_usb_ship_device_lease(opts, lease_mgr)?
+                    } else {
+                        let owner = match opts.lease_owner {
+                            .Some(o) if !o.trim().is_empty() => o.clone(),
+                            _ => iosmux.core.lease.LeaseManager.default_owner("iosmux-ship"),
+                        }
+                        next_steps.push("USB install will acquire/verify device auto-lease for `$dev_id` (owner `$owner`) on `--execute`.")
+                    }
+                }
+            }
+
+            match build_usb_install_command(current_ipa, udid) {
+                .Some(pair) => {
+                    let tool = pair.0
+                    let cmd = pair.1
+                    let cmd_str = join_spaces(cmd)
+                    if opts.execute {
+                        let out = iosmux.core.ecosystem.run_command_vec(cmd, .None, .None, 240u64)?
+                        let detail = if out.ok {
+                            "installed via `$tool` (${out.elapsed_ms}ms)"
+                        } else {
+                            "`$tool` install failed: ${out.stderr.trim()}"
+                        }
+                        stages.push(ShipStageResult {
+                            stage: "distribute_usb",
+                            ok: out.ok,
+                            executed: true,
+                            command: .Some(cmd_str),
+                            detail,
+                        })
+                    } else {
+                        stages.push(ShipStageResult {
+                            stage: "distribute_usb",
+                            ok: true,
+                            executed: false,
+                            command: .Some(cmd_str),
+                            detail: "dry-run: would install `$current_ipa` onto physical iOS via `$tool`",
+                        })
+                    }
+                }
+                .None => {
+                    stages.push(ShipStageResult {
+                        stage: "distribute_usb",
+                        ok: false,
+                        executed: false,
+                        command: .None,
+                        detail: "no USB installer found in PATH (`xtool`, `ios`, or `agent-iphone`)",
+                    })
+                }
+            }
+        }
+        .TestFlight { ssh_host, api_key_id, api_issuer } => {
+            let cmd = build_testflight_upload_command(current_ipa, api_key_id, api_issuer)
+            let cmd_str = join_spaces(cmd)
+            let tf_host = match resolved_host {
+                .Some(h) => h.clone(),
+                .None => match ssh_host {
+                    .Some(h) => h.clone(),
+                    .None => "local",
+                },
+            }
+
+            if opts.execute {
+                let auto_upload_permit: Option<iosmux.core.phase_lock.UploadPermit> = .None
+                let auto_upload_rl: Option<iosmux.core.remote_lock.RemoteHostLock> = .None
+                if opts.lock_phase == .Auto {
+                    let (mgr, _) = configure_ship_phase_manager(opts, tf_host)
+                    let guard = mgr.guard_for(tf_host)
+                    let permit = guard.acquire_upload_for_op("altool-upload", lock_timeout_ms)?
+                    let remote_id: Option<str> = match permit.remote_lease() {
+                        .Some(r) => .Some(r.lock_id()),
+                        .None => .None,
+                    }
+                    host_lock_info = .Some(ShipHostLockInfo {
+                        host: tf_host.clone(),
+                        phase: "upload",
+                        acquired: true,
+                        remote_lock_id: remote_id,
+                    })
+                    auto_upload_rl = guard.remote_lock.clone()
+                    auto_upload_permit = .Some(move permit)
+                }
+
+                let remote_ipa_to_clean: Option<str> = .None
+                let upload_ok: Option<ShipStageResult> = .None
+                let upload_err: Option<iosmux.core.IosmuxError> = try {
+                    let upload_cmd = match ssh_host {
+                        .Some(ssh) => {
+                            let raw_fname = path_file_name_fallback(current_ipa)
+                            let safe_fname = sanitize_remote_filename(raw_fname, "App.ipa")
+                            let safe_client = iosmux.core.remote_lock.sanitize_lock_segment(
+                                iosmux.core.remote_lock.local_hostname(),
+                            )
+                            let pid = iosmux.sys.getpid()
+                            let remote_ipa = "/tmp/iosmux-ship-$safe_client-$pid-$safe_fname"
+                            let sync: Vec<str> = [
+                                "rsync",
+                                "-az",
+                                "--",
+                                current_ipa.clone(),
+                                "$ssh:$remote_ipa",
+                            ]
+                            let s_out = iosmux.core.ecosystem.run_command_vec(sync, .None, .None, 180u64)?
+                            if !s_out.ok {
+                                fail iosmux.core.IosmuxError.CommandFailed {
+                                    cmd: "rsync .ipa to macOS host",
+                                    stderr: s_out.stderr.clone(),
+                                }
+                            }
+                            remote_ipa_to_clean = .Some(remote_ipa.clone())
+                            build_testflight_upload_command(remote_ipa, api_key_id, api_issuer)
+                        }
+                        .None => cmd,
+                    }
+                    let out = iosmux.core.ecosystem.run_command_vec(
+                        upload_cmd,
+                        .None,
+                        ssh_host.clone(),
+                        600u64,
+                    )?
+                    let detail = if out.ok {
+                        "uploaded to App Store Connect / TestFlight (${out.elapsed_ms}ms)"
+                    } else {
+                        "altool upload failed: ${out.stderr.trim()}"
+                    }
+                    upload_ok = .Some(ShipStageResult {
+                        stage: "distribute_testflight",
+                        ok: out.ok,
+                        executed: true,
+                        command: .Some(join_spaces(upload_cmd)),
+                        detail,
+                    })
+                    .None
+                } catch {
+                    e => .Some(e)
+                }
+
+                if ssh_host is .Some(ssh) {
+                    if remote_ipa_to_clean is .Some(rem_ipa) {
+                        let rm_cmd: Vec<str> = ["rm", "-f", "--", rem_ipa.clone()]
+                        try {
+                            let _ = iosmux.core.ecosystem.run_command_vec(rm_cmd, .None, .Some(ssh.clone()), 30u64)?
+                        } catch {
+                            _ => ()
+                        }
+                    }
+                }
+
+                let upload_lost = match auto_upload_permit {
+                    .Some(p) => p.is_remote_lock_lost(),
+                    .None => false,
+                }
+                release_opt_upload_permit(move auto_upload_permit, auto_upload_rl)
+
+                if upload_lost {
+                    fail iosmux.core.IosmuxError.PhaseViolation {
+                        host: tf_host,
+                        detail: "remote upload lock was lost during TestFlight upload",
+                    }
+                }
+                if upload_err is .Some(err) {
+                    fail err
+                }
+                if upload_ok is .Some(st) {
+                    stages.push(st.clone())
+                }
+            } else {
+                if opts.lock_phase == .Auto {
+                    host_lock_info = .Some(ShipHostLockInfo {
+                        host: tf_host,
+                        phase: "upload",
+                        acquired: false,
+                        remote_lock_id: .None,
+                    })
+                }
+                let via = match ssh_host {
+                    .Some(h) => " via `$h`",
+                    .None => "",
+                }
+                stages.push(ShipStageResult {
+                    stage: "distribute_testflight",
+                    ok: true,
+                    executed: false,
+                    command: .Some(cmd_str),
+                    detail: "dry-run: pass `--execute` (with App Store Connect `--api-key` & `--api-issuer`) to upload `$current_ipa`$via",
+                })
+            }
+        }
+    }
+
+    if !opts.execute {
+        next_steps.push("Re-run with `--execute` to perform the planned pack/re-sign/distribution actions.")
+    }
+
+    let ok = true
+    for st in stages {
+        if !st.ok {
+            ok = false
+            break
+        }
+    }
+    ShipReport {
+        ok,
+        dry_run: !opts.execute,
+        input: opts.input.clone(),
+        final_artifact: .Some(current_ipa),
+        artifact_report: .Some(initial_report),
+        host_lock: host_lock_info,
+        device_lease,
+        stages,
+        next_steps,
+    }
+}
+
+priv fn run_archive_host_script(
+    ssh_target: Option<str>,
+    script: str,
+    timeout_secs: u64,
+) -> iosmux.core.ecosystem.ExternalToolOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let cmd: Vec<str> = match ssh_target {
+        .Some(target_ssh) => {
+            let valid = iosmux.core.shell.validate_ssh_host(target_ssh)?
+            let control_dir = iosmux.core.shell.ensure_ssh_control_dir()
+            let args = iosmux.core.shell.build_ssh_multiplex_args(
+                control_dir,
+                valid,
+                script,
+                iosmux.core.shell.DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+            )
+            let v: Vec<str> = ["ssh"]
+            for a in args {
+                v.push(a.clone())
+            }
+            v
+        }
+        .None => ["/bin/sh", "-lc", script.clone()],
+    }
+    iosmux.core.ecosystem.run_command_vec(cmd, .None, .None, timeout_secs)?
+}
+
+/// Execute (or dry-run plan) a first-class `xcodebuild archive` (and optional `-exportArchive`)
+/// strictly serialized under a Phase A `BuildPermit` on the target macOS host.
+pub fn run_archive_pipeline(
+    opts: ArchiveOptions,
+) -> ArchiveReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started_ns = iosmux.sys.now_monotonic_ns()
+    let (local_root, proj_rel, is_workspace) =
+        iosmux.core.devloop.resolve_xcode_project_layout(opts.project_path)?
+    let proj_flag = if is_workspace { "-workspace" } else { "-project" }
+
+    let base_slug = iosmux.core.devloop.project_build_slug(local_root)
+    let client_host_opt: Option<str> = match opts.ssh_target {
+        .Some(_) => .Some(iosmux.core.remote_lock.local_hostname()),
+        .None => .None,
+    }
+    let slug = iosmux.core.devloop.remote_build_slug(local_root, client_host_opt, .None)
+    let remote_src = "/tmp/iosmux-archive-src/$slug"
+    let remote_dd = "/tmp/iosmux-archive-dd/$base_slug"
+    let raw_archive_name = path_file_name_fallback(opts.archive_path)
+    let archive_name = sanitize_remote_filename(raw_archive_name, "App.xcarchive")
+    let remote_archive = "/tmp/iosmux-archive-out/$slug/$archive_name"
+    let remote_export = "/tmp/iosmux-archive-out/$slug/export"
+    let remote_plist = "/tmp/iosmux-archive-out/$slug/ExportOptions.plist"
+
+    if !opts.execute {
+        let stages: Vec<ShipStageResult> = []
+        let scheme_preview = match opts.scheme {
+            .Some(s) => s.clone(),
+            .None => "<auto-scheme>",
+        }
+        let build_root = if opts.ssh_target is .Some(_) { remote_src.clone() } else { local_root.clone() }
+        let target_archive = if opts.ssh_target is .Some(_) { remote_archive.clone() } else { opts.archive_path.clone() }
+        let target_dd: Option<str> = if opts.ssh_target is .Some(_) { .Some(remote_dd.clone()) } else { .None }
+        let proj_path_str = "$build_root/$proj_rel"
+        let archive_cmd = build_archive_command(
+            proj_flag,
+            proj_path_str,
+            scheme_preview,
+            opts.configuration,
+            opts.sdk,
+            target_archive,
+            opts.destination,
+            target_dd,
+            opts.build_jobs,
+            opts.extra_args,
+        )
+        stages.push(ShipStageResult {
+            stage: "archive",
+            ok: true,
+            executed: false,
+            command: .Some(join_spaces(archive_cmd)),
+            detail: "dry-run: would acquire Phase A build lock on `${opts.host_name}` and archive `$proj_rel` -> `${opts.archive_path}`",
+        })
+        if opts.export_options_plist is .Some(plist) {
+            let exp_dir = match opts.export_path {
+                .Some(p) => p.clone(),
+                .None => path_with_extension(opts.archive_path, "export"),
+            }
+            let exp_cmd = build_export_archive_command(opts.archive_path, exp_dir, plist)
+            stages.push(ShipStageResult {
+                stage: "export_archive",
+                ok: true,
+                executed: false,
+                command: .Some(join_spaces(exp_cmd)),
+                detail: "dry-run: would export `.xcarchive` using `$plist` -> `$exp_dir`",
+            })
+        }
+        return ArchiveReport {
+            ok: true,
+            dry_run: true,
+            scheme: opts.scheme.clone(),
+            archive_path: opts.archive_path.clone(),
+            export_path: opts.export_path.clone(),
+            host_lock: .Some(ShipHostLockInfo {
+                host: opts.host_name.clone(),
+                phase: "build",
+                acquired: false,
+                remote_lock_id: .None,
+            }),
+            stages,
+            elapsed_ms: elapsed_since_ms(started_ns),
+        }
+    }
+
+    // Acquire Phase A exclusive build lock FIRST before any remote rsync / simctl / xcodebuild!
+    let host_cfg = opts.effective_host_config()
+    let mgr = match opts.phase_manager {
+        .Some(existing) => {
+            let m = existing.clone()
+            m.ensure_host_configured(opts.host_name, host_cfg)
+            m
+        }
+        .None => {
+            let m = iosmux.core.phase_lock.HostPhaseManager.new()
+            m.configure_host(opts.host_name, host_cfg)
+            m
+        }
+    }
+    let guard = mgr.guard_for(opts.host_name)
+    let permit = guard.acquire_build_for_op("archive", opts.effective_lock_timeout_ms())?
+    let remote_lock_copy = guard.remote_lock.clone()
+    let remote_id: Option<str> = match permit.remote_lease() {
+        .Some(r) => .Some(r.lock_id()),
+        .None => .None,
+    }
+    let host_lock: Option<ShipHostLockInfo> = .Some(ShipHostLockInfo {
+        host: opts.host_name.clone(),
+        phase: "build",
+        acquired: true,
+        remote_lock_id: remote_id,
+    })
+
+    // Wrap the entire locked archive execution so EVERY `?` / early return releases `permit`.
+    let res_ok: Option<ArchiveReport> = .None
+    let res_err: Option<iosmux.core.IosmuxError> = try {
+        let rep = run_archive_locked_body(
+            opts,
+            started_ns,
+            local_root,
+            proj_rel,
+            proj_flag,
+            slug,
+            remote_src,
+            remote_dd,
+            remote_archive,
+            remote_export,
+            remote_plist,
+            host_lock,
+        )?
+        res_ok = .Some(rep)
+        .None
+    } catch {
+        e => .Some(e)
+    }
+
+    let lock_lost = permit.is_remote_lock_lost()
+    release_build_permit_safe(move permit, remote_lock_copy)
+
+    if lock_lost {
+        fail iosmux.core.IosmuxError.PhaseViolation {
+            host: opts.host_name.clone(),
+            detail: "remote Phase A build lock was lost during archive execution",
+        }
+    }
+    if res_err is .Some(err) {
+        fail err
+    }
+    match res_ok {
+        .Some(r) => r,
+        .None => fail iosmux.core.IosmuxError.Io { msg: "archive pipeline produced no report" },
+    }
+}
+
+priv fn run_archive_locked_body(
+    opts: ArchiveOptions,
+    started_ns: i64,
+    local_root: str,
+    proj_rel: str,
+    proj_flag: str,
+    slug: str,
+    remote_src: str,
+    remote_dd: str,
+    remote_archive: str,
+    remote_export: str,
+    remote_plist: str,
+    host_lock: Option<ShipHostLockInfo>,
+) -> ArchiveReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let stages: Vec<ShipStageResult> = []
+
+    // 1. Stage source onto remote Mac INSIDE Phase A lock if SSH host.
+    let build_root = ""
+    let target_archive = ""
+    let target_dd: Option<str> = .None
+    if opts.ssh_target is .Some(ssh) {
+        let out_parent = "/tmp/iosmux-archive-out/$slug"
+        let mk = run_archive_host_script(
+            .Some(ssh.clone()),
+            "mkdir -p ${sh_quote(remote_src)} ${sh_quote(remote_dd)} ${sh_quote(out_parent)}",
+            30u64,
+        )?
+        if !mk.ok {
+            fail iosmux.core.IosmuxError.CommandFailed {
+                cmd: "prepare remote archive staging dir on `$ssh`",
+                stderr: mk.stderr.trim(),
+            }
+        }
+        let rsync_cmd = iosmux.core.devloop.build_rsync_push_command(local_root, ssh, remote_src)
+        let sync_out = iosmux.core.ecosystem.run_command_vec(rsync_cmd, .None, .None, 180u64)?
+        if !sync_out.ok {
+            fail iosmux.core.IosmuxError.CommandFailed {
+                cmd: "rsync source for archive",
+                stderr: sync_out.stderr.trim(),
+            }
+        }
+        stages.push(ShipStageResult {
+            stage: "sync_source",
+            ok: true,
+            executed: true,
+            command: .Some(join_spaces(rsync_cmd)),
+            detail: "synced `$local_root` -> `$ssh:$remote_src`",
+        })
+        build_root = remote_src.clone()
+        target_archive = remote_archive.clone()
+        target_dd = .Some(remote_dd.clone())
+    } else {
+        let parent_opt: Option<str> = try { .Some(std.path.parent(opts.archive_path)?) } catch { _ => .None }
+        if parent_opt is .Some(parent) {
+            if !parent.is_empty() {
+                try { std.sys.Fs.make_dir_all(parent)? } catch {
+                    std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+                        msg: "failed to create archive parent dir `$parent`: $kind",
+                    }
+                }
+            }
+        }
+        build_root = local_root.clone()
+        target_archive = opts.archive_path.clone()
+        target_dd = .None
+    }
+
+    if opts.enforce_two_phase {
+        try {
+            let _ = run_archive_host_script(
+                opts.ssh_target.clone(),
+                "xcrun simctl shutdown all >/dev/null 2>&1 || true",
+                60u64,
+            )?
+        } catch {
+            _ => ()
+        }
+    }
+
+    let proj_path_on_host = "$build_root/$proj_rel"
+
+    // 2. Auto-discover scheme if omitted.
+    let scheme = match opts.scheme {
+        .Some(s) => s.clone(),
+        .None => {
+            let list_cmd = "cd ${sh_quote(build_root)} && xcodebuild $proj_flag ${sh_quote(proj_path_on_host)} -list -json"
+            let list_out = run_archive_host_script(opts.ssh_target.clone(), list_cmd, 60u64)?
+            if !list_out.ok {
+                fail iosmux.core.IosmuxError.CommandFailed {
+                    cmd: "xcodebuild -list -json",
+                    stderr: iosmux.core.devloop.summarize_xcodebuild_errors(list_out.stdout, list_out.stderr),
+                }
+            }
+            match iosmux.core.devloop.extract_default_scheme_from_list_json(list_out.stdout) {
+                .Some(s) => s,
+                .None => fail iosmux.core.IosmuxError.Parse {
+                    context: "xcodebuild -list -json",
+                    detail: "no schemes found in project; pass --scheme <NAME>",
+                },
+            }
+        }
+    }
+
+    // 3. Run `xcodebuild archive`.
+    let archive_vec = build_archive_command(
+        proj_flag,
+        proj_path_on_host,
+        scheme,
+        opts.configuration,
+        opts.sdk,
+        target_archive,
+        opts.destination,
+        target_dd,
+        opts.build_jobs,
+        opts.extra_args,
+    )
+    let archive_script = "cd ${sh_quote(build_root)} && ${join_quoted_cmd(archive_vec)}"
+    let archive_out = run_archive_host_script(
+        opts.ssh_target.clone(),
+        archive_script,
+        opts.effective_build_timeout_secs(),
+    )?
+    if !archive_out.ok {
+        let raw_err = iosmux.core.devloop.summarize_xcodebuild_errors(
+            archive_out.stdout,
+            archive_out.stderr,
+        )
+        let rewritten = iosmux.core.devloop.rewrite_remote_build_paths(
+            raw_err,
+            build_root,
+            local_root,
+        )
+        stages.push(ShipStageResult {
+            stage: "archive",
+            ok: false,
+            executed: true,
+            command: .Some(join_spaces(archive_vec)),
+            detail: rewritten,
+        })
+        return ArchiveReport {
+            ok: false,
+            dry_run: false,
+            scheme: .Some(scheme),
+            archive_path: opts.archive_path.clone(),
+            export_path: .None,
+            host_lock: host_lock.clone(),
+            stages,
+            elapsed_ms: elapsed_since_ms(started_ns),
+        }
+    }
+    stages.push(ShipStageResult {
+        stage: "archive",
+        ok: true,
+        executed: true,
+        command: .Some(join_spaces(archive_vec)),
+        detail: "archived `$scheme` (${opts.configuration}/${opts.sdk}) (${archive_out.elapsed_ms}ms)",
+    })
+
+    // 4. Optional `-exportArchive`.
+    let final_export_path: Option<str> = .None
+    if opts.export_options_plist is .Some(plist) {
+        let local_exp_dir = match opts.export_path {
+            .Some(p) => p.clone(),
+            .None => path_with_extension(opts.archive_path, "export"),
+        }
+        let host_plist = ""
+        let host_exp_dir = ""
+        if opts.ssh_target is .Some(ssh) {
+            let sync_plist: Vec<str> = [
+                "rsync",
+                "-az",
+                "--",
+                plist.clone(),
+                "$ssh:$remote_plist",
+            ]
+            let p_out = iosmux.core.ecosystem.run_command_vec(sync_plist, .None, .None, 60u64)?
+            if !p_out.ok {
+                fail iosmux.core.IosmuxError.CommandFailed {
+                    cmd: "rsync ExportOptions.plist",
+                    stderr: p_out.stderr.trim(),
+                }
+            }
+            host_plist = remote_plist.clone()
+            host_exp_dir = remote_export.clone()
+        } else {
+            try { std.sys.Fs.make_dir_all(local_exp_dir)? } catch {
+                std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+                    msg: "failed to create export dir `$local_exp_dir`: $kind",
+                }
+            }
+            host_plist = plist.clone()
+            host_exp_dir = local_exp_dir.clone()
+        }
+        let exp_vec = build_export_archive_command(target_archive, host_exp_dir, host_plist)
+        let exp_script = join_quoted_cmd(exp_vec)
+        let exp_out = run_archive_host_script(
+            opts.ssh_target.clone(),
+            exp_script,
+            opts.effective_build_timeout_secs(),
+        )?
+        let exp_detail = if exp_out.ok {
+            "exported archive (${exp_out.elapsed_ms}ms)"
+        } else {
+            iosmux.core.devloop.summarize_xcodebuild_errors(exp_out.stdout, exp_out.stderr)
+        }
+        stages.push(ShipStageResult {
+            stage: "export_archive",
+            ok: exp_out.ok,
+            executed: true,
+            command: .Some(join_spaces(exp_vec)),
+            detail: exp_detail,
+        })
+        if exp_out.ok {
+            if opts.ssh_target is .Some(ssh) {
+                try { std.sys.Fs.make_dir_all(local_exp_dir)? } catch {
+                    std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+                        msg: "failed to create local export dir `$local_exp_dir`: $kind",
+                    }
+                }
+                let pull_exp: Vec<str> = [
+                    "rsync",
+                    "-az",
+                    "--delete",
+                    "--",
+                    "$ssh:$remote_export/",
+                    "$local_exp_dir/",
+                ]
+                let pe_out = iosmux.core.ecosystem.run_command_vec(pull_exp, .None, .None, 180u64)?
+                if !pe_out.ok {
+                    fail iosmux.core.IosmuxError.CommandFailed {
+                        cmd: "rsync pull exported archive",
+                        stderr: pe_out.stderr.trim(),
+                    }
+                }
+            }
+            final_export_path = .Some(local_exp_dir)
+        }
+    }
+
+    // 5. Pull `.xcarchive` back to local destination when archiving over SSH.
+    if opts.ssh_target is .Some(ssh) {
+        let parent_opt: Option<str> = try { .Some(std.path.parent(opts.archive_path)?) } catch { _ => .None }
+        if parent_opt is .Some(parent) {
+            if !parent.is_empty() {
+                try { std.sys.Fs.make_dir_all(parent)? } catch {
+                    std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+                        msg: "failed to create archive parent dir `$parent`: $kind",
+                    }
+                }
+            }
+        }
+        let pull_arch: Vec<str> = [
+            "rsync",
+            "-az",
+            "--delete",
+            "--",
+            "$ssh:$remote_archive/",
+            "${opts.archive_path}/",
+        ]
+        let pull_out = iosmux.core.ecosystem.run_command_vec(pull_arch, .None, .None, 240u64)?
+        let pull_detail = if pull_out.ok {
+            "pulled `$ssh:$remote_archive` -> `${opts.archive_path}`"
+        } else {
+            "rsync pull failed: ${pull_out.stderr.trim()}"
+        }
+        stages.push(ShipStageResult {
+            stage: "pull_archive",
+            ok: pull_out.ok,
+            executed: true,
+            command: .Some(join_spaces(pull_arch)),
+            detail: pull_detail,
+        })
+    }
+
+    let ok = true
+    for st in stages {
+        if !st.ok {
+            ok = false
+            break
+        }
+    }
+    ArchiveReport {
+        ok,
+        dry_run: false,
+        scheme: .Some(scheme),
+        archive_path: opts.archive_path.clone(),
+        export_path: final_export_path,
+        host_lock: host_lock.clone(),
+        stages,
+        elapsed_ms: elapsed_since_ms(started_ns),
+    }
+}

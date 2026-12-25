@@ -1,0 +1,13 @@
+/// `iosmux_driver_fleet`: Remote hybrid Cloudflare Durable Objects + bare-metal Linux `x86sim` +
+/// CF Containers Burst driver (`driver = "fleet"`) communicating strictly over audited libcurl +
+/// OpenSSL TLS (`iosmux.sys.http_request`, `follow_redirects: false`).
+Package {
+    name: "iosmux_driver_fleet"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "iosmux_sys", caps: [.Fs, .Net, .Process, .Env, .Clock, .Random], allow_ffi: true }
+        Dep { name: "iosmux_core", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+}

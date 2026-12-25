@@ -1,0 +1,1153 @@
+/// `agent-iphone` CLI subcommand builders, status/device discovery, and `go-ios` fallback helpers.
+namespace iosmux.driver.usb.commands
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let i = n
+            while i > 0u64 {
+                i = i - 1u64
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn obj_get2(v: std.json.Value, k1: str, k2: str) -> Option<std.json.Value> {
+    let .Some(sub) = obj_get(v, k1) else { return .None }
+    obj_get(sub, k2)
+}
+
+priv fn first_some_val(a: Option<std.json.Value>, b: Option<std.json.Value>) -> Option<std.json.Value> {
+    match a {
+        .Some(v) => .Some(v.clone()),
+        .None => b.clone(),
+    }
+}
+
+priv fn non_empty_trimmed(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn fmt_f32_1(x: f32) -> str {
+    std.text.fmt_f32_fixed_ties_even(x, 1u64)
+}
+
+priv fn fmt_f64_2(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 2u64)
+}
+
+priv fn fmt_f64_short(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    s
+}
+
+priv fn round_pos_f64(x: f64) -> f64 {
+    ((x + 0.5).to_i64()).to_f64()
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn is_finite_f32(x: f32) -> bool {
+    (x - x) == 0.0f32
+}
+
+priv fn join_str(items: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+/// Parsed device metadata and iOS 27+ zero-WDA CoreDevice RSD capabilities from
+/// `agent-iphone status` JSON output.
+@derive(std.Eq)
+pub struct StatusRsdCapabilities {
+    pub connected: bool = false,
+    pub udid: Option<str> = .None,
+    pub device_name: Option<str> = .None,
+    pub product_type: Option<str> = .None,
+    pub ios_version: Option<str> = .None,
+    pub transport: Option<str> = .None,
+    pub locked: Option<bool> = .None,
+    pub ddi_mounted: Option<bool> = .None,
+    pub point_width: Option<u32> = .None,
+    pub point_height: Option<u32> = .None,
+    pub has_displayservice: bool = false,
+    pub has_universalhid: bool = false,
+    pub has_remote_ax: bool = false,
+    pub has_pasteboardservice: bool = false,
+    pub detected_services: Vec<str> = [],
+}
+
+pub fn StatusRsdCapabilities.default() -> StatusRsdCapabilities {
+    StatusRsdCapabilities {}
+}
+
+/// Short canonical names of detected iOS 27+ zero-WDA CoreDevice RSD services.
+pub fn StatusRsdCapabilities.zero_wda_service_names(c: StatusRsdCapabilities) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.has_displayservice {
+        out.push("displayservice")
+    }
+    if c.has_universalhid {
+        out.push("universalhid")
+    }
+    if c.has_remote_ax {
+        out.push("remoteAXService")
+    }
+    if c.has_pasteboardservice {
+        out.push("pasteboardservice")
+    }
+    out
+}
+
+/// True when the core zero-WDA stack (display + HID + RemoteAX) is advertised via RSD.
+pub fn StatusRsdCapabilities.is_zero_wda_ready(c: StatusRsdCapabilities) -> bool {
+    c.has_displayservice && c.has_universalhid && c.has_remote_ax
+}
+
+priv fn status_str_field(
+    v: std.json.Value,
+    device: Option<std.json.Value>,
+    top_key: str,
+    nested_key: str,
+) -> Option<str> {
+    if obj_get(v, top_key) is .Some(tv) {
+        if tv.as_str() is .Some(s) {
+            if !s.is_empty() {
+                return .Some(s)
+            }
+        }
+    }
+    if device is .Some(d) {
+        if obj_get(d, nested_key) is .Some(dv) {
+            if dv.as_str() is .Some(s) {
+                if !s.is_empty() {
+                    return .Some(s)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Parse `agent-iphone status` JSON output into device metadata and detected
+/// iOS 27+ zero-WDA CoreDevice RSD services (`displayservice`, `universalhid`,
+/// `remoteAXService`, `pasteboardservice`).
+///
+/// Returns `.None` if `raw` is not valid JSON or represents an error payload (`"ok": false`).
+pub fn parse_status_rsd_capabilities(raw: str) -> Option<StatusRsdCapabilities> {
+    let .Some(v) = iosmux.core.json_parse_opt(raw.trim()) else { return .None }
+    if iosmux.core.json_get_bool(v, "ok") == .Some(false) {
+        return .None
+    }
+
+    let device = obj_get(v, "device")
+    let connected = iosmux.core.json_get_bool(v, "connected") ?? true
+    let pw: Option<u32> = match iosmux.core.json_get_u64(v, "point_width") {
+        .Some(n) => .Some(n.to_u32()),
+        .None => .None,
+    }
+    let ph: Option<u32> = match iosmux.core.json_get_u64(v, "point_height") {
+        .Some(n) => .Some(n.to_u32()),
+        .None => .None,
+    }
+
+    let caps = StatusRsdCapabilities {
+        connected,
+        udid: status_str_field(v, device.clone(), "udid", "udid"),
+        device_name: status_str_field(v, device.clone(), "device_name", "device_name"),
+        product_type: status_str_field(v, device.clone(), "product_type", "product_type"),
+        ios_version: status_str_field(v, device.clone(), "ios_version", "ios_version"),
+        transport: status_str_field(v, device, "transport", "tunnel_mode"),
+        locked: iosmux.core.json_get_bool(v, "locked"),
+        ddi_mounted: iosmux.core.json_get_bool(v, "ddi_mounted"),
+        point_width: pw,
+        point_height: ph,
+    }
+
+    if obj_get(v, "rsd_services") is .Some(svcs_val) {
+        if svcs_val is .List { items } {
+            for i in 0u64..items.len() {
+                if items[i].as_str() is .Some(svc) {
+                    let lower = iosmux.core.ascii_lower(svc)
+                    let matched = false
+                    if lower.contains("displayservice") {
+                        caps.has_displayservice = true
+                        matched = true
+                    }
+                    if lower.contains("universalhid") {
+                        caps.has_universalhid = true
+                        matched = true
+                    }
+                    if lower.contains("remoteaxservice") {
+                        caps.has_remote_ax = true
+                        matched = true
+                    }
+                    if lower.contains("pasteboardservice") {
+                        caps.has_pasteboardservice = true
+                        matched = true
+                    }
+                    if matched {
+                        let already = false
+                        for existing in caps.detected_services {
+                            if existing == svc {
+                                already = true
+                                break
+                            }
+                        }
+                        if !already {
+                            caps.detected_services.push(svc.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Some(caps)
+}
+
+@derive(std.Eq)
+pub enum DeviceSelection {
+    Matched { device: std.json.Value },
+    ConfiguredMissing {
+        configured_udid: str,
+        attached_udids: Vec<str>,
+    },
+    NoneAttached,
+}
+
+pub fn select_device_from_list(
+    devices: Option<Vec<std.json.Value>>,
+    configured_udid: Option<str>,
+) -> DeviceSelection {
+    let arr = match devices {
+        .Some(v) => v,
+        .None => [],
+    }
+    let target = non_empty_trimmed(configured_udid)
+
+    if target is .Some(target_udid) {
+        for d in arr {
+            if obj_get(d, "udid") is .Some(uv) {
+                if non_empty_trimmed(uv.as_str()) is .Some(u) {
+                    if iosmux.core.eq_ignore_ascii_case(u, target_udid) {
+                        return .Matched { device: d.clone() }
+                    }
+                }
+            }
+        }
+        let attached_udids: Vec<str> = []
+        for d in arr {
+            if obj_get(d, "udid") is .Some(uv) {
+                if non_empty_trimmed(uv.as_str()) is .Some(u) {
+                    attached_udids.push(u)
+                }
+            }
+        }
+        return .ConfiguredMissing {
+            configured_udid: target_udid,
+            attached_udids,
+        }
+    }
+
+    if arr.is_empty() {
+        .NoneAttached
+    } else {
+        .Matched { device: arr[0u64].clone() }
+    }
+}
+
+pub fn zero_wda_diagnostic(
+    prefer_zero_wda_ios27: bool,
+    caps: StatusRsdCapabilities,
+) -> (str, str) {
+    let ready = caps.is_zero_wda_ready()
+    let svcs = caps.zero_wda_service_names()
+    let rsd_label = if svcs.is_empty() { "none" } else { join_str(svcs, ",") }
+    if prefer_zero_wda_ios27 && ready {
+        ("zero_wda_ios27", "active (RSD: $rsd_label)")
+    } else if prefer_zero_wda_ios27 && !ready {
+        (
+            "wda_fallback",
+            "prefer_zero_wda_ios27=true but RSD stack incomplete (detected: $rsd_label)",
+        )
+    } else if !prefer_zero_wda_ios27 && ready {
+        (
+            "wda",
+            "prefer_zero_wda_ios27=false (device advertises zero-WDA RSD: $rsd_label)",
+        )
+    } else {
+        ("wda", "prefer_zero_wda_ios27=false (RSD: $rsd_label)")
+    }
+}
+
+pub fn unique_capture_filename(ext: str) -> str needs { iosmux.sys.Native } {
+    let pid = iosmux.sys.getpid()
+    let now_ns = iosmux.sys.now_realtime_ns()
+    let seq = std.sync.next_unique_id()
+    "iosmux-$pid-$now_ns-$seq.$ext"
+}
+
+pub fn unique_screenshot_filename() -> str needs { iosmux.sys.Native } {
+    unique_capture_filename("png")
+}
+
+pub fn clamp_scroll_ratio(distance_ratio: f32) -> f32 {
+    if is_finite_f32(distance_ratio) && distance_ratio > 0.0f32 {
+        clamp_f32(distance_ratio, 0.1f32, 1.0f32)
+    } else {
+        0.5f32
+    }
+}
+
+pub fn scroll_duration_secs(distance_ratio: f32) -> f32 {
+    0.15f32 + clamp_scroll_ratio(distance_ratio) * 0.45f32
+}
+
+pub fn build_scroll_subcmd(dir: iosmux.core.ScrollDir, distance_ratio: f32) -> Vec<str> {
+    let d = match dir {
+        .Down => "down",
+        .Up => "up",
+        .Left => "left",
+        .Right => "right",
+    }
+    let duration = scroll_duration_secs(distance_ratio)
+    ["swipe", d, "--duration", fmt_f64_2(duration.to_f64())]
+}
+
+pub fn build_appearance_subcmd(mode: iosmux.core.Appearance) -> Vec<str> {
+    let m = match mode {
+        .Light => "light",
+        .Dark => "dark",
+    }
+    ["env-sim", "appearance", m]
+}
+
+pub fn build_tap_target_subcmd(target: iosmux.core.TapTarget) -> Vec<str> {
+    match target {
+        .Point { x, y } => [
+            "tap",
+            "--x",
+            fmt_f32_1(x),
+            "--y",
+            fmt_f32_1(y),
+            "--coord-space",
+            "point",
+        ],
+        .Ref { ref_id } => ["tap", "--ref", ref_id.trim()],
+        .Text { query } => {
+            let q = query.trim()
+            if q.starts_with("-") {
+                ["tap", "--", q]
+            } else {
+                ["tap", q]
+            }
+        }
+    }
+}
+
+pub fn build_type_text_subcmd(text: str) -> Vec<str> {
+    ["type", "--", text.clone()]
+}
+
+pub fn build_press_key_subcmd(key: iosmux.core.KeyAction) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    match key {
+        .Home => ["home"],
+        .Back => ["swipe", "back"],
+        .Enter => ["key", "enter"],
+        .Escape => ["key", "escape"],
+        .Delete => ["key", "delete"],
+        .Tab => ["key", "tab"],
+        .Named { name } => {
+            let trimmed = name.trim()
+            if trimmed.is_empty() {
+                fail iosmux.core.IosmuxError.Config { msg: "empty key name" }
+            }
+            let lower = iosmux.core.ascii_lower(trimmed)
+            match lower {
+                "lock" | "volume_up" | "volume_down" | "mute" | "siri" => ["button", lower],
+                _ => ["key", trimmed],
+            }
+        }
+    }
+}
+
+pub fn build_open_url_subcmd(url: str) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        fail iosmux.core.IosmuxError.Config { msg: "empty URL" }
+    }
+    if trimmed.starts_with("-") {
+        ["open-url", "--", trimmed]
+    } else {
+        ["open-url", trimmed]
+    }
+}
+
+pub fn build_syslog_subcmd(bundle_id: Option<str>, lines: u64) -> Vec<str> {
+    let max_lines = if lines < 1u64 { 1u64 } else { lines }
+    let args: Vec<str> = ["syslog", "read", "--max", "$max_lines"]
+    if non_empty_trimmed(bundle_id) is .Some(bid) {
+        args.push("--grep")
+        args.push(bid)
+    }
+    args
+}
+
+pub fn build_location_subcmd(
+    driver_id: str,
+    spec: iosmux.core.LocationSpec,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    match spec {
+        .Point { lat, lon } => [
+            "env-sim",
+            "location",
+            "--lat",
+            fmt_f64_short(lat),
+            "--lon",
+            fmt_f64_short(lon),
+        ],
+        .Clear => ["env-sim", "location", "--clear"],
+        .Scenario { .. } => fail iosmux.core.IosmuxError.Unsupported {
+            driver: driver_id.clone(),
+            op: "set_location(scenario)",
+        },
+        .Route { .. } => fail iosmux.core.IosmuxError.Unsupported {
+            driver: driver_id.clone(),
+            op: "set_location(route)",
+        },
+    }
+}
+
+pub fn build_orientation_subcmd(
+    driver_id: str,
+    orientation: iosmux.core.DeviceOrientation,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    match orientation {
+        .LandscapeLeft => ["rotate", "left"],
+        .LandscapeRight => ["rotate", "right"],
+        .Portrait => fail iosmux.core.IosmuxError.Unsupported {
+            driver: driver_id.clone(),
+            op: "set_orientation(portrait): agent-iphone rotate only supports left or right",
+        },
+        .PortraitUpsideDown => fail iosmux.core.IosmuxError.Unsupported {
+            driver: driver_id.clone(),
+            op: "set_orientation(portrait_upside_down): agent-iphone rotate only supports left or right",
+        },
+    }
+}
+
+priv fn hardware_action_debug_name(action: iosmux.core.HardwareAction) -> str {
+    match action {
+        .Shake => "Shake",
+        .MemoryWarning => "MemoryWarning",
+        .AppSwitcher => "AppSwitcher",
+        .Lock => "Lock",
+        .Side => "Side",
+        .VolumeUp => "VolumeUp",
+        .VolumeDown => "VolumeDown",
+        .Siri => "Siri",
+        .ActionButton => "ActionButton",
+        .Wallet => "Wallet",
+        .Mute => "Mute",
+    }
+}
+
+pub fn build_hardware_action_subcmd(
+    driver_id: str,
+    action: iosmux.core.HardwareAction,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let button = match action {
+        .Lock | .Side => "lock",
+        .VolumeUp => "volume_up",
+        .VolumeDown => "volume_down",
+        .Mute => "mute",
+        .Siri => "siri",
+        .ActionButton => "action",
+        other => {
+            let name = hardware_action_debug_name(other)
+            fail iosmux.core.IosmuxError.Unsupported {
+                driver: driver_id.clone(),
+                op: "hardware_action($name)",
+            }
+        }
+    }
+    ["button", button]
+}
+
+pub fn build_long_press_act_json(x: f32, y: f32, duration_ms: u64) -> std.json.Value {
+    let eff_ms = if duration_ms < 100u64 { 100u64 } else { duration_ms }
+    let hold_secs = clamp_f64(eff_ms.to_f64() / 1000.0, 0.1, 10.0)
+    let hold_rounded = round_pos_f64(hold_secs * 100.0) / 100.0
+    iosmux.core.json_obj([
+        ("action", iosmux.core.json_str("long_press")),
+        ("x", std.json.Value.from_f64(x.to_f64())),
+        ("y", std.json.Value.from_f64(y.to_f64())),
+        ("coord_space", iosmux.core.json_str("point")),
+        ("hold", std.json.Value.from_f64(hold_rounded)),
+    ])
+}
+
+pub fn build_pinch_act_json(
+    cx: f32,
+    cy: f32,
+    r1: f32,
+    r2: f32,
+    duration_ms: u64,
+) -> std.json.Value {
+    let eff_r1 = if r1 < 1.0f32 { 1.0f32 } else { r1 }
+    let eff_r2 = if r2 < 1.0f32 { 1.0f32 } else { r2 }
+    let scale = clamp_f64(eff_r2.to_f64() / eff_r1.to_f64(), 0.1, 10.0)
+    let scale_rounded = round_pos_f64(scale * 1000.0) / 1000.0
+    let eff_ms = if duration_ms < 80u64 { 80u64 } else { duration_ms }
+    let duration_secs = clamp_f64(eff_ms.to_f64() / 1000.0, 0.08, 5.0)
+    let dur_rounded = round_pos_f64(duration_secs * 100.0) / 100.0
+    iosmux.core.json_obj([
+        ("action", iosmux.core.json_str("pinch")),
+        ("x", std.json.Value.from_f64(cx.to_f64())),
+        ("y", std.json.Value.from_f64(cy.to_f64())),
+        ("coord_space", iosmux.core.json_str("point")),
+        ("scale", std.json.Value.from_f64(scale_rounded)),
+        ("duration", std.json.Value.from_f64(dur_rounded)),
+    ])
+}
+
+pub fn build_fill_act_json(x: f32, y: f32, value: str) -> std.json.Value {
+    iosmux.core.json_obj([
+        ("action", iosmux.core.json_str("fill")),
+        ("x", std.json.Value.from_f64(x.to_f64())),
+        ("y", std.json.Value.from_f64(y.to_f64())),
+        ("coord_space", iosmux.core.json_str("point")),
+        ("text", iosmux.core.json_str(value)),
+        ("clear", std.json.Value.Bool { value: true }),
+    ])
+}
+
+pub fn build_key_combo_spec(keys: Vec<str>) -> str fails { iosmux.core.IosmuxError } {
+    let cleaned: Vec<str> = []
+    for k in keys {
+        let low = iosmux.core.ascii_lower(k.trim())
+        if !low.is_empty() {
+            cleaned.push(low)
+        }
+    }
+    if cleaned.is_empty() {
+        fail iosmux.core.IosmuxError.Config { msg: "key_combo requires at least one key" }
+    }
+    join_str(cleaned, "+")
+}
+
+pub fn build_edge_swipe_subcmd(
+    edge: iosmux.core.EdgeSwipeKind,
+    dw: f32,
+    dh: f32,
+) -> Vec<str> {
+    match edge {
+        .BackEdge => ["swipe", "back"],
+        .HomeIndicator => ["swipe", "home_bar"],
+        .ControlCenter => {
+            let x = fmt_f32_1(dw * 0.88f32)
+            let y2 = fmt_f32_1(dh * 0.45f32)
+            [
+                "swipe",
+                "--x", x.clone(),
+                "--y", "12.0",
+                "--x2", x,
+                "--y2", y2,
+                "--coord-space", "point",
+                "--duration", "0.25",
+            ]
+        }
+        .NotificationCenter => {
+            let x = fmt_f32_1(dw * 0.50f32)
+            let y2 = fmt_f32_1(dh * 0.55f32)
+            [
+                "swipe",
+                "--x", x.clone(),
+                "--y", "12.0",
+                "--x2", x,
+                "--y2", y2,
+                "--coord-space", "point",
+                "--duration", "0.25",
+            ]
+        }
+    }
+}
+
+pub fn build_uninstall_subcmd(bundle_id: str) -> Vec<str> {
+    ["app", "uninstall", bundle_id.clone(), "--confirm-risky"]
+}
+
+pub fn build_network_ctl_subcmd(
+    driver_id: str,
+    action: iosmux.core.NetworkAction,
+) -> (bool, Vec<str>) fails { iosmux.core.IosmuxError } {
+    match action {
+        .Capture { enable, .. } => {
+            let sub = if enable { "start" } else { "stop" }
+            (true, ["traffic", "--mitm", sub])
+        }
+        .Log { .. } => (false, ["traffic", "--mitm", "exchanges"]),
+        .Clear => (true, ["traffic", "--mitm", "exchanges", "--mitm-clear"]),
+        .MockAdd { .. } => fail iosmux.core.IosmuxError.Unsupported {
+            driver: driver_id.clone(),
+            op: "network_ctl(MockAdd)",
+        },
+        .MockList => fail iosmux.core.IosmuxError.Unsupported {
+            driver: driver_id.clone(),
+            op: "network_ctl(MockList)",
+        },
+        .MockRemove { .. } => fail iosmux.core.IosmuxError.Unsupported {
+            driver: driver_id.clone(),
+            op: "network_ctl(MockRemove)",
+        },
+        .MockClear => fail iosmux.core.IosmuxError.Unsupported {
+            driver: driver_id.clone(),
+            op: "network_ctl(MockClear)",
+        },
+    }
+}
+
+pub fn parse_clipboard_get_value(val: std.json.Value) -> str fails { iosmux.core.IosmuxError } {
+    if iosmux.core.json_get_bool(val, "ok") == .Some(false) {
+        let msg_v = first_some_val(obj_get(val, "message"), obj_get(val, "error"))
+        let msg = match msg_v {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s,
+                .None => "agent-iphone clipboard get returned ok=false",
+            },
+            .None => "agent-iphone clipboard get returned ok=false",
+        }
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "agent-iphone clipboard get",
+            stderr: msg,
+        }
+    }
+    let text_v = first_some_val(obj_get(val, "text"), obj_get2(val, "clipboard", "text"))
+    if text_v is .Some(tv) {
+        if tv.as_str() is .Some(text) {
+            return text
+        }
+    }
+    ""
+}
+
+pub fn build_alert_act_and_cli(
+    action: str,
+    label: Option<str>,
+    confirm_risky: bool,
+) -> (Option<std.json.Value>, Vec<str>) fails { iosmux.core.IosmuxError } {
+    let norm = iosmux.core.ascii_lower(action.trim())
+    let clean_label = non_empty_trimmed(label)
+    match norm {
+        "status" => (.None, ["alert", "status"]),
+        "dismiss" | "accept" | "tap" => {
+            if norm == "tap" && clean_label is .None {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "handle_alert(\"tap\") requires a non-empty button label",
+                }
+            }
+            let prefer = if norm == "accept" { "accept" } else { "cancel" }
+            let pairs: Vec<(str, std.json.Value)> = [
+                ("action", iosmux.core.json_str("handle_alert")),
+                ("prefer", iosmux.core.json_str(prefer)),
+                ("confirm_risky", std.json.Value.Bool { value: confirm_risky }),
+            ]
+            if clean_label is .Some(lbl) {
+                pairs.push(("label", iosmux.core.json_str(lbl)))
+            }
+            let payload = iosmux.core.json_obj(pairs)
+            let subcmd: Vec<str> = ["alert", norm]
+            if clean_label is .Some(lbl) {
+                subcmd.push(lbl)
+            }
+            if confirm_risky {
+                subcmd.push("--confirm-risky")
+            }
+            (.Some(payload), subcmd)
+        }
+        other => fail iosmux.core.IosmuxError.Config {
+            msg: "unsupported alert action `$other` (use status|dismiss|accept|tap)",
+        },
+    }
+}
+
+pub fn build_ax_action_payload_and_cli(
+    target: iosmux.core.TapTarget,
+    action: str,
+) -> (std.json.Value, Vec<str>) fails { iosmux.core.IosmuxError } {
+    let norm = iosmux.core.ascii_lower(action.trim())
+    let valid = match norm {
+        "activate" | "increment" | "decrement" | "scroll_to_visible" | "show_menu" | "magic_tap" => true,
+        _ => false,
+    }
+    if !valid {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "unsupported ax_action `$action` (use activate|increment|decrement|scroll_to_visible|show_menu|magic_tap)",
+        }
+    }
+    match target {
+        .Ref { ref_id } => {
+            let trimmed = ref_id.trim()
+            if trimmed.is_empty() {
+                fail iosmux.core.IosmuxError.Config { msg: "ax_action ref_id must not be empty" }
+            }
+            let payload = iosmux.core.json_obj([
+                ("action", iosmux.core.json_str("ax_action")),
+                ("ax_action", iosmux.core.json_str(norm)),
+                ("ref", iosmux.core.json_str(trimmed)),
+            ])
+            (payload, ["ax-action", trimmed, norm])
+        }
+        .Text { query } => {
+            let trimmed = query.trim()
+            if trimmed.is_empty() {
+                fail iosmux.core.IosmuxError.Config { msg: "ax_action text query must not be empty" }
+            }
+            let payload = if iosmux.core.strip_prefix_str(trimmed, "id:") is .Some(id) {
+                iosmux.core.json_obj([
+                    ("action", iosmux.core.json_str("ax_action")),
+                    ("ax_action", iosmux.core.json_str(norm)),
+                    ("identifier", iosmux.core.json_str(id.trim())),
+                ])
+            } else if iosmux.core.split_once_str(trimmed, ":") is .Some(pair) {
+                iosmux.core.json_obj([
+                    ("action", iosmux.core.json_str("ax_action")),
+                    ("ax_action", iosmux.core.json_str(norm)),
+                    ("role", iosmux.core.json_str(pair.0.trim())),
+                    ("label", iosmux.core.json_str(pair.1.trim())),
+                ])
+            } else {
+                iosmux.core.json_obj([
+                    ("action", iosmux.core.json_str("ax_action")),
+                    ("ax_action", iosmux.core.json_str(norm)),
+                    ("label", iosmux.core.json_str(trimmed)),
+                ])
+            }
+            (payload, ["ax-action", trimmed, norm])
+        }
+        .Point { .. } => fail iosmux.core.IosmuxError.Config {
+            msg: "ax_action requires a Ref or Text target (not raw x,y Point coordinates)",
+        },
+    }
+}
+
+/// Parse `agent-iphone apps` JSON output into a list of `InstalledApp` entries.
+pub fn parse_apps_json(raw: str) -> Vec<iosmux.core.InstalledApp> fails { iosmux.core.IosmuxError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "agent-iphone apps",
+            detail: "empty output (expected JSON)",
+        }
+    }
+
+    let val = try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { .. } => fail iosmux.core.IosmuxError.Parse {
+            context: "agent-iphone apps",
+            detail: "malformed JSON",
+        }
+    }
+
+    if iosmux.core.json_get_bool(val, "ok") == .Some(false) {
+        let msg_v = first_some_val(obj_get(val, "message"), obj_get(val, "error"))
+        let msg = match msg_v {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s,
+                .None => "agent-iphone apps returned ok=false",
+            },
+            .None => "agent-iphone apps returned ok=false",
+        }
+        fail iosmux.core.IosmuxError.Parse {
+            context: "agent-iphone apps",
+            detail: msg,
+        }
+    }
+
+    let items_list: Option<Vec<std.json.Value>> = match val {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() {
+                out.push(items[i].clone())
+            }
+            .Some(out)
+        }
+        _ => {
+            let arr_v = first_some_val(obj_get(val, "apps"), obj_get(val, "applications"))
+            match arr_v {
+                .Some(.List { items }) => {
+                    let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+                    for i in 0u64..items.len() {
+                        out.push(items[i].clone())
+                    }
+                    .Some(out)
+                }
+                _ => .None,
+            }
+        }
+    }
+
+    let .Some(items) = items_list else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "agent-iphone apps",
+            detail: "missing `apps` array in apps JSON",
+        }
+    }
+
+    let apps: Vec<iosmux.core.InstalledApp> = Vec.with_capacity<iosmux.core.InstalledApp>(items.len())
+    for item in items {
+        let bid_v = first_some_val(
+            first_some_val(obj_get(item, "bundle_id"), obj_get(item, "bundleId")),
+            obj_get(item, "CFBundleIdentifier"),
+        )
+        let bundle_id_opt: Option<str> = match bid_v {
+            .Some(v) => non_empty_trimmed(v.as_str()),
+            .None => .None,
+        }
+        let .Some(bundle_id) = bundle_id_opt else { continue }
+
+        let name_v = first_some_val(
+            first_some_val(obj_get(item, "name"), obj_get(item, "display_name")),
+            obj_get(item, "CFBundleDisplayName"),
+        )
+        let name = match name_v {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+
+        let explicit_type_v = first_some_val(obj_get(item, "app_type"), obj_get(item, "type"))
+        let explicit_type: Option<str> = match explicit_type_v {
+            .Some(v) => non_empty_trimmed(v.as_str()),
+            .None => .None,
+        }
+        let app_type = match explicit_type {
+            .Some(t) => t,
+            .None => {
+                if iosmux.core.json_get_bool(item, "is_developer_app") == .Some(true) {
+                    "developer"
+                } else if iosmux.core.json_get_bool(item, "is_internal") == .Some(true) {
+                    "internal"
+                } else if iosmux.core.json_get_bool(item, "is_first_party") == .Some(true) {
+                    "system"
+                } else {
+                    "user"
+                }
+            }
+        }
+
+        let ver_v = first_some_val(
+            first_some_val(obj_get(item, "version"), obj_get(item, "bundle_version")),
+            obj_get(item, "CFBundleShortVersionString"),
+        )
+        let version: Option<str> = match ver_v {
+            .Some(v) => non_empty_trimmed(v.as_str()),
+            .None => .None,
+        }
+
+        let bp_v = first_some_val(obj_get(item, "bundle_path"), obj_get(item, "path"))
+        let bundle_path: Option<str> = match bp_v {
+            .Some(v) => non_empty_trimmed(v.as_str()),
+            .None => .None,
+        }
+
+        apps.push(iosmux.core.InstalledApp {
+            bundle_id,
+            name,
+            app_type,
+            version,
+            bundle_path,
+        })
+    }
+
+    apps
+}
+
+pub fn build_crashes_subcmd(process_or_bundle: Option<str>, limit: u64) -> Vec<str> {
+    let args: Vec<str> = ["crashes"]
+    if non_empty_trimmed(process_or_bundle) is .Some(proc_name) {
+        args.push("--process")
+        args.push(proc_name)
+    }
+    let eff_limit = if limit < 1u64 { 1u64 } else { limit }
+    args.push("--limit")
+    args.push("$eff_limit")
+    args
+}
+
+pub fn parse_json_or_raw(raw: str) -> std.json.Value {
+    let trimmed = raw.trim()
+    match iosmux.core.json_parse_opt(trimmed) {
+        .Some(v) => v,
+        .None => iosmux.core.json_obj([("raw", iosmux.core.json_str(trimmed))]),
+    }
+}
+
+pub fn build_file_push_subcmd(local: str, remote: str) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    if local.trim().is_empty() {
+        fail iosmux.core.IosmuxError.Config { msg: "empty local path" }
+    }
+    let remote_trimmed = remote.trim()
+    if remote_trimmed.is_empty() {
+        fail iosmux.core.IosmuxError.Config { msg: "empty remote path" }
+    }
+    if local.starts_with("-") || remote_trimmed.starts_with("-") {
+        ["push", "--", local.clone(), remote_trimmed]
+    } else {
+        ["push", local.clone(), remote_trimmed]
+    }
+}
+
+pub fn build_file_pull_subcmd(remote: str, local: str) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let remote_trimmed = remote.trim()
+    if remote_trimmed.is_empty() {
+        fail iosmux.core.IosmuxError.Config { msg: "empty remote path" }
+    }
+    if local.trim().is_empty() {
+        fail iosmux.core.IosmuxError.Config { msg: "empty local path" }
+    }
+    if remote_trimmed.starts_with("-") || local.starts_with("-") {
+        ["pull", "--overwrite", "--", remote_trimmed, local.clone()]
+    } else {
+        ["pull", remote_trimmed, local.clone(), "--overwrite"]
+    }
+}
+
+pub fn build_record_subcmd(action: iosmux.core.RecordAction) -> Vec<str> {
+    match action {
+        .Start { out_path, max_secs } => {
+            let args: Vec<str> = ["record", "start", "--output", out_path.clone()]
+            if max_secs is .Some(secs) {
+                args.push("--max-seconds")
+                args.push("$secs")
+            }
+            args
+        }
+        .Stop => ["record", "stop"],
+        .Status => ["record", "status"],
+        .Clip { out_path, seconds } => {
+            let eff_secs = if seconds < 1u32 { 1u32 } else { seconds }
+            ["record", "clip", "--output", out_path.clone(), "--max-seconds", "$eff_secs"]
+        }
+    }
+}
+
+pub fn build_drag_subcmd(
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    duration_ms: u64,
+) -> Vec<str> {
+    let eff_ms = if duration_ms < 50u64 { 50u64 } else { duration_ms }
+    let duration_secs = eff_ms.to_f64() / 1000.0
+    [
+        "swipe",
+        "--x", fmt_f32_1(x1),
+        "--y", fmt_f32_1(y1),
+        "--x2", fmt_f32_1(x2),
+        "--y2", fmt_f32_1(y2),
+        "--coord-space", "point",
+        "--duration", fmt_f64_2(duration_secs),
+    ]
+}
+
+pub fn format_syslog_output(raw: str) -> str {
+    let trimmed = raw.trim()
+    if iosmux.core.json_parse_opt(trimmed) is .Some(val) {
+        let arr_v = first_some_val(
+            first_some_val(obj_get(val, "entries"), obj_get(val, "lines")),
+            obj_get(val, "logs"),
+        )
+        if arr_v is .Some(.List { items }) {
+            let formatted: Vec<str> = Vec.with_capacity<str>(items.len())
+            for i in 0u64..items.len() {
+                let entry = items[i].clone()
+                if entry.as_str() is .Some(s) {
+                    formatted.push(s)
+                    continue
+                }
+                let ts = match obj_get(entry, "timestamp") {
+                    .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                    .None => "",
+                }
+                let proc_v = first_some_val(obj_get(entry, "process"), obj_get(entry, "subsystem"))
+                let proc_name = match proc_v {
+                    .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                    .None => "",
+                }
+                let level = match obj_get(entry, "level") {
+                    .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                    .None => "",
+                }
+                let msg_v = first_some_val(obj_get(entry, "message"), obj_get(entry, "line"))
+                let msg = match msg_v {
+                    .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                    .None => "",
+                }
+                if !msg.is_empty() {
+                    let parts: Vec<str> = []
+                    if !ts.is_empty() { parts.push(ts) }
+                    if !proc_name.is_empty() { parts.push(proc_name) }
+                    if !level.is_empty() { parts.push("[$level]") }
+                    parts.push(msg)
+                    formatted.push(join_str(parts, " "))
+                } else {
+                    formatted.push(entry.encode())
+                }
+            }
+            return join_str(formatted, "\n")
+        }
+        let text_v = first_some_val(obj_get(val, "output"), obj_get(val, "text"))
+        if text_v is .Some(tv) {
+            if tv.as_str() is .Some(text) {
+                return text
+            }
+        }
+    }
+    trimmed
+}
+
+priv fn parse_ipv4_octets(host: str) -> Option<Vec<u64>> {
+    let bs: [u8] = host
+    if bs.len == 0u64 { return .None }
+    let octets: Vec<u64> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == 46u8 {
+            if i == start || (i - start) > 3u64 { return .None }
+            let val: u64 = 0u64
+            for k in start..i {
+                if !iosmux.core.is_ascii_digit(bs[k]) { return .None }
+                val = val * 10u64 + (bs[k] - 48u8).to_u64()
+            }
+            if val > 255u64 { return .None }
+            octets.push(val)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if octets.len() == 4u64 { .Some(octets) } else { .None }
+}
+
+pub fn is_tailnet_ip(host: str) -> bool {
+    let trimmed = host.trim()
+    if parse_ipv4_octets(trimmed) is .Some(octs) {
+        return octs[0u64] == 100u64 && octs[1u64] >= 64u64 && octs[1u64] <= 127u64
+    }
+    iosmux.core.ascii_lower(trimmed).starts_with("fd7a:115c:a1e0:")
+}
+
+pub fn map_condition_to_dvt_profile(cond: iosmux.core.DeviceCondition) -> str {
+    match cond {
+        .Network3G => "SlowNetwork3G",
+        .NetworkLte => "SlowNetworkLTE",
+        .NetworkVeryBad => "SlowNetworkVeryBadNetwork",
+        .NetworkLoss100 => "SlowNetwork100PercentLoss",
+        .NetworkWifi => "SlowNetworkWiFi",
+        .ThermalFair => "ThermalFair",
+        .ThermalSerious => "ThermalSerious",
+        .ThermalCritical => "ThermalCritical",
+        .LowPowerOn => "LowPowerModeOn",
+        .LowPowerOff => "LowPowerModeOff",
+        .Reset => "clear",
+    }
+}
+
+@derive(std.Eq)
+pub struct GoIosDeviceEntry {
+    pub udid: str,
+    pub device_name: Option<str> = .None,
+    pub product_type: Option<str> = .None,
+    pub ios_version: Option<str> = .None,
+}
+
+pub fn parse_go_ios_device_list(
+    raw: str,
+    target_udid: Option<str>,
+) -> Option<GoIosDeviceEntry> {
+    let .Some(v) = iosmux.core.json_parse_opt(raw.trim()) else { return .None }
+    let .Some(.List { items }) = obj_get(v, "deviceList") else { return .None }
+    let target = non_empty_trimmed(target_udid)
+    for i in 0u64..items.len() {
+        let entry = items[i].clone()
+        let udid_v = first_some_val(obj_get(entry, "Udid"), obj_get(entry, "udid"))
+        let udid_opt: Option<str> = match udid_v {
+            .Some(uv) => non_empty_trimmed(uv.as_str()),
+            .None => .None,
+        }
+        let .Some(udid) = udid_opt else { return .None }
+        if target is .Some(t) {
+            if !iosmux.core.eq_ignore_ascii_case(udid, t) {
+                continue
+            }
+        }
+        let device_name: Option<str> = match obj_get(entry, "DeviceName") {
+            .Some(nv) => nv.as_str(),
+            .None => .None,
+        }
+        let product_type: Option<str> = match obj_get(entry, "ProductType") {
+            .Some(pv) => pv.as_str(),
+            .None => .None,
+        }
+        let ios_version: Option<str> = match obj_get(entry, "ProductVersion") {
+            .Some(vv) => vv.as_str(),
+            .None => .None,
+        }
+        return .Some(GoIosDeviceEntry {
+            udid,
+            device_name,
+            product_type,
+            ios_version,
+        })
+    }
+    .None
+}
+
+pub fn build_go_ios_location_args(
+    udid: Option<str>,
+    spec: iosmux.core.LocationSpec,
+) -> Option<Vec<str>> {
+    let args: Vec<str> = ["setlocation"]
+    if non_empty_trimmed(udid) is .Some(u) {
+        args.push("--udid")
+        args.push(u)
+    }
+    match spec {
+        .Point { lat, lon } => {
+            args.push(fmt_f64_short(lat))
+            args.push(fmt_f64_short(lon))
+            .Some(args)
+        }
+        .Clear => {
+            args.push("reset")
+            .Some(args)
+        }
+        .Scenario { .. } | .Route { .. } => .None,
+    }
+}

@@ -1,0 +1,136 @@
+namespace iosmux.host
+
+test "parses proxmox qm status and agent sim status variants" {
+    assert(parse_proxmox_qm_status("status: running\n") == HostState.Running)
+    assert(parse_proxmox_qm_status("status: paused\n") == HostState.Paused)
+    assert(
+        parse_agent_sim_status(
+            "sim-main\tstopped\tiPhone18,1\nwatch\trunning\tWatch8,1\n",
+            .None,
+        ) == HostState.Running
+    )
+    assert(
+        parse_agent_sim_status(
+            "sim-main\tstopped\tiPhone18,1\nwatch\trunning\tWatch8,1\n",
+            .Some("sim-main"),
+        ) == HostState.Stopped
+    )
+    // Unmatched device filter must NOT leak another device's running state
+    assert(
+        parse_agent_sim_status("watch\trunning\tWatch8,1\n", .Some("missing-device"))
+            == HostState.Stopped
+    )
+    assert(parse_proxmox_qm_status("status: stopped\n") == HostState.Stopped)
+    assert(parse_proxmox_qm_status("error: no such VM") == HostState.Unknown)
+}
+
+test "parses tart list json and lume ls json variants" {
+    let sample = "[{\"Name\": \"sequoia-xcode\", \"State\": \"running\", \"Running\": true},{\"Name\": \"sonoma-clean\", \"State\": \"suspended\", \"Running\": false},{\"Name\": \"ventura-old\", \"State\": \"stopped\", \"Running\": false}]"
+    assert(parse_tart_list_state(sample, "sequoia-xcode") == .Some(HostState.Running))
+    assert(parse_tart_list_state(sample, "sonoma-clean") == .Some(HostState.Paused))
+    assert(parse_tart_list_state(sample, "ventura-old") == .Some(HostState.Stopped))
+    assert(parse_tart_list_state(sample, "missing") == .None)
+
+    let lume_sample = "[{\"name\": \"macos-sequoia\", \"status\": \"running\"},{\"name\": \"macos-idle\", \"status\": \"stopped\"}]"
+    assert(parse_lume_ls_state(lume_sample, "macos-sequoia") == .Some(HostState.Running))
+    assert(parse_lume_ls_state(lume_sample, "macos-idle") == .Some(HostState.Stopped))
+    assert(parse_lume_ls_state(lume_sample, "missing") == .None)
+}
+
+test "rejects unsafe identifiers" {
+    validate_safe_identifier("snapshot", "clean-xcode_26.5")?
+
+    let empty_err = try {
+        validate_safe_identifier("snapshot", "")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(empty_err)
+
+    let inject_err = try {
+        validate_safe_identifier("snapshot", "foo; rm -rf /")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(inject_err)
+
+    let traversal_err = try {
+        validate_safe_identifier("snapshot", "../escape")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(traversal_err)
+}
+
+test "custom provider executes hooks safely" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let cfg = iosmux.core.HostConfig.default()
+        cfg.transport = .Local
+        cfg.provider = .Custom
+        cfg.status_cmd = .Some("echo running")
+        cfg.snapshot_cmd = .Some("echo snap-{host}-{snapshot}")
+
+        let prov = build_host_provider("ec2-mac", cfg)
+        let st = prov.status()?
+        assert(st.state == HostState.Running)
+        let snap = prov.snapshot("pre_qa")?
+        assert(snap.detail.contains("snap-ec2-mac-pre_qa"))
+    }
+}
+
+test "qemu provider round trips qmp lifecycle" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let td = std.r#test.TempDir.with_prefix("iosmux-host-qmp-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let tag = iosmux.sys.random_hex(6u64)
+        let sock_path = "/tmp/imux-qmp-$tag.sock"
+        defer { try { std.sys.Fs.remove(sock_path)? } catch { std.sys.IoError { .. } => () } }
+
+        let py_script = "import json, os, socket, sys\np = sys.argv[1]\nif os.path.exists(p): os.unlink(p)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(p)\nsrv.listen(8)\nstate = [True, 'running']\nfor _ in range(8):\n    c, _ = srv.accept()\n    f = c.makefile('rwb', buffering=0)\n    f.write(b'{\"QMP\":{\"version\":{}}}\\r\\n')\n    for line in f:\n        s = line.decode().strip()\n        if not s: continue\n        v = json.loads(s)\n        ex = v.get('execute', '')\n        if ex == 'qmp_capabilities': resp = {'return': {}}\n        elif ex == 'query-status': resp = {'return': {'running': state[0], 'status': state[1]}}\n        elif ex == 'stop': state[:] = [False, 'paused']; resp = {'return': {}}\n        elif ex == 'cont': state[:] = [True, 'running']; resp = {'return': {}}\n        elif ex == 'human-monitor-command': resp = {'return': 'ok:' + v.get('arguments', {}).get('command-line', '')}\n        else: resp = {'return': {}}\n        f.write((json.dumps(resp) + '\\r\\n').encode())\n    c.close()\n"
+
+        let pid = iosmux.sys.spawn_background(
+            ["python3", "-c", py_script, sock_path.clone()],
+            ".",
+            "/dev/null",
+            "/dev/null",
+        )
+        assert(pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(pid, iosmux.sys.SIGTERM) }
+
+        // Wait up to 10s for mock QMP Unix socket to bind
+        let ready: bool = false
+        for _ in 0u64..200u64 {
+            if std.sys.Fs.exists(sock_path) ?? false {
+                ready = true
+                break
+            }
+            iosmux.sys.sleep_ms(50u64)
+        }
+        assert(ready)
+
+        let cfg = iosmux.core.HostConfig.default()
+        cfg.transport = .Local
+        cfg.provider = .Qemu
+        cfg.qmp_socket = .Some(sock_path.clone())
+
+        let prov = build_host_provider("test-qemu", cfg)
+
+        let st1 = prov.status()?
+        assert(st1.state == HostState.Running)
+
+        let pk = prov.park()?
+        assert(pk.ok)
+
+        let st2 = prov.status()?
+        assert(st2.state == HostState.Paused)
+
+        let up = prov.up(false)?
+        assert(up.ok)
+
+        let snap = prov.snapshot("baseline-1")?
+        assert(snap.detail.contains("ok:savevm baseline-1"))
+    }
+}

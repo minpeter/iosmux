@@ -1,0 +1,2433 @@
+namespace iosmux.driver.vphone
+
+/// Maximum time allowed for any single QMP socket operation (milliseconds).
+pub const QMP_IO_TIMEOUT_MS: i32 = 10000i32
+
+/// Maximum buffered line length for QMP JSON replies (1 MiB safety cap).
+const QMP_MAX_LINE_BYTES: u64 = 1_048_576u64
+
+/// QEMU Machine Protocol (QMP) client over Unix domain socket for fast `stop`/`cont` parking (~14s resume),
+/// `screendump`, `query-status`, `quit`, and `input-send-event`.
+pub struct QmpClient {
+    pub socket_path: str,
+    pub io_timeout_ms: i32 = 10000i32,
+}
+
+pub fn QmpClient.new(socket_path: str) -> QmpClient {
+    QmpClient {
+        socket_path: socket_path.clone(),
+        io_timeout_ms: QMP_IO_TIMEOUT_MS,
+    }
+}
+
+pub fn QmpClient.with_timeout_ms(socket_path: str, io_timeout_ms: i32) -> QmpClient {
+    let eff = if io_timeout_ms < 1i32 { 1i32 } else { io_timeout_ms }
+    QmpClient {
+        socket_path: socket_path.clone(),
+        io_timeout_ms: eff,
+    }
+}
+
+priv fn qmp_timeout_secs(timeout_ms: i32) -> u64 {
+    if timeout_ms <= 0i32 {
+        return 1u64
+    }
+    let s = (timeout_ms.to_u64() + 999u64) / 1000u64
+    if s < 1u64 { 1u64 } else { s }
+}
+
+priv fn is_socket_timeout_errno(rc: i64) -> bool {
+    // EAGAIN / EWOULDBLOCK (-11 on Linux, -35 on macOS) or ETIMEDOUT (-110 on Linux, -60 on macOS)
+    rc == -11i64 || rc == -35i64 || rc == -110i64 || rc == -60i64
+}
+
+priv fn qmp_extract_line(mut pending: Vec<u8>) -> Option<str> {
+    let nl_pos: Option<u64> = .None
+    for i in 0u64..pending.len() {
+        if pending[i] == 10u8 {
+            nl_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = nl_pos else { return .None }
+    let line_end = if pos > 0u64 && pending[pos - 1u64] == 13u8 {
+        pos - 1u64
+    } else {
+        pos
+    }
+    let line_bytes: Vec<u8> = Vec.with_capacity<u8>(line_end)
+    for i in 0u64..line_end {
+        line_bytes.push(pending[i])
+    }
+    let rem_start = pos + 1u64
+    let rem_len = pending.len() - rem_start
+    let next_pending: Vec<u8> = Vec.with_capacity<u8>(rem_len)
+    for i in rem_start..pending.len() {
+        next_pending.push(pending[i])
+    }
+    pending = move next_pending
+    .Some(std.text.from_utf8_lossy(line_bytes.view_of()))
+}
+
+priv fn qmp_read_line(
+    fd: i32,
+    mut pending: Vec<u8>,
+    cmd_label: str,
+    stage: str,
+    timeout_secs: u64,
+) -> Option<str> needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    loop {
+        if qmp_extract_line(mut pending) is .Some(line) {
+            return .Some(line)
+        }
+        if pending.len() >= QMP_MAX_LINE_BYTES {
+            fail iosmux.core.IosmuxError.Qmp {
+                msg: "QMP $stage reply exceeded $QMP_MAX_LINE_BYTES byte limit",
+            }
+        }
+        let chunk = iosmux.sys.zero_bytes(4096u64)
+        let n = iosmux.sys.fd_read_some(fd, mut chunk)
+        if n == 0i64 {
+            if pending.is_empty() {
+                return .None
+            }
+            let out = std.text.from_utf8_lossy(pending.view_of())
+            pending.clear()
+            return .Some(out)
+        }
+        if n < 0i64 {
+            if is_socket_timeout_errno(n) {
+                fail iosmux.core.IosmuxError.Timeout {
+                    cmd: "$cmd_label:$stage",
+                    timeout_secs,
+                }
+            }
+            fail iosmux.core.IosmuxError.Qmp {
+                msg: "read $stage failed (errno=${-n})",
+            }
+        }
+        let cnt = n.to_u64()
+        for i in 0u64..cnt {
+            pending.push(chunk[i])
+        }
+    }
+}
+
+priv fn qmp_write_all(
+    fd: i32,
+    payload: str,
+    cmd_label: str,
+    stage: str,
+    timeout_secs: u64,
+) needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let bs: [u8] = payload
+    let written = iosmux.sys.fd_write_all(fd, bs)
+    if written < 0i64 {
+        if is_socket_timeout_errno(written) {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: "$cmd_label:$stage",
+                timeout_secs,
+            }
+        }
+        fail iosmux.core.IosmuxError.Qmp {
+            msg: "write $stage failed (errno=${-written})",
+        }
+    }
+}
+
+pub fn QmpClient.execute(
+    c: QmpClient,
+    command: str,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    c.execute_with_args(command, .None)?
+}
+
+pub fn QmpClient.execute_with_args(
+    c: QmpClient,
+    command: str,
+    arguments: Option<std.json.Value>,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let timeout_ms = if c.io_timeout_ms < 1i32 { 1i32 } else { c.io_timeout_ms }
+    let timeout_secs = qmp_timeout_secs(timeout_ms)
+    let cmd_label = "qmp:$command"
+
+    let fd = iosmux.sys.unix_connect(c.socket_path, timeout_ms)
+    if fd < 0i32 {
+        let rc = fd.to_i64()
+        if is_socket_timeout_errno(rc) {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: "$cmd_label:connect",
+                timeout_secs,
+            }
+        }
+        fail iosmux.core.IosmuxError.Qmp {
+            msg: "connect ${c.socket_path} failed (errno=${-rc})",
+        }
+    }
+    defer { let _ = iosmux.sys.close_raw(fd) }
+
+    let pending: Vec<u8> = []
+
+    // 1. Read QMP greeting
+    let greeting = qmp_read_line(fd, mut pending, cmd_label, "greeting", timeout_secs)?
+    if greeting is .None {
+        fail iosmux.core.IosmuxError.Qmp { msg: "EOF while reading QMP greeting" }
+    }
+
+    // 2. Negotiate capabilities
+    qmp_write_all(
+        fd,
+        "{\"execute\":\"qmp_capabilities\"}\r\n",
+        cmd_label,
+        "write_caps",
+        timeout_secs,
+    )?
+    let .Some(caps_line) = qmp_read_line(fd, mut pending, cmd_label, "read_caps", timeout_secs)? else {
+        fail iosmux.core.IosmuxError.Qmp { msg: "EOF while reading QMP capabilities reply" }
+    }
+    let caps_val = try { std.json.Value.parse(caps_line)? } catch {
+        std.json.Bad { at, expected, .. } => {
+            fail iosmux.core.IosmuxError.Qmp {
+                msg: "invalid QMP capabilities reply JSON at byte $at (expected $expected)",
+            }
+        }
+    }
+    if json_field(caps_val, "error") is .Some(err_v) {
+        let err_s = std.json.Value.encode(err_v)
+        fail iosmux.core.IosmuxError.Qmp { msg: "qmp_capabilities failed: $err_s" }
+    }
+
+    // 3. Execute requested command
+    let req_b = std.json.object()
+    req_b.push("execute", iosmux.core.json_str(command))
+    if arguments is .Some(args) {
+        req_b.push("arguments", args.clone())
+    }
+    let req_val = req_b.finish()
+    let payload = "${std.json.Value.encode(req_val)}\r\n"
+    qmp_write_all(fd, payload, cmd_label, "write", timeout_secs)?
+
+    // Read until a non-event JSON response arrives (skip up to 64 async events).
+    for _ in 0u64..64u64 {
+        let .Some(line) = qmp_read_line(fd, mut pending, cmd_label, "reply", timeout_secs)? else {
+            break
+        }
+        if iosmux.core.json_parse_opt(line) is .Some(v) {
+            if json_field(v, "event") is .Some(_) {
+                continue
+            }
+            if json_field(v, "error") is .Some(err_v) {
+                let err_s = std.json.Value.encode(err_v)
+                fail iosmux.core.IosmuxError.Qmp { msg: "$command failed: $err_s" }
+            }
+            return v
+        }
+    }
+    fail iosmux.core.IosmuxError.Qmp {
+        msg: "no valid response for QMP command `$command`",
+    }
+}
+
+/// Send QEMU QMP `input-send-event` array (e.g. pointer/key events) to the guest.
+pub fn QmpClient.input_send_event(
+    c: QmpClient,
+    events: Vec<std.json.Value>,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args_b = std.json.object()
+    args_b.push("events", iosmux.core.json_arr(events))
+    c.execute_with_args("input-send-event", .Some(args_b.finish()))?
+}
+
+// -----------------------------------------------------------------------------
+// JSON Extraction Helpers
+// -----------------------------------------------------------------------------
+
+priv fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn json_pointer(v: std.json.Value, path: Vec<str>) -> Option<std.json.Value> {
+    let cur = v.clone()
+    for seg in path {
+        let .Some(next) = json_field(cur, seg) else { return .None }
+        cur = move next
+    }
+    .Some(cur)
+}
+
+priv fn json_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn json_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn json_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn json_value_to_string(v: std.json.Value) -> Option<str> {
+    match v {
+        .Null => .None,
+        .Str { value } => .Some(value.clone()),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        .Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn json_first_str(v: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for k in keys {
+        if json_field(v, k) is .Some(fv) {
+            if json_as_str(fv) is .Some(s) {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_first_nonempty_str(v: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for k in keys {
+        if json_field(v, k) is .Some(fv) {
+            if json_as_str(fv) is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() {
+                    return .Some(t)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_first_bool(v: std.json.Value, keys: Vec<str>) -> Option<bool> {
+    for k in keys {
+        if json_field(v, k) is .Some(fv) {
+            if json_as_bool(fv) is .Some(b) {
+                return .Some(b)
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_first_f64(v: std.json.Value, keys: Vec<str>) -> Option<f64> {
+    for k in keys {
+        if json_field(v, k) is .Some(fv) {
+            if json_as_f64(fv) is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+// -----------------------------------------------------------------------------
+// Formatting & Temp Path Helpers
+// -----------------------------------------------------------------------------
+
+priv fn fmt_f32_1(v: f32) -> str {
+    let s: str = ""
+    std.text.push_f32(mut s, v, 1u8)
+    s
+}
+
+priv fn fmt_f64_plain(v: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, v)
+    s
+}
+
+priv fn fmt_i32(v: i32) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, v.to_i64())
+    s
+}
+
+priv fn fmt_u64(v: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, v)
+    s
+}
+
+priv fn temp_base_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(d) {
+        let t = d.trim()
+        if !t.is_empty() { return t }
+    }
+    "/tmp"
+}
+
+priv fn unique_vphone_temp_path(ext: str) -> str needs { std.sys.Env, iosmux.sys.Native } {
+    let seq = std.sync.next_unique_id()
+    let nanos = iosmux.sys.now_realtime_ns()
+    let pid = iosmux.sys.getpid()
+    let base = temp_base_dir()
+    std.path.join(base, "iosmux-vphone-$pid-$nanos-$seq.$ext")
+}
+
+// -----------------------------------------------------------------------------
+// SSH Command Wrapping & CLI Construction
+// -----------------------------------------------------------------------------
+
+/// Construct `(program, args)` for executing `vphone-cli`, wrapping in multiplexed SSH
+/// when `host` has `transport == .Ssh`.
+pub fn build_vphone_cli_command(
+    cli_bin: str,
+    args: Vec<str>,
+    host: Option<iosmux.core.HostConfig>,
+    control_dir: str,
+) -> (str, Vec<str>) fails { iosmux.core.IosmuxError } {
+    if host is .Some(h) {
+        if h.transport is .Ssh {
+            let raw_target = match h.ssh_target {
+                .Some(t) => t.clone(),
+                .None => "",
+            }
+            let valid_target = iosmux.core.shell.validate_ssh_host(raw_target)?
+            let remote_cmd = iosmux.core.shell.shell_escape(cli_bin)
+            for a in args {
+                remote_cmd.push(" ")
+                remote_cmd.push(iosmux.core.shell.shell_escape(a))
+            }
+            let ssh_args = iosmux.core.shell.build_ssh_multiplex_args(
+                control_dir,
+                valid_target,
+                remote_cmd,
+                iosmux.core.shell.DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+            )
+            return ("ssh", ssh_args)
+        }
+    }
+    let copied_args: Vec<str> = Vec.with_capacity<str>(args.len())
+    for a in args {
+        copied_args.push(a.clone())
+    }
+    (cli_bin.clone(), copied_args)
+}
+
+// -----------------------------------------------------------------------------
+// VphoneDriver
+// -----------------------------------------------------------------------------
+
+pub struct VphoneDriver {
+    pub cfg: iosmux.core.DeviceConfig,
+    pub host: Option<iosmux.core.HostConfig> = .None,
+}
+
+pub fn VphoneDriver.new(cfg: iosmux.core.DeviceConfig) -> VphoneDriver {
+    VphoneDriver {
+        cfg: cfg.clone(),
+        host: .None,
+    }
+}
+
+pub fn VphoneDriver.new_with_host(
+    cfg: iosmux.core.DeviceConfig,
+    host: Option<iosmux.core.HostConfig>,
+) -> VphoneDriver {
+    VphoneDriver {
+        cfg: cfg.clone(),
+        host: host.clone(),
+    }
+}
+
+priv fn vphone_cli_bin(d: VphoneDriver) -> str {
+    match d.cfg.vphone_cli {
+        .Some(c) => c.clone(),
+        .None => "vphone-cli",
+    }
+}
+
+priv fn vphone_cli_timeout_secs(d: VphoneDriver) -> u64 {
+    if d.cfg.timeout_secs < 15u64 { 15u64 } else { d.cfg.timeout_secs }
+}
+
+priv fn vphone_qmp(d: VphoneDriver) -> Option<QmpClient> {
+    match d.cfg.qmp_socket {
+        .Some(s) => .Some(QmpClient.new(s)),
+        .None => .None,
+    }
+}
+
+priv fn format_cmd_label(bin: str, args: Vec<str>, secret: Option<str>) -> str {
+    let out = bin.clone()
+    for a in args {
+        out.push(" ")
+        match secret {
+            .Some(sec) => {
+                if a == sec {
+                    out.push("[REDACTED]")
+                } else {
+                    out.push(a)
+                }
+            }
+            .None => out.push(a),
+        }
+    }
+    out
+}
+
+priv fn run_vphone_cli_inner(
+    d: VphoneDriver,
+    args: Vec<str>,
+    secret: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let bin = vphone_cli_bin(d)
+    let timeout_secs = vphone_cli_timeout_secs(d)
+    let cmd_label = format_cmd_label(bin, args, secret)
+
+    let control_dir = if d.host is .Some(h) && h.transport is .Ssh {
+        iosmux.core.shell.ensure_ssh_control_dir()
+    } else {
+        ""
+    }
+    let (prog, prog_args) = build_vphone_cli_command(bin, args, d.host, control_dir)?
+
+    let out = try {
+        iosmux.core.shell.run_cmd_timeout(prog, prog_args, [], .None, timeout_secs)?
+    } catch {
+        iosmux.core.IosmuxError.Timeout { timeout_secs: ts, .. } => {
+            fail iosmux.core.IosmuxError.Timeout { cmd: cmd_label, timeout_secs: ts }
+        }
+        iosmux.core.IosmuxError.Io { msg } => {
+            let safe_msg = match secret {
+                .Some(sec) => iosmux.core.shell.scrub_secret(msg, sec),
+                .None => msg,
+            }
+            fail iosmux.core.IosmuxError.CommandFailed { cmd: cmd_label, stderr: safe_msg }
+        }
+        e => fail e
+    }
+
+    let stdout = out.stdout
+    if out.exit_code != 0i32 {
+        let stderr = out.stderr
+        if secret is .Some(sec) {
+            stdout = iosmux.core.shell.scrub_secret(stdout, sec)
+            stderr = iosmux.core.shell.scrub_secret(stderr, sec)
+        }
+        let code_s = fmt_i32(out.exit_code)
+        fail iosmux.core.IosmuxError.command_failed_with_output(
+            cmd_label,
+            "exit status $code_s",
+            stdout,
+            stderr,
+        )
+    }
+    stdout
+}
+
+priv fn run_vphone_cli(
+    d: VphoneDriver,
+    args: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_vphone_cli_inner(d, args, .None)?
+}
+
+priv fn run_key_with_fallback(
+    d: VphoneDriver,
+    primary: Vec<str>,
+    fallback: Vec<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let ok = try {
+        let _ = run_vphone_cli(d, primary)?
+        true
+    } catch {
+        iosmux.core.IosmuxError.Timeout { cmd, timeout_secs } => {
+            fail iosmux.core.IosmuxError.Timeout { cmd, timeout_secs }
+        }
+        iosmux.core.IosmuxError.CommandFailed { cmd, stderr } => {
+            if stderr.contains("not found on PATH")
+                || stderr.contains("failed to spawn")
+                || stderr.contains("NotFound")
+            {
+                fail iosmux.core.IosmuxError.CommandFailed { cmd, stderr }
+            }
+            false
+        }
+        _ => false
+    }
+    if !ok {
+        let _ = run_vphone_cli(d, fallback)?
+    }
+}
+
+/// Generate SQL to pre-grant common TCC permissions in the research iOS guest so OS dialogs never pop up.
+///
+/// Returns an empty string if `bundle_id` is not a strictly valid reverse-DNS bundle identifier,
+/// protecting both SQLite queries and `vphone-cli exec` shell quoting from injection.
+pub fn VphoneDriver.tcc_pregrant_sql(bundle_id: str) -> str {
+    let trimmed = bundle_id.trim()
+    if !is_valid_bundle_id(trimmed) {
+        return ""
+    }
+    let services: Vec<str> = [
+        "kTCCServicePhotos",
+        "kTCCServicePhotosAdd",
+        "kTCCServiceCamera",
+        "kTCCServiceMicrophone",
+        "kTCCServiceLocation",
+        "kTCCServiceLocalNetwork",
+        "kTCCServiceBluetoothAlways",
+        "kTCCServiceContactsFull",
+        "kTCCServiceCalendar",
+        "kTCCServiceReminders",
+    ]
+    let out: str = ""
+    for i in 0u64..services.len() {
+        if i > 0u64 { out.push(" ") }
+        let svc = services[i]
+        out.push("INSERT OR REPLACE INTO access(service,client,client_type,auth_value,auth_reason,auth_version,flags) VALUES('$svc','$trimmed',0,2,4,1,0);")
+    }
+    out
+}
+
+// -----------------------------------------------------------------------------
+// TCC Privacy Mapping & SQL Generation
+// -----------------------------------------------------------------------------
+
+/// Map a high-level iOS privacy service name (e.g. `camera`, `location-always`, `all`)
+/// to its corresponding Apple `TCC.db` `kTCCService*` key(s).
+pub fn map_tcc_services(service: str) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    let norm = iosmux.core.ascii_lower(service.trim()).replace("_", "-")
+    match norm {
+        "location" | "location-always" => ["kTCCServiceLocation"],
+        "camera" => ["kTCCServiceCamera"],
+        "photos" => ["kTCCServicePhotos", "kTCCServicePhotosAdd"],
+        "photos-add" => ["kTCCServicePhotosAdd"],
+        "microphone" => ["kTCCServiceMicrophone"],
+        "contacts" => ["kTCCServiceAddressBook", "kTCCServiceContactsFull"],
+        "contacts-limited" => ["kTCCServiceContactsLimited"],
+        "calendar" => ["kTCCServiceCalendar"],
+        "reminders" => ["kTCCServiceReminders"],
+        "motion" => ["kTCCServiceMotion"],
+        "siri" => ["kTCCServiceSiri"],
+        "local-network" => ["kTCCServiceLocalNetwork"],
+        "bluetooth" | "bluetooth-always" => ["kTCCServiceBluetoothAlways"],
+        "media-library" => ["kTCCServiceMediaLibrary"],
+        "speech" | "speech-recognition" => ["kTCCServiceSpeechRecognition"],
+        "faceid" | "face-id" => ["kTCCServiceFaceID"],
+        "user-tracking" | "tracking" => ["kTCCServiceUserTracking"],
+        "all" => [
+            "kTCCServiceLocation",
+            "kTCCServiceCamera",
+            "kTCCServicePhotos",
+            "kTCCServicePhotosAdd",
+            "kTCCServiceMicrophone",
+            "kTCCServiceAddressBook",
+            "kTCCServiceContactsFull",
+            "kTCCServiceCalendar",
+            "kTCCServiceReminders",
+            "kTCCServiceMotion",
+            "kTCCServiceSiri",
+            "kTCCServiceLocalNetwork",
+            "kTCCServiceBluetoothAlways",
+        ],
+        _ => fail iosmux.core.IosmuxError.Config {
+            msg: "unknown iOS TCC privacy service `$service`",
+        },
+    }
+}
+
+/// Build safe `TCC.db` SQL for granting, revoking, or resetting iOS privacy permissions.
+///
+/// Strictly validates `service` against the known `kTCCService*` whitelist and `bundle_id`
+/// via `is_valid_bundle_id` to prevent SQL injection.
+pub fn build_tcc_privacy_sql(
+    action: iosmux.core.PrivacyAction,
+    service: str,
+    bundle_id: Option<str>,
+) -> str fails { iosmux.core.IosmuxError } {
+    let services = map_tcc_services(service)?
+    let validated_bundle: Option<str> = match bundle_id {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if !is_valid_bundle_id(trimmed) {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "invalid bundle_id `$raw` for TCC privacy operation",
+                }
+            }
+            .Some(trimmed)
+        }
+        .None => .None,
+    }
+
+    match action {
+        .Grant | .Revoke => {
+            let .Some(bid) = validated_bundle else {
+                let act_s = action.as_str()
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "privacy `$act_s` requires a valid bundle_id",
+                }
+            }
+            let auth_value: str = match action {
+                .Grant => "2",
+                .Revoke => "0",
+                .Reset => "0",
+            }
+            let out: str = ""
+            for i in 0u64..services.len() {
+                if i > 0u64 { out.push(" ") }
+                let svc = services[i]
+                out.push("INSERT OR REPLACE INTO access(service,client,client_type,auth_value,auth_reason,auth_version,flags) VALUES('$svc','$bid',0,$auth_value,4,1,0);")
+            }
+            out
+        }
+        .Reset => {
+            let is_all = iosmux.core.eq_ignore_ascii_case(service.trim(), "all")
+            if is_all {
+                if validated_bundle is .Some(bid) {
+                    return "DELETE FROM access WHERE client='$bid';"
+                }
+            }
+            let out: str = ""
+            for i in 0u64..services.len() {
+                if i > 0u64 { out.push(" ") }
+                let svc = services[i]
+                match validated_bundle {
+                    .Some(bid) => out.push("DELETE FROM access WHERE service='$svc' AND client='$bid';"),
+                    .None => out.push("DELETE FROM access WHERE service='$svc';"),
+                }
+            }
+            out
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Apps JSON Parsing & Bundle ID Validation / Extraction
+// -----------------------------------------------------------------------------
+
+/// Parse `vphone-cli apps --json` output into a list of `InstalledApp` entries.
+pub fn parse_vphone_apps_json(raw: str) -> Vec<iosmux.core.InstalledApp> fails { iosmux.core.IosmuxError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let v = try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { at, expected, .. } => {
+            fail iosmux.core.IosmuxError.Parse {
+                context: "vphone list_apps",
+                detail: "invalid JSON from `vphone-cli apps --json`: at byte $at (expected $expected)",
+            }
+        }
+    }
+
+    let arr_val: Option<std.json.Value> = match v {
+        .List { .. } => .Some(v.clone()),
+        .Object { .. } => {
+            if json_field(v, "apps") is .Some(a) && a.is_array() {
+                .Some(a)
+            } else if json_field(v, "data") is .Some(d) && d.is_array() {
+                .Some(d)
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+    let .Some(list_v) = arr_val else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone list_apps",
+            detail: "expected JSON array from `vphone-cli apps --json`",
+        }
+    }
+
+    let apps: Vec<iosmux.core.InstalledApp> = []
+    match list_v {
+        .List { items } => {
+            for idx in 0u64..items.len() {
+                let item = items[idx]
+                if !item.is_object() { continue }
+                let .Some(bundle_id) = json_first_nonempty_str(
+                    item,
+                    ["bundle_id", "bundleId", "CFBundleIdentifier", "bundleIdentifier", "identifier", "id"],
+                ) else {
+                    continue
+                }
+                let name = match json_first_str(
+                    item,
+                    ["name", "displayName", "display_name", "CFBundleDisplayName", "CFBundleName"],
+                ) {
+                    .Some(s) => s,
+                    .None => "",
+                }
+                let app_type = match json_first_str(
+                    item,
+                    ["app_type", "appType", "type", "applicationType"],
+                ) {
+                    .Some(s) => s,
+                    .None => "",
+                }
+                let version: Option<str> = .None
+                for vk in ["version", "CFBundleShortVersionString", "bundleVersion", "CFBundleVersion"] {
+                    if json_field(item, vk) is .Some(vv) {
+                        if json_value_to_string(vv) is .Some(vs) {
+                            if !vs.is_empty() {
+                                version = .Some(vs)
+                                break
+                            }
+                        }
+                    }
+                }
+                let bundle_path = json_first_nonempty_str(
+                    item,
+                    ["bundle_path", "bundlePath", "path", "Path"],
+                )
+                apps.push(iosmux.core.InstalledApp {
+                    bundle_id,
+                    name,
+                    app_type,
+                    version,
+                    bundle_path,
+                })
+            }
+        }
+        _ => {}
+    }
+    apps
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_always_disallowed_suffix(s: str) -> bool {
+    let low = iosmux.core.ascii_lower(s)
+    low == "ipa" || low == "zip" || low == "plist" || low == "sqlite" || low == "sqlite3"
+        || low == "png" || low == "jpg" || low == "jpeg" || low == "webp" || low == "json"
+        || low == "toml" || low == "yaml" || low == "yml" || low == "dylib" || low == "framework"
+        || low == "xcarchive" || low == "mobileprovision" || low == "pem" || low == "crt"
+        || low == "tar" || low == "gz" || low == "dmg" || low == "pkg"
+}
+
+priv fn is_two_segment_disallowed_suffix(s: str) -> bool {
+    let low = iosmux.core.ascii_lower(s)
+    low == "app" || low == "db" || low == "log" || low == "txt" || low == "sh" || low == "key"
+}
+
+/// Validate a reverse-DNS bundle identifier (e.g. `com.example.App`).
+/// Rejects whitespace, SQL/shell metacharacters, file paths, version strings, and filenames.
+pub fn is_valid_bundle_id(candidate: str) -> bool {
+    let bs: [u8] = candidate
+    if bs.len == 0u64 || bs.len > 255u64 {
+        return false
+    }
+    for b in bs {
+        let ok = iosmux.core.is_ascii_alnum(b) || b == 46u8 || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    let segments = candidate.split(".")
+    if segments.len() < 2u64 {
+        return false
+    }
+    for seg in segments {
+        if seg.is_empty() { return false }
+    }
+    let first_bs: [u8] = segments[0u64]
+    if first_bs.len == 0u64 || !is_ascii_alpha(first_bs[0u64]) {
+        return false
+    }
+    let has_later_alpha = false
+    for i in 1u64..segments.len() {
+        let sbs: [u8] = segments[i]
+        for b in sbs {
+            if is_ascii_alpha(b) {
+                has_later_alpha = true
+                break
+            }
+        }
+        if has_later_alpha { break }
+    }
+    if !has_later_alpha {
+        return false
+    }
+    let last = segments[segments.len() - 1u64]
+    if is_always_disallowed_suffix(last) {
+        return false
+    }
+    if segments.len() == 2u64 && is_two_segment_disallowed_suffix(last) {
+        return false
+    }
+    true
+}
+
+priv fn extract_bundle_id_from_json(v: std.json.Value) -> Option<str> {
+    let keys: Vec<str> = [
+        "bundle_id",
+        "bundleId",
+        "CFBundleIdentifier",
+        "bundleIdentifier",
+        "identifier",
+        "id",
+    ]
+    for key in keys {
+        if json_field(v, key) is .Some(fv) {
+            if json_as_str(fv) is .Some(s) {
+                let t = s.trim()
+                if is_valid_bundle_id(t) {
+                    return .Some(t)
+                }
+            }
+        }
+    }
+    for container in ["app", "data", "result"] {
+        if json_field(v, container) is .Some(sub) {
+            if extract_bundle_id_from_json(sub) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_token_punct(b: u8) -> bool {
+    b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8
+        || b == 34u8 || b == 39u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 46u8
+}
+
+priv fn trim_token_punctuation(tok: str) -> str {
+    let bs: [u8] = tok
+    let start: u64 = 0u64
+    let end: u64 = bs.len
+    while start < end && is_token_punct(bs[start]) {
+        start += 1u64
+    }
+    while end > start && is_token_punct(bs[end - 1u64]) {
+        end -= 1u64
+    }
+    let sub: view str = tok[start..end]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+priv fn token_bundle_candidate(raw_tok: str) -> Option<str> {
+    let cleaned = trim_token_punctuation(raw_tok)
+    if is_valid_bundle_id(cleaned) {
+        return .Some(cleaned)
+    }
+    if iosmux.core.split_once_str(raw_tok, "=") is .Some(pair) {
+        let rhs_clean = trim_token_punctuation(pair.1)
+        if is_valid_bundle_id(rhs_clean) {
+            return .Some(rhs_clean)
+        }
+    }
+    if !raw_tok.contains("://") {
+        if iosmux.core.split_once_str(raw_tok, ":") is .Some(pair) {
+            let rhs_clean = trim_token_punctuation(pair.1)
+            if is_valid_bundle_id(rhs_clean) {
+                return .Some(rhs_clean)
+            }
+        }
+    }
+    .None
+}
+
+priv fn count_dots(s: str) -> u64 {
+    let bs: [u8] = s
+    let n: u64 = 0u64
+    for b in bs {
+        if b == 46u8 { n += 1u64 }
+    }
+    n
+}
+
+/// Extract a clean reverse-DNS bundle ID from `vphone-cli install` JSON or multi-line stdout.
+pub fn extract_bundle_id(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    // 1. Structured JSON payload (full stdout, last JSON line, or embedded JSON object).
+    if iosmux.core.json_parse_opt(trimmed) is .Some(v) {
+        if extract_bundle_id_from_json(v) is .Some(bid) {
+            return .Some(bid)
+        }
+    }
+    let lines = trimmed.lines()
+    let li = lines.len()
+    while li > 0u64 {
+        li -= 1u64
+        let l = lines[li].trim()
+        if l.starts_with("{") {
+            if iosmux.core.json_parse_opt(l) is .Some(v) {
+                if extract_bundle_id_from_json(v) is .Some(bid) {
+                    return .Some(bid)
+                }
+            }
+        }
+    }
+    let first_brace: Option<u64> = try { .Some(trimmed.find("{")?) } catch { std.NotFound { .. } => .None }
+    let last_brace: Option<u64> = try { .Some(trimmed.rfind("}")?) } catch { std.NotFound { .. } => .None }
+    if first_brace is .Some(start) && last_brace is .Some(end) && start < end {
+        let sub_v: view str = trimmed[start..(end + 1u64)]
+        let sub_s: str = ""
+        sub_s.push(sub_v)
+        if iosmux.core.json_parse_opt(sub_s) is .Some(v) {
+            if extract_bundle_id_from_json(v) is .Some(bid) {
+                return .Some(bid)
+            }
+        }
+    }
+
+    // 2. Multi-line stdout scan: prefer 3+ segment reverse-DNS tokens, scanning from the bottom.
+    for min_dots in [2u64, 1u64] {
+        let idx = lines.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            let toks = iosmux.core.split_whitespace(lines[idx])
+            for tok in toks {
+                if token_bundle_candidate(tok) is .Some(cand) {
+                    if count_dots(cand) >= min_dots {
+                        return .Some(cand)
+                    }
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+// -----------------------------------------------------------------------------
+// PPM P6 Parser (for QMP screendump fast path)
+// -----------------------------------------------------------------------------
+
+priv fn ppm_next_token(data: [u8], mut pos: u64) -> Option<str> {
+    while pos < data.len {
+        let b = data[pos]
+        if iosmux.core.is_ascii_ws(b) {
+            pos += 1u64
+        } else if b == 35u8 {
+            while pos < data.len && data[pos] != 10u8 {
+                pos += 1u64
+            }
+        } else {
+            break
+        }
+    }
+    if pos >= data.len {
+        return .None
+    }
+    let start = pos
+    while pos < data.len && !iosmux.core.is_ascii_ws(data[pos]) && data[pos] != 35u8 {
+        pos += 1u64
+    }
+    let tok_bytes = data[start..pos]
+    .Some(std.text.from_utf8_lossy(tok_bytes))
+}
+
+priv fn ppm_parse_u32(tok: Option<str>, field: str) -> u32 fails { iosmux.core.IosmuxError } {
+    let .Some(s) = tok else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "missing PPM $field",
+        }
+    }
+    let v = try { std.num.parse_u32(s)? } catch {
+        std.Malformed { .. } => {
+            fail iosmux.core.IosmuxError.Parse {
+                context: "vphone ppm",
+                detail: "invalid PPM $field `$s`",
+            }
+        }
+        std.Overflow { .. } => {
+            fail iosmux.core.IosmuxError.Parse {
+                context: "vphone ppm",
+                detail: "PPM $field overflow `$s`",
+            }
+        }
+    }
+    v
+}
+
+/// Parse a binary PPM (`P6`) framebuffer image produced by QEMU QMP `screendump` into `RgbFrame`.
+pub fn parse_ppm_p6_to_rgb(data: [u8]) -> iosmux.core.RgbFrame fails { iosmux.core.IosmuxError } {
+    let pos: u64 = 0u64
+    let .Some(magic) = ppm_next_token(data, mut pos) else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "missing PPM magic header",
+        }
+    }
+    if magic != "P6" {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "unsupported PPM magic `$magic` (expected P6)",
+        }
+    }
+    let width = ppm_parse_u32(ppm_next_token(data, mut pos), "width")?
+    let height = ppm_parse_u32(ppm_next_token(data, mut pos), "height")?
+    let maxval = ppm_parse_u32(ppm_next_token(data, mut pos), "maxval")?
+    if width == 0u32 || height == 0u32 || maxval != 255u32 {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "unsupported PPM dimensions/maxval (${width}x${height}, maxval=$maxval)",
+        }
+    }
+    if pos >= data.len || !iosmux.core.is_ascii_ws(data[pos]) {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "missing single whitespace separator after PPM maxval",
+        }
+    }
+    pos += 1u64
+
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    if w64 > 65536u64 || h64 > 65536u64 {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "PPM pixel buffer size overflow",
+        }
+    }
+    let expected = w64 * h64 * 3u64
+    let avail = if data.len >= pos { data.len - pos } else { 0u64 }
+    if avail < expected {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "truncated PPM pixel data: got $avail bytes, expected $expected",
+        }
+    }
+
+    let rgb: Vec<u8> = Vec.with_capacity<u8>(expected)
+    for i in pos..(pos + expected) {
+        rgb.push(data[i])
+    }
+    iosmux.core.RgbFrame {
+        width,
+        height,
+        rgb: move rgb,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Coordinate Helpers (448x932 vphone viewport)
+// -----------------------------------------------------------------------------
+
+/// Compute `(x1, y1, x2, y2)` coordinates for an iOS edge gesture on the `448x932` vphone viewport.
+pub fn edge_swipe_coords(edge: iosmux.core.EdgeSwipeKind) -> (i32, i32, i32, i32) {
+    match edge {
+        .BackEdge => (6i32, 466i32, 336i32, 466i32),
+        .HomeIndicator => (224i32, 922i32, 224i32, 520i32),
+        .ControlCenter => (395i32, 12i32, 395i32, 420i32),
+        .NotificationCenter => (224i32, 12i32, 224i32, 512i32),
+    }
+}
+
+/// Compute `(x1, y1, x2, y2)` swipe coordinates for a `448x932` vphone viewport,
+/// scaling travel distance symmetrically around screen center by `distance_ratio.clamp(0.1, 1.0)`.
+pub fn scroll_swipe_coords(dir: iosmux.core.ScrollDir, distance_ratio: f32) -> (i32, i32, i32, i32) {
+    let ratio = if std.f32.is_finite(distance_ratio) {
+        std.f32.clamp(distance_ratio, 0.1f32, 1.0f32)
+    } else {
+        0.5f32
+    }
+    let cx: f32 = 224.0f32
+    let cy_v: f32 = 470.0f32
+    let cy_h: f32 = 466.0f32
+    let max_half_y: f32 = 230.0f32
+    let max_half_x: f32 = 136.0f32
+
+    match dir {
+        .Down => {
+            let half = max_half_y * ratio
+            (cx.to_i32(), std.f32.round(cy_v + half).to_i32(), cx.to_i32(), std.f32.round(cy_v - half).to_i32())
+        }
+        .Up => {
+            let half = max_half_y * ratio
+            (cx.to_i32(), std.f32.round(cy_v - half).to_i32(), cx.to_i32(), std.f32.round(cy_v + half).to_i32())
+        }
+        .Left => {
+            let half = max_half_x * ratio
+            (std.f32.round(cx - half).to_i32(), cy_h.to_i32(), std.f32.round(cx + half).to_i32(), cy_h.to_i32())
+        }
+        .Right => {
+            let half = max_half_x * ratio
+            (std.f32.round(cx + half).to_i32(), cy_h.to_i32(), std.f32.round(cx - half).to_i32(), cy_h.to_i32())
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// AX UI Tree Parsing (`vphone-cli ui tree --json`)
+// -----------------------------------------------------------------------------
+
+priv fn parse_activation_point(obj: std.json.Value) -> Option<Vec<f32>> {
+    let ap: Option<std.json.Value> = match json_field(obj, "activation_point") {
+        .Some(v) => .Some(v),
+        .None => json_field(obj, "activationPoint"),
+    }
+    let .Some(ap_v) = ap else { return .None }
+    match ap_v {
+        .List { items } => {
+            if items.len() >= 2u64 {
+                if json_as_f64(items[0u64]) is .Some(x) && json_as_f64(items[1u64]) is .Some(y) {
+                    return .Some([x.to_f32(), y.to_f32()])
+                }
+            }
+            .None
+        }
+        .Object { .. } => {
+            if json_first_f64(ap_v, ["x"]) is .Some(x) && json_first_f64(ap_v, ["y"]) is .Some(y) {
+                return .Some([x.to_f32(), y.to_f32()])
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn flatten_ui_tree(val: std.json.Value, mut out: Vec<iosmux.core.AxNode>) {
+    match val {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                flatten_ui_tree(items[i], mut out)
+            }
+        }
+        .Object { .. } => {
+            let label = match json_first_str(val, ["label", "title", "name"]) {
+                .Some(s) => s,
+                .None => "",
+            }
+            let role = match json_first_str(val, ["role", "type"]) {
+                .Some(s) => s,
+                .None => "element",
+            }
+            let frame_v: Option<std.json.Value> = match json_field(val, "frame") {
+                .Some(f) => .Some(f),
+                .None => json_field(val, "rect"),
+            }
+            let frame = match frame_v {
+                .Some(fv) => iosmux.core.RectF32 {
+                    x: (json_first_f64(fv, ["x"]) ?? 0.0).to_f32(),
+                    y: (json_first_f64(fv, ["y"]) ?? 0.0).to_f32(),
+                    w: (json_first_f64(fv, ["width", "w"]) ?? 0.0).to_f32(),
+                    h: (json_first_f64(fv, ["height", "h"]) ?? 0.0).to_f32(),
+                },
+                .None => iosmux.core.RectF32.default(),
+            }
+            if !label.is_empty() || frame.w > 0.0f32 {
+                let id = match json_first_str(val, ["path", "id"]) {
+                    .Some(s) => s,
+                    .None => "v${out.len()}",
+                }
+                let ref_id = json_first_str(val, ["ref_id", "ref"])
+                let value: Option<str> = match json_field(val, "value") {
+                    .Some(vv) => json_value_to_string(vv),
+                    .None => .None,
+                }
+                let clickable = json_first_bool(val, ["enabled", "clickable"]) ?? true
+                let hidden_content_below = json_first_bool(val, ["hidden_content_below", "hiddenContentBelow"]) ?? false
+                let occluded = json_first_bool(val, ["occluded"]) ?? false
+                let under = json_first_str(val, ["under"])
+                let activation_point = parse_activation_point(val)
+                let is_secure = json_first_bool(val, ["is_secure", "secure"]) ?? false
+
+                out.push(iosmux.core.AxNode {
+                    id,
+                    ref_id,
+                    role,
+                    label,
+                    value,
+                    clickable,
+                    frame,
+                    hidden_content_below,
+                    occluded,
+                    under,
+                    activation_point,
+                    is_secure,
+                })
+            }
+            for key in ["children", "nodes", "elements", "tree"] {
+                if json_field(val, key) is .Some(sub) {
+                    flatten_ui_tree(sub, mut out)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse `vphone-cli ui tree --json` output into a finalized `AxSnapshot`.
+/// Returns `IosmuxError.Parse` if non-empty stdout is not valid JSON.
+pub fn parse_vphone_ax_snapshot(raw: str) -> iosmux.core.AxSnapshot fails { iosmux.core.IosmuxError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return iosmux.core.AxSnapshot {
+            source: .VphoneUiTree,
+            point_width: 448.0f32,
+            point_height: 932.0f32,
+            front_bundle_id: .None,
+            nodes: [],
+        }.finalize()
+    }
+
+    let v = try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { at, expected, .. } => {
+            fail iosmux.core.IosmuxError.Parse {
+                context: "vphone ui tree",
+                detail: "invalid JSON from `vphone-cli ui tree --json`: at byte $at (expected $expected)",
+            }
+        }
+    }
+
+    let front_bundle_id: Option<str> = match json_first_nonempty_str(
+        v,
+        ["front_bundle_id", "bundle_id", "bundleId", "bundle"],
+    ) {
+        .Some(b) => .Some(b),
+        .None => match json_pointer(v, ["application", "bundle_id"]) {
+            .Some(pv) => match json_as_str(pv) {
+                .Some(s) => { let t = s.trim(); if !t.is_empty() { .Some(t) } else { .None } }
+                .None => .None,
+            }
+            .None => match json_pointer(v, ["application", "bundleId"]) {
+                .Some(pv2) => match json_as_str(pv2) {
+                    .Some(s) => { let t = s.trim(); if !t.is_empty() { .Some(t) } else { .None } }
+                    .None => .None,
+                }
+                .None => .None,
+            }
+        }
+    }
+
+    let pw_opt: Option<f64> = match json_first_f64(v, ["point_width", "width"]) {
+        .Some(w) => if w > 0.0 { .Some(w) } else { .None },
+        .None => match json_pointer(v, ["screen", "width"]) {
+            .Some(sv) => match json_as_f64(sv) { .Some(w) => if w > 0.0 { .Some(w) } else { .None }, .None => .None },
+            .None => match json_pointer(v, ["frame", "width"]) {
+                .Some(fv) => match json_as_f64(fv) { .Some(w) => if w > 0.0 { .Some(w) } else { .None }, .None => .None },
+                .None => .None,
+            }
+        }
+    }
+    let point_width = (pw_opt ?? 448.0).to_f32()
+
+    let ph_opt: Option<f64> = match json_first_f64(v, ["point_height", "height"]) {
+        .Some(h) => if h > 0.0 { .Some(h) } else { .None },
+        .None => match json_pointer(v, ["screen", "height"]) {
+            .Some(sv) => match json_as_f64(sv) { .Some(h) => if h > 0.0 { .Some(h) } else { .None }, .None => .None },
+            .None => match json_pointer(v, ["frame", "height"]) {
+                .Some(fv) => match json_as_f64(fv) { .Some(h) => if h > 0.0 { .Some(h) } else { .None }, .None => .None },
+                .None => .None,
+            }
+        }
+    }
+    let point_height = (ph_opt ?? 932.0).to_f32()
+
+    let nodes: Vec<iosmux.core.AxNode> = []
+    flatten_ui_tree(v, mut nodes)
+
+    iosmux.core.AxSnapshot {
+        source: .VphoneUiTree,
+        point_width,
+        point_height,
+        front_bundle_id,
+        nodes: move nodes,
+    }.finalize()
+}
+
+// -----------------------------------------------------------------------------
+// IosDriver Interface Methods on VphoneDriver
+// -----------------------------------------------------------------------------
+
+pub fn VphoneDriver.id(d: VphoneDriver) -> str {
+    d.cfg.id.clone()
+}
+
+pub fn VphoneDriver.kind(_d: VphoneDriver) -> iosmux.core.DeviceKind {
+    .Vphone
+}
+
+pub fn VphoneDriver.host_name(d: VphoneDriver) -> Option<str> {
+    d.cfg.host.clone()
+}
+
+pub fn VphoneDriver.capabilities(d: VphoneDriver) -> iosmux.core.DriverCapabilities {
+    iosmux.core.DriverCapabilities {
+        supports_source_build: false,
+        supports_arm64_ipa: true,
+        supports_simulator_app: false,
+        native_ax_tree: true,
+        instant_appearance: false,
+        deterministic_status_bar: false,
+        fast_resume: d.cfg.qmp_socket is .Some(_),
+        split_view: false,
+        zero_wda: true,
+    }
+}
+
+pub fn VphoneDriver.health_check(
+    d: VphoneDriver,
+) -> iosmux.core.HealthReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let details: Vec<str> = []
+    let cli_ok = try {
+        let _ = run_vphone_cli(d, ["--version"])?
+        true
+    } catch {
+        _ => false
+    }
+    let cli_name = vphone_cli_bin(d)
+    let cli_state = if cli_ok { "ok" } else { "missing" }
+    details.push("vphone_cli($cli_name)=$cli_state")
+
+    if vphone_qmp(d) is .Some(qmp) {
+        if std.sys.Fs.exists(qmp.socket_path) ?? false {
+            let qmp_res: Result<std.json.Value, iosmux.core.IosmuxError> = try {
+                .Ok(qmp.execute("query-status")?)
+            } catch {
+                e => .Err(e)
+            }
+            match qmp_res {
+                .Ok(v) => {
+                    let running = match json_pointer(v, ["return", "running"]) {
+                        .Some(rv) => json_as_bool(rv) ?? false,
+                        .None => false,
+                    }
+                    let state = match json_pointer(v, ["return", "status"]) {
+                        .Some(sv) => match json_as_str(sv) { .Some(s) => s, .None => "unknown" },
+                        .None => "unknown",
+                    }
+                    details.push("qmp_status=$state")
+                    return iosmux.core.HealthReport {
+                        device_id: d.cfg.id.clone(),
+                        kind: .Vphone,
+                        status: if running { .Ready } else { .Parked },
+                        summary: "vphone QEMU VM $state (QMP connected)",
+                        details: move details,
+                        checked_at: iosmux.core.now_rfc3339_utc(),
+                    }
+                }
+                .Err(e) => {
+                    details.push("qmp_error=${e.to_string()}")
+                }
+            }
+        } else {
+            details.push("qmp_socket=${qmp.socket_path} (not running)")
+        }
+    }
+
+    iosmux.core.HealthReport {
+        device_id: d.cfg.id.clone(),
+        kind: .Vphone,
+        status: .Parked,
+        summary: "vphone QEMU VM offline (idle)",
+        details: move details,
+        checked_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn VphoneDriver.prepare(
+    d: VphoneDriver,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if vphone_qmp(d) is .Some(qmp) {
+        if std.sys.Fs.exists(qmp.socket_path) ?? false {
+            let _ = try { let _ = qmp.execute("cont")? } catch { _ => () }
+        }
+    }
+    let _ = try {
+        let _ = run_vphone_cli(d, ["accessibility", "set", "--enabled", "true"])?
+    } catch { _ => () }
+}
+
+pub fn VphoneDriver.install(
+    d: VphoneDriver,
+    artifact: iosmux.core.AppArtifact,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match artifact {
+        .BundleId { id } => id.clone(),
+        .IpaFile { path } => {
+            let out = run_vphone_cli(d, ["install", path.clone()])?
+            let .Some(bid) = extract_bundle_id(out) else {
+                let head = iosmux.core.take_chars(out.trim(), 200u64)
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "vphone install",
+                    detail: "could not extract a valid bundle ID from `vphone-cli install` output: $head",
+                }
+            }
+            if d.cfg.pregrant_tcc {
+                let sql = VphoneDriver.tcc_pregrant_sql(bid)
+                if !sql.is_empty() {
+                    let _ = try {
+                        let _ = run_vphone_cli(
+                            d,
+                            ["shell", "sqlite3", "/private/var/mobile/Library/TCC/TCC.db", sql],
+                        )?
+                    } catch { _ => () }
+                }
+            }
+            bid
+        }
+        _ => fail iosmux.core.IosmuxError.Unsupported {
+            driver: d.cfg.id.clone(),
+            op: "install(${artifact.describe()})",
+        },
+    }
+}
+
+pub fn VphoneDriver.open(
+    d: VphoneDriver,
+    bundle_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let _ = run_vphone_cli(d, ["launch", bundle_id.clone()])?
+}
+
+pub fn VphoneDriver.terminate(
+    d: VphoneDriver,
+    bundle_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let _ = try { let _ = run_vphone_cli(d, ["terminate", bundle_id.clone()])? } catch { _ => () }
+}
+
+pub fn VphoneDriver.snapshot_ax(
+    d: VphoneDriver,
+) -> iosmux.core.AxSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let raw = run_vphone_cli(d, ["ui", "tree", "--json"])?
+    parse_vphone_ax_snapshot(raw)?
+}
+
+pub fn VphoneDriver.screenshot(
+    d: VphoneDriver,
+    out_path: str,
+) -> iosmux.core.FrameMeta needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if std.path.parent_view(out_path) is .Some(pv) {
+        if !pv.is_empty() {
+            let pdir: str = ""
+            pdir.push(pv)
+            try { std.sys.Fs.make_dir_all(pdir)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    fail iosmux.core.IosmuxError.Io { msg: "failed to create screenshot dir `$pdir`: $kind" }
+                }
+            }
+        }
+    }
+    let _ = run_vphone_cli(d, ["screenshot", out_path.clone()])?
+    let st = try { std.sys.Fs.stat(out_path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail iosmux.core.IosmuxError.CommandFailed {
+                cmd: "${d.cfg.id}:screenshot",
+                stderr: "screenshot output `$out_path` was not created: $kind",
+            }
+        }
+    }
+    let bytes = st.len
+    if bytes == 0u64 {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "${d.cfg.id}:screenshot",
+            stderr: "screenshot output `$out_path` is empty (0 bytes)",
+        }
+    }
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(out_path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if raw_opt is .Some(raw_bytes) {
+        if image.probe(raw_bytes.view_of(), image.Caps {}) is .Some(hdr) {
+            width = hdr.w
+            height = hdr.h
+        }
+    }
+    iosmux.core.FrameMeta {
+        path: out_path.clone(),
+        width,
+        height,
+        bytes,
+        captured_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn VphoneDriver.screenshot_rgb(
+    d: VphoneDriver,
+) -> Option<iosmux.core.RgbFrame> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    // Fast path: QEMU QMP `screendump` outputs raw uncompressed PPM P6 directly from
+    // the guest framebuffer (~15-40ms), avoiding PNG compression + vphone-cli spawn.
+    if vphone_qmp(d) is .Some(qmp) {
+        if std.sys.Fs.exists(qmp.socket_path) ?? false {
+            let ppm_path = unique_vphone_temp_path("ppm")
+            let args_b = std.json.object()
+            args_b.push("filename", iosmux.core.json_str(ppm_path))
+            args_b.push("format", iosmux.core.json_str("ppm"))
+            let dump_ok = try {
+                let _ = qmp.execute_with_args("screendump", .Some(args_b.finish()))?
+                true
+            } catch {
+                _ => false
+            }
+            if dump_ok && (std.sys.Fs.exists(ppm_path) ?? false) {
+                let raw_res: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(ppm_path)?) } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                try { std.sys.Fs.remove(ppm_path)? } catch { std.sys.IoError { .. } => () }
+                if raw_res is .Some(raw_ppm) {
+                    let parsed: Option<iosmux.core.RgbFrame> = try {
+                        .Some(parse_ppm_p6_to_rgb(raw_ppm.view_of())?)
+                    } catch {
+                        _ => .None
+                    }
+                    if parsed is .Some(frame) {
+                        return .Some(frame)
+                    }
+                }
+            } else {
+                try { std.sys.Fs.remove(ppm_path)? } catch { std.sys.IoError { .. } => () }
+            }
+        }
+    }
+
+    // Fallback: capture via `vphone-cli screenshot` and decode in-memory.
+    let tmp_png = unique_vphone_temp_path("png")
+    let cli_ok = try {
+        let _ = run_vphone_cli(d, ["screenshot", tmp_png.clone()])?
+        true
+    } catch {
+        _ => false
+    }
+    if !cli_ok {
+        try { std.sys.Fs.remove(tmp_png)? } catch { std.sys.IoError { .. } => () }
+        return .None
+    }
+    let bytes = try { std.sys.Fs.read(tmp_png)? } catch {
+        std.sys.IoError { kind, .. } => {
+            try { std.sys.Fs.remove(tmp_png)? } catch { std.sys.IoError { .. } => () }
+            fail iosmux.core.IosmuxError.Io { msg: "failed to read temporary screenshot `$tmp_png`: $kind" }
+        }
+    }
+    try { std.sys.Fs.remove(tmp_png)? } catch { std.sys.IoError { .. } => () }
+
+    let img = try { image.decode(bytes.view_of(), image.Caps {})? } catch {
+        image.Error.Malformed => fail iosmux.core.IosmuxError.Parse { context: "vphone screenshot_rgb decode", detail: "malformed image data" }
+        image.Error.Unsupported => fail iosmux.core.IosmuxError.Parse { context: "vphone screenshot_rgb decode", detail: "unsupported image format" }
+        image.Error.PixelLimit { w, h } => fail iosmux.core.IosmuxError.Parse { context: "vphone screenshot_rgb decode", detail: "image pixel limit exceeded (${w}x${h})" }
+    }
+    let npix = img.w.to_u64() * img.h.to_u64()
+    let rgb: Vec<u8> = Vec.with_capacity<u8>(npix * 3u64)
+    if img.pixels.len() >= npix * 4u64 {
+        for i in 0u64..npix {
+            let off = i * 4u64
+            rgb.push(img.pixels[off])
+            rgb.push(img.pixels[off + 1u64])
+            rgb.push(img.pixels[off + 2u64])
+        }
+    } else if img.pixels.len() >= npix * 3u64 {
+        for i in 0u64..(npix * 3u64) {
+            rgb.push(img.pixels[i])
+        }
+    }
+    .Some(iosmux.core.RgbFrame {
+        width: img.w,
+        height: img.h,
+        rgb: move rgb,
+    })
+}
+
+pub fn VphoneDriver.tap(
+    d: VphoneDriver,
+    x: f32,
+    y: f32,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let _ = run_vphone_cli(d, ["input", "tap", fmt_f32_1(x), fmt_f32_1(y)])?
+}
+
+pub fn VphoneDriver.tap_target(
+    d: VphoneDriver,
+    target: iosmux.core.TapTarget,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match target {
+        .Point { x, y } => d.tap(x, y)?,
+        .Ref { .. } | .Text { .. } => {
+            let snap = d.snapshot_ax()?
+            let .Some(node) = snap.resolve_target(target) else {
+                fail iosmux.core.IosmuxError.CommandFailed {
+                    cmd: "${d.cfg.id}:tap_target",
+                    stderr: "target not found in current AX tree",
+                }
+            }
+            if node.occluded {
+                let under_s = match node.under {
+                    .Some(u) => u.clone(),
+                    .None => "an overlapping overlay",
+                }
+                fail iosmux.core.IosmuxError.CommandFailed {
+                    cmd: "${d.cfg.id}:tap_target",
+                    stderr: "target \"${node.label}\" is occluded by $under_s",
+                }
+            }
+            let pt = node.tap_point()
+            d.tap(pt.0, pt.1)?
+        }
+    }
+}
+
+pub fn VphoneDriver.scroll(
+    d: VphoneDriver,
+    dir: iosmux.core.ScrollDir,
+    distance_ratio: f32,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let coords = scroll_swipe_coords(dir, distance_ratio)
+    let _ = run_vphone_cli(
+        d,
+        [
+            "input",
+            "swipe",
+            fmt_i32(coords.0),
+            fmt_i32(coords.1),
+            fmt_i32(coords.2),
+            fmt_i32(coords.3),
+        ],
+    )?
+}
+
+pub fn VphoneDriver.set_appearance(
+    d: VphoneDriver,
+    mode: iosmux.core.Appearance,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let m = mode.as_str()
+    let _ = run_vphone_cli(d, ["appearance", m])?
+}
+
+pub fn VphoneDriver.park(
+    d: VphoneDriver,
+) needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if d.cfg.park_with_qmp_stop {
+        if vphone_qmp(d) is .Some(qmp) {
+            if std.sys.Fs.exists(qmp.socket_path) ?? false {
+                let _ = qmp.execute("stop")?
+            }
+        }
+    }
+}
+
+pub fn VphoneDriver.force_stop(
+    d: VphoneDriver,
+) needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if vphone_qmp(d) is .Some(qmp) {
+        if std.sys.Fs.exists(qmp.socket_path) ?? false {
+            let _ = qmp.execute("quit")?
+        }
+    }
+}
+
+pub fn VphoneDriver.on_lease_acquired(_d: VphoneDriver, _owner: str, _ttl_secs: u64, _reason: str) {}
+pub fn VphoneDriver.on_lease_renewed(_d: VphoneDriver, _owner: str, _ttl_secs: u64) {}
+pub fn VphoneDriver.on_lease_released(_d: VphoneDriver, _owner: str) {}
+
+pub fn VphoneDriver.type_text(
+    d: VphoneDriver,
+    text: str,
+    secret: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let sec_opt: Option<str> = if secret { .Some(text.clone()) } else { .None }
+    let _ = run_vphone_cli_inner(d, ["type", "--", text.clone()], sec_opt)?
+}
+
+pub fn VphoneDriver.press_key(
+    d: VphoneDriver,
+    key: iosmux.core.KeyAction,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match key {
+        .Home => run_key_with_fallback(d, ["home"], ["hid", "home"])?,
+        .Enter => run_key_with_fallback(d, ["input", "key", "enter"], ["hid", "key", "enter"])?,
+        .Escape => run_key_with_fallback(d, ["input", "key", "escape"], ["hid", "key", "escape"])?,
+        .Delete => run_key_with_fallback(d, ["input", "key", "delete"], ["hid", "key", "delete"])?,
+        .Tab => run_key_with_fallback(d, ["input", "key", "tab"], ["hid", "key", "tab"])?,
+        .Back => d.edge_swipe(.BackEdge)?,
+        .Named { name } => fail iosmux.core.IosmuxError.Unsupported {
+            driver: d.cfg.id.clone(),
+            op: "press_key($name)",
+        },
+    }
+}
+
+pub fn VphoneDriver.open_url(
+    d: VphoneDriver,
+    url: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let _ = run_vphone_cli(d, ["open-url", "--", url.clone()])?
+}
+
+pub fn VphoneDriver.wait_still(
+    d: VphoneDriver,
+    timeout_secs: u32,
+) -> iosmux.core.SettleResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let budget: u64 = if timeout_secs < 1u32 { 1u64 } else { timeout_secs.to_u64() }
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let deadline_ns = start_ns + (budget * 1_000_000_000u64).to_i64()
+    let last_rev: Option<str> = .None
+    let stable_count: u64 = 0u64
+    let moved = false
+
+    while iosmux.sys.now_monotonic_ns() < deadline_ns {
+        let snap = d.snapshot_ax()?
+        let same = match last_rev {
+            .Some(prev) => prev == snap.rev,
+            .None => false,
+        }
+        if same {
+            stable_count += 1u64
+        } else {
+            if last_rev is .Some(_) {
+                moved = true
+            }
+            last_rev = .Some(snap.rev.clone())
+            stable_count = 1u64
+        }
+        if stable_count >= 3u64 {
+            let now_ns = iosmux.sys.now_monotonic_ns()
+            let elapsed_ms = if now_ns > start_ns { ((now_ns - start_ns) / 1_000_000i64).to_u64() } else { 0u64 }
+            let rev_s = match last_rev { .Some(r) => r, .None => "" }
+            return iosmux.core.SettleResult {
+                moved,
+                settled: true,
+                elapsed_ms,
+                detail: "AX rev $rev_s stable for $stable_count consecutive polls",
+            }
+        }
+        let now_ns = iosmux.sys.now_monotonic_ns()
+        if now_ns < deadline_ns {
+            let rem_ms = ((deadline_ns - now_ns) / 1_000_000i64).to_u64()
+            let sleep_t = if rem_ms < 250u64 { rem_ms } else { 250u64 }
+            if sleep_t > 0u64 {
+                iosmux.sys.sleep_ms(sleep_t)
+            }
+        }
+    }
+
+    let end_ns = iosmux.sys.now_monotonic_ns()
+    let elapsed_ms = if end_ns > start_ns { ((end_ns - start_ns) / 1_000_000i64).to_u64() } else { 0u64 }
+    iosmux.core.SettleResult {
+        moved,
+        settled: false,
+        elapsed_ms,
+        detail: "timed out after ${budget}s waiting for vphone UI to settle",
+    }
+}
+
+pub fn VphoneDriver.logs(
+    d: VphoneDriver,
+    bundle_id: Option<str>,
+    lines: u64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let lim = if lines < 1u64 { 1u64 } else { lines }
+    let args: Vec<str> = ["syslog", "--lines", fmt_u64(lim)]
+    if bundle_id is .Some(b) {
+        let t = b.trim()
+        if !t.is_empty() {
+            args.push("--process")
+            args.push(t)
+        }
+    }
+    let out = run_vphone_cli(d, args)?
+    out.trim_end()
+}
+
+pub fn VphoneDriver.recover(
+    d: VphoneDriver,
+) -> iosmux.core.RecoverResult needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let .Some(qmp) = vphone_qmp(d) else {
+        let elapsed = ((iosmux.sys.now_monotonic_ns() - start_ns) / 1_000_000i64).to_u64()
+        return iosmux.core.RecoverResult {
+            recovered: false,
+            method: "qmp",
+            elapsed_ms: elapsed,
+            detail: "no qmp_socket configured for vphone device",
+        }
+    }
+    if !(std.sys.Fs.exists(qmp.socket_path) ?? false) {
+        let elapsed = ((iosmux.sys.now_monotonic_ns() - start_ns) / 1_000_000i64).to_u64()
+        return iosmux.core.RecoverResult {
+            recovered: false,
+            method: "qmp",
+            elapsed_ms: elapsed,
+            detail: "qmp socket ${qmp.socket_path} does not exist (VM offline)",
+        }
+    }
+
+    let status_val = qmp.execute("query-status")?
+    let running = match json_pointer(status_val, ["return", "running"]) {
+        .Some(rv) => json_as_bool(rv) ?? false,
+        .None => false,
+    }
+    let state = match json_pointer(status_val, ["return", "status"]) {
+        .Some(sv) => match json_as_str(sv) { .Some(s) => s, .None => "unknown" },
+        .None => "unknown",
+    }
+
+    if running {
+        let elapsed = ((iosmux.sys.now_monotonic_ns() - start_ns) / 1_000_000i64).to_u64()
+        return iosmux.core.RecoverResult {
+            recovered: true,
+            method: "qmp:query-status",
+            elapsed_ms: elapsed,
+            detail: "vphone VM already running (status=$state)",
+        }
+    }
+
+    let _ = qmp.execute("cont")?
+    let elapsed = ((iosmux.sys.now_monotonic_ns() - start_ns) / 1_000_000i64).to_u64()
+    iosmux.core.RecoverResult {
+        recovered: true,
+        method: "qmp:cont",
+        elapsed_ms: elapsed,
+        detail: "resumed paused vphone VM from status=$state via QMP cont",
+    }
+}
+
+pub fn VphoneDriver.drag(
+    d: VphoneDriver,
+    from: iosmux.core.TapTarget,
+    to: iosmux.core.TapTarget,
+    _hold_ms: u64,
+    duration_ms: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let from_is_pt = from is .Point { .. }
+    let to_is_pt = to is .Point { .. }
+    let snap_opt: Option<iosmux.core.AxSnapshot> = if !from_is_pt || !to_is_pt {
+        .Some(d.snapshot_ax()?)
+    } else {
+        .None
+    }
+    let pt1: (f32, f32) = match from {
+        .Point { x, y } => (x, y),
+        _ => {
+            let .Some(s) = snap_opt else {
+                fail iosmux.core.IosmuxError.CommandFailed {
+                    cmd: "${d.cfg.id}:drag",
+                    stderr: "from target not found in vphone AX tree",
+                }
+            }
+            let .Some(n) = s.resolve_target(from) else {
+                fail iosmux.core.IosmuxError.CommandFailed {
+                    cmd: "${d.cfg.id}:drag",
+                    stderr: "from target not found in vphone AX tree",
+                }
+            }
+            n.tap_point()
+        }
+    }
+    let pt2: (f32, f32) = match to {
+        .Point { x, y } => (x, y),
+        _ => {
+            let .Some(s) = snap_opt else {
+                fail iosmux.core.IosmuxError.CommandFailed {
+                    cmd: "${d.cfg.id}:drag",
+                    stderr: "to target not found in vphone AX tree",
+                }
+            }
+            let .Some(n) = s.resolve_target(to) else {
+                fail iosmux.core.IosmuxError.CommandFailed {
+                    cmd: "${d.cfg.id}:drag",
+                    stderr: "to target not found in vphone AX tree",
+                }
+            }
+            n.tap_point()
+        }
+    }
+    let dur = if duration_ms < 50u64 { 50u64 } else { duration_ms }
+    let _ = run_vphone_cli(
+        d,
+        [
+            "input",
+            "swipe",
+            fmt_f32_1(pt1.0),
+            fmt_f32_1(pt1.1),
+            fmt_f32_1(pt2.0),
+            fmt_f32_1(pt2.1),
+            "--duration",
+            fmt_u64(dur),
+        ],
+    )?
+}
+
+pub fn VphoneDriver.long_press(
+    d: VphoneDriver,
+    target: iosmux.core.TapTarget,
+    duration_ms: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let pt: (f32, f32) = match target {
+        .Point { x, y } => (x, y),
+        _ => {
+            let snap = d.snapshot_ax()?
+            let .Some(node) = snap.resolve_target(target) else {
+                fail iosmux.core.IosmuxError.CommandFailed {
+                    cmd: "${d.cfg.id}:long_press",
+                    stderr: "target not found in vphone AX tree",
+                }
+            }
+            node.tap_point()
+        }
+    }
+    let xs = fmt_f32_1(pt.0)
+    let ys = fmt_f32_1(pt.1)
+    let dur = if duration_ms < 100u64 { 100u64 } else { duration_ms }
+    let dur_s = fmt_u64(dur)
+    run_key_with_fallback(
+        d,
+        ["input", "long-press", xs.clone(), ys.clone(), dur_s.clone()],
+        ["input", "swipe", xs.clone(), ys.clone(), xs, ys, "--duration", dur_s],
+    )?
+}
+
+pub fn VphoneDriver.edge_swipe(
+    d: VphoneDriver,
+    edge: iosmux.core.EdgeSwipeKind,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let coords = edge_swipe_coords(edge)
+    let _ = run_vphone_cli(
+        d,
+        [
+            "input",
+            "swipe",
+            fmt_i32(coords.0),
+            fmt_i32(coords.1),
+            fmt_i32(coords.2),
+            fmt_i32(coords.3),
+        ],
+    )?
+}
+
+pub fn VphoneDriver.app_state(
+    d: VphoneDriver,
+    bundle_id: Option<str>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let qmp_running: Option<bool> = .None
+    let qmp_status: Option<str> = .None
+    if vphone_qmp(d) is .Some(qmp) {
+        if std.sys.Fs.exists(qmp.socket_path) ?? false {
+            let res: Option<std.json.Value> = try { .Some(qmp.execute("query-status")?) } catch { _ => .None }
+            if res is .Some(v) {
+                if json_pointer(v, ["return", "running"]) is .Some(rv) {
+                    qmp_running = json_as_bool(rv)
+                }
+                if json_pointer(v, ["return", "status"]) is .Some(sv) {
+                    qmp_status = json_as_str(sv)
+                }
+            }
+        }
+    }
+    let front: Option<str> = try {
+        let snap = d.snapshot_ax()?
+        snap.front_bundle_id
+    } catch {
+        _ => .None
+    }
+
+    let b = std.json.object()
+    b.push("running", match qmp_running { .Some(v) => std.json.Value.Bool { value: v }, .None => std.json.Value.Null })
+    b.push("qmp_status", match qmp_status { .Some(s) => iosmux.core.json_str(s), .None => std.json.Value.Null })
+    b.push("foreground_bundle_id", match front { .Some(s) => iosmux.core.json_str(s), .None => std.json.Value.Null })
+    if bundle_id is .Some(raw_bid) {
+        let bid = raw_bid.trim()
+        if !bid.is_empty() {
+            b.push("queried_bundle_id", iosmux.core.json_str(bid))
+            let is_fg = match front { .Some(f) => f == bid, .None => false }
+            b.push("is_foreground", std.json.Value.Bool { value: is_fg })
+        }
+    }
+    b.finish()
+}
+
+pub fn VphoneDriver.file_push(
+    d: VphoneDriver,
+    local: str,
+    remote: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let remote_s = remote.trim()
+    if local.trim().is_empty() || remote_s.is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "file_push requires non-empty local and remote paths",
+        }
+    }
+    let _ = run_vphone_cli(d, ["push", "--", local.clone(), remote_s])?
+}
+
+pub fn VphoneDriver.file_pull(
+    d: VphoneDriver,
+    remote: str,
+    local: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let remote_s = remote.trim()
+    if remote_s.is_empty() || local.trim().is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "file_pull requires non-empty remote and local paths",
+        }
+    }
+    if std.path.parent_view(local) is .Some(pv) {
+        if !pv.is_empty() {
+            let pdir: str = ""
+            pdir.push(pv)
+            try { std.sys.Fs.make_dir_all(pdir)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    fail iosmux.core.IosmuxError.Io { msg: "failed to create parent dir `$pdir`: $kind" }
+                }
+            }
+        }
+    }
+    let _ = run_vphone_cli(d, ["pull", "--", remote_s, local.clone()])?
+}
+
+pub fn VphoneDriver.crashes(
+    d: VphoneDriver,
+    process_or_bundle: Option<str>,
+    limit: u64,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let raw = run_vphone_cli(
+        d,
+        ["shell", "ls", "-1t", "/private/var/mobile/Library/Logs/CrashReporter"],
+    )?
+    let needle: Option<str> = match process_or_bundle {
+        .Some(p) => {
+            let t = p.trim()
+            if t.is_empty() { .None } else { .Some(iosmux.core.ascii_lower(t)) }
+        }
+        .None => .None,
+    }
+    let lim = if limit < 1u64 { 1u64 } else { limit }
+    let items: Vec<std.json.Value> = []
+    for line in raw.lines() {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        let matched = match needle {
+            .Some(n) => iosmux.core.ascii_lower(l).contains(n),
+            .None => true,
+        }
+        if matched {
+            items.push(iosmux.core.json_str(l))
+            if items.len() >= lim { break }
+        }
+    }
+    let b = std.json.object()
+    b.push("ok", std.json.Value.Bool { value: true })
+    b.push("count", std.json.Value.from_u64(items.len()))
+    b.push("crashes", iosmux.core.json_arr(items))
+    b.finish()
+}
+
+pub fn VphoneDriver.set_orientation(
+    d: VphoneDriver,
+    orientation: iosmux.core.DeviceOrientation,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let label = match orientation {
+        .Portrait => "portrait",
+        .PortraitUpsideDown => "portrait-upside-down",
+        .LandscapeLeft => "landscape-left",
+        .LandscapeRight => "landscape-right",
+    }
+    let _ = run_vphone_cli(d, ["orientation", label])?
+}
+
+pub fn VphoneDriver.privacy(
+    d: VphoneDriver,
+    action: iosmux.core.PrivacyAction,
+    service: str,
+    bundle_id: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let sql = build_tcc_privacy_sql(action, service, bundle_id)?
+    let _ = run_vphone_cli(
+        d,
+        ["shell", "sqlite3", "/private/var/mobile/Library/TCC/TCC.db", sql],
+    )?
+}
+
+pub fn VphoneDriver.list_apps(
+    d: VphoneDriver,
+) -> Vec<iosmux.core.InstalledApp> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let raw = run_vphone_cli(d, ["apps", "--json"])?
+    parse_vphone_apps_json(raw)?
+}
+
+pub fn VphoneDriver.uninstall(
+    d: VphoneDriver,
+    bundle_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let trimmed = bundle_id.trim()
+    if !is_valid_bundle_id(trimmed) {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid bundle_id `$bundle_id` for uninstall",
+        }
+    }
+    let _ = run_vphone_cli(d, ["uninstall", trimmed])?
+}
+
+pub fn VphoneDriver.clipboard_set(
+    d: VphoneDriver,
+    text: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let _ = run_vphone_cli(d, ["clipboard", "set", "--", text.clone()])?
+}
+
+pub fn VphoneDriver.clipboard_get(
+    d: VphoneDriver,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let out = run_vphone_cli(d, ["clipboard", "get"])?
+    if iosmux.core.strip_suffix_str(out, "\r\n") is .Some(s) {
+        return s
+    }
+    if iosmux.core.strip_suffix_str(out, "\n") is .Some(s) {
+        return s
+    }
+    out
+}
+
+pub fn VphoneDriver.hardware_action(
+    d: VphoneDriver,
+    action: iosmux.core.HardwareAction,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let button = match action {
+        .Lock | .Side => "lock",
+        .VolumeUp => "volume-up",
+        .VolumeDown => "volume-down",
+        .Mute => "mute",
+        .Siri => "siri",
+        .AppSwitcher => "app-switcher",
+        .Shake => fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "hardware_action(shake)" },
+        .MemoryWarning => fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "hardware_action(memory_warning)" },
+        .ActionButton => fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "hardware_action(action_button)" },
+        .Wallet => fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "hardware_action(wallet)" },
+    }
+    let _ = run_vphone_cli(d, ["button", button])?
+}
+
+pub fn VphoneDriver.set_location(
+    d: VphoneDriver,
+    spec: iosmux.core.LocationSpec,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match spec {
+        .Point { lat, lon } => {
+            if !std.f64.is_finite(lat)
+                || !std.f64.is_finite(lon)
+                || lat < -90.0
+                || lat > 90.0
+                || lon < -180.0
+                || lon > 180.0
+            {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "invalid GPS coordinates (${fmt_f64_plain(lat)}, ${fmt_f64_plain(lon)})",
+                }
+            }
+            let _ = run_vphone_cli(
+                d,
+                ["location", "set", fmt_f64_plain(lat), fmt_f64_plain(lon)],
+            )?
+        }
+        .Clear => {
+            let _ = run_vphone_cli(d, ["location", "clear"])?
+        }
+        .Scenario { name } => fail iosmux.core.IosmuxError.Unsupported {
+            driver: d.cfg.id.clone(),
+            op: "set_location(scenario:$name)",
+        },
+        .Route { .. } => fail iosmux.core.IosmuxError.Unsupported {
+            driver: d.cfg.id.clone(),
+            op: "set_location(route)",
+        },
+    }
+}
+
+pub fn VphoneDriver.fill_form(
+    d: VphoneDriver,
+    fields: Vec<(str, str)>,
+    submit: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    for pair in fields {
+        let target_label = pair.0
+        let value = pair.1
+        if target_label.starts_with("@") {
+            let target = iosmux.core.TapTarget.Ref { ref_id: target_label.clone() }
+            let secret_from_ax = try {
+                let snap = d.snapshot_ax()?
+                match snap.resolve_target(target) {
+                    .Some(node) => node.is_secure || iosmux.core.is_secure_role_or_label(node.role, node.label),
+                    .None => false,
+                }
+            } catch {
+                _ => false
+            }
+            d.tap_target(target)?
+            d.type_text(value, secret_from_ax)?
+        } else {
+            let target = iosmux.core.TapTarget.Text { query: target_label.clone() }
+            let is_sec = iosmux.core.is_secure_role_or_label("", target_label)
+            d.tap_target(target)?
+            d.type_text(value, is_sec)?
+        }
+    }
+    if submit {
+        d.press_key(.Enter)?
+    }
+}
+
+pub fn VphoneDriver.launch_app(
+    d: VphoneDriver,
+    bundle_id: str,
+    opts: iosmux.core.LaunchOptions,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if !opts.args.is_empty() || !opts.env.is_empty() {
+        fail iosmux.core.IosmuxError.Unsupported {
+            driver: d.cfg.id.clone(),
+            op: "launch_app (args/env)",
+        }
+    }
+    if opts.terminate_running {
+        let _ = try { d.terminate(bundle_id)? } catch { _ => () }
+    }
+    d.open(bundle_id)?
+}
+
+pub fn VphoneDriver.ax_audit(
+    d: VphoneDriver,
+    _dynamic_type: bool,
+) -> iosmux.core.audit.AxAuditReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let snap = d.snapshot_ax()?
+    iosmux.core.audit.audit_ax_snapshot(snap)
+}
+
+pub fn VphoneDriver.key_combo(
+    d: VphoneDriver,
+    keys: Vec<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let parts: Vec<str> = []
+    for k in keys {
+        let t = iosmux.core.ascii_lower(k.trim())
+        if !t.is_empty() {
+            parts.push(t)
+        }
+    }
+    if parts.is_empty() {
+        fail iosmux.core.IosmuxError.Config { msg: "key_combo requires at least one key" }
+    }
+    let combo: str = ""
+    for i in 0u64..parts.len() {
+        if i > 0u64 { combo.push("+") }
+        combo.push(parts[i])
+    }
+    d.press_key(.Named { name: combo })?
+}
+
+// -----------------------------------------------------------------------------
+// Unsupported IosDriver Extra Operations (Concrete Uniform Surface)
+// -----------------------------------------------------------------------------
+
+pub fn VphoneDriver.stream_command(d: VphoneDriver, _port: Option<u16>) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "stream" }
+}
+
+pub fn VphoneDriver.pinch(d: VphoneDriver, _cx: f32, _cy: f32, _r1: f32, _r2: f32, _duration_ms: u64) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "pinch" }
+}
+
+pub fn VphoneDriver.set_value(d: VphoneDriver, _target: iosmux.core.TapTarget, _value: str) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_value" }
+}
+
+pub fn VphoneDriver.set_content_size(d: VphoneDriver, _size: iosmux.core.DynamicTypeSize) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_content_size" }
+}
+
+pub fn VphoneDriver.set_a11y_settings(d: VphoneDriver, _settings: iosmux.core.A11ySettings) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_a11y_settings" }
+}
+
+pub fn VphoneDriver.set_locale(d: VphoneDriver, _language: Option<str>, _locale: Option<str>, _timezone: Option<str>) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_locale" }
+}
+
+pub fn VphoneDriver.set_status_bar(d: VphoneDriver, _spec: iosmux.core.StatusBarSpec) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_status_bar" }
+}
+
+pub fn VphoneDriver.biometric(d: VphoneDriver, _action: iosmux.core.BiometricAction, _kind: iosmux.core.BiometricKind) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "biometric" }
+}
+
+pub fn VphoneDriver.push_notification(d: VphoneDriver, _bundle_id: str, _payload: std.json.Value) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "push_notification" }
+}
+
+pub fn VphoneDriver.keychain_reset(d: VphoneDriver) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "keychain_reset" }
+}
+
+pub fn VphoneDriver.add_media(d: VphoneDriver, _paths: Vec<str>) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "add_media" }
+}
+
+pub fn VphoneDriver.record_video(d: VphoneDriver, _action: iosmux.core.RecordAction) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "record_video" }
+}
+
+pub fn VphoneDriver.profile_fps(d: VphoneDriver, _duration_secs: f64) -> iosmux.core.FpsProfileReport fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "profile_fps" }
+}
+
+pub fn VphoneDriver.network_ctl(d: VphoneDriver, _action: iosmux.core.NetworkAction) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "network_ctl" }
+}
+
+pub fn VphoneDriver.sensor_ctl(d: VphoneDriver, _action: iosmux.core.SensorAction) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "sensor_ctl" }
+}
+
+pub fn VphoneDriver.clone_device(d: VphoneDriver, _new_name: str) -> str fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "clone_device" }
+}
+
+pub fn VphoneDriver.erase_device(d: VphoneDriver) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "erase_device" }
+}
+
+pub fn VphoneDriver.defaults_read(d: VphoneDriver, _bundle_id: str, _key: Option<str>) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "defaults_read" }
+}
+
+pub fn VphoneDriver.defaults_write(d: VphoneDriver, _bundle_id: str, _key: str, _value: str, _value_type: Option<str>) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "defaults_write" }
+}
+
+pub fn VphoneDriver.defaults_delete(d: VphoneDriver, _bundle_id: str, _key: str) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "defaults_delete" }
+}
+
+pub fn VphoneDriver.trust_cert(d: VphoneDriver, _cert_path: str) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "trust_cert" }
+}
+
+pub fn VphoneDriver.set_condition(d: VphoneDriver, _cond: iosmux.core.DeviceCondition) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_condition" }
+}
+
+pub fn VphoneDriver.handle_alert(d: VphoneDriver, _action: str, _label: Option<str>, _confirm_risky: bool) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "handle_alert" }
+}
+
+pub fn VphoneDriver.ax_action(d: VphoneDriver, _target: iosmux.core.TapTarget, _action: str) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "ax_action" }
+}

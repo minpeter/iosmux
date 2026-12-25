@@ -1,0 +1,280 @@
+namespace iosmux.core.simbox
+
+pub const DEFAULT_TIMEOUT_SECS: u64 = 120u64
+
+@derive(std.Eq, std.Json)
+pub struct SimboxCommandResult {
+    pub ok: bool,
+    pub command: str,
+    pub exit_code: i32,
+    pub elapsed_ms: u64,
+    pub stdout: str,
+    pub stderr: str,
+    @std.Json(omit_empty: true)
+    pub json: Option<std.json.Value> = .None,
+}
+
+/// Resolve the `simbox` binary path (explicit override or `SIMBOX_BIN` or `"simbox"`).
+pub fn resolve_simbox_bin(explicit: Option<str>) -> str needs { std.sys.Env } {
+    if explicit is .Some(b) {
+        let t = b.trim()
+        if !t.is_empty() { return b.clone() }
+    }
+    if std.sys.Env.var("SIMBOX_BIN") is .Some(env_b) {
+        if !env_b.trim().is_empty() { return env_b }
+    }
+    "simbox"
+}
+
+/// Build environment overrides for `simbox` invocations for a known (or unknown) `x86sim` version.
+///
+/// Enforces `X86SIM_A64_JITCACHE_AUTOSAVE=0` + `X86SIM_A64_AOT_LIVE=0` on `x86sim < 0.19.1`
+/// (or when the version cannot be parsed) to guard against `#843`, and allows live JIT/AOT
+/// autosave on `x86sim >= 0.19.1`.
+pub fn build_simbox_env_for_version(
+    ignore_load_limit: bool,
+    x86sim_version: Option<iosmux.core.x86sim_version.X86SimVersion>,
+) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let env: Vec<(str, str)> = []
+    if iosmux.core.x86sim_version.should_disable_shared_jitcache_autosave(.None, x86sim_version) {
+        env.push(("X86SIM_A64_JITCACHE_AUTOSAVE", "0"))
+        env.push(("X86SIM_A64_AOT_LIVE", "0"))
+    }
+    if ignore_load_limit {
+        env.push(("X86SIM_MAX_LOAD", "0"))
+    }
+    if std.sys.Fs.exists("/etc/ssl/certs/ca-certificates.crt") ?? false {
+        env.push(("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"))
+    }
+    env
+}
+
+/// Build environment overrides for `simbox` invocations, auto-detecting the installed `x86sim` version.
+pub fn build_simbox_env(ignore_load_limit: bool) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process } {
+    let ver = iosmux.core.x86sim_version.detect_x86sim_version_with_env("x86sim", [])
+    build_simbox_env_for_version(ignore_load_limit, ver)
+}
+
+/// Find the end byte offset of a balanced JSON object/array starting at `start` (`{` or `[`).
+priv fn find_balanced_json_end(bs: [u8], start: u64) -> Option<u64> {
+    if start >= bs.len { return .None }
+    let open = bs[start]
+    if open != 123u8 && open != 91u8 { return .None }
+    let depth: u64 = 0u64
+    let in_str = false
+    let escaped = false
+    let i = start
+    while i < bs.len {
+        let b = bs[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else {
+            if b == 34u8 {
+                in_str = true
+            } else if b == 123u8 || b == 91u8 {
+                depth = depth + 1u64
+            } else if b == 125u8 || b == 93u8 {
+                if depth == 0u64 { return .None }
+                depth = depth - 1u64
+                if depth == 0u64 {
+                    return .Some(i + 1u64)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Extract a JSON value tolerantly from noisy CLI output (skipping warning banners and trailing logs).
+pub fn extract_json_tolerant(raw: str) -> Option<std.json.Value> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    if iosmux.core.json_parse_opt(trimmed) is .Some(v) {
+        return .Some(v)
+    }
+    let bs: [u8] = trimmed
+    for idx in 0u64..bs.len {
+        let ch = bs[idx]
+        if ch != 123u8 && ch != 91u8 { continue }
+        let .Some(end) = find_balanced_json_end(bs, idx) else { continue }
+        let slice_v: view str = trimmed[idx..end]
+        let slice_str: str = ""
+        slice_str.push(slice_v)
+        if iosmux.core.json_parse_opt(slice_str) is .Some(v) {
+            if v.is_object() || v.is_array() {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Execute an out-of-process `simbox` command with timeout and tolerant JSON extraction.
+pub fn simbox_exec(
+    bin: Option<str>,
+    args: Vec<str>,
+    ignore_load_limit: bool,
+    timeout_secs: Option<u64>,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let program = resolve_simbox_bin(bin)
+    let raw_t = match timeout_secs { .Some(t) => t, .None => DEFAULT_TIMEOUT_SECS }
+    let eff_timeout = if raw_t < 5u64 { 5u64 } else { raw_t }
+
+    let joined_args: str = ""
+    for i in 0u64..args.len() {
+        if i > 0u64 { joined_args.push(" ") }
+        joined_args.push(args[i])
+    }
+    let cmd_desc = "$program $joined_args"
+
+    let base_env = build_simbox_env(ignore_load_limit)
+    let filtered_env: Vec<(str, str)> = []
+    for kv in base_env {
+        let is_guarded = kv.0 == "X86SIM_A64_JITCACHE_AUTOSAVE"
+            || kv.0 == "X86SIM_A64_AOT_LIVE"
+            || kv.0 == "SSL_CERT_FILE"
+        if is_guarded {
+            if std.sys.Env.var(kv.0) is .Some(existing) {
+                if !existing.is_empty() { continue }
+            }
+        }
+        filtered_env.push((kv.0.clone(), kv.1.clone()))
+    }
+
+    let t0 = iosmux.sys.now_monotonic_ns()
+    let out = iosmux.core.shell.run_cmd_timeout(
+        program,
+        args,
+        filtered_env,
+        .None,
+        eff_timeout,
+    )?
+    let elapsed_ns = iosmux.sys.now_monotonic_ns() - t0
+    let elapsed_ms = if elapsed_ns > 0i64 { (elapsed_ns / 1_000_000i64).to_u64() } else { 0u64 }
+    let json = extract_json_tolerant(out.stdout)
+
+    SimboxCommandResult {
+        ok: out.exit_code == 0i32,
+        command: cmd_desc,
+        exit_code: out.exit_code,
+        elapsed_ms,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        json,
+    }
+}
+
+pub fn simbox_status(
+    bin: Option<str>,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    simbox_exec(bin, ["status"], false, .Some(30u64))?
+}
+
+pub fn simbox_doctor(
+    bin: Option<str>,
+    profile: Option<str>,
+    json: bool,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args: Vec<str> = ["doctor"]
+    if json {
+        args.push("--json")
+    }
+    if profile is .Some(p) {
+        if !p.trim().is_empty() {
+            args.push("--profile")
+            args.push(p.clone())
+        }
+    }
+    simbox_exec(bin, args, false, .Some(45u64))?
+}
+
+pub fn build_setup_args(device: str, dry_run: bool, dev: bool, yes: bool) -> Vec<str> {
+    let args: Vec<str> = ["setup"]
+    let td = device.trim()
+    if !td.is_empty() {
+        args.push(td)
+    }
+    if dry_run {
+        args.push("--dry-run")
+    }
+    if dev {
+        args.push("--dev")
+    }
+    if yes && !dry_run {
+        args.push("-y")
+    }
+    args
+}
+
+pub fn simbox_setup(
+    bin: Option<str>,
+    device: str,
+    dry_run: bool,
+    dev: bool,
+    yes: bool,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args = build_setup_args(device, dry_run, dev, yes)
+    let timeout = if dry_run { 45u64 } else { 3600u64 }
+    simbox_exec(bin, args, false, .Some(timeout))?
+}
+
+pub fn simbox_start(
+    bin: Option<str>,
+    device: str,
+    timeout_secs: u64,
+    ignore_load_limit: bool,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args: Vec<str> = [
+        "start",
+        device.clone(),
+        "--timeout",
+        "$timeout_secs",
+    ]
+    simbox_exec(bin, args, ignore_load_limit, .Some(timeout_secs + 60u64))?
+}
+
+pub fn simbox_stop(
+    bin: Option<str>,
+    device: str,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    simbox_exec(bin, ["stop", device.clone()], false, .Some(60u64))?
+}
+
+pub fn simbox_snap(
+    bin: Option<str>,
+    dir: str,
+    out_world: str,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    simbox_exec(bin, ["snap", dir.clone(), "--out", out_world.clone(), "--json"], false, .Some(120u64))?
+}
+
+pub fn simbox_fork(
+    bin: Option<str>,
+    world: str,
+    out_dir: str,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    simbox_exec(bin, ["fork", world.clone(), "--out", out_dir.clone(), "--json"], false, .Some(120u64))?
+}
+
+pub fn simbox_verify(
+    bin: Option<str>,
+    spec: str,
+    world: str,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    simbox_exec(bin, ["verify", "--spec", spec.clone(), "--world", world.clone(), "--json"], false, .Some(120u64))?
+}
+
+pub fn simbox_diff(
+    bin: Option<str>,
+    world_a: str,
+    world_b: str,
+) -> SimboxCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    simbox_exec(bin, ["diff", world_a.clone(), world_b.clone(), "--json"], false, .Some(120u64))?
+}

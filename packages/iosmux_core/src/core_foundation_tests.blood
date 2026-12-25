@@ -1,0 +1,184 @@
+namespace iosmux.core.foundation_tests
+
+test "device kind parse and capabilities" {
+    assert(iosmux.core.DeviceKind.parse_str("iphone_sim") == .Some(.IphoneSim))
+    assert(iosmux.core.DeviceKind.parse_str("x86_sim") == .Some(.X86Sim))
+    assert(iosmux.core.DeviceKind.parse_str("x86sim") == .Some(.X86Sim))
+    assert(iosmux.core.DeviceKind.parse_str("physical_iphone") == .Some(.PhysicalIphone))
+    assert(iosmux.core.DeviceKind.parse_str("unknown") == .None)
+}
+
+test "base64 encode and decode roundtrip" {
+    let raw: Vec<u8> = [72u8, 101u8, 108u8, 108u8, 111u8, 32u8, 87u8, 111u8, 114u8, 108u8, 100u8, 33u8]
+    let enc = iosmux.core.base64.encode(raw)
+    assert(enc == "SGVsbG8gV29ybGQh")
+    let dec = iosmux.core.base64.decode(enc)?
+    assert(dec == raw)
+}
+
+test "shell escape and ssh validation" {
+    assert(iosmux.core.shell.shell_escape("simple") == "simple")
+    assert(iosmux.core.shell.shell_escape("a b") == "'a b'")
+    assert(iosmux.core.shell.shell_escape("a'b") == "'a'\\''b'")
+    let ok_host = iosmux.core.shell.validate_ssh_host("macbox@192.168.1.10")?
+    assert(ok_host == "macbox@192.168.1.10")
+    let bad = try {
+        let _ = iosmux.core.shell.validate_ssh_host("-oProxyCommand=evil")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad)
+}
+
+test "http url validation and ssrf rejection" {
+    assert(iosmux.core.http_util.is_loopback_host("127.0.0.1:8787"))
+    assert(iosmux.core.http_util.is_loopback_host("localhost"))
+    assert(!iosmux.core.http_util.is_loopback_host("169.254.169.254"))
+    assert(iosmux.core.http_util.is_allowed_host_header("127.0.0.1:8787", true))
+    assert(!iosmux.core.http_util.is_allowed_host_header("evil.example.com", true))
+    assert(iosmux.core.http_util.percent_decode("hello%20world%2Ftest") == "hello world/test")
+    assert(iosmux.core.http_util.constant_time_eq("secret-token", "secret-token"))
+    assert(!iosmux.core.http_util.constant_time_eq("secret-token", "secret-tokeN"))
+
+    // Fleet URL SSRF validation via IosmuxConfig.from_toml_str
+    let ok_toml = "[[devices]]\nid = \"fl1\"\ndriver = \"fleet\"\nkind = \"x86sim\"\nfleet_url = \"https://fleet.example.com/api\"\n"
+    let ok_cfg = iosmux.core.IosmuxConfig.from_toml_str(ok_toml)?
+    assert(ok_cfg.devices.len() == 1u64)
+
+    let bad_toml = "[[devices]]\nid = \"fl2\"\ndriver = \"fleet\"\nkind = \"x86sim\"\nfleet_url = \"http://fleet.example.com/api\"\n"
+    let rejected_http = try {
+        let _ = iosmux.core.IosmuxConfig.from_toml_str(bad_toml)?
+        false
+    } catch {
+        _ => true
+    }
+    assert(rejected_http)
+}
+
+test "x86sim version parsing" {
+    let v = iosmux.core.x86sim_version.parse_x86sim_version("x86sim 0.19.1 (abc123)")
+    assert(v == .Some(iosmux.core.x86sim_version.X86SimVersion { major: 0u64, minor: 19u64, patch: 1u64 }))
+    let old = iosmux.core.x86sim_version.X86SimVersion { major: 0u64, minor: 19u64, patch: 0u64 }
+    let fixed = iosmux.core.x86sim_version.X86SimVersion { major: 0u64, minor: 19u64, patch: 1u64 }
+    assert(iosmux.core.x86sim_version.should_disable_shared_jitcache_autosave(.None, .Some(old)))
+    assert(!iosmux.core.x86sim_version.should_disable_shared_jitcache_autosave(.None, .Some(fixed)))
+}
+
+test "ax snapshot finalize redaction and selector query" {
+    let snap = iosmux.core.AxSnapshot {
+        source: .X86Sim,
+        point_width: 393.0f32,
+        point_height: 852.0f32,
+        front_bundle_id: .Some("com.example.app"),
+        nodes: [
+            iosmux.core.AxNode {
+                id: "email",
+                role: "TextField",
+                label: "Email",
+                value: .Some("alice@example.com"),
+                clickable: true,
+                frame: iosmux.core.RectF32 { x: 16.0f32, y: 120.0f32, w: 360.0f32, h: 44.0f32 },
+            },
+            iosmux.core.AxNode {
+                id: "pw",
+                role: "SecureTextField",
+                label: "Password",
+                value: .Some("super-secret"),
+                clickable: true,
+                frame: iosmux.core.RectF32 { x: 16.0f32, y: 180.0f32, w: 360.0f32, h: 44.0f32 },
+            },
+            iosmux.core.AxNode {
+                id: "login",
+                role: "Button",
+                label: "Sign In",
+                clickable: true,
+                frame: iosmux.core.RectF32 { x: 16.0f32, y: 240.0f32, w: 360.0f32, h: 48.0f32 },
+            },
+        ],
+    }.finalize()
+
+    assert(!snap.rev.is_empty())
+    assert(!snap.screen_identity.is_empty())
+    assert(snap.nodes[0u64].ref_id == .Some("@e1"))
+    assert(snap.nodes[1u64].value == .Some("[REDACTED]"))
+    assert(snap.nodes[1u64].is_secure)
+
+    let sel = iosmux.core.selector.Selector.parse("button:Sign In")
+    let hit = sel.find_first(snap)
+    assert(hit is .Some(_))
+    if hit is .Some(n) {
+        assert(n.label == "Sign In")
+    }
+    assert(iosmux.core.selector.glob_match_ci("sign*", "Sign In"))
+    assert(!iosmux.core.selector.glob_match_ci("logout*", "Sign In"))
+}
+
+test "ax audit detects small targets and missing labels" {
+    let snap = iosmux.core.AxSnapshot {
+        source: .X86Sim,
+        point_width: 393.0f32,
+        point_height: 852.0f32,
+        nodes: [
+            iosmux.core.AxNode {
+                id: "tiny",
+                role: "Button",
+                label: "",
+                clickable: true,
+                frame: iosmux.core.RectF32 { x: 10.0f32, y: 100.0f32, w: 24.0f32, h: 24.0f32 },
+            },
+        ],
+    }.finalize()
+    let rep = iosmux.core.audit.audit_ax_snapshot(snap)
+    assert(!rep.passed)
+    assert(rep.error_count >= 2u64)
+}
+
+test "visual diff and dhash and som overlay" {
+    let w: u32 = 32u32
+    let h: u32 = 32u32
+    let n = (w * h * 3u32).to_u64()
+    let buf_a = iosmux.sys.zero_bytes(n)
+    let buf_b = iosmux.sys.zero_bytes(n)
+    for i in 0u64..n {
+        buf_a[i] = 100u8
+        buf_b[i] = 100u8
+    }
+    let fa = iosmux.core.RgbFrame { width: w, height: h, rgb: move buf_a }
+    let fb = iosmux.core.RgbFrame { width: w, height: h, rgb: move buf_b }
+    let opts = iosmux.core.diff.VisualDiffOptions { mask_status_bar: false }
+    let (rep, ov) = iosmux.core.diff.compare_rgb_frames(fa, fb, opts, true)
+    assert(rep.passed)
+    assert(rep.changed_pixels == 0u64)
+    assert(ov is .Some(_))
+
+    let h1 = iosmux.core.vision.dhash64(fa.width, fa.height, fa.rgb, false)
+    let h2 = iosmux.core.vision.dhash64(fb.width, fb.height, fb.rgb, false)
+    assert(iosmux.core.vision.hamming_distance(h1, h2) == 0u32)
+
+    let snap = iosmux.core.AxSnapshot {
+        source: .X86Sim,
+        point_width: 32.0f32,
+        point_height: 32.0f32,
+        nodes: [
+            iosmux.core.AxNode {
+                id: "btn",
+                role: "Button",
+                label: "OK",
+                clickable: true,
+                frame: iosmux.core.RectF32 { x: 4.0f32, y: 4.0f32, w: 20.0f32, h: 20.0f32 },
+            },
+        ],
+    }.finalize()
+    let som_buf = iosmux.sys.zero_bytes(n)
+    for i in 0u64..n { som_buf[i] = 100u8 }
+    iosmux.core.som.render_som_overlay(w, h, mut som_buf, snap, true)
+    assert(som_buf.len() == n)
+}
+
+test "config parses iosmux.example.toml" {
+    provide { std.sys.Host } {
+        let cfg = iosmux.core.IosmuxConfig.from_file("iosmux.example.toml")?
+        assert(cfg.devices.len() > 0u64)
+    }
+}

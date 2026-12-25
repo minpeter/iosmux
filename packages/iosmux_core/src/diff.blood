@@ -1,0 +1,344 @@
+namespace iosmux.core.diff
+
+@derive(std.Eq, Copy, std.Json)
+pub struct DiffMask {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+pub fn DiffMask.contains(m: DiffMask, px: u32, py: u32) -> bool {
+    let x1 = m.x.to_u64() + m.w.to_u64()
+    let y1 = m.y.to_u64() + m.h.to_u64()
+    px >= m.x && px.to_u64() < x1 && py >= m.y && py.to_u64() < y1
+}
+
+pub fn DiffMask.parse(spec: str) -> Option<DiffMask> {
+    let parts = spec.split(",")
+    if parts.len() != 4u64 { return .None }
+    let nums: Vec<u32> = []
+    for p in parts {
+        let v = try { std.num.parse_u64(p.trim())? } catch { _ => return .None }
+        if v > 4294967295u64 { return .None }
+        nums.push(v.to_u32())
+    }
+    .Some(DiffMask { x: nums[0u64], y: nums[1u64], w: nums[2u64], h: nums[3u64] })
+}
+
+@derive(std.Eq, std.Json)
+pub struct VisualDiffOptions {
+    pub tolerance: u8 = 8u8,
+    pub threshold_pct: f64 = 0.2,
+    pub mask_status_bar: bool = true,
+    pub masks: Vec<DiffMask> = [],
+    pub resize_to_baseline: bool = false,
+}
+
+pub fn VisualDiffOptions.default() -> VisualDiffOptions {
+    VisualDiffOptions {}
+}
+
+@derive(std.Eq, std.Json)
+pub struct VisualDiffReport {
+    pub passed: bool,
+    pub width: u32,
+    pub height: u32,
+    pub dimension_mismatch: bool,
+    pub compared_pixels: u64,
+    pub changed_pixels: u64,
+    pub changed_pct: f64,
+    pub mean_l1: f64,
+    pub max_channel_diff: u8,
+    pub tolerance: u8,
+    pub threshold_pct: f64,
+    @std.Json(omit_empty: true)
+    pub diff_bbox: Option<DiffMask> = .None,
+    @std.Json(omit_empty: true)
+    pub resized_from: Option<Vec<u32>> = .None,
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn clamp_u8_f32(v: f32) -> u8 {
+    if v <= 0.0f32 { return 0u8 }
+    if v >= 255.0f32 { return 255u8 }
+    (v + 0.5f32).to_u8()
+}
+
+/// Bilinearly resize an RGB24 frame to `(dst_w, dst_h)`.
+pub fn resize_rgb_bilinear(src: iosmux.core.RgbFrame, dst_w: u32, dst_h: u32) -> iosmux.core.RgbFrame {
+    if src.width == dst_w && src.height == dst_h {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(src.rgb.len())
+        for b in src.rgb { copy.push(b) }
+        return iosmux.core.RgbFrame { width: src.width, height: src.height, rgb: move copy }
+    }
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    if src.width == 0u32 || src.height == 0u32 || dw == 0u64 || dh == 0u64 {
+        return iosmux.core.RgbFrame { width: dst_w, height: dst_h, rgb: iosmux.sys.zero_bytes(dw * dh * 3u64) }
+    }
+    let sw = src.width.to_u64()
+    let sh = src.height.to_u64()
+    let out = iosmux.sys.zero_bytes(dw * dh * 3u64)
+    let scale_x = sw.to_f64().to_f32() / dw.to_f64().to_f32()
+    let scale_y = sh.to_f64().to_f32() / dh.to_f64().to_f32()
+    let max_sx = (sw - 1u64).to_f64().to_f32()
+    let max_sy = (sh - 1u64).to_f64().to_f32()
+
+    for dy in 0u64..dh {
+        let raw_fy = (dy.to_f64().to_f32() + 0.5f32) * scale_y - 0.5f32
+        let fy = if raw_fy < 0.0f32 { 0.0f32 } else if raw_fy > max_sy { max_sy } else { raw_fy }
+        let y0 = fy.to_u64()
+        let y1 = if y0 + 1u64 < sh { y0 + 1u64 } else { sh - 1u64 }
+        let wy = fy - y0.to_f64().to_f32()
+
+        for dx in 0u64..dw {
+            let raw_fx = (dx.to_f64().to_f32() + 0.5f32) * scale_x - 0.5f32
+            let fx = if raw_fx < 0.0f32 { 0.0f32 } else if raw_fx > max_sx { max_sx } else { raw_fx }
+            let x0 = fx.to_u64()
+            let x1 = if x0 + 1u64 < sw { x0 + 1u64 } else { sw - 1u64 }
+            let wx = fx - x0.to_f64().to_f32()
+
+            let i00 = (y0 * sw + x0) * 3u64
+            let i10 = (y0 * sw + x1) * 3u64
+            let i01 = (y1 * sw + x0) * 3u64
+            let i11 = (y1 * sw + x1) * 3u64
+            let o = (dy * dw + dx) * 3u64
+            if i11 + 2u64 >= src.rgb.len() { continue }
+            for c in 0u64..3u64 {
+                let top = src.rgb[i00 + c].to_u32().to_f64().to_f32() * (1.0f32 - wx)
+                    + src.rgb[i10 + c].to_u32().to_f64().to_f32() * wx
+                let bot = src.rgb[i01 + c].to_u32().to_f64().to_f32() * (1.0f32 - wx)
+                    + src.rgb[i11 + c].to_u32().to_f64().to_f32() * wx
+                let v = top * (1.0f32 - wy) + bot * wy
+                out[o + c] = clamp_u8_f32(v)
+            }
+        }
+    }
+    iosmux.core.RgbFrame { width: dst_w, height: dst_h, rgb: move out }
+}
+
+/// Compare two RGB24 frames and optionally render a visual diff image.
+pub fn compare_rgb_frames(
+    baseline: iosmux.core.RgbFrame,
+    current: iosmux.core.RgbFrame,
+    opts: VisualDiffOptions,
+    render_diff_overlay: bool,
+) -> (VisualDiffReport, Option<iosmux.core.RgbFrame>) {
+    let need_resize = opts.resize_to_baseline
+        && baseline.width > 0u32 && baseline.height > 0u32
+        && current.width > 0u32 && current.height > 0u32
+        && (current.width != baseline.width || current.height != baseline.height)
+    let cur_frame = if need_resize {
+        resize_rgb_bilinear(current, baseline.width, baseline.height)
+    } else {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(current.rgb.len())
+        for b in current.rgb { copy.push(b) }
+        iosmux.core.RgbFrame { width: current.width, height: current.height, rgb: move copy }
+    }
+    let resized_from: Option<Vec<u32>> = if need_resize {
+        .Some([current.width, current.height])
+    } else {
+        .None
+    }
+
+    let w = if baseline.width < cur_frame.width { baseline.width } else { cur_frame.width }
+    let h = if baseline.height < cur_frame.height { baseline.height } else { cur_frame.height }
+    let dimension_mismatch = baseline.width != cur_frame.width || baseline.height != cur_frame.height
+
+    if w == 0u32 || h == 0u32 {
+        return (
+            VisualDiffReport {
+                passed: !dimension_mismatch,
+                width: w,
+                height: h,
+                dimension_mismatch,
+                compared_pixels: 0u64,
+                changed_pixels: 0u64,
+                changed_pct: if dimension_mismatch { 100.0 } else { 0.0 },
+                mean_l1: 0.0,
+                max_channel_diff: 0u8,
+                tolerance: opts.tolerance,
+                threshold_pct: opts.threshold_pct,
+                diff_bbox: .None,
+                resized_from,
+            },
+            .None,
+        )
+    }
+
+    let status_bar_h: u32 = if opts.mask_status_bar {
+        (h.to_f64() * 0.06 + 0.5).to_u32()
+    } else {
+        0u32
+    }
+
+    let ow = w.to_u64()
+    let oh = h.to_u64()
+    let diff_rgb = if render_diff_overlay {
+        iosmux.sys.zero_bytes(ow * oh * 3u64)
+    } else {
+        []
+    }
+
+    let compared_pixels: u64 = 0u64
+    let changed_pixels: u64 = 0u64
+    let l1_sum: u64 = 0u64
+    let max_ch_diff: u8 = 0u8
+    let min_x: u32 = 4294967295u32
+    let min_y: u32 = 4294967295u32
+    let max_x: u32 = 0u32
+    let max_y: u32 = 0u32
+
+    let bw = baseline.width.to_u64()
+    let cw = cur_frame.width.to_u64()
+
+    for y in 0u32..h {
+        let yu = y.to_u64()
+        let b_row = yu * bw * 3u64
+        let c_row = yu * cw * 3u64
+        let o_row = yu * ow * 3u64
+        let in_status_bar = y < status_bar_h
+
+        for x in 0u32..w {
+            let xu = x.to_u64()
+            let bx = b_row + xu * 3u64
+            let cx = c_row + xu * 3u64
+            if bx + 2u64 >= baseline.rgb.len() || cx + 2u64 >= cur_frame.rgb.len() {
+                continue
+            }
+            let br = baseline.rgb[bx]
+            let bg = baseline.rgb[bx + 1u64]
+            let bb = baseline.rgb[bx + 2u64]
+            let cr = cur_frame.rgb[cx]
+            let cg = cur_frame.rgb[cx + 1u64]
+            let cb = cur_frame.rgb[cx + 2u64]
+
+            let masked = in_status_bar
+            if !masked {
+                for m in opts.masks {
+                    if m.contains(x, y) {
+                        masked = true
+                        break
+                    }
+                }
+            }
+            if masked {
+                if render_diff_overlay {
+                    let ox = o_row + xu * 3u64
+                    let gray = ((77u32 * br.to_u32() + 150u32 * bg.to_u32() + 29u32 * bb.to_u32()) >> 9u32).to_u8()
+                    let b_sat = if gray.to_u32() + 16u32 > 255u32 { 255u8 } else { (gray.to_u32() + 16u32).to_u8() }
+                    diff_rgb[ox] = gray
+                    diff_rgb[ox + 1u64] = gray
+                    diff_rgb[ox + 2u64] = b_sat
+                }
+                continue
+            }
+
+            compared_pixels = compared_pixels + 1u64
+            let dr = abs_diff_u8(br, cr)
+            let dg = abs_diff_u8(bg, cg)
+            let db = abs_diff_u8(bb, cb)
+            let m1 = if dr > dg { dr } else { dg }
+            let ch_max = if m1 > db { m1 } else { db }
+            l1_sum = l1_sum + (dr.to_u64() + dg.to_u64() + db.to_u64()) / 3u64
+            if ch_max > max_ch_diff { max_ch_diff = ch_max }
+
+            if ch_max > opts.tolerance {
+                changed_pixels = changed_pixels + 1u64
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+                if render_diff_overlay {
+                    let ox = o_row + xu * 3u64
+                    let boost = if ch_max.to_u32() + 80u32 > 255u32 { 255u8 } else { (ch_max.to_u32() + 80u32).to_u8() }
+                    diff_rgb[ox] = 255u8
+                    diff_rgb[ox + 1u64] = 24u8
+                    diff_rgb[ox + 2u64] = boost
+                }
+            } else if render_diff_overlay {
+                let ox = o_row + xu * 3u64
+                let gray = ((((77u32 * br.to_u32() + 150u32 * bg.to_u32() + 29u32 * bb.to_u32()) >> 8u32) * 3u32) / 5u32).to_u8()
+                diff_rgb[ox] = gray
+                diff_rgb[ox + 1u64] = gray
+                diff_rgb[ox + 2u64] = gray
+            }
+        }
+    }
+
+    let diff_bbox: Option<DiffMask> = if changed_pixels > 0u64 {
+        .Some(DiffMask {
+            x: min_x,
+            y: min_y,
+            w: max_x - min_x + 1u32,
+            h: max_y - min_y + 1u32,
+        })
+    } else {
+        .None
+    }
+
+    if render_diff_overlay && diff_bbox is .Some(bb) {
+        let x0 = if bb.x >= 2u32 { (bb.x - 2u32).to_u64() } else { 0u64 }
+        let y0 = if bb.y >= 2u32 { (bb.y - 2u32).to_u64() } else { 0u64 }
+        let rx = bb.x.to_u64() + bb.w.to_u64() + 1u64
+        let ry = bb.y.to_u64() + bb.h.to_u64() + 1u64
+        let x1 = if rx < ow { rx } else { ow - 1u64 }
+        let y1 = if ry < oh { ry } else { oh - 1u64 }
+        for t in 0u64..2u64 {
+            let yt = if y0 + t < oh { y0 + t } else { oh - 1u64 }
+            let yb = if y1 >= t { y1 - t } else { 0u64 }
+            for x in x0..(x1 + 1u64) {
+                let off1 = (yt * ow + x) * 3u64
+                diff_rgb[off1] = 0u8; diff_rgb[off1 + 1u64] = 230u8; diff_rgb[off1 + 2u64] = 255u8
+                let off2 = (yb * ow + x) * 3u64
+                diff_rgb[off2] = 0u8; diff_rgb[off2 + 1u64] = 230u8; diff_rgb[off2 + 2u64] = 255u8
+            }
+            let xl = if x0 + t < ow { x0 + t } else { ow - 1u64 }
+            let xr = if x1 >= t { x1 - t } else { 0u64 }
+            for y in y0..(y1 + 1u64) {
+                let off1 = (y * ow + xl) * 3u64
+                diff_rgb[off1] = 0u8; diff_rgb[off1 + 1u64] = 230u8; diff_rgb[off1 + 2u64] = 255u8
+                let off2 = (y * ow + xr) * 3u64
+                diff_rgb[off2] = 0u8; diff_rgb[off2 + 1u64] = 230u8; diff_rgb[off2 + 2u64] = 255u8
+            }
+        }
+    }
+
+    let changed_pct = if compared_pixels == 0u64 {
+        0.0
+    } else {
+        (changed_pixels.to_f64() * 100.0) / compared_pixels.to_f64()
+    }
+    let mean_l1 = if compared_pixels == 0u64 {
+        0.0
+    } else {
+        l1_sum.to_f64() / compared_pixels.to_f64()
+    }
+    let passed = !dimension_mismatch && changed_pct <= opts.threshold_pct
+
+    let report = VisualDiffReport {
+        passed,
+        width: w,
+        height: h,
+        dimension_mismatch,
+        compared_pixels,
+        changed_pixels,
+        changed_pct,
+        mean_l1,
+        max_channel_diff: max_ch_diff,
+        tolerance: opts.tolerance,
+        threshold_pct: opts.threshold_pct,
+        diff_bbox,
+        resized_from,
+    }
+    let overlay: Option<iosmux.core.RgbFrame> = if render_diff_overlay {
+        .Some(iosmux.core.RgbFrame { width: w, height: h, rgb: move diff_rgb })
+    } else {
+        .None
+    }
+    (report, overlay)
+}

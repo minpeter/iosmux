@@ -1,0 +1,650 @@
+namespace iosmux.farm
+
+// Self-hosted physical iOS device farm & legacy protocol bridges (`iosmux farm`):
+// - `usbip`: remote USB-over-IP device listing, bind, attach, detach, and port status
+// - `netmuxd`: remote TCP/Tailscale `usbmuxd` multiplexing command helpers
+// - `uhubctl`: smart USB hub port power cycling for unattended 24/7 physical farms
+// - `pymobiledevice3`: USB/RSD device listing, DDI mounting, recovery/DFU detection, crash pull
+// - `devicectl`: Apple official CoreDevice CLI over macOS host (SSH or local)
+// - `wda`: audited libcurl HTTP WebDriverAgent client (iOS 15-18 legacy fallback)
+// - `idb`: Facebook `idb` CLI bridge (`list-targets`, `ui tap`)
+// - `go-ios`: cross-platform Go iOS bridge
+// - `maestro-runner`: OSS Maestro runner
+// - `Reloc`: on-device iOS virtual GPS URL-scheme helper
+
+const FARM_TIMEOUT_SECS: u64 = 45u64
+const WDA_TIMEOUT_SECS: u64 = 15u64
+const WDA_TIMEOUT_MS: u64 = 15_000u64
+
+@derive(std.Eq, std.Json)
+pub struct FarmCommandResult {
+    pub tool: str,
+    pub action: str,
+    pub ok: bool,
+    pub stdout: str,
+    pub stderr: str,
+    pub elapsed_ms: u64,
+}
+
+priv fn elapsed_ms_since(start_ns: i64) -> u64 needs { iosmux.sys.Native } {
+    let diff = iosmux.sys.now_monotonic_ns() - start_ns
+    if diff <= 0i64 { 0u64 } else { (diff / 1_000_000i64).to_u64() }
+}
+
+priv fn non_blank(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => {
+            if s.trim().is_empty() { .None } else { .Some(s.clone()) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn fmt_f64_shortest(v: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, v)
+    s
+}
+
+priv fn run_local(
+    bin: str,
+    args: Vec<str>,
+    timeout_secs: u64,
+) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let started = iosmux.sys.now_monotonic_ns()
+    let out = iosmux.core.shell.run_cmd_timeout(bin, args, [], .None, timeout_secs)?
+    FarmCommandResult {
+        tool: bin.clone(),
+        action: std.text.join(args, " "),
+        ok: out.exit_code == 0i32,
+        stdout: out.stdout.trim(),
+        stderr: out.stderr.trim(),
+        elapsed_ms: elapsed_ms_since(started),
+    }
+}
+
+priv fn run_maybe_ssh(
+    ssh_host: Option<str>,
+    bin: str,
+    args: Vec<str>,
+    timeout_secs: u64,
+) -> FarmCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if non_blank(ssh_host) is .Some(raw_host) {
+        let host = iosmux.core.shell.validate_ssh_host(raw_host)?
+        let remote = iosmux.core.shell.shell_escape(bin)
+        for a in args {
+            remote.push(" ")
+            remote.push(iosmux.core.shell.shell_escape(a))
+        }
+        let control_dir = iosmux.core.shell.ensure_ssh_control_dir()
+        let ssh_args = iosmux.core.shell.build_ssh_multiplex_args(
+            control_dir,
+            host,
+            remote,
+            iosmux.core.shell.DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        )
+        let res = run_local("ssh", ssh_args, timeout_secs)?
+        res.tool = "ssh:$host:$bin"
+        res.action = std.text.join(args, " ")
+        res
+    } else {
+        run_local(bin, args, timeout_secs)?
+    }
+}
+
+pub fn validate_busid(busid: str) fails { iosmux.core.IosmuxError } {
+    let ok = !busid.is_empty() && busid.len() <= 32u64
+    if ok {
+        let bs: [u8] = busid
+        for b in bs {
+            if !iosmux.core.is_ascii_alnum(b) && b != 45u8 && b != 46u8 {
+                ok = false
+                break
+            }
+        }
+    }
+    if !ok {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid usbip busid `$busid`",
+        }
+    }
+}
+
+// ============================================================================
+// 1. USB/IP (remote physical iPhone passthrough across Linux / Proxmox / Pi)
+// ============================================================================
+
+pub fn usbip_list_local() -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_local("usbip", ["list", "-l"], FARM_TIMEOUT_SECS)?
+}
+
+pub fn usbip_list_remote(
+    remote_host: str,
+) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_local("usbip", ["list", "-r", remote_host.clone()], FARM_TIMEOUT_SECS)?
+}
+
+pub fn usbip_ports() -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_local("usbip", ["port"], FARM_TIMEOUT_SECS)?
+}
+
+pub fn usbip_bind(
+    busid: str,
+) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    validate_busid(busid)?
+    run_local("usbip", ["bind", "-b", busid.clone()], FARM_TIMEOUT_SECS)?
+}
+
+pub fn usbip_attach(
+    remote_host: str,
+    busid: str,
+) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    validate_busid(busid)?
+    run_local(
+        "usbip",
+        ["attach", "-r", remote_host.clone(), "-b", busid.clone()],
+        FARM_TIMEOUT_SECS,
+    )?
+}
+
+pub fn usbip_detach(
+    port: u16,
+) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_local("usbip", ["detach", "-p", "$port"], FARM_TIMEOUT_SECS)?
+}
+
+// ============================================================================
+// 2. netmuxd (remote TCP / Tailscale usbmuxd bridge)
+// ============================================================================
+
+pub fn netmuxd_command(listen_addr: str, port: u16, disable_unix: bool) -> Vec<str> {
+    let args: Vec<str> = [
+        "--host",
+        listen_addr.clone(),
+        "--port",
+        "$port",
+    ]
+    if disable_unix {
+        args.push("--disable-unix")
+    }
+    args
+}
+
+pub fn netmuxd_version() -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_local("netmuxd", ["--version"], FARM_TIMEOUT_SECS)?
+}
+
+// ============================================================================
+// 3. uhubctl (smart USB hub port power-cycle recovery)
+// ============================================================================
+
+pub fn uhubctl_list(
+    ssh_host: Option<str>,
+) -> FarmCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_maybe_ssh(ssh_host, "uhubctl", [], FARM_TIMEOUT_SECS)?
+}
+
+pub fn uhubctl_power_action(
+    ssh_host: Option<str>,
+    location: str,
+    port: u8,
+    action: str,
+    delay_secs: u8,
+) -> FarmCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if action != "cycle" && action != "off" && action != "on" {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid uhubctl action `$action` (use cycle|off|on)",
+        }
+    }
+    validate_busid(location)?
+    let args: Vec<str> = [
+        "-l",
+        location.clone(),
+        "-p",
+        "$port",
+        "-a",
+        action.clone(),
+    ]
+    if action == "cycle" && delay_secs > 0u8 {
+        args.push("-d")
+        args.push("$delay_secs")
+    }
+    run_maybe_ssh(ssh_host, "uhubctl", args, FARM_TIMEOUT_SECS)?
+}
+
+// ============================================================================
+// 4. pymobiledevice3 (USB/RSD inventory, DDI mount, recovery/DFU, crash logs)
+// ============================================================================
+
+pub fn pmd3_list_devices(
+    bin: Option<str>,
+) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let b = match bin { .Some(s) => s.clone(), .None => "pymobiledevice3" }
+    run_local(b, ["usbmux", "list"], FARM_TIMEOUT_SECS)?
+}
+
+pub fn pmd3_mount_ddi(
+    bin: Option<str>,
+    udid: Option<str>,
+) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let b = match bin { .Some(s) => s.clone(), .None => "pymobiledevice3" }
+    let args: Vec<str> = ["mounter", "auto-mount"]
+    if non_blank(udid) is .Some(u) {
+        args.push("--udid")
+        args.push(u)
+    }
+    run_local(b, args, FARM_TIMEOUT_SECS)?
+}
+
+pub fn pmd3_pull_crashes(
+    bin: Option<str>,
+    udid: Option<str>,
+    out_dir: str,
+) -> FarmCommandResult needs { std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let b = match bin { .Some(s) => s.clone(), .None => "pymobiledevice3" }
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+            msg: "failed to create crash output dir `$out_dir`: $kind",
+        }
+    }
+    let args: Vec<str> = ["crash", "pull"]
+    if non_blank(udid) is .Some(u) {
+        args.push("--udid")
+        args.push(u)
+    }
+    args.push(out_dir.clone())
+    run_local(b, args, FARM_TIMEOUT_SECS)?
+}
+
+pub fn pmd3_detect_recovery(
+    bin: Option<str>,
+) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let b = match bin { .Some(s) => s.clone(), .None => "pymobiledevice3" }
+    run_local(b, ["irecv", "info"], 10u64)?
+}
+
+// ============================================================================
+// 5. Apple `xcrun devicectl` (CoreDevice on macOS hosts via SSH or local)
+// ============================================================================
+
+pub fn devicectl_list_devices(
+    mac_ssh_host: Option<str>,
+) -> FarmCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_maybe_ssh(
+        mac_ssh_host,
+        "xcrun",
+        ["devicectl", "list", "devices", "--json-output", "-"],
+        FARM_TIMEOUT_SECS,
+    )?
+}
+
+pub fn devicectl_install_app(
+    mac_ssh_host: Option<str>,
+    device_id: str,
+    app_path: str,
+) -> FarmCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_maybe_ssh(
+        mac_ssh_host,
+        "xcrun",
+        ["devicectl", "device", "install", "app", "--device", device_id.clone(), app_path.clone()],
+        120u64,
+    )?
+}
+
+pub fn devicectl_launch_app(
+    mac_ssh_host: Option<str>,
+    device_id: str,
+    bundle_id: str,
+) -> FarmCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_maybe_ssh(
+        mac_ssh_host,
+        "xcrun",
+        ["devicectl", "device", "process", "launch", "--device", device_id.clone(), bundle_id.clone()],
+        FARM_TIMEOUT_SECS,
+    )?
+}
+
+// ============================================================================
+// 6. WebDriverAgent (WDA) HTTP client via audited libcurl (`iosmux.sys.http_request`)
+// ============================================================================
+
+@derive(std.Eq, std.Json)
+pub struct WdaClient {
+    pub host: str,
+    pub port: u16,
+}
+
+pub fn WdaClient.new(host: str, port: u16) -> WdaClient {
+    WdaClient { host: host.clone(), port }
+}
+
+pub fn WdaClient.from_endpoint(endpoint: str) -> WdaClient fails { iosmux.core.IosmuxError } {
+    let t0 = endpoint.trim()
+    let t1 = match iosmux.core.strip_prefix_str(t0, "http://") {
+        .Some(rest) => rest,
+        .None => match iosmux.core.strip_prefix_str(t0, "https://") {
+            .Some(rest) => rest,
+            .None => t0,
+        },
+    }
+    let trimmed = iosmux.core.trim_end_byte(t1, 47u8)
+    let host: str = ""
+    let port: u16 = 8100u16
+    if iosmux.core.rsplit_once_byte(trimmed, 58u8) is .Some(hp) {
+        let parsed = try { std.num.parse_u64(hp.1)? } catch {
+            _ => fail iosmux.core.IosmuxError.Config {
+                msg: "invalid WDA port in endpoint `$endpoint`",
+            }
+        }
+        if parsed > 65535u64 {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid WDA port in endpoint `$endpoint`",
+            }
+        }
+        host = hp.0.clone()
+        port = parsed.to_u16()
+    } else {
+        host = trimmed
+        port = 8100u16
+    }
+    if host.is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "empty WDA host in endpoint `$endpoint`",
+        }
+    }
+    WdaClient { host, port }
+}
+
+priv fn wda_http_json(
+    c: WdaClient,
+    method: str,
+    path: str,
+    body: Option<std.json.Value>,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let url = "http://${c.host}:${c.port}$path"
+    let body_str = match body {
+        .Some(v) => v.encode(),
+        .None => "",
+    }
+    let body_bytes: [u8] = body_str
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    let resp = iosmux.sys.http_request(
+        method,
+        url,
+        headers,
+        body_bytes,
+        WDA_TIMEOUT_MS,
+        WDA_TIMEOUT_MS,
+        false,
+    )
+    if resp.curl_code != 0i32 {
+        if resp.curl_code == 28i32 {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: "wda:$method $path",
+                timeout_secs: WDA_TIMEOUT_SECS,
+            }
+        }
+        fail iosmux.core.IosmuxError.Io {
+            msg: "wda:$method $path failed (curl ${resp.curl_code}): ${resp.error}",
+        }
+    }
+    let body_text = try { std.text.from_utf8_slice(resp.body.view_of())? } catch {
+        std.Malformed { .. } => ""
+    }
+    let val = match iosmux.core.json_parse_opt(body_text) {
+        .Some(v) => v,
+        .None => iosmux.core.json_obj([("raw", iosmux.core.json_str(body_text.trim()))]),
+    }
+    if resp.status >= 400i32 {
+        let encoded = val.encode()
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "WDA $method $path",
+            stderr: "HTTP ${resp.status}: $encoded",
+        }
+    }
+    val
+}
+
+pub fn WdaClient.status(
+    c: WdaClient,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    wda_http_json(c, "GET", "/status", .None)?
+}
+
+pub fn WdaClient.ensure_session(
+    c: WdaClient,
+) -> str needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let st = c.status()?
+    if iosmux.core.json_get_str(st, "sessionId") is .Some(sid) {
+        if !sid.is_empty() {
+            return sid
+        }
+    }
+    let caps = iosmux.core.json_obj([("capabilities", iosmux.core.json_obj([]))])
+    let created = wda_http_json(c, "POST", "/session", .Some(caps))?
+    if iosmux.core.json_get_str(created, "sessionId") is .Some(sid) {
+        return sid
+    }
+    if created.get_view("value") is .Some(v) {
+        if iosmux.core.json_get_str(v, "sessionId") is .Some(sid) {
+            return sid
+        }
+    }
+    let enc = created.encode()
+    fail iosmux.core.IosmuxError.Parse {
+        context: "wda:session",
+        detail: "missing sessionId in WDA response: $enc",
+    }
+}
+
+pub fn WdaClient.screenshot_png(
+    c: WdaClient,
+    out_path: str,
+) -> u64 needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let resp = wda_http_json(c, "GET", "/screenshot", .None)?
+    let .Some(b64) = iosmux.core.json_get_str(resp, "value") else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "wda:screenshot",
+            detail: "missing base64 PNG in WDA `value`",
+        }
+    }
+    let bytes = try { iosmux.core.base64.decode(b64)? } catch {
+        e => {
+            let msg = iosmux.core.IosmuxError.to_string(e)
+            fail iosmux.core.IosmuxError.Parse {
+                context: "wda:screenshot",
+                detail: "invalid base64: $msg",
+            }
+        }
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(out_path)?) } catch {
+        std.NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+                    msg: "failed to create screenshot dir `$parent`: $kind",
+                }
+            }
+        }
+    }
+    let n = bytes.len()
+    try {
+        std.sys.Fs.write(out_path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+            msg: "failed to write screenshot `$out_path`: $kind",
+        }
+    }
+    n
+}
+
+pub fn WdaClient.tap(
+    c: WdaClient,
+    x: f32,
+    y: f32,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let sid = c.ensure_session()?
+    let body = iosmux.core.json_obj([
+        ("x", std.json.Value.from_f64(x.to_f64())),
+        ("y", std.json.Value.from_f64(y.to_f64())),
+    ])
+    wda_http_json(c, "POST", "/session/$sid/wda/tap/0", .Some(body))?
+}
+
+pub fn WdaClient.home(
+    c: WdaClient,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    wda_http_json(c, "POST", "/wda/homescreen", .Some(iosmux.core.json_obj([])))?
+}
+
+pub fn WdaClient.source_json(
+    c: WdaClient,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    wda_http_json(c, "GET", "/source?format=json", .None)?
+}
+
+// ============================================================================
+// 7. Facebook `idb` CLI bridge (macOS simulator/device companion fallback)
+// ============================================================================
+
+pub fn idb_list_targets(
+    mac_ssh_host: Option<str>,
+) -> FarmCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_maybe_ssh(mac_ssh_host, "idb", ["list-targets", "--json"], FARM_TIMEOUT_SECS)?
+}
+
+pub fn idb_tap(
+    mac_ssh_host: Option<str>,
+    udid: str,
+    x: i32,
+    y: i32,
+) -> FarmCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    run_maybe_ssh(
+        mac_ssh_host,
+        "idb",
+        ["ui", "tap", "--udid", udid.clone(), "$x", "$y"],
+        FARM_TIMEOUT_SECS,
+    )?
+}
+
+// ============================================================================
+// 8. `go-ios` (`danielpaulus/go-ios`) cross-platform Go iOS bridge
+// ============================================================================
+
+pub fn go_ios_list(
+    bin: Option<str>,
+) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let prog = match non_blank(bin) { .Some(s) => s, .None => "ios" }
+    run_local(prog, ["list"], FARM_TIMEOUT_SECS)?
+}
+
+pub fn go_ios_launch(
+    bin: Option<str>,
+    udid: Option<str>,
+    bundle_id: str,
+) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let prog = match non_blank(bin) { .Some(s) => s, .None => "ios" }
+    let args: Vec<str> = ["launch", bundle_id.clone()]
+    if non_blank(udid) is .Some(u) {
+        args.push("--udid")
+        args.push(u)
+    }
+    run_local(prog, args, FARM_TIMEOUT_SECS)?
+}
+
+pub fn go_ios_set_location(
+    bin: Option<str>,
+    udid: Option<str>,
+    lat: f64,
+    lon: f64,
+) -> FarmCommandResult needs { std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let prog = match non_blank(bin) { .Some(s) => s, .None => "ios" }
+    let la_s = fmt_f64_shortest(lat)
+    let lo_s = fmt_f64_shortest(lon)
+    let args: Vec<str> = ["setlocation", "--lat=$la_s", "--lon=$lo_s"]
+    if non_blank(udid) is .Some(u) {
+        args.push("--udid")
+        args.push(u)
+    }
+    run_local(prog, args, FARM_TIMEOUT_SECS)?
+}
+
+pub fn go_ios_tunnel_command(bin: Option<str>) -> Vec<str> {
+    let prog = match non_blank(bin) { .Some(s) => s, .None => "ios" }
+    [prog, "tunnel", "start"]
+}
+
+// ============================================================================
+// 9. `maestro-runner` (`devicelab-dev/maestro-runner`) OSS Maestro runner
+// ============================================================================
+
+pub fn maestro_runner_args(
+    flow_path: str,
+    udid: Option<str>,
+    platform: Option<str>,
+) -> Vec<str> {
+    // `maestro-runner` (urfave/cli) requires global flags (`--platform`, `--device`) BEFORE `test`.
+    let args: Vec<str> = []
+    if non_blank(platform) is .Some(p) {
+        args.push("--platform")
+        args.push(p)
+    }
+    if non_blank(udid) is .Some(u) {
+        args.push("--device")
+        args.push(u)
+    }
+    args.push("test")
+    args.push(flow_path.clone())
+    args
+}
+
+pub fn maestro_runner_exec_on(
+    ssh_host: Option<str>,
+    bin: Option<str>,
+    flow_path: str,
+    udid: Option<str>,
+    platform: Option<str>,
+) -> FarmCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let prog = match non_blank(bin) { .Some(s) => s, .None => "maestro-runner" }
+    let args = maestro_runner_args(flow_path, udid, platform)
+    run_maybe_ssh(ssh_host, prog, args, 300u64)?
+}
+
+pub fn maestro_runner_exec(
+    bin: Option<str>,
+    flow_path: str,
+    udid: Option<str>,
+    platform: Option<str>,
+) -> FarmCommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    maestro_runner_exec_on(.None, bin, flow_path, udid, platform)?
+}
+
+// ============================================================================
+// 10. `Reloc` (`Reukix/Reloc`) on-device iOS virtual GPS URL-scheme helper
+// ============================================================================
+
+/// Build a `reloc://` deep-link URL for the on-device Reloc iOS app (`start` / `stop` / `route` / `favorite`).
+pub fn reloc_url_scheme(action: str, lat: Option<f64>, lon: Option<f64>) -> str {
+    match iosmux.core.ascii_lower(action.trim()) {
+        "stop" => "reloc://stop",
+        "route" => "reloc://route",
+        "favorite" => "reloc://favorite",
+        _ => match lat {
+            .Some(la) => match lon {
+                .Some(lo) => {
+                    let la_s = fmt_f64_shortest(la)
+                    let lo_s = fmt_f64_shortest(lo)
+                    "reloc://start?lat=$la_s&lon=$lo_s"
+                }
+                .None => "reloc://start",
+            },
+            .None => "reloc://start",
+        },
+    }
+}

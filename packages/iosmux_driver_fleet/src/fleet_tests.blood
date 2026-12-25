@@ -1,0 +1,421 @@
+namespace iosmux.driver.fleet
+
+priv fn png_1x1_bytes() -> Vec<u8> {
+    [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x08u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x1Fu8, 0x15u8, 0xC4u8,
+        0x89u8, 0x00u8, 0x00u8, 0x00u8, 0x0Au8, 0x49u8, 0x44u8, 0x41u8,
+        0x54u8, 0x78u8, 0x9Cu8, 0x63u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+        0x05u8, 0x00u8, 0x01u8, 0x0Du8, 0x0Au8, 0x2Du8, 0xB4u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x49u8, 0x45u8, 0x4Eu8, 0x44u8, 0xAEu8,
+        0x42u8, 0x60u8, 0x82u8,
+    ]
+}
+
+priv fn make_fleet_config(url: str, token: Option<str>) -> iosmux.core.DeviceConfig {
+    iosmux.core.DeviceConfig {
+        id: "fleet-test-1",
+        driver: "fleet",
+        kind: .X86Sim,
+        fleet_url: .Some(url.clone()),
+        fleet_id: .Some("test-fleet"),
+        fleet_token: token.clone(),
+        fleet_owner: .Some("unit-test"),
+        fleet_ttl_secs: 120u64,
+        pixel_density: 2u8,
+        fidelity: .Fast,
+    }
+}
+
+test "fleet_driver_show_redacts_bearer_token" {
+    let secret_tok = "fleet-api-test-secret-xyz-9988"
+    let drv = FleetDriver.new(make_fleet_config("https://fleet.example.com", .Some(secret_tok.clone())))
+    let shown = std.text.show(drv)
+    assert(!shown.contains(secret_tok))
+    assert(shown.contains("[REDACTED]"))
+    assert(shown.contains("fleet-test-1"))
+    assert(shown.contains("test-fleet"))
+}
+
+test "sanitizes_upload_filenames_and_safe_ids" {
+    assert(sanitize_upload_filename("MyApp.IPA", ".ipa") == "MyApp.ipa")
+    assert(sanitize_upload_filename("-evil..v2.ipa", ".ipa") == "evil_v2.ipa")
+    assert(sanitize_upload_filename("..hidden.app.zip", ".app.zip") == "hidden.app.zip")
+    assert(sanitize_upload_filename("----.ipa", ".ipa") == "app.ipa")
+
+    assert(is_safe_id("slot-1"))
+    assert(is_safe_id("lease_abc.1"))
+    assert(!is_safe_id("."))
+    assert(!is_safe_id(".."))
+    assert(!is_safe_id("-leading"))
+    assert(!is_safe_id("a..b"))
+    let too_long: str = ""
+    for _ in 0u64..65u64 {
+        too_long.push("a")
+    }
+    assert(!is_safe_id(too_long))
+}
+
+test "fails_closed_on_insecure_remote_http_and_missing_url" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let insecure = FleetDriver.new(make_fleet_config("http://fleet.remote.example:8787", .Some("tok")))
+        let err_msg = try {
+            let _ = insecure.base_url()?
+            ""
+        } catch {
+            e => e.to_string()
+        }
+        assert(err_msg.contains("non-loopback plain `http://`"))
+
+        let rep = insecure.health_check()?
+        assert(rep.status is .Unavailable)
+
+        let loopback = FleetDriver.new(make_fleet_config("http://127.0.0.1:8787/", .Some("tok")))
+        let lb_url = loopback.base_url()?
+        assert(lb_url == "http://127.0.0.1:8787")
+
+        let no_url_cfg = make_fleet_config("https://fleet.example.com", .Some("tok"))
+        no_url_cfg.fleet_url = .None
+        let no_url = FleetDriver.new(no_url_cfg)
+        let failed = try {
+            let _ = no_url.base_url()?
+            false
+        } catch {
+            _ => true
+        }
+        assert(failed)
+    }
+}
+
+test "check_redirect_status_fails_closed_for_all_3xx" {
+    for code in [301i32, 302i32, 303i32, 307i32, 308i32] {
+        let err = try {
+            check_redirect_status(code, "fleet:status")?
+            ""
+        } catch {
+            e => e.to_string()
+        }
+        assert(err.contains("redirect"))
+    }
+    check_redirect_status(200i32, "fleet:status")?
+    check_redirect_status(404i32, "fleet:status")?
+}
+
+test "stale_lease_response_requires_explicit_code_on_404_and_legacy_lease_deserializes" {
+    let raw_404 = iosmux.core.json_parse_opt("{\"ok\":false,\"raw\":\"<html>404 Not Found</html>\"}")
+    let generic_404 = iosmux.core.json_parse_opt("{\"ok\":false,\"code\":\"NOT_FOUND\"}")
+    let lease_404 = iosmux.core.json_parse_opt("{\"ok\":false,\"code\":\"LEASE_NOT_FOUND\"}")
+    let slot_404 = iosmux.core.json_parse_opt("{\"ok\":false,\"code\":\"SLOT_NOT_FOUND\"}")
+    let slot_403 = iosmux.core.json_parse_opt("{\"ok\":false,\"code\":\"SLOT_MISMATCH\"}")
+    let cont_503 = iosmux.core.json_parse_opt("{\"ok\":false,\"code\":\"CONTAINER_NOT_RUNNING\"}")
+    let empty_obj = std.json.object().finish()
+
+    if raw_404 is .Some(v) { assert(!is_stale_lease_response(404i32, v)) } else { assert(false) }
+    if generic_404 is .Some(v) { assert(!is_stale_lease_response(404i32, v)) } else { assert(false) }
+    if lease_404 is .Some(v) { assert(is_stale_lease_response(404i32, v)) } else { assert(false) }
+    if slot_404 is .Some(v) { assert(is_stale_lease_response(404i32, v)) } else { assert(false) }
+    if slot_403 is .Some(v) { assert(is_stale_lease_response(403i32, v)) } else { assert(false) }
+    if cont_503 is .Some(v) { assert(is_stale_lease_response(503i32, v)) } else { assert(false) }
+    assert(is_stale_lease_response(410i32, empty_obj))
+
+    // Legacy persisted lease JSON containing removed `proxy_url` field still loads cleanly.
+    let legacy_raw = "{\"lease_id\":\"lease-legacy\",\"node_id\":\"bm-1\",\"slot_id\":\"slot-1\",\"tier\":\"bare-metal\",\"proxy_url\":\"/proxy/lease-legacy\",\"expires_at_ms\":9999999999999,\"acquired_at_ms\":1000000,\"bundle_id\":null,\"fleet_url\":\"https://fleet.example\",\"fleet_id\":\"default\"}"
+    let parsed = std.json.decode<ActiveFleetLease>(legacy_raw)?
+    assert(parsed.lease_id == "lease-legacy")
+    assert(parsed.slot_id == "slot-1")
+    assert(parsed.bundle_id is .None)
+}
+
+test "contract_fixtures_match_blood_constants" {
+    provide { std.sys.Host } {
+        assert(DEFAULT_FLEET_ID == "global-fleet")
+        assert(MIN_FLEET_TTL_SECS == 30u64)
+        assert(MAX_FLEET_TTL_SECS == 3600u64)
+        assert(MAX_INSTALL_UPLOAD_BYTES == 104_857_600u64)
+        assert(MAX_JSON_RESPONSE_BYTES == 8_388_608u64)
+        assert(MAX_SCREENSHOT_RESPONSE_BYTES == 33_554_432u64)
+        assert(CLIENT_ACQUIRE_TIMEOUT_SECS == 360u64)
+        assert(HEADER_FLEET_ID == "x-fleet-id")
+        assert(HEADER_SCREEN_POINT_WIDTH == "x-screen-point-width")
+        assert(HEADER_SCREEN_POINT_HEIGHT == "x-screen-point-height")
+        assert(HEADER_SCREEN_SCALE == "x-screen-scale")
+        assert(FIDELITY_FAST_MAX_SCALE == 2u8)
+        assert(default_scale_for_fidelity(.Fast, 3u8) == 2.0f32)
+        assert(default_scale_for_fidelity(.High, 3u8) == 3.0f32)
+
+        let drv = FleetDriver.new(make_fleet_config("http://127.0.0.1:8787", .Some("tok")))
+        assert(drv.acquire_timeout_secs() * 1000u64 == 360_000u64)
+
+        let codes = stale_lease_codes()
+        assert(codes.len() == 9u64)
+        for c in codes {
+            assert(is_stale_lease_code(c))
+        }
+        assert(!is_stale_lease_code("NOT_FOUND"))
+
+        // When run inside repo checkout, also cross-verify infra/cf-do-fleet/contract-fixtures.json.
+        let fixture_path = "../../infra/cf-do-fleet/contract-fixtures.json"
+        if std.sys.Fs.exists(fixture_path) ?? false {
+            let raw = std.sys.Fs.read_text(fixture_path)?
+            if iosmux.core.json_parse_opt(raw) is .Some(fx) {
+                assert(iosmux.core.json_get_str(fx, "defaultFleetId") == .Some(DEFAULT_FLEET_ID))
+            }
+        }
+    }
+}
+
+test "persisted_lease_lifecycle_reuse_and_non_clobber" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let td = std.r#test.TempDir.with_prefix("iosmux-fleet-persist-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let state_dir = td.join("leases")?
+        let cfg = make_fleet_config("https://fleet.example.com", .Some("tok-1"))
+        let drv1 = FleetDriver.new(cfg.clone()).with_lease_state_dir(state_dir.clone())
+
+        // Terminate with no active lease is a clean no-op (never attempts network acquire).
+        drv1.terminate("com.example.demo")?
+        assert(drv1.active_lease() is .None)
+
+        // Persist a valid future lease via drv1.
+        let now = now_epoch_ms()
+        let lease1 = ActiveFleetLease {
+            lease_id: "lease-1",
+            node_id: "bm-1",
+            slot_id: "slot-1",
+            tier: "bare-metal",
+            expires_at_ms: now + 120_000u64,
+            acquired_at_ms: now,
+            bundle_id: .Some("com.example.demo"),
+            fleet_url: "https://fleet.example.com",
+            fleet_id: "test-fleet",
+        }
+        drv1.persist_lease(lease1.clone())
+
+        // Verify 0600 file permissions on persisted lease JSON.
+        let st = std.sys.Fs.lstat(drv1.state_file_path())?
+        assert((st.mode & 0o777u16) == 0o600u16)
+
+        // Second FleetDriver instance (simulating separate CLI invocation) loads persisted lease.
+        let drv2 = FleetDriver.new(cfg).with_lease_state_dir(state_dir.clone())
+        let loaded = drv2.active_lease()
+        assert(loaded is .Some(_))
+        if loaded is .Some(l) {
+            assert(l.lease_id == "lease-1")
+            assert(l.slot_id == "slot-1")
+        }
+
+        // Clearing an unrelated/older leaseId MUST NOT clobber the newer on-disk lease.
+        drv2.clear_cached_lease(.Some("lease-0-old"))
+        let still_there = drv2.active_lease()
+        assert(still_there is .Some(_))
+        if still_there is .Some(l) {
+            assert(l.lease_id == "lease-1")
+        }
+
+        // Clearing matching leaseId removes both memory and disk state.
+        drv2.clear_cached_lease(.Some("lease-1"))
+        assert(drv2.active_lease() is .None)
+
+        // Expired lease (within 5s buffer) is ignored on load.
+        let expired_lease = ActiveFleetLease {
+            lease_id: "lease-exp",
+            node_id: "bm-1",
+            slot_id: "slot-1",
+            tier: "bare-metal",
+            expires_at_ms: now + 2_000u64,
+            acquired_at_ms: now,
+            bundle_id: .None,
+            fleet_url: "https://fleet.example.com",
+            fleet_id: "test-fleet",
+        }
+        drv1.persist_lease(expired_lease)
+        assert(drv2.active_lease() is .None)
+    }
+}
+
+test "validates_png_bytes_and_rejects_html_payload" {
+    let png = png_1x1_bytes()
+    let dims = validate_png_bytes(png.view_of())?
+    assert(dims.0 == 1u32 && dims.1 == 1u32)
+
+    let html_str = "<html><body>proxy login</body></html>"
+    let html_bytes: [u8] = html_str
+    let html_err = try {
+        let _ = validate_png_bytes(html_bytes)?
+        false
+    } catch {
+        iosmux.core.IosmuxError.Parse { .. } => true
+        _ => false
+    }
+    assert(html_err)
+}
+
+test "screen_geometry_updates_from_headers_and_json" {
+    let cfg = make_fleet_config("https://fleet.example.com", .Some("tok"))
+    cfg.fidelity = .High
+    cfg.pixel_density = 3u8
+    let drv = FleetDriver.new(cfg)
+    assert(drv.effective_scale() == 3.0f32)
+
+    let raw_hdrs = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nX-Screen-Point-Width: 393\r\nX-Screen-Point-Height: 852\r\nX-Screen-Scale: 2\r\n\r\n"
+    drv.update_screen_geometry_from_headers(raw_hdrs)
+    assert(drv.effective_scale() == 2.0f32)
+
+    let status_json = iosmux.core.json_parse_opt("{\"ok\":true,\"slotId\":\"slot-1\",\"pointWidth\":402,\"pointHeight\":874,\"scale\":3}")
+    if status_json is .Some(v) {
+        drv.update_screen_geometry_from_json(v)
+    }
+    assert(drv.effective_scale() == 3.0f32)
+}
+
+test "secret_scrubbing_and_header_validation" {
+    let token = "tok-secret-123"
+    let tricky_secret = "SUPER_\"SECRET\"\\PW_99"
+    let payload_raw = "{\"ok\":false,\"code\":\"INTERNAL_ERROR\",\"message\":\"failed typing SUPER_\\\"SECRET\\\"\\\\PW_99 with tok-secret-123\"}"
+    let parsed_opt = iosmux.core.json_parse_opt(payload_raw)
+    assert(parsed_opt is .Some(_))
+    if parsed_opt is .Some(v) {
+        let err = format_http_error("fleet:type_text", 500i32, v, token, .Some(tricky_secret.clone()))
+        let msg = err.to_string()
+        assert(!msg.contains(token))
+        assert(!msg.contains(tricky_secret))
+        assert(msg.contains("[REDACTED]"))
+    }
+
+    assert(validate_header_value("Bearer valid-token.123"))
+    assert(!validate_header_value("Bearer evil\r\nX-Injected: 1"))
+    assert(!validate_header_value("Bearer evil\nline"))
+
+    let bad_cfg = make_fleet_config("https://fleet.example.com", .Some("bad\r\ntoken"))
+    let bad_drv = FleetDriver.new(bad_cfg)
+    let auth_failed = try {
+        let _ = bad_drv.auth_headers("bad\r\ntoken")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(auth_failed)
+}
+
+test "parses_x86sim_snapshot_wait_still_and_bundle_id" {
+    provide { std.sys.Host } {
+        let compact = "screen 393x852\n@e1 [button] \"-50% Sale\" (20,100,200,44)\n@e2 [button] \"Continue\" (20,700,350,52)\n"
+        let snap = parse_x86sim_snapshot(compact)?
+        assert(snap.point_width == 393.0f32 && snap.point_height == 852.0f32)
+        assert(snap.nodes.len() == 2u64)
+        assert(snap.nodes[0u64].label == "-50% Sale")
+        assert(snap.nodes[0u64].role == "button")
+        assert(snap.rev.len() == 16u64)
+
+        let json_raw = "{\"screen\":{\"width\":402,\"height\":874},\"front\":\"com.apple.Preferences\",\"elements\":[{\"ref\":\"@e6\",\"role\":\"button\",\"label\":\"General\",\"id\":\"com.apple.settings.general\",\"frame\":[16,120,370,44],\"covered\":true,\"under\":\"Sheet\"}]}"
+        let jsnap = parse_x86sim_snapshot(json_raw)?
+        assert(jsnap.front_bundle_id == .Some("com.apple.Preferences"))
+        assert(jsnap.nodes.len() == 1u64)
+        assert(jsnap.nodes[0u64].occluded)
+        assert(jsnap.nodes[0u64].under == .Some("Sheet"))
+
+        let empty_err = try {
+            let _ = parse_x86sim_snapshot("")?
+            false
+        } catch {
+            _ => true
+        }
+        assert(empty_err)
+
+        let settle = parse_wait_still_output("settled in 120ms", 500u64)
+        assert(settle.settled)
+        assert(settle.elapsed_ms == 120u64)
+        assert(!settle.moved)
+
+        let bid = extract_x86sim_bundle_id("Installed app bundle_id=com.example.uploaded\n", "/tmp/demo.ipa")
+        assert(bid == "com.example.uploaded")
+    }
+}
+
+test "query_encoding_and_slot_proxy_url_safety" {
+    assert(percent_encode_query("com.example.my app+1") == "com.example.my%20app%2B1")
+    let lease = ActiveFleetLease {
+        lease_id: "lease-42",
+        node_id: "bm-1",
+        slot_id: "slot-7",
+        tier: "bare-metal",
+        expires_at_ms: 9_999_999_999_999u64,
+        acquired_at_ms: 1_000u64,
+        bundle_id: .None,
+        fleet_url: "https://fleet.example.com",
+        fleet_id: "global-fleet",
+    }
+    let url = build_slot_proxy_url("https://fleet.example.com", lease.clone(), "/screenshot")?
+    assert(url == "https://fleet.example.com/proxy/lease-42/slot/slot-7/screenshot")
+
+    let bad_lease = ActiveFleetLease {
+        lease_id: "../admin",
+        node_id: "bm-1",
+        slot_id: "slot-7",
+        tier: "bare-metal",
+        expires_at_ms: 9_999_999_999_999u64,
+        acquired_at_ms: 1_000u64,
+        bundle_id: .None,
+        fleet_url: "https://fleet.example.com",
+        fleet_id: "global-fleet",
+    }
+    let blocked = try {
+        let _ = build_slot_proxy_url("https://fleet.example.com", bad_lease, "tap")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(blocked)
+}
+
+test "evaluates_fleet_health_status_including_circuit_breaker_timestamps" {
+    let now_ms: u64 = 1_700_000_000_000u64
+
+    let healthy_json = iosmux.core.json_parse_opt("{\"ok\":true,\"totals\":{\"activeLeases\":0},\"nodes\":[{\"nodeId\":\"bm-1\",\"healthy\":true,\"admissionAllowed\":true,\"cordoned\":false,\"circuitOpenUntilMs\":1699999900000}]}")
+    if healthy_json is .Some(v) {
+        let ev = evaluate_fleet_health_status(v, .None, now_ms)
+        assert(ev.0 is .Parked)
+        assert(ev.2 == 1u64 && ev.3 == 1u64)
+    } else {
+        assert(false)
+    }
+
+    let circuit_open_json = iosmux.core.json_parse_opt("{\"ok\":true,\"totals\":{\"activeLeases\":0},\"nodes\":[{\"nodeId\":\"bm-1\",\"healthy\":true,\"admissionAllowed\":true,\"cordoned\":false,\"circuitOpenUntilMs\":1700000060000}]}")
+    if circuit_open_json is .Some(v) {
+        let ev = evaluate_fleet_health_status(v, .None, now_ms)
+        assert(ev.0 is .Degraded)
+        assert(ev.2 == 0u64 && ev.3 == 1u64)
+    } else {
+        assert(false)
+    }
+
+    let active_lease = ActiveFleetLease {
+        lease_id: "lease-99",
+        node_id: "bm-1",
+        slot_id: "slot-2",
+        tier: "bare-metal",
+        expires_at_ms: now_ms + 120_000u64,
+        acquired_at_ms: now_ms,
+        bundle_id: .None,
+        fleet_url: "https://fleet.example.com",
+        fleet_id: "test-fleet",
+    }
+    if healthy_json is .Some(v) {
+        let ev = evaluate_fleet_health_status(v, .Some(active_lease), now_ms)
+        assert(ev.0 is .Ready)
+        assert(ev.1.contains("lease-99"))
+    } else {
+        assert(false)
+    }
+
+    let empty_nodes = iosmux.core.json_parse_opt("{\"ok\":true,\"totals\":{\"activeLeases\":0},\"nodes\":[]}")
+    if empty_nodes is .Some(v) {
+        let ev = evaluate_fleet_health_status(v, .None, now_ms)
+        assert(ev.0 is .Unavailable)
+    } else {
+        assert(false)
+    }
+}

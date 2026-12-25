@@ -1,0 +1,1192 @@
+namespace iosmux.core.devloop
+
+// One-shot organic iOS/watchOS/visionOS/tvOS development loop orchestrator (`iosmux dev`).
+//
+// Unifies the full inner dev loop behind a single entry point:
+// 1. Target classification (SwiftPM/`xtool` project dir, `.xcodeproj`/`.xcworkspace`, `.app`, `.ipa`, or `bundle_id`)
+// 2. Optional build / preview compile:
+//    - `peek build` (fast Linux SwiftUI `#Preview` dylib compile)
+//    - `xtool dev build` (Linux SwiftPM iOS app build)
+//    - Transparent Remote Mac Incremental `xcodebuild` Bridge: incremental `rsync` ->
+//      cross-process 2-Phase Lock (`HostPhaseManager` + `simctl shutdown all`) ->
+//      auto-scheme `xcodebuild -jobs N` -> compact compiler error extraction ->
+//      pull built `.app` back to local cache `~/.cache/iosmux/builds/<slug>/`
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DevLoopMode {
+    /// Build (if source dir) / inspect (if `.app`/`.ipa`) -> install -> open -> observe.
+    Run,
+    /// Cross-compile SwiftUI `#Preview` on Linux via `peek build` (fast 1-3s cycle) and optionally launch `peek dev`.
+    Preview,
+    /// Inspect & dry-run route without mutating device state.
+    Plan,
+}
+
+pub fn DevLoopMode.parse_str(s: str) -> Option<DevLoopMode> {
+    match iosmux.core.ascii_lower(s.trim()) {
+        "run" | "build_and_run" | "deploy" => .Some(.Run),
+        "preview" | "peek" => .Some(.Preview),
+        "plan" | "dry_run" | "dry-run" => .Some(.Plan),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DevTargetKind {
+    SwiftPackageDir,
+    XtoolProjectDir,
+    XcodeProject,
+    AppBundle,
+    IpaArchive,
+    BundleId,
+}
+
+/// Configuration for the transparent local/remote macOS incremental `xcodebuild` bridge.
+@derive(std.Eq, std.Json)
+pub struct RemoteBuildOptions {
+    /// Logical host name from `[hosts.*]` (used for cross-process 2-Phase Lock).
+    pub host_name: str = "local",
+    /// SSH destination (e.g. `macbox`). `.None` runs `xcodebuild` on the local macOS machine.
+    pub ssh_target: Option<str> = .None,
+    /// Optional Xcode scheme name (auto-discovered via `xcodebuild -list -json` when omitted).
+    pub scheme: Option<str> = .None,
+    /// Build configuration (`Debug` or `Release`, default `Debug`).
+    pub configuration: str = "Debug",
+    /// Apple SDK (`iphonesimulator`, `iphoneos`, `watchsimulator`, `xrsimulator`, `appletvsimulator`).
+    pub sdk: str = "iphonesimulator",
+    /// Parallel build jobs (`-jobs N`, respects host RAM budget).
+    pub build_jobs: u32 = 2u32,
+    /// Enforce 2-Phase Isolation (`xcrun simctl shutdown all` inside exclusive flock before building).
+    pub enforce_two_phase: bool = true,
+    /// Optional explicit `-destination` string (e.g. `generic/platform=iOS Simulator`).
+    pub destination: Option<str> = .None,
+    /// Extra raw `xcodebuild` arguments.
+    pub extra_args: Vec<str> = [],
+    /// Optional session/agent differentiator isolating local build cache directories.
+    pub session_id: Option<str> = .None,
+    /// Optional full `HostConfig` propagating remote lock and timeout settings to `HostPhaseManager`.
+    pub host_config: Option<iosmux.core.HostConfig> = .None,
+    /// Optional override for `xcodebuild` timeout in seconds (defaults to host config or 600s).
+    pub build_timeout_secs: Option<u64> = .None,
+    /// Optional override for Phase A lock acquisition deadline in seconds (defaults to host config or 300s).
+    pub lock_timeout_secs: Option<u64> = .None,
+}
+
+pub fn RemoteBuildOptions.default() -> RemoteBuildOptions {
+    RemoteBuildOptions {}
+}
+
+pub fn RemoteBuildOptions.from_host_config(
+    host_name: str,
+    host: iosmux.core.HostConfig,
+) -> RemoteBuildOptions {
+    let ssh_target: Option<str> = match host.transport {
+        .Ssh => host.ssh_target.clone(),
+        .Local => .None,
+    }
+    let jobs = if host.build_jobs < 1u32 { 1u32 } else { host.build_jobs }
+    RemoteBuildOptions {
+        host_name: host_name.clone(),
+        ssh_target,
+        scheme: .None,
+        configuration: "Debug",
+        sdk: "iphonesimulator",
+        build_jobs: jobs,
+        enforce_two_phase: host.enforce_two_phase,
+        destination: .None,
+        extra_args: [],
+        session_id: .None,
+        host_config: .Some(host.clone()),
+        build_timeout_secs: host.build_timeout_secs,
+        lock_timeout_secs: host.lock_timeout_secs,
+    }
+}
+
+pub fn RemoteBuildOptions.effective_lock_timeout_secs(opts: RemoteBuildOptions) -> u64 {
+    let raw = match opts.lock_timeout_secs {
+        .Some(v) => v,
+        .None => match opts.host_config {
+            .Some(h) => match h.lock_timeout_secs {
+                .Some(v) => v,
+                .None => iosmux.core.DEFAULT_LOCK_TIMEOUT_SECS,
+            }
+            .None => iosmux.core.DEFAULT_LOCK_TIMEOUT_SECS,
+        }
+    }
+    if raw < 1u64 { 1u64 } else { raw }
+}
+
+pub fn RemoteBuildOptions.effective_lock_timeout_ms(opts: RemoteBuildOptions) -> u64 {
+    opts.effective_lock_timeout_secs() * 1000u64
+}
+
+pub fn RemoteBuildOptions.effective_build_timeout_secs(opts: RemoteBuildOptions) -> u64 {
+    let raw = match opts.build_timeout_secs {
+        .Some(v) => v,
+        .None => match opts.host_config {
+            .Some(h) => match h.build_timeout_secs {
+                .Some(v) => v,
+                .None => iosmux.core.DEFAULT_BUILD_TIMEOUT_SECS,
+            }
+            .None => iosmux.core.DEFAULT_BUILD_TIMEOUT_SECS,
+        }
+    }
+    if raw < 1u64 { 1u64 } else { raw }
+}
+
+/// Derive a `HostConfig` suitable for registering this build host with `HostPhaseManager`.
+pub fn RemoteBuildOptions.effective_host_config(opts: RemoteBuildOptions) -> iosmux.core.HostConfig {
+    if opts.host_config is .Some(cfg) {
+        let merged = cfg.clone()
+        if opts.lock_timeout_secs is .Some(v) { merged.lock_timeout_secs = .Some(v) }
+        if opts.build_timeout_secs is .Some(v) { merged.build_timeout_secs = .Some(v) }
+        merged
+    } else {
+        let transport: iosmux.core.HostTransport = if opts.ssh_target is .Some(_) { .Ssh } else { .Local }
+        let jobs = if opts.build_jobs < 1u32 { 1u32 } else { opts.build_jobs }
+        iosmux.core.HostConfig {
+            transport,
+            ssh_target: opts.ssh_target.clone(),
+            enforce_two_phase: opts.enforce_two_phase,
+            build_jobs: jobs,
+            lock_timeout_secs: opts.lock_timeout_secs,
+            build_timeout_secs: opts.build_timeout_secs,
+        }
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct DevBuildStage {
+    pub tool: str,
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    @std.Json(omit_empty: true)
+    pub produced_artifact: Option<str> = .None,
+    pub summary: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct DevLoopReport {
+    pub ok: bool,
+    pub mode: DevLoopMode,
+    pub target: str,
+    pub target_kind: DevTargetKind,
+    @std.Json(omit_empty: true)
+    pub device_id: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub lane: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub lease: Option<iosmux.core.lease.DeviceLease> = .None,
+    @std.Json(omit_empty: true)
+    pub build_stage: Option<DevBuildStage> = .None,
+    @std.Json(omit_empty: true)
+    pub artifact_report: Option<iosmux.core.artifact.ArtifactPipelineReport> = .None,
+    @std.Json(omit_empty: true)
+    pub bundle_id: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub ax_compact: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub preview_service: Option<iosmux.core.sessions.ManagedService> = .None,
+    pub elapsed_ms: u64 = 0u64,
+    pub notes: Vec<str> = [],
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0u64..min_len {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len < bb.len { .Less } else if ab.len > bb.len { .Greater } else { .Equal }
+}
+
+/// Resolve the default macOS build host from `IosmuxConfig`.
+/// If `explicit_host` is provided, look it up directly; otherwise pick the first SSH host
+/// (preferring one named `macbox` if present) or a local macOS host.
+pub fn resolve_remote_build_options(
+    cfg: iosmux.core.IosmuxConfig,
+    explicit_host: Option<str>,
+    scheme: Option<str>,
+    configuration: Option<str>,
+    sdk: Option<str>,
+    destination: Option<str>,
+) -> Option<RemoteBuildOptions> fails { iosmux.core.IosmuxError } {
+    let picked: Option<(str, iosmux.core.HostConfig)> = if explicit_host is .Some(name) {
+        match cfg.hosts.lookup_str(name) {
+            .Some(h) => .Some((name.clone(), h)),
+            .None => fail iosmux.core.IosmuxError.Config {
+                msg: "build host `$name` not found in [hosts.*]",
+            },
+        }
+    } else if cfg.hosts.lookup_str("macbox") is .Some(h) {
+        .Some(("macbox", h))
+    } else {
+        let names = cfg.hosts.keys()
+        names.sort_by(|a, b| cmp_str_lex(a, b))
+        let found: Option<(str, iosmux.core.HostConfig)> = .None
+        for n in names {
+            if cfg.hosts.lookup_str(n) is .Some(h) {
+                if h.transport is .Ssh && h.ssh_target is .Some(_) {
+                    found = .Some((n.clone(), h))
+                    break
+                }
+            }
+        }
+        if found is .None && std.os.macos() {
+            for n in names {
+                if cfg.hosts.lookup_str(n) is .Some(h) {
+                    found = .Some((n.clone(), h))
+                    break
+                }
+            }
+        }
+        found
+    }
+
+    let .Some(pair) = picked else { return .None }
+    let opts = RemoteBuildOptions.from_host_config(pair.0, pair.1)
+    if scheme is .Some(s) { opts.scheme = .Some(s.clone()) }
+    if configuration is .Some(c) { opts.configuration = c.clone() }
+    if sdk is .Some(s) { opts.sdk = s.clone() }
+    if destination is .Some(d) { opts.destination = .Some(d.clone()) }
+    .Some(opts)
+}
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    match st { .Some(s) => s.kind is .Dir, .None => false }
+}
+
+priv fn is_file_path(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    match st { .Some(s) => s.kind is .File, .None => false }
+}
+
+/// Classify a user-supplied target string into a concrete `DevTargetKind`.
+pub fn classify_dev_target(target: str) -> DevTargetKind needs { std.sys.Fs } {
+    let trimmed = target.trim()
+    if trimmed.ends_with(".ipa") { return .IpaArchive }
+    if trimmed.ends_with(".app") { return .AppBundle }
+    if trimmed.ends_with(".xcodeproj") || trimmed.ends_with(".xcworkspace") {
+        return .XcodeProject
+    }
+    if trimmed.ends_with(".swift") { return .SwiftPackageDir }
+    if is_dir_path(trimmed) {
+        if is_file_path(std.path.join(trimmed, "xtool.yml")) {
+            return .XtoolProjectDir
+        }
+        let has_xcode = false
+        let has_swift_file = false
+        let list_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(trimmed)?) } catch { std.sys.IoError { .. } => .None }
+        if list_opt is .Some(entries) {
+            for e in entries {
+                if e.name.ends_with(".xcodeproj") || e.name.ends_with(".xcworkspace") {
+                    has_xcode = true
+                }
+                if e.name.ends_with(".swift") {
+                    has_swift_file = true
+                }
+            }
+        }
+        if has_xcode { return .XcodeProject }
+        if is_file_path(std.path.join(trimmed, "Package.swift")) || has_swift_file {
+            return .SwiftPackageDir
+        }
+    }
+    .BundleId
+}
+
+/// Backward-compatible wrapper around `run_dev_build_stage_with_options` without a remote Mac bridge.
+pub fn run_dev_build_stage(
+    target: str,
+    kind: DevTargetKind,
+    mode: DevLoopMode,
+) -> (Option<DevBuildStage>, Option<iosmux.core.artifact.ArtifactPipelineReport>, Option<iosmux.core.AppArtifact>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native }
+    fails { iosmux.core.IosmuxError }
+{
+    run_dev_build_stage_with_options(target, kind, mode, .None, .None)?
+}
+
+/// Run the appropriate build / inspection stage for a `DevTargetKind` and return
+/// the optional `AppArtifact` ready for `install`.
+pub fn run_dev_build_stage_with_options(
+    target: str,
+    kind: DevTargetKind,
+    mode: DevLoopMode,
+    remote_build: Option<RemoteBuildOptions>,
+    phase_mgr: Option<iosmux.core.phase_lock.HostPhaseManager>,
+) -> (Option<DevBuildStage>, Option<iosmux.core.artifact.ArtifactPipelineReport>, Option<iosmux.core.AppArtifact>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native }
+    fails { iosmux.core.IosmuxError }
+{
+    match kind {
+        .BundleId => (.None, .None, .Some(iosmux.core.AppArtifact.BundleId { id: target.clone() })),
+        .AppBundle => {
+            let rep: Option<iosmux.core.artifact.ArtifactPipelineReport> = try {
+                .Some(iosmux.core.artifact.inspect_artifact_for_lanes(target)?)
+            } catch {
+                _ => .None
+            }
+            (.None, rep, .Some(iosmux.core.AppArtifact.AppBundle { path: target.clone() }))
+        }
+        .IpaArchive => {
+            let rep: Option<iosmux.core.artifact.ArtifactPipelineReport> = try {
+                .Some(iosmux.core.artifact.inspect_artifact_for_lanes(target)?)
+            } catch {
+                _ => .None
+            }
+            (.None, rep, .Some(iosmux.core.AppArtifact.IpaFile { path: target.clone() }))
+        }
+        .SwiftPackageDir | .XtoolProjectDir => {
+            if mode is .Plan {
+                let t = if kind is .XtoolProjectDir { "xtool" } else { "peek" }
+                return (
+                    .Some(DevBuildStage {
+                        tool: t,
+                        ok: true,
+                        elapsed_ms: 0u64,
+                        produced_artifact: .None,
+                        summary: "plan-only: would build `$target`",
+                    }),
+                    .None,
+                    .None,
+                )
+            }
+            if mode is .Preview || kind is .SwiftPackageDir {
+                let cmd = iosmux.core.ecosystem.build_peek_command("build", .Some(target.clone()), [])
+                let out = iosmux.core.ecosystem.run_command_vec(cmd, .None, .None, 240u64)?
+                let produced: Option<str> = .None
+                for line in out.stdout.split("\n") {
+                    if iosmux.core.split_once_str(line, ": ") is .Some(pair) {
+                        let rhs = pair.1.trim()
+                        if rhs.ends_with(".dylib") || rhs.ends_with(".app") || rhs.ends_with(".ipa") {
+                            produced = .Some(rhs)
+                            break
+                        }
+                    }
+                }
+                let summary = if out.ok {
+                    out.stdout.trim()
+                } else {
+                    "peek build failed (exit ${out.exit_code}): ${out.stderr.trim()}"
+                }
+                return (
+                    .Some(DevBuildStage {
+                        tool: "peek build",
+                        ok: out.ok,
+                        elapsed_ms: out.elapsed_ms,
+                        produced_artifact: produced,
+                        summary,
+                    }),
+                    .None,
+                    .None,
+                )
+            }
+            // `xtool.yml` full iOS build via `xtool dev build`
+            let out = iosmux.core.ecosystem.run_xtool(.None, ["dev", "build"], .Some(target.clone()), .Some(300u64))?
+            let found_app = find_built_app_or_ipa(target)
+            let art: Option<iosmux.core.AppArtifact> = match found_app {
+                .Some(p) => {
+                    let ext = try { std.path.extension(p)? } catch { std.NotFound { .. } => "" }
+                    if ext == "ipa" {
+                        .Some(iosmux.core.AppArtifact.IpaFile { path: p.clone() })
+                    } else {
+                        .Some(iosmux.core.AppArtifact.AppBundle { path: p.clone() })
+                    }
+                }
+                .None => .None,
+            }
+            let rep: Option<iosmux.core.artifact.ArtifactPipelineReport> = match found_app {
+                .Some(p) => try { .Some(iosmux.core.artifact.inspect_artifact_for_lanes(p)?) } catch {
+                    _ => .None
+                },
+                .None => .None,
+            }
+            let last_line = "xtool build ok"
+            for line in out.stdout.split("\n") {
+                if !line.trim().is_empty() { last_line = line.clone() }
+            }
+            let summary = if out.ok {
+                last_line
+            } else {
+                "xtool build failed (exit ${out.exit_code}): ${out.stderr.trim()}"
+            }
+            (
+                .Some(DevBuildStage {
+                    tool: "xtool dev build",
+                    ok: out.ok,
+                    elapsed_ms: out.elapsed_ms,
+                    produced_artifact: found_app,
+                    summary,
+                }),
+                rep,
+                art,
+            )
+        }
+        .XcodeProject => {
+            let .Some(opts) = remote_build else {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "Xcode project `$target` requires a macOS build host (configure `[hosts.macbox]` or pass `--build-host <host>`)",
+                }
+            }
+            if mode is .Plan {
+                let target_desc = match opts.ssh_target { .Some(s) => s.clone(), .None => "local-macos" }
+                return (
+                    .Some(DevBuildStage {
+                        tool: "xcodebuild-bridge (${opts.host_name})",
+                        ok: true,
+                        elapsed_ms: 0u64,
+                        produced_artifact: .None,
+                        summary: "plan-only: incremental rsync `$target` -> $target_desc, acquire 2-phase lock, xcodebuild -sdk ${opts.sdk} -configuration ${opts.configuration} -jobs ${opts.build_jobs}, pull .app",
+                    }),
+                    .None,
+                    .None,
+                )
+            }
+            run_remote_xcodebuild_bridge(target, opts, phase_mgr)?
+        }
+    }
+}
+
+/// Resolve `(project_root_dir, workspace_or_project_rel_name, is_workspace)` from a target path.
+pub fn resolve_xcode_project_layout(
+    target: str,
+) -> (str, str, bool) needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let trimmed = target.trim()
+    if !(std.sys.Fs.exists(trimmed) ?? false) {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "Xcode project path `$target` does not exist",
+        }
+    }
+    let abs = try { std.sys.Fs.resolve(trimmed)? } catch { std.sys.IoError { .. } => trimmed.clone() }
+    let name = try { std.path.file_name(abs)? } catch { std.NotFound { .. } => "" }
+
+    if name.ends_with(".xcworkspace") {
+        let root = try { std.path.parent(abs)? } catch { std.NotFound { .. } => abs.clone() }
+        return (root, name, true)
+    }
+    if name.ends_with(".xcodeproj") {
+        let root = try { std.path.parent(abs)? } catch { std.NotFound { .. } => abs.clone() }
+        return (root, name, false)
+    }
+
+    if is_dir_path(abs) {
+        let workspace: Option<str> = .None
+        let project: Option<str> = .None
+        let list_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(abs)?) } catch { std.sys.IoError { .. } => .None }
+        if list_opt is .Some(entries) {
+            for e in entries {
+                if e.name.ends_with(".xcworkspace") {
+                    workspace = .Some(e.name.clone())
+                } else if e.name.ends_with(".xcodeproj") {
+                    project = .Some(e.name.clone())
+                }
+            }
+        }
+        if workspace is .Some(ws) { return (abs, ws.clone(), true) }
+        if project is .Some(pr) { return (abs, pr.clone(), false) }
+    }
+
+    fail iosmux.core.IosmuxError.Config {
+        msg: "no `.xcworkspace` or `.xcodeproj` found at `$target`",
+    }
+}
+
+priv fn hex_u32_8(v: u32) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    let shift: u32 = 28u32
+    for _ in 0u64..8u64 {
+        let nib = ((v >> shift) & 15u32).to_u64()
+        b.push_byte(digits[nib])
+        if shift >= 4u32 { shift = shift - 4u32 }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "00000000" }
+}
+
+priv fn trim_byte_both(s: str, ch: u8) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    while start < bs.len && bs[start] == ch { start = start + 1u64 }
+    let end = bs.len
+    while end > start && bs[end - 1u64] == ch { end = end - 1u64 }
+    if start >= end { return "" }
+    let sub: view str = s[start..end]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+/// Compute a deterministic filesystem-safe slug for staging and DerivedData caches (FNV-1a 64-bit).
+pub fn project_build_slug(project_root: str) -> str {
+    let base = try { std.path.file_name(project_root)? } catch { std.NotFound { .. } => "app" }
+    let bs: [u8] = base
+    let clean_buf = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if iosmux.core.is_ascii_alnum(b) || b == 45u8 || b == 95u8 {
+            clean_buf.push_byte(b)
+        } else {
+            clean_buf.push_byte(45u8)
+        }
+    }
+    let clean_str = try { clean_buf.to_str()? } catch { std.Malformed { .. } => "app" }
+    let trimmed = trim_byte_both(clean_str, 45u8)
+
+    let hash: u64 = 0xcbf2_9ce4_8422_2325u64
+    let rbs: [u8] = project_root
+    for b in rbs {
+        hash = hash ^ b.to_u64()
+        hash = std.u64.wrapping_mul(hash, 0x0000_0100_0000_01b3u64)
+    }
+    let h32 = (hash & 0xffff_ffffu64).to_u32()
+    let hex8 = hex_u32_8(h32)
+    "$trimmed-$hex8"
+}
+
+/// Compute a filesystem-safe build staging slug isolated by optional client host and session ID.
+pub fn remote_build_slug(
+    project_root: str,
+    client_host: Option<str>,
+    session_id: Option<str>,
+) -> str {
+    let base = project_build_slug(project_root)
+    let host_part: Option<str> = match client_host {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(iosmux.core.remote_lock.sanitize_lock_segment(t)) }
+        }
+        .None => .None,
+    }
+    let session_part: Option<str> = match session_id {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(iosmux.core.remote_lock.sanitize_lock_segment(t)) }
+        }
+        .None => .None,
+    }
+    match (host_part, session_part) {
+        (.None, .None) => base,
+        (.Some(h), .None) => "$base-$h",
+        (.None, .Some(s)) => "$base-$s",
+        (.Some(h), .Some(s)) => "$base-$h-$s",
+    }
+}
+
+/// Resolve `(slug, remote_src_dir, remote_derived_data_dir)` for a build target.
+pub fn resolve_remote_staging_paths(
+    project_root: str,
+    opts: RemoteBuildOptions,
+) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let base_slug = project_build_slug(project_root)
+    let client_host: Option<str> = if opts.ssh_target is .Some(_) {
+        .Some(iosmux.core.remote_lock.local_hostname())
+    } else {
+        .None
+    }
+    let src_slug = remote_build_slug(project_root, client_host, opts.session_id.clone())
+    let remote_src = "/tmp/iosmux-build/$src_slug"
+    let remote_dd = "/tmp/iosmux-dd/$base_slug"
+    (base_slug, remote_src, remote_dd)
+}
+
+/// True when `path` is safe to pass unquoted to stock macOS `/usr/bin/rsync` (strictly `[A-Za-z0-9._-/]`).
+pub fn is_safe_unquoted_remote_rsync_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("-") || path.contains("..") {
+        return false
+    }
+    let bs: [u8] = path
+    for b in bs {
+        let ok = iosmux.core.is_ascii_alnum(b)
+            || b == 47u8 || b == 46u8 || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Build the incremental `rsync` command vector to push local source to a remote macOS host.
+pub fn build_rsync_push_command(
+    local_root: str,
+    ssh_target: str,
+    remote_dir: str,
+) -> Vec<str> {
+    let src = if local_root.ends_with("/") { local_root.clone() } else { "$local_root/" }
+    let dst_raw = "$ssh_target:$remote_dir"
+    let dst = if dst_raw.ends_with("/") { dst_raw } else { "$dst_raw/" }
+    [
+        "rsync",
+        "-az",
+        "--delete",
+        "--exclude", ".git",
+        "--exclude", ".build",
+        "--exclude", "DerivedData",
+        "--exclude", "node_modules",
+        "--exclude", "Pods/.git",
+        src,
+        dst,
+    ]
+}
+
+/// Build the `rsync` pull command vector from a remote macOS host to a local directory.
+pub fn build_rsync_pull_command(
+    ssh_target: str,
+    remote_dir: str,
+    local_dir: str,
+) -> Vec<str> {
+    let remote = iosmux.core.trim_end_byte(remote_dir, 47u8)
+    let local_trimmed = iosmux.core.trim_end_byte(local_dir, 47u8)
+    [
+        "rsync",
+        "-az",
+        "--delete",
+        "$ssh_target:$remote/",
+        "$local_trimmed/",
+    ]
+}
+
+priv fn json_get_object_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Parse the first usable scheme name from `xcodebuild -list -json` stdout.
+pub fn extract_default_scheme_from_list_json(raw: str) -> Option<str> {
+    let start = try { raw.find("{")? } catch { std.NotFound { .. } => return .None }
+    let sub: view str = raw[start..raw.len()]
+    let json_text: str = ""
+    json_text.push(sub)
+    let .Some(val) = iosmux.core.json_parse_opt(json_text) else { return .None }
+
+    for key in ["workspace", "project"] {
+        if json_get_object_field(val, key) is .Some(section) {
+            if json_get_object_field(section, "schemes") is .Some(schemes_val) {
+                if schemes_val is .List { items } {
+                    // Prefer non-test scheme first
+                    let first_any: Option<str> = .None
+                    for i in 0u64..items.len() {
+                        let item = items[i]
+                        if item is .Str { value } {
+                            if first_any is .None { first_any = .Some(value.clone()) }
+                            if !value.ends_with("Tests") && !value.ends_with("UITests") {
+                                return .Some(value.clone())
+                            }
+                        }
+                    }
+                    if first_any is .Some(s) { return .Some(s.clone()) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Extract concise Swift/Clang/Xcode compiler errors from verbose `xcodebuild` output.
+pub fn summarize_xcodebuild_errors(stdout: str, stderr: str) -> str {
+    let lines: Vec<str> = []
+    for src in [stderr.clone(), stdout.clone()] {
+        for raw in src.split("\n") {
+            let line = raw.trim()
+            if line.is_empty() { continue }
+            if line.contains(": error:")
+                || line.starts_with("error:")
+                || line.starts_with("xcodebuild: error:")
+                || line.contains("BUILD FAILED")
+                || line.starts_with("ld: ")
+                || line.contains(" ld: ")
+            {
+                let seen = false
+                for existing in lines {
+                    if existing == line { seen = true; break }
+                }
+                if !seen { lines.push(line) }
+                if lines.len() >= 12u64 { break }
+            }
+        }
+        if lines.len() >= 12u64 { break }
+    }
+
+    if lines.is_empty() {
+        let all_non_empty: Vec<str> = []
+        for src in [stderr.clone(), stdout.clone()] {
+            for raw in src.split("\n") {
+                let t = raw.trim()
+                if !t.is_empty() { all_non_empty.push(t) }
+            }
+        }
+        let start = if all_non_empty.len() > 8u64 { all_non_empty.len() - 8u64 } else { 0u64 }
+        let out: str = ""
+        for i in start..all_non_empty.len() {
+            if i > start { out.push(" | ") }
+            out.push(all_non_empty[i])
+        }
+        out
+    } else {
+        let out: str = ""
+        for i in 0u64..lines.len() {
+            if i > 0u64 { out.push("\n") }
+            out.push(lines[i])
+        }
+        out
+    }
+}
+
+/// Rewrite remote staging paths (e.g. `/tmp/iosmux-build/<slug>/Foo.swift`) back to local paths
+/// so compiler errors point directly to the developer's local files.
+pub fn rewrite_remote_build_paths(text: str, remote_root: str, local_root: str) -> str {
+    if remote_root.is_empty() { return text.clone() }
+    std.text.replace(text, remote_root, local_root)
+}
+
+priv fn sh_quote(s: str) -> str {
+    let inner = std.text.replace(s, "'", "'\\''")
+    "'$inner'"
+}
+
+/// Compute a deterministic, filesystem-safe local build cache key incorporating the project
+/// `base_slug`, build `configuration`, target `sdk`, and an optional hashed `session_id`.
+pub fn local_build_cache_slug(
+    base_slug: str,
+    session_id: Option<str>,
+    configuration: str,
+    sdk: str,
+) -> str needs { iosmux.sys.Native } {
+    let trimmed_base = base_slug.trim()
+    let bs: [u8] = trimmed_base
+    let buf = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if iosmux.core.is_ascii_alnum(b) || b == 45u8 || b == 95u8 {
+            buf.push_byte(b)
+        } else {
+            buf.push_byte(95u8)
+        }
+    }
+    let cleaned = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+    let trimmed = trim_byte_both(cleaned, 95u8)
+    let safe_base = if trimmed.is_empty() { "app" } else { trimmed }
+    let safe_cfg = iosmux.core.remote_lock.sanitize_lock_segment(configuration.trim())
+    let safe_sdk = iosmux.core.remote_lock.sanitize_lock_segment(sdk.trim())
+
+    if session_id is .Some(sid) {
+        let st = sid.trim()
+        if !st.is_empty() {
+            let sbytes: [u8] = st
+            let digest = iosmux.sys.sha256_hex(sbytes)
+            let prefix12 = iosmux.core.take_chars(digest, 12u64)
+            return "$safe_base-$safe_cfg-$safe_sdk-s-$prefix12"
+        }
+    }
+    "$safe_base-$safe_cfg-$safe_sdk"
+}
+
+pub fn default_local_build_cache_dir(
+    base_slug: str,
+    session_id: Option<str>,
+    configuration: str,
+    sdk: str,
+) -> str needs { std.sys.Env, iosmux.sys.Native } {
+    let base = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(x) => if !x.trim().is_empty() { x } else {
+            match std.sys.Env.var("HOME") {
+                .Some(h) => std.path.join(h, ".cache"),
+                .None => std.sys.temp_dir(),
+            }
+        }
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => std.path.join(h, ".cache"),
+            .None => std.sys.temp_dir(),
+        }
+    }
+    let cache_slug = local_build_cache_slug(base_slug, session_id, configuration, sdk)
+    std.path.join(std.path.join(std.path.join(base, "iosmux"), "builds"), cache_slug)
+}
+
+priv fn run_host_script(
+    ssh_target: Option<str>,
+    script: str,
+    timeout_secs: u64,
+) -> iosmux.core.ecosystem.ExternalToolOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let cmd: Vec<str> = match ssh_target {
+        .Some(target_ssh) => {
+            let valid = iosmux.core.shell.validate_ssh_host(target_ssh)?
+            let control_dir = iosmux.core.shell.ensure_ssh_control_dir()
+            let args = iosmux.core.shell.build_ssh_multiplex_args(
+                control_dir,
+                valid,
+                script,
+                iosmux.core.shell.DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+            )
+            let v: Vec<str> = ["ssh"]
+            for a in args { v.push(a.clone()) }
+            v
+        }
+        .None => ["/bin/sh", "-lc", script.clone()],
+    }
+    iosmux.core.ecosystem.run_command_vec(cmd, .None, .None, timeout_secs)?
+}
+
+priv fn elapsed_since_ms(start_ns: i64) -> u64 needs { iosmux.sys.Native } {
+    let now = iosmux.sys.now_monotonic_ns()
+    if now > start_ns { ((now - start_ns) / 1_000_000i64).to_u64() } else { 0u64 }
+}
+
+priv fn release_build_permit_safe(
+    move permit: iosmux.core.phase_lock.BuildPermit,
+    remote_lock: Option<iosmux.core.remote_lock.RemoteHostLock>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    match remote_lock {
+        .Some(rl) => {
+            let rl_mut = rl.clone()
+            try {
+                iosmux.core.phase_lock.BuildPermit.release_with_remote(move permit, mut rl_mut)?
+            } catch {
+                _ => ()
+            }
+        }
+        .None => iosmux.core.phase_lock.BuildPermit.release(move permit),
+    }
+}
+
+/// Run the full transparent incremental `xcodebuild` bridge:
+/// 1. Acquire Phase A exclusive host lock (local + cross-process + optional remote SSH lock)
+/// 2. Incremental `rsync` source -> isolated remote macOS staging dir (INSIDE the Phase A lock)
+/// 3. Enforce 2-Phase Isolation (`xcrun simctl shutdown all`) when configured
+/// 4. Auto-discover scheme via `xcodebuild -list -json` (if omitted)
+/// 5. Execute `xcodebuild -jobs N -sdk <sdk> -configuration <cfg> -derivedDataPath <dd> build`
+/// 6. Pull built `.app` back to local cache `~/.cache/iosmux/builds/<cache_slug>/<App>.app`
+/// 7. Release Phase A lock cleanly, inspect Mach-O slices, and return `AppArtifact.AppBundle`
+pub fn run_remote_xcodebuild_bridge(
+    target: str,
+    opts: RemoteBuildOptions,
+    phase_mgr: Option<iosmux.core.phase_lock.HostPhaseManager>,
+) -> (Option<DevBuildStage>, Option<iosmux.core.artifact.ArtifactPipelineReport>, Option<iosmux.core.AppArtifact>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native }
+    fails { iosmux.core.IosmuxError }
+{
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let layout = resolve_xcode_project_layout(target)?
+    let local_root = layout.0
+    let proj_rel = layout.1
+    let is_workspace = layout.2
+
+    let staging = resolve_remote_staging_paths(local_root, opts)
+    let slug = staging.0
+    let remote_src = staging.1
+    let remote_dd = staging.2
+
+    // 1. Configure HostPhaseManager and acquire Phase A BEFORE touching remote staging dir.
+    let host_cfg = opts.effective_host_config()
+    let mgr = match phase_mgr {
+        .Some(m) => {
+            let m2 = m.clone()
+            m2.ensure_host_configured(opts.host_name, host_cfg)
+            m2
+        }
+        .None => {
+            let m2 = iosmux.core.phase_lock.HostPhaseManager.new()
+            m2.configure_host(opts.host_name, host_cfg)
+            m2
+        }
+    }
+    let guard = mgr.guard_for(opts.host_name)
+    let remote_lock_copy = guard.remote_lock.clone()
+    let permit = guard.acquire_build_for_op("xcodebuild", opts.effective_lock_timeout_ms())?
+
+    // Run locked body inside a single try/catch so `permit` is ALWAYS released synchronously.
+    let res_ok: Option<(Option<DevBuildStage>, Option<iosmux.core.artifact.ArtifactPipelineReport>, Option<iosmux.core.AppArtifact>)> = .None
+    let res_err: Option<iosmux.core.IosmuxError> = try {
+        let val = run_locked_xcodebuild_body(
+            start_ns,
+            local_root,
+            proj_rel,
+            is_workspace,
+            slug,
+            remote_src,
+            remote_dd,
+            opts,
+        )?
+        res_ok = .Some(val)
+        .None
+    } catch {
+        e => .Some(e)
+    }
+
+    let lock_lost = permit.is_remote_lock_lost()
+    release_build_permit_safe(move permit, remote_lock_copy)
+
+    if lock_lost {
+        fail iosmux.core.IosmuxError.PhaseViolation {
+            host: opts.host_name.clone(),
+            detail: "remote Phase A build lock was lost during xcodebuild execution",
+        }
+    }
+    if res_err is .Some(err) { fail err }
+    match res_ok {
+        .Some(v) => v,
+        .None => (.None, .None, .None),
+    }
+}
+
+priv fn run_locked_xcodebuild_body(
+    start_ns: i64,
+    local_root: str,
+    proj_rel: str,
+    is_workspace: bool,
+    slug: str,
+    remote_src: str,
+    remote_dd: str,
+    opts: RemoteBuildOptions,
+) -> (Option<DevBuildStage>, Option<iosmux.core.artifact.ArtifactPipelineReport>, Option<iosmux.core.AppArtifact>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native }
+    fails { iosmux.core.IosmuxError }
+{
+    // 2. Incremental rsync push inside the Phase A build lock.
+    let build_root = if opts.ssh_target is .Some(ssh) {
+        let mk = run_host_script(
+            .Some(ssh.clone()),
+            "mkdir -p ${sh_quote(remote_src)} ${sh_quote(remote_dd)}",
+            30u64,
+        )?
+        if !mk.ok {
+            return (
+                .Some(DevBuildStage {
+                    tool: "xcodebuild-bridge (${opts.host_name})",
+                    ok: false,
+                    elapsed_ms: elapsed_since_ms(start_ns),
+                    produced_artifact: .None,
+                    summary: "failed to prepare remote staging dir on `$ssh`: ${mk.stderr.trim()}",
+                }),
+                .None,
+                .None,
+            )
+        }
+        let rsync_cmd = build_rsync_push_command(local_root, ssh, remote_src)
+        let sync_out = iosmux.core.ecosystem.run_command_vec(rsync_cmd, .None, .None, 180u64)?
+        if !sync_out.ok {
+            return (
+                .Some(DevBuildStage {
+                    tool: "xcodebuild-bridge (${opts.host_name})",
+                    ok: false,
+                    elapsed_ms: elapsed_since_ms(start_ns),
+                    produced_artifact: .None,
+                    summary: "rsync push failed: ${sync_out.stderr.trim()}",
+                }),
+                .None,
+                .None,
+            )
+        }
+        remote_src.clone()
+    } else {
+        local_root.clone()
+    }
+
+    if opts.enforce_two_phase {
+        try {
+            let _ = run_host_script(
+                opts.ssh_target.clone(),
+                "xcrun simctl shutdown all >/dev/null 2>&1 || true",
+                60u64,
+            )?
+        } catch {
+            _ => ()
+        }
+    }
+
+    let proj_flag = if is_workspace { "-workspace" } else { "-project" }
+    let proj_path_on_host = "$build_root/$proj_rel"
+
+    // 3. Auto-discover scheme if not explicitly specified.
+    let scheme = match opts.scheme {
+        .Some(s) => s.clone(),
+        .None => {
+            let list_cmd = "cd ${sh_quote(build_root)} && xcodebuild $proj_flag ${sh_quote(proj_path_on_host)} -list -json"
+            let list_out = run_host_script(opts.ssh_target.clone(), list_cmd, 60u64)?
+            if !list_out.ok {
+                return (
+                    .Some(DevBuildStage {
+                        tool: "xcodebuild-bridge (${opts.host_name})",
+                        ok: false,
+                        elapsed_ms: elapsed_since_ms(start_ns),
+                        produced_artifact: .None,
+                        summary: "xcodebuild -list failed: ${summarize_xcodebuild_errors(list_out.stdout, list_out.stderr)}",
+                    }),
+                    .None,
+                    .None,
+                )
+            }
+            match extract_default_scheme_from_list_json(list_out.stdout) {
+                .Some(s) => s,
+                .None => fail iosmux.core.IosmuxError.Parse {
+                    context: "xcodebuild -list -json",
+                    detail: "no schemes found in project; pass --scheme <NAME>",
+                },
+            }
+        }
+    }
+
+    // 4. Execute xcodebuild with bounded `-jobs` and deterministic DerivedData path.
+    let jobs = if opts.build_jobs < 1u32 { 1u32 } else { opts.build_jobs }
+    let xb_parts: Vec<str> = [
+        "cd ${sh_quote(build_root)}",
+        "&&",
+        "xcodebuild",
+        proj_flag,
+        sh_quote(proj_path_on_host),
+        "-scheme", sh_quote(scheme),
+        "-configuration", sh_quote(opts.configuration),
+        "-sdk", sh_quote(opts.sdk),
+        "-derivedDataPath", sh_quote(remote_dd),
+        "-jobs", "$jobs",
+    ]
+    if opts.destination is .Some(dest) {
+        xb_parts.push("-destination")
+        xb_parts.push(sh_quote(dest))
+    }
+    if opts.sdk.contains("simulator") {
+        xb_parts.push("CODE_SIGNING_ALLOWED=NO")
+        xb_parts.push("CODE_SIGNING_REQUIRED=NO")
+    }
+    for extra in opts.extra_args {
+        xb_parts.push(sh_quote(extra))
+    }
+    xb_parts.push("build")
+
+    let xb_script: str = ""
+    for i in 0u64..xb_parts.len() {
+        if i > 0u64 { xb_script.push(" ") }
+        xb_script.push(xb_parts[i])
+    }
+
+    let xb_out = run_host_script(opts.ssh_target.clone(), xb_script, opts.effective_build_timeout_secs())?
+    if !xb_out.ok {
+        let raw_summary = summarize_xcodebuild_errors(xb_out.stdout, xb_out.stderr)
+        let summary = rewrite_remote_build_paths(raw_summary, build_root, local_root)
+        return (
+            .Some(DevBuildStage {
+                tool: "xcodebuild (${opts.host_name}:$scheme)",
+                ok: false,
+                elapsed_ms: elapsed_since_ms(start_ns),
+                produced_artifact: .None,
+                summary,
+            }),
+            .None,
+            .None,
+        )
+    }
+
+    // 5. Locate built `.app` bundle inside DerivedData.
+    let products_dir = "$remote_dd/Build/Products/${opts.configuration}-${opts.sdk}"
+    let find_cmd = "ls -1d ${sh_quote(products_dir)}/*.app 2>/dev/null | grep -vE '(-Runner|Tests)\\.app$$' | head -n 1"
+    let find_out = run_host_script(opts.ssh_target.clone(), find_cmd, 30u64)?
+    let remote_app = find_out.stdout.trim()
+    if remote_app.is_empty() {
+        return (
+            .Some(DevBuildStage {
+                tool: "xcodebuild (${opts.host_name}:$scheme)",
+                ok: false,
+                elapsed_ms: elapsed_since_ms(start_ns),
+                produced_artifact: .None,
+                summary: "xcodebuild succeeded but no `.app` found in `$products_dir`",
+            }),
+            .None,
+            .None,
+        )
+    }
+
+    // 6. Pull `.app` back to local cache (or keep direct path if local macOS).
+    let local_app = if opts.ssh_target is .Some(ssh) {
+        let raw_app_name = try { std.path.file_name(remote_app)? } catch { std.NotFound { .. } => "App.app" }
+        let app_name = iosmux.core.ship.sanitize_remote_filename(raw_app_name, "App.app")
+        let cache_dir = default_local_build_cache_dir(slug, opts.session_id.clone(), opts.configuration, opts.sdk)
+        try { std.sys.Fs.make_dir_all(cache_dir)? } catch {
+            std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "mkdir `$cache_dir` failed: $kind" }
+        }
+        let dst_app = std.path.join(cache_dir, app_name)
+        let remote_pull_src = if is_safe_unquoted_remote_rsync_path(remote_app) {
+            remote_app.clone()
+        } else {
+            let stage_dir = "$remote_dd/_iosmux_pull"
+            let staged_link = "$stage_dir/$app_name"
+            let stage_script = "mkdir -p ${sh_quote(stage_dir)} && rm -rf ${sh_quote(staged_link)} && ln -s ${sh_quote(remote_app)} ${sh_quote(staged_link)}"
+            let stage_out = run_host_script(.Some(ssh.clone()), stage_script, 30u64)?
+            if !stage_out.ok {
+                return (
+                    .Some(DevBuildStage {
+                        tool: "xcodebuild (${opts.host_name}:$scheme)",
+                        ok: false,
+                        elapsed_ms: elapsed_since_ms(start_ns),
+                        produced_artifact: .None,
+                        summary: "failed to stage `$remote_app` for rsync pull: ${stage_out.stderr.trim()}",
+                    }),
+                    .None,
+                    .None,
+                )
+            }
+            staged_link
+        }
+        let pull_cmd = build_rsync_pull_command(ssh, remote_pull_src, dst_app)
+        let pull_out = iosmux.core.ecosystem.run_command_vec(pull_cmd, .None, .None, 180u64)?
+        if !pull_out.ok {
+            return (
+                .Some(DevBuildStage {
+                    tool: "xcodebuild (${opts.host_name}:$scheme)",
+                    ok: false,
+                    elapsed_ms: elapsed_since_ms(start_ns),
+                    produced_artifact: .None,
+                    summary: "rsync pull of `$remote_app` failed: ${pull_out.stderr.trim()}",
+                }),
+                .None,
+                .None,
+            )
+        }
+        dst_app
+    } else {
+        remote_app.clone()
+    }
+
+    let rep: Option<iosmux.core.artifact.ArtifactPipelineReport> = try {
+        .Some(iosmux.core.artifact.inspect_artifact_for_lanes(local_app)?)
+    } catch {
+        _ => .None
+    }
+    let elapsed_ms = elapsed_since_ms(start_ns)
+    (
+        .Some(DevBuildStage {
+            tool: "xcodebuild (${opts.host_name}:$scheme)",
+            ok: true,
+            elapsed_ms,
+            produced_artifact: .Some(local_app.clone()),
+            summary: "built `$scheme` (${opts.configuration}/${opts.sdk}) on `${opts.host_name}` -> $local_app",
+        }),
+        rep,
+        .Some(iosmux.core.AppArtifact.AppBundle { path: local_app }),
+    )
+}
+
+priv fn find_built_app_or_ipa(project_dir: str) -> Option<str> needs { std.sys.Fs } {
+    for sub in ["xtool", ".build", "build"] {
+        let dir = std.path.join(project_dir, sub)
+        if !is_dir_path(dir) { continue }
+        let list_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+        if list_opt is .Some(entries) {
+            for e in entries {
+                let p = std.path.join(dir, e.name)
+                let ext = try { std.path.extension(p)? } catch { std.NotFound { .. } => "" }
+                if ext == "app" || ext == "ipa" {
+                    return .Some(p)
+                }
+            }
+        }
+    }
+    .None
+}

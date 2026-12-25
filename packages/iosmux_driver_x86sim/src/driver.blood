@@ -1,0 +1,2540 @@
+/// Process-isolated adapter for Linux x86_64 VM-less `x86sim` iOS 27.x Simulators
+/// (ARM64->x86_64 AOT binary translation + Darling userns + Metal-to-Vulkan `mtlvk`).
+///
+/// Communicates strictly over external CLI/IPC and out-of-process SHM so `iosmux`
+/// stays 100% MIT-licensed without statically linking GPL-3.0 code.
+namespace iosmux.driver.x86sim
+
+pub struct X86SimDriver {
+    pub cfg: iosmux.core.DeviceConfig,
+}
+
+pub fn X86SimDriver.new(cfg: iosmux.core.DeviceConfig) -> X86SimDriver {
+    X86SimDriver { cfg: cfg.clone() }
+}
+
+pub fn X86SimDriver.id(d: X86SimDriver) -> str {
+    d.cfg.id.clone()
+}
+
+pub fn X86SimDriver.kind(d: X86SimDriver) -> iosmux.core.DeviceKind {
+    d.cfg.kind
+}
+
+pub fn X86SimDriver.host_name(d: X86SimDriver) -> Option<str> {
+    d.cfg.host.clone()
+}
+
+pub fn X86SimDriver.capabilities(_d: X86SimDriver) -> iosmux.core.DriverCapabilities {
+    iosmux.core.DriverCapabilities {
+        supports_source_build: false,
+        supports_arm64_ipa: true,
+        supports_simulator_app: true,
+        native_ax_tree: true,
+        instant_appearance: true,
+        deterministic_status_bar: true,
+        fast_resume: true,
+        split_view: false,
+        zero_wda: true,
+    }
+}
+
+pub fn X86SimDriver.bin(d: X86SimDriver) -> str needs { std.sys.Env, std.sys.Fs } {
+    iosmux.driver.x86sim.pool.resolve_preferred_x86sim_binary(d.cfg.binary)
+}
+
+pub fn X86SimDriver.effective_pixel_scale(d: X86SimDriver) -> f32 {
+    let pd = d.cfg.pixel_density
+    match d.cfg.fidelity {
+        .Fast => {
+            let clamped = if pd < 1u8 { 1u8 } else if pd > 2u8 { 2u8 } else { pd }
+            clamped.to_f32()
+        }
+        .High => {
+            let clamped = if pd < 1u8 { 1u8 } else { pd }
+            clamped.to_f32()
+        }
+    }
+}
+
+/// Detect the installed `x86sim` version via `<bin> --version`.
+pub fn X86SimDriver.detected_version(
+    d: X86SimDriver,
+) -> Option<iosmux.core.x86sim_version.X86SimVersion> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let bin = d.bin()
+    let extra_env: Vec<(str, str)> = []
+    if iosmux.driver.x86sim.pool.raw_launcher_context(bin) is .Some(ctx) {
+        if std.sys.Env.var("X86SIM_ROOT").is_none() {
+            extra_env.push(("X86SIM_ROOT", ctx.x86sim_root))
+        }
+        if std.sys.Env.var("X86SIM_APP").is_none() {
+            extra_env.push(("X86SIM_APP", ctx.app_version_dir))
+        }
+        if std.sys.Env.var("X86SIM_VERSION").is_none() {
+            extra_env.push(("X86SIM_VERSION", ctx.version))
+        }
+    }
+    iosmux.core.x86sim_version.detect_x86sim_version_with_env(bin, extra_env)
+}
+
+priv fn phone_name(d: X86SimDriver) -> Option<str> {
+    match d.cfg.udid {
+        .Some(u) => if u.is_empty() { .None } else { .Some(u.clone()) },
+        .None => .None,
+    }
+}
+
+priv fn command_timeout_secs(d: X86SimDriver) -> u64 {
+    if d.cfg.timeout_secs < 10u64 { 10u64 } else { d.cfg.timeout_secs }
+}
+
+priv fn pool_name(d: X86SimDriver, override_pool: Option<str>) -> str {
+    if override_pool is .Some(p) {
+        if !p.trim().is_empty() { return p.clone() }
+    }
+    if d.cfg.x86sim_pool is .Some(p) {
+        if !p.trim().is_empty() { return p.clone() }
+    }
+    "pool"
+}
+
+/// Build Linux x86_64 performance tuning env vars for a given detected `x86sim` version.
+pub fn X86SimDriver.tuned_env_pairs_for_version(
+    d: X86SimDriver,
+    detected_version: Option<iosmux.core.x86sim_version.X86SimVersion>,
+) -> Vec<(str, str)> {
+    let inflight = if d.cfg.simfb_max_inflight < 1u8 { 1u8 } else { d.cfg.simfb_max_inflight }
+    let copy_threads = if d.cfg.simfb_copy_threads < 1u8 { 1u8 } else { d.cfg.simfb_copy_threads }
+    let surf_lock = if d.cfg.simfb_surface_lock { "1" } else { "0" }
+
+    let pairs: Vec<(str, str)> = [
+        ("SIMFB_MAX_INFLIGHT", "$inflight"),
+        ("DARLING_RPC_SPIN", "${d.cfg.darling_rpc_spin}"),
+        ("SIMFB_SURFACE_LOCK", surf_lock),
+        ("SIMFB_COPY_THREADS", "$copy_threads"),
+        ("X86SIM_IO_BOOT_MAX", d.cfg.io_boot_max.clone()),
+        ("X86SIM_IO_TEST_MAX", d.cfg.io_boot_max.clone()),
+    ]
+    if d.cfg.ignore_load_limit {
+        pairs.push(("X86SIM_MAX_LOAD", "0"))
+    }
+    if iosmux.core.x86sim_version.should_disable_shared_jitcache_autosave(
+        d.cfg.disable_shared_jitcache_autosave,
+        detected_version,
+    ) {
+        pairs.push(("X86SIM_A64_JITCACHE_AUTOSAVE", "0"))
+        pairs.push(("X86SIM_A64_AOT_LIVE", "0"))
+    }
+    pairs
+}
+
+/// Build Linux x86_64 performance tuning env vars (Polaris/RDNA Vulkan + Darling RPC + I/O cap).
+pub fn X86SimDriver.tuned_env_pairs(
+    d: X86SimDriver,
+) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ver: Option<iosmux.core.x86sim_version.X86SimVersion> = if d.cfg.disable_shared_jitcache_autosave.is_some() {
+        .None
+    } else {
+        d.detected_version()
+    }
+    d.tuned_env_pairs_for_version(ver)
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let i = n
+            while i > 0u64 {
+                i = i - 1u64
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn exit_is_success(st: std.sys.Exit) -> bool {
+    match st {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn format_exit_status(st: std.sys.Exit) -> str {
+    match st {
+        .Code { code } => "exit status: $code",
+        .Signal { number } => "signal: $number",
+        .Unknown => "unknown exit status",
+    }
+}
+
+priv fn spawn_failed_kind(bin: str, kind: std.sys.IoKind) -> iosmux.core.IosmuxError {
+    if kind is std.sys.IoKind.NotFound {
+        iosmux.core.IosmuxError.CommandFailed {
+            cmd: bin.clone(),
+            stderr: "executable `$bin` not found on PATH; install it or set the explicit binary path in your iosmux config",
+        }
+    } else {
+        iosmux.core.IosmuxError.CommandFailed {
+            cmd: bin.clone(),
+            stderr: "failed to spawn `$bin`: $kind",
+        }
+    }
+}
+
+priv fn fmt_f64_dec(v: f64, decimals: u8) -> str requires decimals <= 18u8 {
+    let s: str = ""
+    std.text.push_f64(mut s, v, decimals)
+    s
+}
+
+priv fn run_cli_raw(
+    d: X86SimDriver,
+    args: Vec<str>,
+    timeout_secs: u64,
+    stdin_bytes: Option<Vec<u8>>,
+    cmd_desc: str,
+) -> std.sys.Output needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let bin = d.bin()
+    let env_pairs: Vec<(str, str)> = []
+
+    if iosmux.driver.x86sim.pool.raw_launcher_context(bin) is .Some(ctx) {
+        if std.sys.Env.var("X86SIM_ROOT").is_none() {
+            env_pairs.push(("X86SIM_ROOT", ctx.x86sim_root))
+        }
+        if std.sys.Env.var("X86SIM_APP").is_none() {
+            env_pairs.push(("X86SIM_APP", ctx.app_version_dir))
+        }
+        if std.sys.Env.var("X86SIM_VERSION").is_none() {
+            env_pairs.push(("X86SIM_VERSION", ctx.version))
+        }
+        if std.sys.Env.var("X86SIM_SCRATCH").is_none() {
+            if iosmux.driver.x86sim.pool.default_x86sim_scratch_dir() is .Some(scratch) {
+                env_pairs.push(("X86SIM_SCRATCH", scratch))
+            }
+        }
+        let bin_dir_is_dir = try {
+            let st = std.sys.Fs.stat(ctx.app_bin_dir)?
+            st.kind is std.sys.FileKind.Dir
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if bin_dir_is_dir {
+            if iosmux.driver.x86sim.pool.prepend_dir_to_path(ctx.app_bin_dir) is .Some(new_path) {
+                env_pairs.push(("PATH", new_path))
+            }
+        }
+    }
+
+    for kv in d.tuned_env_pairs() {
+        if (kv.0 == "X86SIM_A64_JITCACHE_AUTOSAVE" || kv.0 == "X86SIM_A64_AOT_LIVE")
+            && std.sys.Env.var(kv.0).is_some()
+        {
+            continue
+        }
+        env_pairs.push((kv.0.clone(), kv.1.clone()))
+    }
+
+    let cmd = if env_pairs.is_empty() {
+        let c = std.sys.command(bin)
+        for a in args {
+            std.sys.arg(mut c, a)
+        }
+        c
+    } else {
+        let c = std.sys.command("env")
+        for kv in env_pairs {
+            std.sys.arg(mut c, "${kv.0}=${kv.1}")
+        }
+        std.sys.arg(mut c, bin)
+        for a in args {
+            std.sys.arg(mut c, a)
+        }
+        c
+    }
+
+    let eff_secs = if timeout_secs < 1u64 { 10u64 } else { timeout_secs }
+    std.sys.timeout(mut cmd, eff_secs * 1_000_000_000u64)
+
+    let out = match stdin_bytes {
+        .Some(bytes) => {
+            let child = try {
+                std.sys.spawn_stdin(cmd)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail spawn_failed_kind(bin, kind)
+            }
+            let write_err: Option<std.sys.IoKind> = try {
+                std.sys.PipeChild.write_all(mut child, bytes.view_of())?
+                .None
+            } catch {
+                std.sys.IoError { kind: .BrokenPipe, .. } => .None
+                std.sys.IoError { kind, .. } => .Some(kind)
+            }
+            if write_err is .Some(kind) {
+                std.sys.PipeChild.abort(move child)
+                fail iosmux.core.IosmuxError.Io { msg: "stdin write failed for `$cmd_desc`: $kind" }
+            }
+            std.sys.PipeChild.close_stdin(mut child)
+            try {
+                std.sys.PipeChild.close(move child)?
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => {
+                    fail iosmux.core.IosmuxError.Timeout { cmd: cmd_desc.clone(), timeout_secs: eff_secs }
+                }
+                std.sys.IoError { kind, .. } => {
+                    fail iosmux.core.IosmuxError.Io { msg: "process wait failed for `$cmd_desc`: $kind" }
+                }
+            }
+        }
+        .None => {
+            try {
+                std.sys.Process.run_status(cmd)?
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => {
+                    fail iosmux.core.IosmuxError.Timeout { cmd: cmd_desc.clone(), timeout_secs: eff_secs }
+                }
+                std.sys.IoError { kind, .. } => fail spawn_failed_kind(bin, kind)
+            }
+        }
+    }
+
+    if out.timed_out {
+        fail iosmux.core.IosmuxError.Timeout {
+            cmd: cmd_desc.clone(),
+            timeout_secs: eff_secs,
+        }
+    }
+    out
+}
+
+priv fn run_cli_with_timeout(
+    d: X86SimDriver,
+    args: Vec<str>,
+    timeout_secs: u64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let bin = d.bin()
+    let joined = std.text.join(args, " ")
+    let cmd_desc = "$bin $joined"
+    let out = run_cli_raw(d, args, timeout_secs, .None, cmd_desc)?
+    if !exit_is_success(out.status) {
+        fail iosmux.core.IosmuxError.command_failed_with_output(
+            cmd_desc,
+            format_exit_status(out.status),
+            out.stdout,
+            out.stderr,
+        )
+    }
+    out.stdout
+}
+
+priv fn run_cli(
+    d: X86SimDriver,
+    args: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    run_cli_with_timeout(d, args, command_timeout_secs(d))?
+}
+
+priv fn build_phone_args(d: X86SimDriver, args: Vec<str>) -> Vec<str> {
+    let full: Vec<str> = Vec.with_capacity<str>(args.len() + 2u64)
+    if phone_name(d) is .Some(p) {
+        full.push("--phone")
+        full.push(p)
+    }
+    for a in args {
+        full.push(a.clone())
+    }
+    full
+}
+
+priv fn run_phone_cli_with_timeout(
+    d: X86SimDriver,
+    args: Vec<str>,
+    timeout_secs: u64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let full = build_phone_args(d, args)
+    run_cli_with_timeout(d, full, timeout_secs)?
+}
+
+priv fn run_phone_cli_stdin(
+    d: X86SimDriver,
+    args: Vec<str>,
+    stdin_bytes: Vec<u8>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let full = build_phone_args(d, args)
+    let bin = d.bin()
+    let joined = std.text.join(full, " ")
+    let cmd_desc = "$bin $joined"
+    let out = run_cli_raw(d, full, command_timeout_secs(d), .Some(stdin_bytes.clone()), cmd_desc)?
+    if !exit_is_success(out.status) {
+        fail iosmux.core.IosmuxError.command_failed_with_output(
+            cmd_desc,
+            format_exit_status(out.status),
+            out.stdout,
+            out.stderr,
+        )
+    }
+    out.stdout
+}
+
+priv fn run_phone_cli(
+    d: X86SimDriver,
+    args: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    run_phone_cli_with_timeout(d, args, command_timeout_secs(d))?
+}
+
+/// Execute a CLI command and parse stdout JSON even if the command exits non-zero
+/// (e.g., `x86sim check --json --no-aot` exits 1 while emitting valid JSON).
+pub fn X86SimDriver.run_cli_json_tolerant(
+    d: X86SimDriver,
+    args: Vec<str>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let bin = d.bin()
+    let joined = std.text.join(args, " ")
+    let cmd_desc = "$bin $joined"
+    let out = run_cli_raw(d, args, command_timeout_secs(d), .None, cmd_desc)?
+    try {
+        iosmux.driver.x86sim.commands.parse_json_tolerant(out.stdout, cmd_desc)?
+    } catch {
+        parse_err => {
+            if !exit_is_success(out.status) {
+                fail iosmux.core.IosmuxError.command_failed_with_output(
+                    cmd_desc,
+                    format_exit_status(out.status),
+                    out.stdout,
+                    out.stderr,
+                )
+            } else {
+                fail parse_err
+            }
+        }
+    }
+}
+
+priv fn query_phone_info(
+    d: X86SimDriver,
+) -> Option<iosmux.driver.x86sim.pool.PhoneRuntimeInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let parsed = try {
+        d.run_cli_json_tolerant(["check", "--json", "--no-aot"])?
+    } catch {
+        _ => return .None
+    }
+    iosmux.driver.x86sim.pool.extract_phone_runtime_info(parsed, phone_name(d))
+}
+
+priv fn query_phone_state(
+    d: X86SimDriver,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    match query_phone_info(d) {
+        .Some(info) => .Some(info.state),
+        .None => .None,
+    }
+}
+
+priv fn is_unknown_flag_err(stderr: str) -> bool {
+    stderr.contains("unknown") || stderr.contains("unrecognized") || stderr.contains("usage:")
+}
+
+// -----------------------------------------------------------------------------
+// Pool management helpers (public methods for CLI / MCP)
+// -----------------------------------------------------------------------------
+
+pub fn X86SimDriver.pool_status(
+    d: X86SimDriver,
+    pool: Option<str>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let pname = pool_name(d, pool)
+    try {
+        d.run_cli_json_tolerant(["pool", "status", "--pool", pname.clone(), "--json"])?
+    } catch {
+        _ => {
+            let raw = run_cli(d, ["pool", "status", "--pool", pname.clone()])?
+            iosmux.core.json_obj([
+                ("pool", iosmux.core.json_str(pname)),
+                ("raw", iosmux.core.json_str(raw.trim())),
+            ])
+        }
+    }
+}
+
+pub fn X86SimDriver.pool_up(
+    d: X86SimDriver,
+    count: u64,
+    preset: Option<str>,
+    pool: Option<str>,
+    freeze: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let pname = pool_name(d, pool)
+    let eff_count = if count < 1u64 { 1u64 } else { count }
+    let freeze_str = if freeze { "on" } else { "off" }
+    let args: Vec<str> = [
+        "pool", "up", "$eff_count", "--pool", pname, "--freeze", freeze_str,
+    ]
+    if preset is .Some(p) {
+        if !p.trim().is_empty() {
+            args.push("--preset")
+            args.push(p.clone())
+        }
+    }
+    let base_to = command_timeout_secs(d)
+    let timeout = if base_to < 300u64 { 300u64 } else { base_to }
+    run_cli_with_timeout(d, args, timeout)?
+}
+
+pub fn X86SimDriver.pool_take(
+    d: X86SimDriver,
+    pool: Option<str>,
+    ttl_secs: u64,
+    reset: Option<str>,
+    needs_list: Vec<str>,
+) -> iosmux.core.PoolLease needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let pname = pool_name(d, pool)
+    let eff_ttl = if ttl_secs < 60u64 { 60u64 } else { ttl_secs }
+    let needs_joined = if needs_list.is_empty() {
+        std.text.join(d.cfg.x86sim_pool_needs, ",")
+    } else {
+        std.text.join(needs_list, ",")
+    }
+
+    let args: Vec<str> = [
+        "pool", "take", "--pool", pname.clone(), "--ttl", "$eff_ttl", "--json",
+    ]
+    if reset is .Some(r) {
+        if !r.trim().is_empty() {
+            args.push("--reset")
+            args.push(r.clone())
+        }
+    }
+    if !needs_joined.is_empty() {
+        args.push("--needs")
+        args.push(needs_joined)
+    }
+    let raw = run_cli(d, args)?
+
+    let phone_opt: Option<str> = try {
+        let v = iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim pool take")?
+        let cand: Option<str> = match iosmux.core.json_get_str(v, "name") {
+            .Some(s) => .Some(s),
+            .None => match iosmux.core.json_get_str(v, "phone") {
+                .Some(s) => .Some(s),
+                .None => iosmux.core.json_get_str(v, "id"),
+            },
+        }
+        match cand {
+            .Some(s) => {
+                let t = s.trim()
+                if t.is_empty() { .None } else { .Some(t) }
+            }
+            .None => .None,
+        }
+    } catch {
+        _ => .None
+    }
+
+    let phone: str = match phone_opt {
+        .Some(p) => p.clone(),
+        .None => {
+            let found: Option<str> = .None
+            for l in raw.lines() {
+                let lt = l.trim()
+                if !lt.is_empty() {
+                    found = .Some(lt)
+                    break
+                }
+            }
+            let .Some(p) = found else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "x86sim pool take",
+                    detail: "pool take returned empty phone name",
+                }
+            }
+            p
+        }
+    }
+
+    iosmux.core.PoolLease {
+        pool: pname,
+        phone,
+        ttl_secs: eff_ttl,
+        frozen: false,
+    }
+}
+
+pub fn X86SimDriver.pool_release(
+    d: X86SimDriver,
+    phone: str,
+    pool: Option<str>,
+    reset: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let pname = pool_name(d, pool)
+    let args: Vec<str> = ["pool", "release", phone.clone(), "--pool", pname]
+    if reset is .Some(r) {
+        if !r.trim().is_empty() {
+            args.push("--reset")
+            args.push(r.clone())
+        }
+    }
+    run_cli(d, args)?
+}
+
+pub fn X86SimDriver.pool_down(
+    d: X86SimDriver,
+    pool: Option<str>,
+    delete: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let pname = pool_name(d, pool)
+    let args: Vec<str> = ["pool", "down", "--pool", pname]
+    if delete {
+        args.push("--delete")
+    }
+    run_cli(d, args)?
+}
+
+pub fn X86SimDriver.pool_ksm(
+    d: X86SimDriver,
+    mode: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let args: Vec<str> = ["pool", "ksm"]
+    if mode is .Some(m) {
+        if !m.trim().is_empty() {
+            args.push(m.clone())
+        }
+    }
+    run_cli(d, args)?
+}
+
+// -----------------------------------------------------------------------------
+// Reflink Saved States (`x86sim saved`) & Device Provisioning (`x86sim device`)
+// -----------------------------------------------------------------------------
+
+pub fn X86SimDriver.saved_list(
+    d: X86SimDriver,
+    include_sizes: bool,
+) -> Vec<iosmux.core.SavedStateInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let args: Vec<str> = ["saved", "list", "--json"]
+    if include_sizes {
+        args.push("--sizes")
+    }
+    let val = d.run_cli_json_tolerant(args)?
+    iosmux.driver.x86sim.commands.parse_x86sim_saved_list(val)
+}
+
+pub fn X86SimDriver.saved_save(
+    d: X86SimDriver,
+    phone: str,
+    name: str,
+    replace: bool,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let args: Vec<str> = ["saved", "save", phone.clone(), name.clone()]
+    if replace { args.push("--replace") }
+    let base_to = command_timeout_secs(d)
+    let timeout = if base_to < 180u64 { 180u64 } else { base_to }
+    let raw = run_cli_with_timeout(d, args, timeout)?
+    try {
+        iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim saved save")?
+    } catch {
+        _ => iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("phone", iosmux.core.json_str(phone)),
+            ("saved", iosmux.core.json_str(name)),
+            ("raw", iosmux.core.json_str(raw.trim())),
+        ])
+    }
+}
+
+pub fn X86SimDriver.saved_restore(
+    d: X86SimDriver,
+    saved_name: str,
+    new_phone: str,
+    replace: bool,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let args: Vec<str> = ["saved", "restore", saved_name.clone(), new_phone.clone()]
+    if replace { args.push("--replace") }
+    let base_to = command_timeout_secs(d)
+    let timeout = if base_to < 180u64 { 180u64 } else { base_to }
+    let raw = run_cli_with_timeout(d, args, timeout)?
+    try {
+        iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim saved restore")?
+    } catch {
+        _ => iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("saved", iosmux.core.json_str(saved_name)),
+            ("phone", iosmux.core.json_str(new_phone)),
+            ("raw", iosmux.core.json_str(raw.trim())),
+        ])
+    }
+}
+
+pub fn X86SimDriver.saved_delete(
+    d: X86SimDriver,
+    name: str,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let raw = run_cli(d, ["saved", "delete", name.clone()])?
+    iosmux.core.json_obj([
+        ("ok", std.json.Value.Bool { value: true }),
+        ("deleted", iosmux.core.json_str(name)),
+        ("raw", iosmux.core.json_str(raw.trim())),
+    ])
+}
+
+pub fn X86SimDriver.device_list(
+    d: X86SimDriver,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    d.run_cli_json_tolerant(["device", "list", "--json"])?
+}
+
+pub fn X86SimDriver.device_models(
+    d: X86SimDriver,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let raw = run_cli(d, ["device", "models"])?
+    let items: Vec<std.json.Value> = []
+    for l in raw.lines() {
+        let lt = l.trim()
+        if !lt.is_empty() {
+            items.push(iosmux.core.json_str(lt))
+        }
+    }
+    let count = items.len()
+    iosmux.core.json_obj([
+        ("count", std.json.Value.from_u64(count)),
+        ("models", iosmux.core.json_arr(items)),
+    ])
+}
+
+pub fn X86SimDriver.device_create(
+    d: X86SimDriver,
+    name: str,
+    model: Option<str>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let args: Vec<str> = ["device", "create"]
+    if model is .Some(m) {
+        if !m.trim().is_empty() {
+            args.push("--model")
+            args.push(m.clone())
+        }
+    }
+    args.push(name.clone())
+    let base_to = command_timeout_secs(d)
+    let timeout = if base_to < 180u64 { 180u64 } else { base_to }
+    let raw = run_cli_with_timeout(d, args, timeout)?
+    let model_val = match model {
+        .Some(m) => iosmux.core.json_str(m),
+        .None => std.json.Value.Null,
+    }
+    iosmux.core.json_obj([
+        ("ok", std.json.Value.Bool { value: true }),
+        ("name", iosmux.core.json_str(name)),
+        ("model", model_val),
+        ("path", iosmux.core.json_str(raw.trim())),
+    ])
+}
+
+pub fn X86SimDriver.device_delete(
+    d: X86SimDriver,
+    name: str,
+    stop_first: bool,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let args: Vec<str> = ["device", "delete", name.clone(), "--json"]
+    if stop_first { args.push("--stop") }
+    let raw = run_cli(d, args)?
+    try {
+        iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim device delete")?
+    } catch {
+        _ => iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("deleted", iosmux.core.json_str(name)),
+            ("raw", iosmux.core.json_str(raw.trim())),
+        ])
+    }
+}
+
+pub fn X86SimDriver.device_prune(
+    d: X86SimDriver,
+    dry_run: bool,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let args: Vec<str> = ["device", "prune", "--json"]
+    if dry_run { args.push("--dry-run") }
+    let raw = run_cli(d, args)?
+    try {
+        iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim device prune")?
+    } catch {
+        _ => iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("dry_run", std.json.Value.Bool { value: dry_run }),
+            ("raw", iosmux.core.json_str(raw.trim())),
+        ])
+    }
+}
+
+pub fn X86SimDriver.runtime_list(
+    d: X86SimDriver,
+    platform: Option<str>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let plat = match platform {
+        .Some(p) => if !p.trim().is_empty() { p.clone() } else { "all" },
+        .None => "all",
+    }
+    let raw = run_cli(d, ["runtime", "list", plat.clone(), "--json"])?
+    try {
+        iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim runtime list")?
+    } catch {
+        _ => iosmux.core.json_obj([
+            ("platform", iosmux.core.json_str(plat)),
+            ("raw", iosmux.core.json_str(raw.trim())),
+        ])
+    }
+}
+
+pub fn X86SimDriver.runtime_fetch(
+    d: X86SimDriver,
+    build: str,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let raw = run_cli_with_timeout(d, ["runtime", "fetch", build.clone()], 3600u64)?
+    iosmux.core.json_obj([
+        ("ok", std.json.Value.Bool { value: true }),
+        ("build", iosmux.core.json_str(build)),
+        ("raw", iosmux.core.json_str(raw.trim())),
+    ])
+}
+
+pub fn X86SimDriver.pair_watch(
+    d: X86SimDriver,
+    watch: str,
+    phone: str,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let raw = run_cli(d, ["pair", watch.clone(), phone.clone()])?
+    iosmux.core.json_obj([
+        ("ok", std.json.Value.Bool { value: true }),
+        ("watch", iosmux.core.json_str(watch)),
+        ("phone", iosmux.core.json_str(phone)),
+        ("raw", iosmux.core.json_str(raw.trim())),
+    ])
+}
+
+// -----------------------------------------------------------------------------
+// Core Driver Lifecycle & Interaction Methods (full `IosDriver` parity)
+// -----------------------------------------------------------------------------
+
+pub fn X86SimDriver.health_check(
+    d: X86SimDriver,
+) -> iosmux.core.HealthReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let bin = d.bin()
+    let binary_detail = iosmux.driver.x86sim.pool.format_binary_detail(bin)
+
+    let parsed = try {
+        d.run_cli_json_tolerant(["check", "--json", "--no-aot"])?
+    } catch {
+        err => {
+            return iosmux.core.HealthReport {
+                device_id: d.cfg.id.clone(),
+                kind: d.cfg.kind,
+                status: .Unavailable,
+                summary: "`$bin` not found or check failed (Linux x86_64 VM-less iOS 27.x lane)",
+                details: [
+                    binary_detail,
+                    err.to_string(),
+                    "install: https://github.com/x86sim/x86sim",
+                ],
+                checked_at: iosmux.core.now_rfc3339_utc(),
+            }
+        }
+    }
+
+    let ready = iosmux.core.json_get_bool(parsed, "ready") ?? false
+
+    let ufd = iosmux.sys.open_raw("/dev/udmabuf", iosmux.sys.OPEN_RDWR, 0u32)
+    let udmabuf_rw = ufd >= 0i32
+    if udmabuf_rw {
+        let _ = iosmux.sys.close_raw(ufd)
+    }
+
+    let detected_ver = d.detected_version()
+    let jitcache_guard_on = iosmux.core.x86sim_version.should_disable_shared_jitcache_autosave(
+        d.cfg.disable_shared_jitcache_autosave,
+        detected_ver,
+    )
+    let jitcache_guard_label: str = match d.cfg.disable_shared_jitcache_autosave {
+        .Some(true) => "on (explicit)",
+        .Some(false) => "off (explicit)",
+        .None => match detected_ver {
+            .Some(v) => {
+                let vs = std.text.show(v)
+                if !jitcache_guard_on {
+                    "off (auto, x86sim $vs >= 0.19.1)"
+                } else {
+                    "on (auto, x86sim $vs < 0.19.1)"
+                }
+            }
+            .None => "on (auto, version unknown)",
+        },
+    }
+    let ver_str = match detected_ver {
+        .Some(v) => std.text.show(v),
+        .None => "unknown",
+    }
+    let fidelity_str = match d.cfg.fidelity {
+        .Fast => "Fast",
+        .High => "High",
+    }
+    let park_str = match d.cfg.park_mode {
+        .Pause => "Pause",
+        .Stop => "Stop",
+    }
+
+    let details: Vec<str> = [
+        "mode=process-isolated CLI + zero-copy SIMFB SHM (MIT-clean)",
+        binary_detail,
+        "x86sim_version=$ver_str, jitcache_autosave_guard=$jitcache_guard_label",
+        "tuning=fidelity:$fidelity_str, park:$park_str, inflight:${d.cfg.simfb_max_inflight}, rpc_spin:${d.cfg.darling_rpc_spin}, io_boot:${d.cfg.io_boot_max}, max_uptime:${d.cfg.max_uptime_secs}s, darling_max_mem:${d.cfg.darling_max_mem_mb}MiB, udmabuf_rw:$udmabuf_rw",
+    ]
+
+    let limits_opt: Option<std.json.Value> = try {
+        .Some(d.run_cli_json_tolerant(["limits", "--json"])?)
+    } catch {
+        _ => obj_get(parsed, "limits")
+    }
+    if limits_opt is .Some(lim) {
+        let devices: u64 = match lim.get_view("usage") {
+            .Some(u) => iosmux.core.json_get_u64(u, "devices") ?? 0u64,
+            .None => 0u64,
+        }
+        let mem_avail: Option<u64> = match lim.get_view("usage") {
+            .Some(u) => iosmux.core.json_get_u64(u, "mem_available_mb"),
+            .None => .None,
+        }
+        let device_swap: Option<bool> = match lim.get_view("limits") {
+            .Some(l2) => iosmux.core.json_get_bool(l2, "device_swap"),
+            .None => .None,
+        }
+        let swap_why: str = match lim.get_view("limits") {
+            .Some(l2) => iosmux.core.json_get_str(l2, "device_swap_why") ?? "",
+            .None => "",
+        }
+        let can_boot = iosmux.core.json_get_bool(lim, "can_boot")
+
+        let parts: Vec<str> = ["devices=$devices"]
+        if mem_avail is .Some(mb) {
+            parts.push("mem_available_mb=$mb")
+        }
+        if device_swap is .Some(sw) {
+            if swap_why.is_empty() {
+                parts.push("device_swap=$sw")
+            } else {
+                parts.push("device_swap=$sw ($swap_why)")
+            }
+        }
+        if can_boot is .Some(cb) {
+            if !cb {
+                let rs: Vec<str> = []
+                if lim.get_view("reasons") is .Some(rarr) && rarr.is_array() {
+                    for i in 0u64..rarr.len() {
+                        if rarr.at_view(i) is .Some(rv) {
+                            if rv.as_str() is .Some(s) { rs.push(s) }
+                        }
+                    }
+                }
+                if !rs.is_empty() {
+                    let joined = std.text.join(rs, "; ")
+                    parts.push("can_boot=false ($joined)")
+                } else {
+                    parts.push("can_boot=false")
+                }
+            } else {
+                parts.push("can_boot=true")
+            }
+        }
+        let joined_parts = std.text.join(parts, ", ")
+        details.push("host_density=$joined_parts")
+    }
+
+    for mtlvk in iosmux.driver.x86sim.pool.inspect_mtlvk_state_files() {
+        details.push(mtlvk.clone())
+    }
+
+    if parsed.get_view("checks") is .Some(checks) && checks.is_array() {
+        for i in 0u64..checks.len() {
+            let .Some(c) = checks.at_view(i) else { continue }
+            let cname = iosmux.core.json_get_str(c, "name") ?? ""
+            let level = iosmux.core.json_get_str(c, "level") ?? "ok"
+            let detail = iosmux.core.json_get_str(c, "detail") ?? ""
+            if detail.is_empty() { continue }
+            if cname == "GPU for phones"
+                || cname == "GPU buffers (AMD)"
+                || cname == "Darling"
+                || cname == "Apple's simulator parts"
+            {
+                details.push("$cname=$detail")
+            } else if level != "ok" && level != "info" && level != "warn" {
+                details.push("check_fail[$cname]=$detail")
+            }
+        }
+    }
+
+    let target_phone = phone_name(d)
+    let matched = iosmux.driver.x86sim.pool.find_matched_phone(parsed, target_phone)
+    let runtime_info = iosmux.driver.x86sim.pool.extract_phone_runtime_info(parsed, target_phone)
+
+    let status: iosmux.core.HealthStatus = .Parked
+    let summary: str = ""
+    if matched is .Some(p) {
+        let name = iosmux.core.json_get_str(p, "name") ?? "phone"
+        let model = iosmux.core.json_get_str(p, "model") ?? "iPhone"
+        let os = iosmux.core.json_get_str(p, "os") ?? "iOS 27.x"
+        let state = iosmux.core.json_get_str(p, "state") ?? "off"
+        status = if !ready {
+            .Degraded
+        } else {
+            match iosmux.core.ascii_lower(state) {
+                "booted" | "running" | "on" => .Ready,
+                "off" | "paused" | "stopped" => .Parked,
+                _ => .Degraded,
+            }
+        }
+        let suffix = if ready { "" } else { " (host check degraded)" }
+        summary = "$name ($model, $os) state=$state$suffix"
+    } else if !ready {
+        status = .Degraded
+        summary = "x86sim host checks not ready"
+    } else {
+        status = .Parked
+        summary = "x86sim ready (no device created yet)"
+    }
+
+    // Enforce `darlingserver` memory bloat watchdog.
+    if target_phone is .Some(phone) {
+        if iosmux.driver.x86sim.pool.inspect_darlingserver_mem_mb(phone) is .Some(ds) {
+            let ds_pid = ds.0
+            let mem_mb = ds.1
+            let limit = d.cfg.darling_max_mem_mb
+            details.push("darlingserver_mem=$mem_mb MiB (limit=$limit MiB)")
+            if limit > 0u64 && mem_mb > limit {
+                details.push("WARN: darlingserver memory bloat ($mem_mb MiB > limit $limit MiB, pid=$ds_pid); will auto-rotate on next prepare()")
+                if status is .Ready {
+                    status = .Degraded
+                    summary = "$summary; darlingserver memory bloat ($mem_mb MiB > $limit MiB)"
+                }
+            }
+        }
+    }
+
+    // Enforce 23h `max_uptime_secs` watchdog (`x86sim#763`).
+    if runtime_info is .Some(info) {
+        if info.uptime_secs is .Some(uptime) {
+            details.push("uptime_secs=$uptime (max_uptime_secs=${d.cfg.max_uptime_secs})")
+            if d.cfg.max_uptime_secs > 0u64 && uptime >= d.cfg.max_uptime_secs {
+                status = .Degraded
+                let notice = "rotation required: uptime ${uptime}s >= max_uptime_secs ${d.cfg.max_uptime_secs}s (x86sim#763)"
+                summary = "$summary; $notice"
+                details.push(notice)
+            }
+        }
+    }
+
+    // Surface stale `x86sim-jetsam` mark file buildup (read-only diagnostic).
+    if target_phone is .Some(phone) {
+        if iosmux.driver.x86sim.pool.resolve_x86sim_scratch_dir() is .Some(scratch) {
+            let mark_count = iosmux.driver.x86sim.pool.count_jetsam_mark_files(phone, scratch)
+            if mark_count > 0u64 {
+                details.push("jetsam_mark_files=$mark_count")
+                if mark_count >= 500u64 {
+                    details.push("stale jetsam marks detected ($mark_count files; will auto-prune on prepare/park)")
+                }
+            }
+        }
+    }
+
+    // Advisory Linux kernel inotify limit check.
+    if iosmux.driver.x86sim.pool.read_linux_inotify_max_user_instances() is .Some(max_inst) {
+        if iosmux.driver.x86sim.pool.format_inotify_instance_warning(max_inst) is .Some(warn) {
+            details.push(warn)
+        }
+    }
+
+    iosmux.core.HealthReport {
+        device_id: d.cfg.id.clone(),
+        kind: d.cfg.kind,
+        status,
+        summary,
+        details: move details,
+        checked_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn X86SimDriver.prepare(
+    d: X86SimDriver,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let .Some(phone) = phone_name(d) else {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "x86sim `${d.cfg.id}` missing `udid` (phone name)",
+        }
+    }
+
+    let info = query_phone_info(d)
+    let state: str = match info {
+        .Some(i) => i.state.clone(),
+        .None => "off",
+    }
+
+    let needs_rotation = d.cfg.max_uptime_secs > 0u64 && match info {
+        .Some(i) => match i.uptime_secs {
+            .Some(u) => u >= d.cfg.max_uptime_secs,
+            .None => false,
+        },
+        .None => false,
+    }
+    if needs_rotation && (state == "booted" || state == "running" || state == "on" || state == "paused") {
+        let _ = try run_cli(d, ["stop", phone.clone()])
+        state = "off"
+    }
+
+    let needs_darling_rotation = d.cfg.darling_max_mem_mb > 0u64
+        && (state == "booted" || state == "running" || state == "on" || state == "paused" || state == "frozen")
+        && match iosmux.driver.x86sim.pool.inspect_darlingserver_mem_mb(phone) {
+            .Some(ds) => ds.1 > d.cfg.darling_max_mem_mb,
+            .None => false,
+        }
+    if needs_darling_rotation {
+        let _ = try d.force_stop()
+        state = "off"
+    }
+
+    if state == "booted" || state == "running" || state == "on" || state == "paused" || state == "frozen" {
+        let _ = iosmux.driver.x86sim.pool.prune_stale_jetsam_marks_for_state(phone, 120u64, true)
+        let _ = try run_cli(d, ["resume", phone.clone()])
+        if state == "paused" || state == "frozen" {
+            for delay_ms in [150u64, 250u64, 400u64, 500u64, 500u64] {
+                iosmux.sys.sleep_ms(delay_ms)
+                if query_phone_state(d) is .Some(st) {
+                    if st == "booted" || st == "running" || st == "on" {
+                        break
+                    }
+                }
+            }
+        }
+        let _ = try run_phone_cli_with_timeout(d, ["snapshot", "--compact"], 5u64)
+        return ()
+    }
+
+    // Stopped simulator: prune all dead jetsam marks before cold boot.
+    let _ = iosmux.driver.x86sim.pool.prune_stale_jetsam_marks(phone, 0u64)
+    let fidelity = match d.cfg.fidelity {
+        .Fast => "fast",
+        .High => "high",
+    }
+    let _ = try run_phone_cli(d, ["fidelity", fidelity])
+    if d.cfg.x86sim_features_preset is .Some(preset) {
+        let pt = preset.trim()
+        if !pt.is_empty() {
+            let _ = try run_cli(d, ["aot", "--device", phone.clone(), "features", "preset", pt])
+        }
+    }
+
+    let base_to = command_timeout_secs(d)
+    let start_timeout = if base_to < 90u64 { 90u64 } else { base_to }
+    let _ = run_cli_with_timeout(d, ["start", phone.clone(), "--wait", "45"], start_timeout)?
+
+    let wait_home_secs = if d.cfg.timeout_secs < 120u64 { 120u64 } else { d.cfg.timeout_secs }
+    let wait_timeout = wait_home_secs + 30u64
+    try {
+        let _ = run_phone_cli_with_timeout(d, ["wait", "home", "$wait_home_secs"], wait_timeout)?
+    } catch {
+        err => {
+            let msg = err.to_string()
+            if msg.contains("accessibility") || msg.contains("SpringBoard") {
+                let _ = try run_cli_with_timeout(
+                    d,
+                    ["recover", phone.clone(), "--service", "springboard", "--wait", "45"],
+                    60u64,
+                )
+                let _ = run_phone_cli_with_timeout(d, ["wait", "home", "60"], wait_timeout)?
+            } else {
+                fail err
+            }
+        }
+    }
+
+    // Apply deterministic status bar once on fresh cold boot.
+    let _ = try run_phone_cli(d, [
+        "status_bar", "override",
+        "--time", "9:41",
+        "--dataNetwork", "wifi",
+        "--wifiBars", "3",
+        "--batteryState", "charged",
+        "--batteryLevel", "100",
+    ])
+}
+
+pub fn X86SimDriver.install(
+    d: X86SimDriver,
+    artifact: iosmux.core.AppArtifact,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    match artifact {
+        .BundleId { id } => id.clone(),
+        .AppBundle { path } => {
+            let out = run_phone_cli(d, ["install", path.clone()])?
+            iosmux.driver.x86sim.commands.extract_bundle_id(out, path)
+        }
+        .IpaFile { path } => {
+            let out = run_phone_cli(d, ["install", path.clone()])?
+            iosmux.driver.x86sim.commands.extract_bundle_id(out, path)
+        }
+        _ => fail iosmux.core.IosmuxError.Unsupported {
+            driver: d.cfg.id.clone(),
+            op: "install(${artifact.describe()})",
+        },
+    }
+}
+
+pub fn X86SimDriver.open(
+    d: X86SimDriver,
+    bundle_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let base_to = command_timeout_secs(d)
+    let launch_timeout = if base_to > 25u64 { 25u64 } else { base_to }
+
+    try {
+        let _ = run_phone_cli_with_timeout(
+            d,
+            ["launch", "--terminate-running-process", bundle_id.clone()],
+            launch_timeout,
+        )?
+    } catch {
+        err => match err {
+            .Timeout { .. } => {
+                let _ = try run_phone_cli_with_timeout(d, ["terminate", bundle_id.clone()], 8u64)
+                let _ = try run_phone_cli_with_timeout(d, ["home"], 8u64)
+                let retry_ok = try {
+                    let _ = run_phone_cli_with_timeout(d, ["launch", bundle_id.clone()], launch_timeout)?
+                    true
+                } catch {
+                    _ => false
+                }
+                if !retry_ok {
+                    if phone_name(d) is .Some(phone) {
+                        let _ = try run_cli_with_timeout(
+                            d,
+                            ["recover", phone, "--service", "springboard", "--wait", "30"],
+                            40u64,
+                        )
+                    }
+                    let _ = run_phone_cli_with_timeout(d, ["launch", bundle_id.clone()], launch_timeout)?
+                }
+            }
+            .CommandFailed { stderr, .. } => {
+                if is_unknown_flag_err(stderr) {
+                    let _ = run_phone_cli_with_timeout(d, ["launch", bundle_id.clone()], launch_timeout)?
+                } else {
+                    fail err
+                }
+            }
+            _ => fail err,
+        }
+    }
+
+    let _ = try run_phone_cli_with_timeout(d, ["wait", "app", "4"], 6u64)
+}
+
+pub fn X86SimDriver.terminate(
+    d: X86SimDriver,
+    bundle_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let _ = try run_phone_cli(d, ["terminate", bundle_id.clone()])
+}
+
+pub fn X86SimDriver.snapshot_ax(
+    d: X86SimDriver,
+) -> iosmux.core.AxSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let raw = run_phone_cli(d, ["snapshot", "--compact"])?
+    iosmux.driver.x86sim.ax.parse_x86sim_snapshot(raw)?
+}
+
+pub fn X86SimDriver.screenshot(
+    d: X86SimDriver,
+    out_path: str,
+) -> iosmux.core.FrameMeta needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let phone = phone_name(d) ?? ""
+    if iosmux.driver.x86sim.simfb.capture_png(phone, out_path) is .Some(meta) {
+        return meta
+    }
+
+    let _ = run_phone_cli(d, ["screenshot", out_path.clone()])?
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let bytes: u64 = 0u64
+    let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(out_path)?) } catch { std.sys.IoError { .. } => .None }
+    if raw_opt is .Some(raw) {
+        bytes = raw.len()
+        if image.probe(raw.view_of(), image.Caps.default()) is .Some(hdr) {
+            width = hdr.w
+            height = hdr.h
+        }
+    }
+    iosmux.core.FrameMeta {
+        path: out_path.clone(),
+        width,
+        height,
+        bytes,
+        captured_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn X86SimDriver.screenshot_rgb(
+    d: X86SimDriver,
+) -> Option<iosmux.core.RgbFrame> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let phone = phone_name(d) ?? ""
+    iosmux.driver.x86sim.simfb.capture_rgb(phone)
+}
+
+pub fn X86SimDriver.tap(
+    d: X86SimDriver,
+    x: f32,
+    y: f32,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let scale = d.effective_pixel_scale()
+    let px = std.f32.round(x * scale).to_i32()
+    let py = std.f32.round(y * scale).to_i32()
+    let _ = run_phone_cli(d, ["tap", "$px", "$py"])?
+}
+
+priv fn is_short_ref_without_at(s: str) -> bool {
+    if !s.starts_with("e") || s.len() < 2u64 { return false }
+    let bs: [u8] = s
+    for i in 1u64..bs.len {
+        if !iosmux.core.is_ascii_digit(bs[i]) { return false }
+    }
+    true
+}
+
+pub fn X86SimDriver.tap_target(
+    d: X86SimDriver,
+    target: iosmux.core.TapTarget,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    match target {
+        .Point { x, y } => d.tap(x, y)?,
+        .Ref { ref_id } => {
+            let normalized = if !ref_id.starts_with("@") && is_short_ref_without_at(ref_id) {
+                "@$ref_id"
+            } else {
+                ref_id.clone()
+            }
+            try {
+                let _ = run_phone_cli(d, ["tap", normalized.clone(), "--after", "none"])?
+            } catch {
+                err => {
+                    if err is .CommandFailed { stderr, .. } && is_unknown_flag_err(stderr) {
+                        let _ = run_phone_cli(d, ["tap", normalized])?
+                    } else {
+                        fail err
+                    }
+                }
+            }
+        }
+        .Text { query } => {
+            let parsed_sel = iosmux.core.selector.Selector.parse(query)
+            let is_plain_text = parsed_sel is iosmux.core.selector.Selector.Text { .. }
+            if !is_plain_text {
+                let snap = d.snapshot_ax()?
+                let .Some(node) = snap.find_first_selector(query) else {
+                    fail iosmux.core.IosmuxError.CommandFailed {
+                        cmd: "${d.cfg.id}:tap_target",
+                        stderr: "selector `$query` not found in current AX tree",
+                    }
+                }
+                if node.occluded {
+                    let under = match node.under {
+                        .Some(u) => u.clone(),
+                        .None => "an overlapping overlay",
+                    }
+                    fail iosmux.core.IosmuxError.CommandFailed {
+                        cmd: "${d.cfg.id}:tap_target",
+                        stderr: "target \"${node.label}\" is occluded by $under",
+                    }
+                }
+                let pt = node.tap_point()
+                d.tap(pt.0, pt.1)?
+                return
+            }
+            try {
+                let _ = run_phone_cli(d, ["tap", query.clone(), "--after", "none"])?
+            } catch {
+                err => {
+                    if err is .CommandFailed { stderr, .. } && is_unknown_flag_err(stderr) {
+                        let _ = run_phone_cli(d, ["tap", query.clone()])?
+                    } else {
+                        fail err
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn X86SimDriver.type_text(
+    d: X86SimDriver,
+    text: str,
+    secret: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let stdin_args = build_phone_args(d, ["type", "--stdin"])
+    let bin = d.bin()
+    let cmd_desc = if secret {
+        "$bin type --stdin [REDACTED]"
+    } else {
+        let joined = std.text.join(stdin_args, " ")
+        "$bin $joined"
+    }
+
+    let out = run_cli_raw(
+        d,
+        stdin_args,
+        command_timeout_secs(d),
+        .Some(std.bytes.of_str(text)),
+        cmd_desc,
+    )?
+
+    if exit_is_success(out.status) {
+        return ()
+    }
+
+    if !secret {
+        let _ = run_phone_cli(d, ["type", text.clone()])?
+        return ()
+    }
+
+    let safe_stdout = iosmux.core.shell.scrub_secret(out.stdout, text)
+    let safe_stderr = iosmux.core.shell.scrub_secret(out.stderr, text)
+    fail iosmux.core.IosmuxError.command_failed_with_output(
+        cmd_desc,
+        format_exit_status(out.status),
+        safe_stdout,
+        safe_stderr,
+    )
+}
+
+pub fn X86SimDriver.press_key(
+    d: X86SimDriver,
+    key: iosmux.core.KeyAction,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    match key {
+        .Home => { let _ = run_phone_cli(d, ["home"])? }
+        .Back => {
+            let ok = try {
+                let _ = run_phone_cli(d, ["key", "escape"])?
+                true
+            } catch {
+                _ => false
+            }
+            if !ok {
+                let _ = run_phone_cli(d, ["swipe", "back"])?
+            }
+        }
+        .Enter => { let _ = run_phone_cli(d, ["key", "return"])? }
+        .Escape => { let _ = run_phone_cli(d, ["key", "escape"])? }
+        .Delete => { let _ = run_phone_cli(d, ["key", "delete"])? }
+        .Tab => { let _ = run_phone_cli(d, ["key", "tab"])? }
+        .Named { name } => { let _ = run_phone_cli(d, ["key", name.clone()])? }
+    }
+}
+
+pub fn X86SimDriver.open_url(
+    d: X86SimDriver,
+    url: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let _ = run_phone_cli(d, ["openurl", url.clone()])?
+}
+
+pub fn X86SimDriver.wait_still(
+    d: X86SimDriver,
+    timeout_secs: u32,
+) -> iosmux.core.SettleResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let secs = if timeout_secs < 1u32 { 1u32 } else { timeout_secs }
+    let phone = phone_name(d) ?? ""
+    if iosmux.driver.x86sim.simfb.wait_still_shm(phone, secs) is .Some(res) {
+        return res
+    }
+
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let base_to = command_timeout_secs(d)
+    let min_to = secs.to_u64() + 15u64
+    let cli_timeout = if base_to > min_to { base_to } else { min_to }
+    let raw = run_phone_cli_with_timeout(d, ["wait", "still", "$secs"], cli_timeout)?
+    let end_ns = iosmux.sys.now_monotonic_ns()
+    let wall_ms = if end_ns > start_ns { ((end_ns - start_ns) / 1_000_000i64).to_u64() } else { 0u64 }
+    iosmux.driver.x86sim.commands.parse_wait_still_output(raw, wall_ms)
+}
+
+pub fn X86SimDriver.logs(
+    d: X86SimDriver,
+    bundle_id: Option<str>,
+    lines: u64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    match bundle_id {
+        .Some(bid) => {
+            if !bid.trim().is_empty() {
+                let n = if lines < 1u64 { 1u64 } else { lines }
+                run_phone_cli(d, ["logs", bid.clone(), "--lines", "$n"])?
+            } else {
+                run_phone_cli(d, ["logs"])?
+            }
+        }
+        .None => run_phone_cli(d, ["logs"])?,
+    }
+}
+
+pub fn X86SimDriver.recover(
+    d: X86SimDriver,
+) -> iosmux.core.RecoverResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let .Some(phone) = phone_name(d) else {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "x86sim `${d.cfg.id}` missing `udid` (phone name)",
+        }
+    }
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let base_to = command_timeout_secs(d)
+    let timeout = if base_to < 135u64 { 135u64 } else { base_to }
+    let out = run_cli_with_timeout(d, ["recover", phone], timeout)?
+    let end_ns = iosmux.sys.now_monotonic_ns()
+    let elapsed_ms = if end_ns > start_ns { ((end_ns - start_ns) / 1_000_000i64).to_u64() } else { 0u64 }
+    iosmux.core.RecoverResult {
+        recovered: true,
+        method: "x86sim-recover",
+        elapsed_ms,
+        detail: out.trim(),
+    }
+}
+
+pub fn X86SimDriver.stream_command(
+    d: X86SimDriver,
+    port: Option<u16>,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let p: u16 = match port {
+        .Some(v) => v,
+        .None => d.cfg.stream_port ?? 7380u16,
+    }
+    [d.bin(), "serve", "--listen", "127.0.0.1:$p"]
+}
+
+pub fn X86SimDriver.scroll(
+    d: X86SimDriver,
+    dir: iosmux.core.ScrollDir,
+    distance_ratio: f32,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let screens = fmt_f64_dec(distance_ratio.to_f64(), 2u8)
+    let _ = run_phone_cli(d, ["scroll", dir.as_str(), screens])?
+}
+
+pub fn X86SimDriver.set_appearance(
+    d: X86SimDriver,
+    mode: iosmux.core.Appearance,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let _ = run_phone_cli(d, ["ui", "appearance", mode.as_str()])?
+}
+
+pub fn X86SimDriver.park(
+    d: X86SimDriver,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let .Some(phone) = phone_name(d) else { return () }
+    match d.cfg.park_mode {
+        .Pause => {
+            let paused_ok = try {
+                let _ = run_cli(d, ["pause", phone.clone()])?
+                true
+            } catch {
+                _ => false
+            }
+            if !paused_ok {
+                let _ = try run_cli(d, ["stop", phone.clone()])
+            }
+            let min_age = if paused_ok { 120u64 } else { 0u64 }
+            let _ = iosmux.driver.x86sim.pool.prune_stale_jetsam_marks_for_state(phone, min_age, paused_ok)
+        }
+        .Stop => {
+            let _ = try run_cli(d, ["stop", phone.clone()])
+            let _ = iosmux.driver.x86sim.pool.prune_stale_jetsam_marks_for_state(phone, 0u64, false)
+        }
+    }
+}
+
+pub fn X86SimDriver.force_stop(
+    d: X86SimDriver,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let .Some(phone) = phone_name(d) else { return () }
+    let _ = run_cli(d, ["stop", phone.clone()])?
+    let _ = iosmux.driver.x86sim.pool.prune_stale_jetsam_marks_for_state(phone, 0u64, false)
+}
+
+pub fn X86SimDriver.on_lease_acquired(_d: X86SimDriver, _owner: str, _ttl_secs: u64) fails { iosmux.core.IosmuxError } {
+    ()
+}
+
+pub fn X86SimDriver.on_lease_renewed(_d: X86SimDriver, _owner: str, _ttl_secs: u64) fails { iosmux.core.IosmuxError } {
+    ()
+}
+
+pub fn X86SimDriver.on_lease_released(_d: X86SimDriver, _owner: str) fails { iosmux.core.IosmuxError } {
+    ()
+}
+
+// -----------------------------------------------------------------------------
+// Rich Gestures & Hardware Controls
+// -----------------------------------------------------------------------------
+
+priv fn format_tap_target(t: iosmux.core.TapTarget) -> str {
+    match t {
+        .Ref { ref_id } => ref_id.clone(),
+        .Text { query } => query.clone(),
+        .Point { x, y } => {
+            let xs = iosmux.core.fmt_f64_0(x.to_f64())
+            let ys = iosmux.core.fmt_f64_0(y.to_f64())
+            "$xs,$ys"
+        }
+    }
+}
+
+pub fn X86SimDriver.long_press(
+    d: X86SimDriver,
+    target: iosmux.core.TapTarget,
+    duration_ms: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let ms = if duration_ms < 100u64 { 100u64 } else if duration_ms > 10000u64 { 10000u64 } else { duration_ms }
+    let tgt = format_tap_target(target)
+    let _ = run_phone_cli(d, ["long-press", tgt, "--ms", "$ms", "--after", "none"])?
+}
+
+pub fn X86SimDriver.drag(
+    d: X86SimDriver,
+    from: iosmux.core.TapTarget,
+    to: iosmux.core.TapTarget,
+    hold_ms: u64,
+    duration_ms: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let f = format_tap_target(from)
+    let t = format_tap_target(to)
+    let hold = if hold_ms < 50u64 { 50u64 } else if hold_ms > 5000u64 { 5000u64 } else { hold_ms }
+    let dur = if duration_ms < 50u64 { 50u64 } else if duration_ms > 5000u64 { 5000u64 } else { duration_ms }
+    let _ = run_phone_cli(d, ["drag", f, t, "--hold", "$hold", "--ms", "$dur"])?
+}
+
+pub fn X86SimDriver.pinch(
+    d: X86SimDriver,
+    cx: f32,
+    cy: f32,
+    r1: f32,
+    r2: f32,
+    duration_ms: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let scale = d.effective_pixel_scale()
+    let cx_px = iosmux.core.fmt_f64_0((cx * scale).to_f64())
+    let cy_px = iosmux.core.fmt_f64_0((cy * scale).to_f64())
+    let r1_px = iosmux.core.fmt_f64_0((r1 * scale).to_f64())
+    let r2_px = iosmux.core.fmt_f64_0((r2 * scale).to_f64())
+    let dur = if duration_ms < 50u64 { 50u64 } else if duration_ms > 5000u64 { 5000u64 } else { duration_ms }
+    let _ = run_phone_cli(d, ["pinch", cx_px, cy_px, r1_px, r2_px, "$dur"])?
+}
+
+pub fn X86SimDriver.set_value(
+    d: X86SimDriver,
+    target: iosmux.core.TapTarget,
+    value: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let tgt = format_tap_target(target)
+    let _ = run_phone_cli(d, ["set-value", tgt, value.clone()])?
+}
+
+pub fn X86SimDriver.fill_form(
+    d: X86SimDriver,
+    fields: Vec<(str, str)>,
+    submit: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    if fields.is_empty() { return () }
+    if iosmux.driver.x86sim.commands.form_requires_secure_stdin_fallback(fields) {
+        for kv in fields {
+            let target_label = kv.0
+            let val = kv.1
+            let tgt: iosmux.core.TapTarget = if target_label.starts_with("@") {
+                .Ref { ref_id: target_label.clone() }
+            } else {
+                .Text { query: target_label.clone() }
+            }
+            d.tap_target(tgt)?
+            let is_secret = iosmux.driver.x86sim.commands.is_sensitive_or_ref_form_key(target_label)
+            d.type_text(val, is_secret)?
+        }
+        if submit {
+            let _ = try d.press_key(.Enter)
+        }
+        return ()
+    }
+    let args: Vec<str> = ["fill"]
+    for kv in fields {
+        args.push("${kv.0}=${kv.1}")
+    }
+    if submit {
+        args.push("--submit")
+    }
+    let _ = run_phone_cli(d, args)?
+}
+
+pub fn X86SimDriver.set_orientation(
+    d: X86SimDriver,
+    orientation: iosmux.core.DeviceOrientation,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let _ = run_phone_cli(d, ["orientation", orientation.as_sim_arg()])?
+}
+
+pub fn X86SimDriver.hardware_action(
+    d: X86SimDriver,
+    action: iosmux.core.HardwareAction,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    match action {
+        .Shake => { let _ = run_phone_cli(d, ["shake"])? }
+        .MemoryWarning => { let _ = run_phone_cli(d, ["memwarn"])? }
+        .AppSwitcher => { let _ = run_phone_cli(d, ["appswitcher"])? }
+        .Lock => { let _ = run_phone_cli(d, ["button", "lock"])? }
+        .Side => { let _ = run_phone_cli(d, ["button", "side"])? }
+        .VolumeUp => { let _ = run_phone_cli(d, ["button", "volup"])? }
+        .VolumeDown => { let _ = run_phone_cli(d, ["button", "voldown"])? }
+        .Siri => { let _ = run_phone_cli(d, ["button", "siri"])? }
+        .ActionButton => { let _ = run_phone_cli(d, ["button", "action"])? }
+        .Wallet => { let _ = run_phone_cli(d, ["button", "wallet"])? }
+        .Mute => { let _ = run_phone_cli(d, ["button", "mute"])? }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// iOS System Environment, Accessibility & Localization
+// -----------------------------------------------------------------------------
+
+pub fn X86SimDriver.set_content_size(
+    d: X86SimDriver,
+    size: iosmux.core.DynamicTypeSize,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let _ = run_phone_cli(d, ["ui", "content_size", size.as_simctl_arg()])?
+}
+
+pub fn X86SimDriver.set_a11y_settings(
+    d: X86SimDriver,
+    settings: iosmux.core.A11ySettings,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    if settings.increase_contrast is .Some(v) {
+        let _ = run_phone_cli(d, ["ui", "increase_contrast", if v { "enabled" } else { "disabled" }])?
+    }
+    if settings.reduce_transparency is .Some(v) {
+        let _ = run_phone_cli(d, ["ui", "reduce_transparency", if v { "enabled" } else { "disabled" }])?
+    }
+    if settings.reduce_motion is .Some(v) {
+        let _ = run_phone_cli(d, ["ui", "reduce_motion", if v { "enabled" } else { "disabled" }])?
+    }
+}
+
+pub fn X86SimDriver.set_locale(
+    d: X86SimDriver,
+    language: Option<str>,
+    locale: Option<str>,
+    timezone: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    if language.is_some() || locale.is_some() {
+        let args: Vec<str> = ["locale"]
+        if language is .Some(lang) {
+            if !lang.trim().is_empty() {
+                args.push("--language")
+                args.push(lang.clone())
+            }
+        }
+        if locale is .Some(loc) {
+            if !loc.trim().is_empty() {
+                args.push("--locale")
+                args.push(loc.clone())
+            }
+        }
+        let _ = run_phone_cli(d, args)?
+    }
+    if timezone is .Some(tz) {
+        if !tz.trim().is_empty() {
+            let _ = run_phone_cli(d, ["timezone", tz.clone()])?
+        }
+    }
+}
+
+pub fn X86SimDriver.set_status_bar(
+    d: X86SimDriver,
+    spec: iosmux.core.StatusBarSpec,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    if spec.clear {
+        let _ = run_phone_cli(d, ["status_bar", "clear"])?
+        return ()
+    }
+    let args: Vec<str> = ["status_bar", "override"]
+    if spec.time is .Some(t) {
+        args.push("--time")
+        args.push(t.clone())
+    }
+    if spec.data_network is .Some(dn) {
+        args.push("--dataNetwork")
+        args.push(dn.clone())
+    }
+    if spec.wifi_bars is .Some(w) {
+        let wv = if w > 3u8 { 3u8 } else { w }
+        args.push("--wifiBars")
+        args.push("$wv")
+    }
+    if spec.cellular_bars is .Some(c) {
+        let cv = if c > 4u8 { 4u8 } else { c }
+        args.push("--cellularBars")
+        args.push("$cv")
+    }
+    if spec.battery_state is .Some(bs) {
+        args.push("--batteryState")
+        args.push(bs.clone())
+    }
+    if spec.battery_level is .Some(bl) {
+        let blv = if bl > 100u8 { 100u8 } else { bl }
+        args.push("--batteryLevel")
+        args.push("$blv")
+    }
+    if spec.operator_name is .Some(op) {
+        args.push("--operatorName")
+        args.push(op.clone())
+    }
+    let _ = run_phone_cli(d, args)?
+}
+
+// -----------------------------------------------------------------------------
+// Security, Permissions (TCC), Biometrics & Push Notifications
+// -----------------------------------------------------------------------------
+
+pub fn X86SimDriver.privacy(
+    d: X86SimDriver,
+    action: iosmux.core.PrivacyAction,
+    priv_service: str,
+    bundle_id: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let args: Vec<str> = ["privacy", action.as_str(), priv_service.clone()]
+    if bundle_id is .Some(bid) {
+        if !bid.trim().is_empty() {
+            args.push(bid.clone())
+        }
+    }
+    let _ = run_phone_cli(d, args)?
+}
+
+pub fn X86SimDriver.biometric(
+    d: X86SimDriver,
+    action: iosmux.core.BiometricAction,
+    kind: iosmux.core.BiometricKind,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let _ = run_phone_cli(d, ["biometric", action.as_str(), kind.as_str()])?
+}
+
+pub fn X86SimDriver.push_notification(
+    d: X86SimDriver,
+    bundle_id: str,
+    payload: std.json.Value,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let body_str = std.json.Value.encode(payload)
+    let _ = run_phone_cli_stdin(d, ["push", bundle_id.clone(), "-"], std.bytes.of_str(body_str))?
+}
+
+pub fn X86SimDriver.keychain_reset(
+    d: X86SimDriver,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let _ = run_phone_cli(d, ["keychain", "reset"])?
+}
+
+// -----------------------------------------------------------------------------
+// GPS Location, Pasteboard, Media & File Transfer
+// -----------------------------------------------------------------------------
+
+pub fn X86SimDriver.set_location(
+    d: X86SimDriver,
+    spec: iosmux.core.LocationSpec,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    match spec {
+        .Point { lat, lon } => {
+            let lat_s = fmt_f64_dec(lat, 6u8)
+            let lon_s = fmt_f64_dec(lon, 6u8)
+            let _ = run_phone_cli(d, ["location", "set", "$lat_s,$lon_s"])?
+        }
+        .Clear => {
+            let _ = run_phone_cli(d, ["location", "clear"])?
+        }
+        .Scenario { name } => {
+            let _ = run_phone_cli(d, ["location", "run", name.clone()])?
+        }
+        .Route { waypoints, speed_mps, interval_secs } => {
+            if waypoints.len() < 2u64 {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "location route requires at least 2 waypoints",
+                }
+            }
+            let args: Vec<str> = ["location", "start"]
+            if speed_mps is .Some(s) {
+                let ss = fmt_f64_dec(s, 2u8)
+                args.push("--speed=$ss")
+            }
+            if interval_secs is .Some(i) {
+                let is_s = fmt_f64_dec(i, 2u8)
+                args.push("--interval=$is_s")
+            }
+            for wp in waypoints {
+                if wp.len() >= 2u64 {
+                    let lat_s = fmt_f64_dec(wp[0u64], 6u8)
+                    let lon_s = fmt_f64_dec(wp[1u64], 6u8)
+                    args.push("$lat_s,$lon_s")
+                }
+            }
+            let _ = run_phone_cli(d, args)?
+        }
+    }
+}
+
+pub fn X86SimDriver.clipboard_set(
+    d: X86SimDriver,
+    text: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let _ = run_phone_cli_stdin(d, ["pbcopy"], std.bytes.of_str(text))?
+}
+
+pub fn X86SimDriver.clipboard_get(
+    d: X86SimDriver,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    run_phone_cli(d, ["pbpaste"])?
+}
+
+pub fn X86SimDriver.add_media(
+    d: X86SimDriver,
+    paths: Vec<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    if paths.is_empty() { return () }
+    let args: Vec<str> = ["addmedia"]
+    for p in paths {
+        args.push(p.clone())
+    }
+    let _ = run_phone_cli(d, args)?
+}
+
+pub fn X86SimDriver.file_push(
+    d: X86SimDriver,
+    local: str,
+    remote: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let phone = phone_name(d) ?? "default"
+    if remote.trim().is_empty() || remote == "/" {
+        let _ = run_cli(d, ["documents", phone, "add", local.clone()])?
+    } else {
+        let _ = run_cli(d, ["documents", phone, "add", local.clone(), "--folder", remote.clone()])?
+    }
+}
+
+pub fn X86SimDriver.file_pull(
+    d: X86SimDriver,
+    remote: str,
+    local: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let _ = iosmux.driver.x86sim.commands.validate_remote_pull_path(remote)?
+    let phone = phone_name(d) ?? "default"
+    let dev_path = run_cli(d, ["device", "path", phone])?
+    let base = dev_path.trim()
+    let src = iosmux.driver.x86sim.commands.resolve_safe_file_pull_path(base, remote)?
+    let parent_opt: Option<str> = try { .Some(std.path.parent(local)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    fail iosmux.core.IosmuxError.Io { msg: "failed to create parent directory `$parent`: $kind" }
+                }
+            }
+        }
+    }
+    try {
+        let _ = std.sys.Fs.copy_file(src, local)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail iosmux.core.IosmuxError.Io { msg: "failed to copy `$src` to `$local`: $kind" }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// App Lifecycle, Diagnostics, Accessibility Audit, Perf, Network & Sensors
+// -----------------------------------------------------------------------------
+
+pub fn X86SimDriver.uninstall(
+    d: X86SimDriver,
+    bundle_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let _ = run_phone_cli(d, ["uninstall", bundle_id.clone()])?
+}
+
+pub fn X86SimDriver.list_apps(
+    d: X86SimDriver,
+) -> Vec<iosmux.core.InstalledApp> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let raw = run_phone_cli(d, ["listapps", "--json"])?
+    let val = iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim listapps")?
+    iosmux.driver.x86sim.commands.parse_x86sim_listapps(val)
+}
+
+pub fn X86SimDriver.app_state(
+    d: X86SimDriver,
+    bundle_id: Option<str>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let raw = match bundle_id {
+        .Some(bid) => {
+            if !bid.trim().is_empty() {
+                run_phone_cli(d, ["app-state", bid.clone()])?
+            } else {
+                run_phone_cli(d, ["app-state"])?
+            }
+        }
+        .None => run_phone_cli(d, ["app-state"])?,
+    }
+    try {
+        iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim app-state")?
+    } catch {
+        _ => iosmux.core.json_obj([
+            ("raw", iosmux.core.json_str(raw.trim())),
+        ])
+    }
+}
+
+pub fn X86SimDriver.launch_app(
+    d: X86SimDriver,
+    bundle_id: str,
+    opts: iosmux.core.LaunchOptions,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let args: Vec<str> = ["launch"]
+    if opts.terminate_running {
+        args.push("--terminate-running-process")
+    }
+    for kv in opts.env {
+        if kv.len() >= 2u64 {
+            args.push("--env")
+            args.push("${kv[0u64]}=${kv[1u64]}")
+        }
+    }
+    args.push(bundle_id.clone())
+    for a in opts.args {
+        args.push(a.clone())
+    }
+    let _ = run_phone_cli(d, args)?
+}
+
+pub fn X86SimDriver.crashes(
+    d: X86SimDriver,
+    process_or_bundle: Option<str>,
+    limit: u64,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let n = if limit < 1u64 { 1u64 } else { limit }
+    let raw = match process_or_bundle {
+        .Some(bid) => {
+            if !bid.trim().is_empty() {
+                run_phone_cli(d, ["logs", bid.clone(), "--lines", "$n"])?
+            } else {
+                run_phone_cli(d, ["logs"])?
+            }
+        }
+        .None => run_phone_cli(d, ["logs"])?,
+    }
+    let tgt_val = match process_or_bundle {
+        .Some(s) => iosmux.core.json_str(s),
+        .None => std.json.Value.Null,
+    }
+    iosmux.core.json_obj([
+        ("source", iosmux.core.json_str("x86sim_logs")),
+        ("target", tgt_val),
+        ("raw", iosmux.core.json_str(raw.trim())),
+    ])
+}
+
+pub fn X86SimDriver.ax_audit(
+    d: X86SimDriver,
+    dynamic_type: bool,
+) -> iosmux.core.audit.AxAuditReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let snap = d.snapshot_ax()?
+    let report = iosmux.core.audit.audit_ax_snapshot(snap)
+    let phone = phone_name(d) ?? "default"
+    let args: Vec<str> = ["ax-audit", phone, "--json"]
+    if dynamic_type {
+        args.push("--dynamic-type")
+    }
+    let raw_opt: Option<str> = try { .Some(run_cli(d, args)?) } catch { _ => .None }
+    if raw_opt is .Some(raw) {
+        let native_opt: Option<std.json.Value> = try {
+            .Some(iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim ax-audit")?)
+        } catch {
+            _ => .None
+        }
+        if native_opt is .Some(native) {
+            report.source = "x86sim+iosmux-core"
+            iosmux.driver.x86sim.ax.merge_x86sim_audit_findings(mut report, native)
+            report.native_raw = .Some(native)
+        }
+    }
+    report
+}
+
+pub fn X86SimDriver.record_video(
+    d: X86SimDriver,
+    action: iosmux.core.RecordAction,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let phone = phone_name(d) ?? "default"
+    let raw = match action {
+        .Start { out_path, max_secs } => {
+            let args: Vec<str> = ["record", phone, "start", out_path.clone()]
+            if max_secs is .Some(m) {
+                args.push("--max")
+                args.push("$m")
+            }
+            run_cli(d, args)?
+        }
+        .Stop => run_cli(d, ["record", phone, "stop"])?,
+        .Status => run_cli(d, ["record", phone, "status"])?,
+        .Clip { out_path, seconds } => {
+            let s = if seconds < 1u32 { 1u32 } else if seconds > 300u32 { 300u32 } else { seconds }
+            run_phone_cli(d, ["io", "recordVideo", "--secs", "$s", out_path.clone()])?
+        }
+    }
+    try {
+        iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim record")?
+    } catch {
+        _ => iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("raw", iosmux.core.json_str(raw.trim())),
+        ])
+    }
+}
+
+pub fn X86SimDriver.profile_fps(
+    d: X86SimDriver,
+    duration_secs: f64,
+) -> iosmux.core.FpsProfileReport needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let phone = phone_name(d) ?? ""
+    let .Some(rep) = iosmux.driver.x86sim.simfb.profile_fps_shm(phone, duration_secs) else {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "simfb:profile_fps",
+            stderr: "SIMFB shared-memory ring unavailable (is the simulator booted?)",
+        }
+    }
+    rep
+}
+
+pub fn X86SimDriver.network_ctl(
+    d: X86SimDriver,
+    action: iosmux.core.NetworkAction,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let phone = phone_name(d) ?? "default"
+    let raw = match action {
+        .Capture { bundle_id, enable, relaunch } => {
+            let args: Vec<str> = [
+                "net", phone, "capture", bundle_id.clone(), if enable { "on" } else { "off" },
+            ]
+            if relaunch { args.push("--relaunch") }
+            run_cli(d, args)?
+        }
+        .Log { bundle_id, filter } => {
+            let args: Vec<str> = ["net", phone, "log"]
+            if bundle_id is .Some(bid) {
+                if !bid.trim().is_empty() { args.push(bid.clone()) }
+            }
+            if filter is .Some(f) {
+                if !f.trim().is_empty() {
+                    args.push("--filter")
+                    args.push(f.clone())
+                }
+            }
+            run_cli(d, args)?
+        }
+        .Clear => run_cli(d, ["net", phone, "clear"])?,
+        .MockAdd { url, status, body, body_file, latency_ms, fail: fail_mode } => {
+            let args: Vec<str> = ["net", phone, "mock", "add", url.clone()]
+            if status is .Some(st) {
+                args.push("--status")
+                args.push("$st")
+            }
+            if body is .Some(b) {
+                args.push("--body")
+                args.push(b.clone())
+            }
+            if body_file is .Some(bf) {
+                args.push("--body-file")
+                args.push(bf.clone())
+            }
+            if latency_ms is .Some(lat) {
+                args.push("--latency")
+                args.push("$lat")
+            }
+            if fail_mode is .Some(fl) {
+                args.push("--fail")
+                args.push(fl.clone())
+            }
+            run_cli(d, args)?
+        }
+        .MockList => run_cli(d, ["net", phone, "mock", "list"])?,
+        .MockRemove { id } => run_cli(d, ["net", phone, "mock", "remove", id.clone()])?,
+        .MockClear => run_cli(d, ["net", phone, "mock", "clear"])?,
+    }
+    try {
+        iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim net")?
+    } catch {
+        _ => iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("raw", iosmux.core.json_str(raw.trim())),
+        ])
+    }
+}
+
+pub fn X86SimDriver.sensor_ctl(
+    d: X86SimDriver,
+    action: iosmux.core.SensorAction,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let phone = phone_name(d) ?? "default"
+    let raw = match action {
+        .Camera { mode, source } => {
+            let args: Vec<str> = ["camera", phone, mode.clone()]
+            if source is .Some(s) {
+                if !s.trim().is_empty() { args.push(s.clone()) }
+            }
+            run_cli(d, args)?
+        }
+        .Motion { mode, preset, attitude, gravity, file } => {
+            let args: Vec<str> = ["motion", mode.clone()]
+            if preset is .Some(p) { args.push(p.clone()) }
+            if attitude is .Some(a) {
+                args.push("--attitude")
+                args.push(a.clone())
+            }
+            if gravity is .Some(g) {
+                args.push("--gravity")
+                args.push(g.clone())
+            }
+            if file is .Some(f) { args.push(f.clone()) }
+            run_phone_cli(d, args)?
+        }
+        .Nfc { mode, file } => {
+            let args: Vec<str> = ["nfc", phone, mode.clone()]
+            if file is .Some(f) { args.push(f.clone()) }
+            run_cli(d, args)?
+        }
+        .Bluetooth { mode, file, name, characteristic, value } => {
+            let args: Vec<str> = ["bluetooth", phone, mode.clone()]
+            if file is .Some(f) { args.push(f.clone()) }
+            if name is .Some(n) { args.push(n.clone()) }
+            if characteristic is .Some(c) { args.push(c.clone()) }
+            if value is .Some(v) { args.push(v.clone()) }
+            run_cli(d, args)?
+        }
+        .BgTask { bundle_id, identifier, expire } => {
+            let args: Vec<str> = ["bgtask", bundle_id.clone()]
+            if identifier is .Some(id) {
+                if !id.trim().is_empty() { args.push(id.clone()) }
+            }
+            if expire { args.push("--expire") }
+            run_phone_cli(d, args)?
+        }
+        .AudioRecord { out_path, secs } => {
+            let s = if secs < 1u32 { 1u32 } else if secs > 300u32 { 300u32 } else { secs }
+            run_cli(d, ["audio", phone, "record", "--secs", "$s", "--json", out_path.clone()])?
+        }
+        .Haptics { mode } => {
+            let args: Vec<str> = ["haptics", phone, mode.clone()]
+            if mode == "log" { args.push("--json") }
+            run_cli(d, args)?
+        }
+    }
+    try {
+        iosmux.driver.x86sim.commands.parse_json_tolerant(raw, "x86sim sensor")?
+    } catch {
+        _ => iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("raw", iosmux.core.json_str(raw.trim())),
+        ])
+    }
+}
+
+pub fn X86SimDriver.clone_device(
+    d: X86SimDriver,
+    new_name: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let base_to = command_timeout_secs(d)
+    let timeout = if base_to < 180u64 { 180u64 } else { base_to }
+    let out = match phone_name(d) {
+        .Some(p) => run_cli_with_timeout(d, ["--phone", p, "clone", new_name.clone()], timeout)?,
+        .None => run_cli_with_timeout(d, ["clone", new_name.clone()], timeout)?,
+    }
+    let trimmed = out.trim()
+    if trimmed.is_empty() { new_name.clone() } else { trimmed }
+}
+
+pub fn X86SimDriver.erase_device(
+    d: X86SimDriver,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let _ = run_phone_cli(d, ["erase"])?
+}
+
+pub fn X86SimDriver.defaults_read(
+    d: X86SimDriver,
+    bundle_id: str,
+    key: Option<str>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let bid = iosmux.driver.x86sim.commands.validate_x86sim_bundle_id(bundle_id)?
+    let container = run_phone_cli(d, ["get_app_container", bid.clone(), "data"])?
+    let container_dir = container.trim()
+    let plist_path = std.path.join(
+        std.path.join(std.path.join(container_dir, "Library"), "Preferences"),
+        "$bid.plist",
+    )
+    let is_file = try {
+        let st = std.sys.Fs.stat(plist_path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !is_file {
+        return iosmux.core.json_obj([
+            ("bundle_id", iosmux.core.json_str(bid)),
+            ("plist_path", iosmux.core.json_str(plist_path)),
+            ("exists", std.json.Value.Bool { value: false }),
+            ("values", iosmux.core.json_obj([])),
+        ])
+    }
+
+    let raw_bytes = try {
+        std.sys.Fs.read(plist_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail iosmux.core.IosmuxError.Io { msg: "failed to read `$plist_path`: $kind" }
+        }
+    }
+
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(raw_bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if text_opt is .Some(text) && text.contains("<plist") {
+        let map = iosmux.driver.x86sim.commands.parse_simple_xml_plist_map(text)
+        if key is .Some(k) {
+            let val: std.json.Value = match obj_get(map, k) {
+                .Some(v) => v,
+                .None => std.json.Value.Null,
+            }
+            return iosmux.core.json_obj([
+                ("bundle_id", iosmux.core.json_str(bid)),
+                ("plist_path", iosmux.core.json_str(plist_path)),
+                ("key", iosmux.core.json_str(k)),
+                ("value", val),
+            ])
+        }
+        return iosmux.core.json_obj([
+            ("bundle_id", iosmux.core.json_str(bid)),
+            ("plist_path", iosmux.core.json_str(plist_path)),
+            ("format", iosmux.core.json_str("xml")),
+            ("values", map),
+        ])
+    }
+
+    iosmux.core.json_obj([
+        ("bundle_id", iosmux.core.json_str(bid)),
+        ("plist_path", iosmux.core.json_str(plist_path)),
+        ("format", iosmux.core.json_str("binary_plist")),
+        ("bytes", std.json.Value.from_u64(raw_bytes.len())),
+    ])
+}
+
+pub fn X86SimDriver.defaults_write(
+    d: X86SimDriver,
+    _bundle_id: str,
+    _key: str,
+    _value: str,
+    _value_type: Option<str>,
+) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported {
+        driver: d.id(),
+        op: "defaults_write",
+    }
+}
+
+pub fn X86SimDriver.defaults_delete(
+    d: X86SimDriver,
+    _bundle_id: str,
+    _key: str,
+) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported {
+        driver: d.id(),
+        op: "defaults_delete",
+    }
+}
+
+pub fn X86SimDriver.trust_cert(
+    d: X86SimDriver,
+    _cert_path: str,
+) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported {
+        driver: d.id(),
+        op: "trust_cert",
+    }
+}
+
+pub fn X86SimDriver.set_condition(
+    d: X86SimDriver,
+    cond: iosmux.core.DeviceCondition,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    match cond {
+        .Reset | .NetworkWifi => {
+            let _ = try d.network_ctl(.MockClear)
+            let _ = try d.set_status_bar(iosmux.core.StatusBarSpec { clear: true })
+        }
+        .NetworkLoss100 => {
+            let _ = try d.network_ctl(.MockClear)
+            let _ = d.network_ctl(.MockAdd {
+                url: "https://*",
+                status: .None,
+                body: .None,
+                body_file: .None,
+                latency_ms: .None,
+                fail: .Some("drop"),
+            })?
+            let _ = try d.set_status_bar(iosmux.core.StatusBarSpec {
+                wifi_bars: .Some(0u8),
+                cellular_bars: .Some(0u8),
+            })
+        }
+        .NetworkVeryBad => {
+            let _ = try d.network_ctl(.MockClear)
+            let _ = d.network_ctl(.MockAdd {
+                url: "https://*",
+                status: .None,
+                body: .None,
+                body_file: .None,
+                latency_ms: .Some(1200u64),
+                fail: .None,
+            })?
+            let _ = try d.set_status_bar(iosmux.core.StatusBarSpec {
+                data_network: .Some("3g"),
+                cellular_bars: .Some(1u8),
+            })
+        }
+        .Network3G => {
+            let _ = try d.network_ctl(.MockClear)
+            let _ = d.network_ctl(.MockAdd {
+                url: "https://*",
+                status: .None,
+                body: .None,
+                body_file: .None,
+                latency_ms: .Some(250u64),
+                fail: .None,
+            })?
+            let _ = try d.set_status_bar(iosmux.core.StatusBarSpec {
+                data_network: .Some("3g"),
+                cellular_bars: .Some(2u8),
+            })
+        }
+        .NetworkLte => {
+            let _ = try d.network_ctl(.MockClear)
+            let _ = d.network_ctl(.MockAdd {
+                url: "https://*",
+                status: .None,
+                body: .None,
+                body_file: .None,
+                latency_ms: .Some(60u64),
+                fail: .None,
+            })?
+            let _ = try d.set_status_bar(iosmux.core.StatusBarSpec {
+                data_network: .Some("lte"),
+                cellular_bars: .Some(3u8),
+            })
+        }
+        other => fail iosmux.core.IosmuxError.Unsupported {
+            driver: d.id(),
+            op: "set_condition(${other.as_str()})",
+        },
+    }
+}
+
+pub fn X86SimDriver.edge_swipe(
+    d: X86SimDriver,
+    edge: iosmux.core.EdgeSwipeKind,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let w: f32 = 393.0f32
+    let h: f32 = 852.0f32
+    let snap_opt: Option<iosmux.core.AxSnapshot> = try { .Some(d.snapshot_ax()?) } catch { _ => .None }
+    if snap_opt is .Some(s) {
+        if s.point_width > 50.0f32 { w = s.point_width }
+        if s.point_height > 50.0f32 { h = s.point_height }
+    }
+    let bottom_y = if (h - 8.0f32) > 10.0f32 { h - 8.0f32 } else { 10.0f32 }
+    match edge {
+        .ControlCenter => d.drag(
+            .Point { x: w * 0.88f32, y: 12.0f32 },
+            .Point { x: w * 0.88f32, y: h * 0.55f32 },
+            40u64,
+            220u64,
+        )?,
+        .NotificationCenter => d.drag(
+            .Point { x: w * 0.45f32, y: 12.0f32 },
+            .Point { x: w * 0.45f32, y: h * 0.65f32 },
+            40u64,
+            220u64,
+        )?,
+        .BackEdge => d.drag(
+            .Point { x: 4.0f32, y: h * 0.50f32 },
+            .Point { x: w * 0.72f32, y: h * 0.50f32 },
+            40u64,
+            220u64,
+        )?,
+        .HomeIndicator => d.drag(
+            .Point { x: w * 0.50f32, y: bottom_y },
+            .Point { x: w * 0.50f32, y: h * 0.35f32 },
+            40u64,
+            220u64,
+        )?,
+    }
+}
+
+pub fn X86SimDriver.key_combo(
+    d: X86SimDriver,
+    keys: Vec<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    let combo: Vec<str> = []
+    for k in keys {
+        let low = iosmux.core.ascii_lower(k.trim())
+        if !low.is_empty() {
+            combo.push(low)
+        }
+    }
+    if combo.is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "key_combo requires at least one key",
+        }
+    }
+    let joined = std.text.join(combo, "+")
+    d.press_key(.Named { name: joined })?
+}
+
+pub fn X86SimDriver.handle_alert(
+    d: X86SimDriver,
+    _action: str,
+    _label: Option<str>,
+    _confirm_risky: bool,
+) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported {
+        driver: d.id(),
+        op: "handle_alert",
+    }
+}
+
+pub fn X86SimDriver.ax_action(
+    d: X86SimDriver,
+    _target: iosmux.core.TapTarget,
+    _action: str,
+) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported {
+        driver: d.id(),
+        op: "ax_action",
+    }
+}

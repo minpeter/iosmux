@@ -1,0 +1,302 @@
+namespace iosmux.cli.ui_assets_tests
+
+// Unit tests for `iosmux.cli.ui_assets` ported from `crates/iosmux-cli/src/ui.rs`
+// plus HTTP framing, SSE, security middleware, POST body parsers, and status JSON builders.
+
+test "parses get and post http requests accurately" {
+    let get_raw = "GET /api/overview?refresh=1&ecosystem=0&flag HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n"
+    let .Some(req) = iosmux.cli.ui_assets.parse_http_request(get_raw) else {
+        assert(false)
+        return
+    }
+    assert(req.method == "GET")
+    assert(req.path == "/api/overview")
+    assert((req.query.get("refresh") ?? "") == "1")
+    assert((req.query.get("ecosystem") ?? "") == "0")
+    assert((req.query.get("flag") ?? "") == "1")
+    assert((req.headers.get("host") ?? "") == "127.0.0.1:7777")
+
+    let post_raw = "POST /api/leases/release HTTP/1.1\r\nContent-Length: 23\r\n\r\n{\"device_id\":\"sim-123\"}"
+    let .Some(req2) = iosmux.cli.ui_assets.parse_http_request(post_raw) else {
+        assert(false)
+        return
+    }
+    assert(req2.method == "POST")
+    assert(req2.path == "/api/leases/release")
+    let body_str = try { std.text.from_utf8(req2.body)? } catch { std.Malformed { .. } => "" }
+    assert(body_str == "{\"device_id\":\"sim-123\"}")
+}
+
+test "inspects http headers and rejects oversized, malformed, or transfer-encoding requests" {
+    assert(iosmux.cli.ui_assets.inspect_http_headers("GET / HTTP/1.1\r\nHost: localhost") is .Incomplete)
+
+    let ok_res = iosmux.cli.ui_assets.inspect_http_headers(
+        "POST /api/devices/sim/tap HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Length: 14\r\n\r\n",
+    )
+    match ok_res {
+        .Ready { header_end, content_length } => {
+            assert(header_end > 0u64)
+            assert(content_length == 14u64)
+        }
+        _ => assert(false),
+    }
+
+    let te_res = iosmux.cli.ui_assets.inspect_http_headers(
+        "POST /api/devices/sim/tap HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    match te_res {
+        .Error { spec } => assert(spec.status == 501u16),
+        _ => assert(false),
+    }
+
+    let conflict_cl = iosmux.cli.ui_assets.inspect_http_headers(
+        "POST /api/devices/sim/tap HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n",
+    )
+    match conflict_cl {
+        .Error { spec } => assert(spec.status == 400u16),
+        _ => assert(false),
+    }
+
+    let too_big_cl = iosmux.cli.ui_assets.inspect_http_headers(
+        "POST /api/devices/sim/tap HTTP/1.1\r\nContent-Length: 9999999\r\n\r\n",
+    )
+    match too_big_cl {
+        .Error { spec } => assert(spec.status == 413u16),
+        _ => assert(false),
+    }
+}
+
+test "builds valid http responses, healthz, and sse frames" {
+    let resp = iosmux.cli.ui_assets.build_http_response(200u16, "OK", "text/plain", "hello")
+    let text = try { std.text.from_utf8(resp)? } catch { std.Malformed { .. } => "" }
+    assert(text.starts_with("HTTP/1.1 200 OK\r\n"))
+    assert(text.contains("Content-Length: 5\r\n"))
+    assert(text.contains("X-Content-Type-Options: nosniff\r\n"))
+    assert(text.ends_with("\r\n\r\nhello"))
+
+    let hz = iosmux.cli.ui_assets.build_healthz_response()
+    let hz_text = try { std.text.from_utf8(hz)? } catch { std.Malformed { .. } => "" }
+    assert(hz_text.starts_with("HTTP/1.1 200 OK\r\n"))
+    assert(hz_text.contains("\"status\":\"ok\""))
+    assert(hz_text.contains("\"service\":\"iosmux-ui\""))
+    assert(hz_text.contains("\"version\":\"0.14.0\""))
+
+    let sse_hdr = iosmux.cli.ui_assets.build_sse_headers([("X-Stream", "1")])
+    let sse_hdr_text = try { std.text.from_utf8(sse_hdr)? } catch { std.Malformed { .. } => "" }
+    assert(sse_hdr_text.contains("Content-Type: text/event-stream; charset=utf-8\r\n"))
+    assert(sse_hdr_text.contains("X-Stream: 1\r\n\r\n"))
+
+    let ev = iosmux.cli.ui_assets.format_sse_event(.Some("tick"), "a\nb", .Some("7"), .Some(2500u64))
+    assert(ev == "id: 7\nevent: tick\nretry: 2500\ndata: a\ndata: b\n\n")
+    assert(iosmux.cli.ui_assets.format_sse_comment("keepalive") == ": keepalive\n\n")
+}
+
+test "rejects cross-origin csrf, dns rebinding host, non-json post, and bad bearer auth" {
+    let policy = iosmux.cli.ui_assets.UiSecurityPolicy {
+        loopback_bind: true,
+        bearer_token: .None,
+        allowed_hosts: [],
+    }
+
+    let .Some(evil_origin) = iosmux.cli.ui_assets.parse_http_request(
+        "POST /api/leases/release HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    ) else { assert(false); return }
+    let .Some(r1) = iosmux.cli.ui_assets.check_request_security(policy, evil_origin) else { assert(false); return }
+    let s1 = try { std.text.from_utf8(r1)? } catch { std.Malformed { .. } => "" }
+    assert(s1.starts_with("HTTP/1.1 403 Forbidden"))
+
+    let .Some(dns_rebind) = iosmux.cli.ui_assets.parse_http_request(
+        "GET /api/overview HTTP/1.1\r\nHost: attacker.evil:7777\r\n\r\n",
+    ) else { assert(false); return }
+    let .Some(r2) = iosmux.cli.ui_assets.check_request_security(policy, dns_rebind) else { assert(false); return }
+    let s2 = try { std.text.from_utf8(r2)? } catch { std.Malformed { .. } => "" }
+    assert(s2.starts_with("HTTP/1.1 403 Forbidden"))
+
+    let .Some(text_plain) = iosmux.cli.ui_assets.parse_http_request(
+        "POST /api/devices/x86sim-local/tap HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\n{\"x\":10,\"y\":5}",
+    ) else { assert(false); return }
+    let .Some(r3) = iosmux.cli.ui_assets.check_request_security(policy, text_plain) else { assert(false); return }
+    let s3 = try { std.text.from_utf8(r3)? } catch { std.Malformed { .. } => "" }
+    assert(s3.starts_with("HTTP/1.1 415 Unsupported Media Type"))
+
+    let .Some(ok_req) = iosmux.cli.ui_assets.parse_http_request(
+        "POST /api/leases/release HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nOrigin: http://127.0.0.1:7777\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    ) else { assert(false); return }
+    assert(iosmux.cli.ui_assets.check_request_security(policy, ok_req) is .None)
+
+    // Bearer auth enforcement on /api/*
+    let auth_policy = iosmux.cli.ui_assets.UiSecurityPolicy {
+        loopback_bind: true,
+        bearer_token: .Some("s3cr3t"),
+        allowed_hosts: [],
+    }
+    let .Some(no_auth) = iosmux.cli.ui_assets.parse_http_request(
+        "GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n",
+    ) else { assert(false); return }
+    let .Some(r4) = iosmux.cli.ui_assets.check_request_security(auth_policy, no_auth) else { assert(false); return }
+    let s4 = try { std.text.from_utf8(r4)? } catch { std.Malformed { .. } => "" }
+    assert(s4.starts_with("HTTP/1.1 401 Unauthorized"))
+    assert(s4.contains("WWW-Authenticate: Bearer\r\n"))
+
+    let .Some(good_auth) = iosmux.cli.ui_assets.parse_http_request(
+        "GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAuthorization: Bearer s3cr3t\r\n\r\n",
+    ) else { assert(false); return }
+    assert(iosmux.cli.ui_assets.check_request_security(auth_policy, good_auth) is .None)
+}
+
+test "allows reverse-proxy allowlisted host and origin and enforces bind policy" {
+    let opts = iosmux.cli.ui_assets.UiServerOptions {
+        allow_insecure_remote: false,
+        bearer_token: .None,
+        allowed_hosts: ["https://iosmux.minpeter.internal:443/"],
+    }
+    let policy = iosmux.cli.ui_assets.UiSecurityPolicy.from_bind_and_options("127.0.0.1", opts)
+
+    let .Some(proxied_post) = iosmux.cli.ui_assets.parse_http_request(
+        "POST /api/leases/release HTTP/1.1\r\nHost: iosmux.minpeter.internal\r\nOrigin: https://iosmux.minpeter.internal\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    ) else { assert(false); return }
+    assert(iosmux.cli.ui_assets.check_request_security(policy, proxied_post) is .None)
+
+    let .Some(evil_post) = iosmux.cli.ui_assets.parse_http_request(
+        "POST /api/leases/release HTTP/1.1\r\nHost: iosmux.minpeter.internal\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    ) else { assert(false); return }
+    assert(iosmux.cli.ui_assets.check_request_security(policy, evil_post) is .Some(_))
+
+    // Bind policy checks
+    let refuse = iosmux.cli.ui_assets.validate_bind_policy("0.0.0.0", iosmux.cli.ui_assets.UiServerOptions.default())
+    match refuse {
+        .Err(msg) => assert(msg.contains("non-loopback")),
+        .Ok(()) => assert(false),
+    }
+    let ok_local = iosmux.cli.ui_assets.validate_bind_policy("127.0.0.1", iosmux.cli.ui_assets.UiServerOptions.default())
+    assert(ok_local is .Ok(()))
+
+    let ok_remote_tok = iosmux.cli.ui_assets.validate_bind_policy(
+        "0.0.0.0",
+        iosmux.cli.ui_assets.UiServerOptions {
+            allow_insecure_remote: false,
+            bearer_token: .Some("tok"),
+            allowed_hosts: [],
+        },
+    )
+    assert(ok_remote_tok is .Ok(()))
+}
+
+test "route matching, post payload parsers, and overview json builders" {
+    match iosmux.cli.ui_assets.match_device_route("/api/devices/sim%20iphone%3A1/screen.jpg") {
+        .Some(pair) => {
+            assert(pair.0 == "sim iphone:1")
+            assert(pair.1 == "screen.jpg")
+        }
+        .None => assert(false),
+    }
+    assert(iosmux.cli.ui_assets.match_device_route("/api/overview") is .None)
+
+    let hdrs = iosmux.cli.ui_assets.screen_point_headers(402.0f32, 874.0f32)
+    assert(hdrs.len() == 2u64)
+    assert(hdrs[0u64].0 == "X-Screen-Point-Width" && hdrs[0u64].1 == "402.0")
+    assert(hdrs[1u64].0 == "X-Screen-Point-Height" && hdrs[1u64].1 == "874.0")
+
+    match iosmux.cli.ui_assets.parse_tap_coords("{\"x\":12.5,\"y\":99.0}") {
+        .Ok(pt) => assert(pt.0 == 12.5f32 && pt.1 == 99.0f32),
+        .Err(_) => assert(false),
+    }
+    assert(iosmux.cli.ui_assets.parse_tap_coords("{\"x\":-1,\"y\":10}") is .Err(_))
+
+    match iosmux.cli.ui_assets.parse_lease_release_device_id("{\"device_id\":\"sim-1\"}") {
+        .Ok(id) => assert(id == "sim-1"),
+        .Err(_) => assert(false),
+    }
+    assert(iosmux.cli.ui_assets.parse_lease_release_device_id("{}") is .Err(_))
+    assert(iosmux.cli.ui_assets.parse_service_stop_id("{}") == "all")
+    assert(iosmux.cli.ui_assets.parse_service_stop_id("{\"id\":\"webkit-9221\"}") == "webkit-9221")
+
+    let cfg = iosmux.core.IosmuxConfig.default()
+    let hc = iosmux.core.HostConfig {
+        transport: .Ssh,
+        ssh_target: .Some("macbox"),
+    }
+    cfg.hosts.insert("macbox", hc)
+    cfg.devices.push(iosmux.core.DeviceConfig {
+        id: "sim-iphone",
+        driver: "sim",
+        kind: .IphoneSim,
+        host: .Some("macbox"),
+        udid: .Some("UDID-123"),
+        stream_port: .Some(3201u16),
+    })
+
+    match iosmux.cli.ui_assets.parse_service_start_spec(
+        "{\"backend\":\"serve-sim\",\"device_id\":\"sim-iphone\"}",
+        cfg,
+    ) {
+        .Ok(spec) => {
+            assert(spec.backend == .ServeSim)
+            assert(spec.port == .Some(3201u16))
+            assert(spec.ssh_host == .Some("macbox"))
+            assert(spec.udid == .Some("UDID-123"))
+        }
+        .Err(_) => assert(false),
+    }
+
+    let health: Vec<iosmux.core.HealthReport> = [iosmux.core.HealthReport {
+        device_id: "sim-iphone",
+        kind: .IphoneSim,
+        status: .Ready,
+        summary: "booted",
+        details: ["ios 18"],
+        checked_at: "2026-01-01T00:00:00Z",
+    }]
+    let devs = iosmux.cli.ui_assets.build_devices_overview_json(cfg, health, Map.new<str, (f32, f32)>())
+    assert(devs.len() == 1u64)
+    assert((iosmux.core.json_get_str(devs[0u64], "status") ?? "") == "Ready")
+    assert((iosmux.core.json_get_f64(devs[0u64], "point_width") ?? 0.0) == 402.0)
+
+    let ov = iosmux.cli.ui_assets.build_overview_json(devs, [], [], [], .None)
+    assert((iosmux.core.json_get_str(ov, "version") ?? "") == "0.14.0")
+
+    let snap = iosmux.core.AxSnapshot {
+        source: .Axe,
+        point_width: 402.0f32,
+        point_height: 874.0f32,
+        nodes: [],
+    }
+    let ax = iosmux.cli.ui_assets.build_ax_response_json("sim-iphone", snap)
+    assert((iosmux.core.json_get_str(ax, "device_id") ?? "") == "sim-iphone")
+    assert((iosmux.core.json_get_u64(ax, "node_count") ?? 99u64) == 0u64)
+}
+
+test "host locks json surfaces phase slots, upload, coldboot, and holders" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let tmp = std.test.TempDir.with_prefix("iosmux-ui-locks")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let cfg = iosmux.core.IosmuxConfig.default()
+        let hc = iosmux.core.HostConfig {
+            transport: .Local,
+            max_concurrent_sims: 3u64,
+            enforce_two_phase: true,
+        }
+        cfg.hosts.insert("macbox", hc.clone())
+
+        let mgr = iosmux.core.phase_lock.HostPhaseManager.with_lock_dir(tmp.path())
+        mgr.configure_host("macbox", hc)
+
+        let guard = mgr.guard_for("macbox")
+        let crawl = guard.acquire_crawl_for_op("xctest", 5000u64)?
+        let upload = guard.acquire_upload_for_op("altool-upload", 5000u64)?
+
+        let rows = iosmux.cli.ui_assets.build_host_locks_json(cfg, mgr)
+        assert(rows.len() == 1u64)
+        let row = rows[0u64]
+        assert((iosmux.core.json_get_str(row, "host") ?? "") == "macbox")
+        assert((iosmux.core.json_get_str(row, "phase_state") ?? "") == "phase_b_crawl")
+        assert((iosmux.core.json_get_str(row, "lock_state") ?? "") == "phase_b_crawl")
+        assert((iosmux.core.json_get_str(row, "upload_state") ?? "") == "uploading")
+        assert((iosmux.core.json_get_str(row, "cold_boot_state") ?? "") == "idle")
+        assert((iosmux.core.json_get_u64(row, "max_concurrent_sims") ?? 0u64) == 3u64)
+
+        iosmux.core.phase_lock.UploadPermit.release(move upload)
+        iosmux.core.phase_lock.CrawlPermit.release(move crawl)
+    }
+}

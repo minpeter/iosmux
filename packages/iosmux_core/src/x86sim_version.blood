@@ -1,0 +1,160 @@
+namespace iosmux.core.x86sim_version
+
+/// Minimum `x86sim` release that ships the cross-PID-namespace `O_EXCL` random-suffixed
+/// temp-file fix for shared JIT/AOT caches (`v0.19.1`).
+pub const PIDNS_JITCACHE_FIX_MAJOR: u64 = 0u64
+pub const PIDNS_JITCACHE_FIX_MINOR: u64 = 19u64
+pub const PIDNS_JITCACHE_FIX_PATCH: u64 = 1u64
+
+@derive(std.Eq)
+pub struct X86SimVersion {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub prerelease: Option<str> = .None,
+}
+
+impl std.Show for X86SimVersion {
+    fn show(x: Self, mut s: str) {
+        std.text.push_u64(mut s, x.major)
+        s.push(".")
+        std.text.push_u64(mut s, x.minor)
+        s.push(".")
+        std.text.push_u64(mut s, x.patch)
+        if x.prerelease is .Some(pre) {
+            s.push("-")
+            s.push(pre)
+        }
+    }
+}
+
+pub fn X86SimVersion.has_pidns_jitcache_tmp_fix(v: X86SimVersion) -> bool {
+    if v.major > PIDNS_JITCACHE_FIX_MAJOR { return true }
+    if v.major < PIDNS_JITCACHE_FIX_MAJOR { return false }
+    if v.minor > PIDNS_JITCACHE_FIX_MINOR { return true }
+    if v.minor < PIDNS_JITCACHE_FIX_MINOR { return false }
+    if v.patch > PIDNS_JITCACHE_FIX_PATCH { return true }
+    if v.patch < PIDNS_JITCACHE_FIX_PATCH { return false }
+    match v.prerelease {
+        .None => true,
+        .Some(pre) => iosmux.core.eq_ignore_ascii_case(pre, "dirty"),
+    }
+}
+
+priv fn trim_punct_start(s: str) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    while start < bs.len && (bs[start] == 40u8 || bs[start] == 91u8) {
+        start = start + 1u64
+    }
+    let sub: view str = s[start..bs.len]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+priv fn trim_punct_end(s: str) -> str {
+    let bs: [u8] = s
+    let end = bs.len
+    while end > 0u64 {
+        let c = bs[end - 1u64]
+        if c == 44u8 || c == 41u8 || c == 93u8 || c == 59u8 || c == 58u8 || c == 46u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    let sub: view str = s[0u64..end]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+priv fn parse_semver_token(raw: str) -> Option<X86SimVersion> {
+    if raw.contains("/") || raw.contains("\\") || raw.contains("=") { return .None }
+    let t = trim_punct_end(trim_punct_start(raw))
+    let stripped = if iosmux.core.strip_prefix_str(t, "v") is .Some(r) {
+        r
+    } else if iosmux.core.strip_prefix_str(t, "V") is .Some(r) {
+        r
+    } else {
+        t
+    }
+    if stripped.is_empty() { return .None }
+    let without_build = if iosmux.core.split_once_str(stripped, "+") is .Some(pair) {
+        if pair.1.is_empty() { return .None }
+        pair.0
+    } else {
+        stripped
+    }
+    let core: str = without_build.clone()
+    let pre: Option<str> = .None
+    if iosmux.core.split_once_str(without_build, "-") is .Some(pair) {
+        if pair.1.is_empty() { return .None }
+        let pb: [u8] = pair.1
+        for c in pb {
+            if !(iosmux.core.is_ascii_alnum(c) || c == 46u8 || c == 45u8) {
+                return .None
+            }
+        }
+        core = pair.0
+        pre = .Some(pair.1)
+    }
+    let parts = core.split(".")
+    if parts.len() != 3u64 { return .None }
+    let major = try { std.num.parse_u64(parts[0u64])? } catch { _ => return .None }
+    let minor = try { std.num.parse_u64(parts[1u64])? } catch { _ => return .None }
+    let patch = try { std.num.parse_u64(parts[2u64])? } catch { _ => return .None }
+    .Some(X86SimVersion { major, minor, patch, prerelease: pre })
+}
+
+pub fn parse_x86sim_version(raw: str) -> Option<X86SimVersion> {
+    let lines = raw.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let toks = iosmux.core.split_whitespace(t)
+        if toks.len() >= 2u64 && iosmux.core.eq_ignore_ascii_case(toks[0u64], "x86sim") {
+            if parse_semver_token(toks[1u64]) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let toks = iosmux.core.split_whitespace(t)
+        for tok in toks {
+            if parse_semver_token(tok) is .Some(v) {
+                return .Some(v)
+            }
+        }
+        break
+    }
+    .None
+}
+
+pub fn should_disable_shared_jitcache_autosave(
+    explicit: Option<bool>,
+    detected: Option<X86SimVersion>,
+) -> bool {
+    match explicit {
+        .Some(v) => v,
+        .None => match detected {
+            .Some(ver) => !ver.has_pidns_jitcache_tmp_fix(),
+            .None => true,
+        },
+    }
+}
+
+pub fn detect_x86sim_version_with_env(
+    bin: str,
+    extra_env: Vec<(str, str)>,
+) -> Option<X86SimVersion> needs { std.sys.Process } {
+    let res = try {
+        iosmux.core.shell.run_cmd_timeout(bin, ["--version"], extra_env, .None, 3u64)?
+    } catch { _ => return .None }
+    if res.exit_code != 0i32 { return .None }
+    if parse_x86sim_version(res.stdout) is .Some(v) { return .Some(v) }
+    parse_x86sim_version(res.stderr)
+}

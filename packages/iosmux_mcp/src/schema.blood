@@ -1,0 +1,394 @@
+namespace iosmux.mcp.schema
+
+/// Codex host compaction threshold (bytes per normalized `inputSchema`, C34).
+pub const CODEX_COMPACTION_LIMIT_BYTES: u64 = 5_000u64
+
+/// Explicit catalog-wide byte ceiling for `McpProfile.Agent` (`tools/list`, C35).
+pub const AGENT_CATALOG_BYTE_LIMIT: u64 = 32_768u64
+
+/// Explicit catalog-wide byte ceiling for `McpProfile.Full` (`tools/list`, C35).
+pub const FULL_CATALOG_BYTE_LIMIT: u64 = 65_536u64
+
+/// Summary of catalog byte and depth budgets for CI conformance checks (C34/C35).
+@derive(std.Eq, std.Json)
+pub struct CatalogBudgetReport {
+    pub tool_count: u64,
+    pub total_bytes: u64,
+    pub catalog_byte_limit: u64,
+    pub max_input_schema_bytes: u64,
+    pub max_input_schema_tool: str,
+    pub codex_compaction_limit_bytes: u64,
+    pub max_container_depth: u64,
+    pub max_container_depth_tool: str,
+    pub within_budget: bool,
+}
+
+/// Recursively canonicalize any JSON value so object keys are deterministically sorted.
+pub fn canonicalize_json(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let n = keys.len()
+            let order: Vec<u64> = Vec.with_capacity<u64>(n)
+            for i in 0u64..n {
+                order.push(i)
+            }
+            // Stable insertion sort by key byte order (matches Rust `String::cmp`).
+            let i: u64 = 1u64
+            while i < n {
+                let j = i
+                while j > 0u64 && keys[order[j - 1u64]] > keys[order[j]] {
+                    order.swap(j - 1u64, j)
+                    j = j - 1u64
+                }
+                i = i + 1u64
+            }
+            let out = std.json.object()
+            for pos in 0u64..n {
+                let idx = order[pos]
+                // If duplicate keys exist in an object, keep the last occurrence (matching BTreeMap).
+                if pos + 1u64 < n && keys[idx] == keys[order[pos + 1u64]] {
+                    continue
+                }
+                out.push(keys[idx].clone(), canonicalize_json(values[idx]))
+            }
+            out.finish()
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                out.push(canonicalize_json(items[i]))
+            }
+            std.json.Value.List { items: out }
+        }
+        _ => value.clone(),
+    }
+}
+
+/// Serialize a JSON value canonically with deterministic key ordering and compact formatting.
+pub fn canonical_json_string(value: std.json.Value) -> str {
+    canonicalize_json(value).encode()
+}
+
+/// Compute raw 64-bit FNV-1a hash over a byte slice.
+@overflow(wrap)
+pub fn fnv1a64_bytes(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    for b in bytes {
+        hash = hash ^ b.to_u64()
+        hash = hash * 0x00000100000001b3u64
+    }
+    hash
+}
+
+/// Compute a deterministic 64-bit FNV-1a hex fingerprint over the complete canonical
+/// tool definition (`name`, `description`, `inputSchema`, `annotations`, etc.) for TOFU
+/// pinning and rug-pull detection (C32).
+pub fn definition_fingerprint(tool: std.json.Value) -> str {
+    let canon = canonical_json_string(tool)
+    let bs: [u8] = canon
+    let hex = iosmux.core.hex_u64_16(fnv1a64_bytes(bs))
+    "fnv1a64:$hex"
+}
+
+priv fn object_has_any_container_key(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "properties" || k == "items" || k == "anyOf" || k == "oneOf" {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn measure_depth_inner(schema: std.json.Value, depth: u64) -> u64 {
+    match schema {
+        .Object { keys, values } => {
+            let max_d = depth
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "properties" {
+                    match values[i] {
+                        .Object { values: pvals, .. } => {
+                            for j in 0u64..pvals.len() {
+                                let prop = pvals[j]
+                                let next_d = if object_has_any_container_key(prop) {
+                                    depth + 1u64
+                                } else {
+                                    depth
+                                }
+                                let d = measure_depth_inner(prop, next_d)
+                                if d > max_d { max_d = d }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if k == "items" {
+                    let items = values[i]
+                    let next_d = if object_has_any_container_key(items) {
+                        depth + 1u64
+                    } else {
+                        depth
+                    }
+                    let d = measure_depth_inner(items, next_d)
+                    if d > max_d { max_d = d }
+                } else if k == "anyOf" || k == "oneOf" || k == "allOf" {
+                    match values[i] {
+                        .List { items: branches } => {
+                            for j in 0u64..branches.len() {
+                                let d = measure_depth_inner(branches[j], depth)
+                                if d > max_d { max_d = d }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            max_d
+        }
+        _ => depth,
+    }
+}
+
+/// Measure nested container depth (objects/arrays inside schema properties/items/anyOf).
+/// Root object is depth 0; direct property value objects/arrays are depth 1, etc.
+pub fn measure_container_depth(schema: std.json.Value) -> u64 {
+    measure_depth_inner(schema, 0u64)
+}
+
+/// Compute catalog budget metrics across a list of exported MCP tool definitions.
+pub fn evaluate_catalog_budget(
+    tools: Vec<std.json.Value>,
+    catalog_byte_limit: u64,
+) -> CatalogBudgetReport {
+    let total_bytes = canonical_json_string(iosmux.core.json_arr(tools)).len()
+    let max_input_schema_bytes: u64 = 0u64
+    let max_input_schema_tool: str = ""
+    let max_container_depth: u64 = 0u64
+    let max_container_depth_tool: str = ""
+
+    for tool in tools {
+        let name = match iosmux.core.json_get_str(tool, "name") {
+            .Some(n) => n,
+            .None => "<unknown>",
+        }
+        match tool {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    if keys[i] == "inputSchema" {
+                        let input_schema = values[i]
+                        let sz = canonical_json_string(input_schema).len()
+                        if sz > max_input_schema_bytes {
+                            max_input_schema_bytes = sz
+                            max_input_schema_tool = name.clone()
+                        }
+                        let d = measure_container_depth(input_schema)
+                        if d > max_container_depth {
+                            max_container_depth = d
+                            max_container_depth_tool = name.clone()
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let within_budget =
+        total_bytes <= catalog_byte_limit && max_input_schema_bytes <= CODEX_COMPACTION_LIMIT_BYTES
+
+    CatalogBudgetReport {
+        tool_count: tools.len(),
+        total_bytes,
+        catalog_byte_limit,
+        max_input_schema_bytes,
+        max_input_schema_tool,
+        codex_compaction_limit_bytes: CODEX_COMPACTION_LIMIT_BYTES,
+        max_container_depth,
+        max_container_depth_tool,
+        within_budget,
+    }
+}
+
+/// MCP behavior annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
+/// `openWorldHint`) attached to every advertised tool schema.
+pub fn tool_annotations_for(name: str) -> std.json.Value {
+    let read_only = false
+    let destructive = false
+    let idempotent = false
+    let open_world = false
+    match name {
+        // Strictly read-only inspection / observation / assertions / profiling / conversion
+        "iosmux_devices"
+        | "iosmux_doctor"
+        | "iosmux_host_status"
+        | "iosmux_ecosystem"
+        | "iosmux_route"
+        | "iosmux_observe"
+        | "iosmux_wait_still"
+        | "iosmux_wait_for"
+        | "iosmux_assert"
+        | "iosmux_logs"
+        | "iosmux_perf"
+        | "iosmux_visual_diff"
+        | "iosmux_maestro" => {
+            read_only = true
+            idempotent = true
+        }
+        // Potentially destructive or irreversible host/device/file mutations
+        "iosmux_host_lifecycle"
+        | "iosmux_system"
+        | "iosmux_saved"
+        | "iosmux_qa"
+        | "iosmux_defaults"
+        | "iosmux_pool" => {
+            destructive = true
+        }
+        // Idempotent environment setter with optional destructive keychain_reset
+        "iosmux_env" => {
+            destructive = true
+            idempotent = true
+        }
+        // Idempotent environment/session state setters
+        "iosmux_session" | "iosmux_condition" | "iosmux_lease" => {
+            idempotent = true
+        }
+        // Network/external-world tools
+        "iosmux_proxy"
+        | "iosmux_preview"
+        | "iosmux_service"
+        | "iosmux_xtool"
+        | "iosmux_farm" => {
+            open_world = true
+        }
+        // Standard interactive UI actions & orchestrators
+        _ => {}
+    }
+    let b = std.json.object()
+    b.push("destructiveHint", std.json.Value.Bool { value: destructive })
+    b.push("idempotentHint", std.json.Value.Bool { value: idempotent })
+    b.push("openWorldHint", std.json.Value.Bool { value: open_world })
+    b.push("readOnlyHint", std.json.Value.Bool { value: read_only })
+    b.finish()
+}
+
+/// Coarse disclosure group used by `McpServer.with_tool_groups`.
+pub fn tool_group_for(name: str) -> str {
+    match name {
+        "iosmux_session" => "session",
+        "iosmux_dev"
+        | "iosmux_service"
+        | "iosmux_devices"
+        | "iosmux_doctor"
+        | "iosmux_route"
+        | "iosmux_observe"
+        | "iosmux_tap"
+        | "iosmux_type"
+        | "iosmux_key"
+        | "iosmux_scroll"
+        | "iosmux_open_url"
+        | "iosmux_wait_still"
+        | "iosmux_wait_for"
+        | "iosmux_assert"
+        | "iosmux_gesture"
+        | "iosmux_exec" => "core",
+        "iosmux_qa"
+        | "iosmux_audit"
+        | "iosmux_perf"
+        | "iosmux_visual_diff"
+        | "iosmux_crawl"
+        | "iosmux_launch_bench" => "qa",
+        "iosmux_batch" | "iosmux_flow" => "flow",
+        _ => "system",
+    }
+}
+
+priv fn append_parsed_schema_chunk(raw: str, mut out: Vec<std.json.Value>) {
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return }
+    match parsed {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                out.push(items[i].clone())
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn attach_annotations_and_canonicalize(item: std.json.Value) -> std.json.Value {
+    match item {
+        .Object { keys, values } => {
+            let has_ann = false
+            let tool_name: Option<str> = .None
+            for i in 0u64..keys.len() {
+                if keys[i] == "annotations" {
+                    has_ann = true
+                } else if keys[i] == "name" {
+                    match values[i] {
+                        .Str { value } => { tool_name = .Some(value.clone()) }
+                        _ => {}
+                    }
+                }
+            }
+            if has_ann {
+                return canonicalize_json(item)
+            }
+            let b = std.json.object()
+            for i in 0u64..keys.len() {
+                b.push(keys[i].clone(), values[i].clone())
+            }
+            if tool_name is .Some(n) {
+                b.push("annotations", tool_annotations_for(n))
+            }
+            canonicalize_json(b.finish())
+        }
+        _ => canonicalize_json(item),
+    }
+}
+
+/// Semantic source schemas for all 49 published `iosmux_*` MCP tools (canonicalized, without annotations).
+pub fn tool_schemas() -> std.json.Value {
+    let raw: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(49u64)
+    append_parsed_schema_chunk(RAW_SCHEMAS_CHUNK_1, mut raw)
+    append_parsed_schema_chunk(RAW_SCHEMAS_CHUNK_2, mut raw)
+    append_parsed_schema_chunk(RAW_SCHEMAS_CHUNK_3, mut raw)
+    append_parsed_schema_chunk(RAW_SCHEMAS_CHUNK_4, mut raw)
+    append_parsed_schema_chunk(RAW_SCHEMAS_CHUNK_5, mut raw)
+    canonicalize_json(iosmux.core.json_arr(raw))
+}
+
+/// Return all 49 canonicalized tool definitions with behavior annotations attached.
+pub fn all_tool_definitions() -> Vec<std.json.Value> {
+    let raw: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(49u64)
+    append_parsed_schema_chunk(RAW_SCHEMAS_CHUNK_1, mut raw)
+    append_parsed_schema_chunk(RAW_SCHEMAS_CHUNK_2, mut raw)
+    append_parsed_schema_chunk(RAW_SCHEMAS_CHUNK_3, mut raw)
+    append_parsed_schema_chunk(RAW_SCHEMAS_CHUNK_4, mut raw)
+    append_parsed_schema_chunk(RAW_SCHEMAS_CHUNK_5, mut raw)
+    let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(raw.len())
+    for item in raw {
+        out.push(attach_annotations_and_canonicalize(item))
+    }
+    out
+}
+
+/// Look up a single canonical tool definition (including annotations) by exact published name.
+pub fn tool_schema_by_name(name: str) -> Option<std.json.Value> {
+    let all = all_tool_definitions()
+    for item in all {
+        if iosmux.core.json_get_str(item, "name") is .Some(n) && n == name {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+priv const RAW_SCHEMAS_CHUNK_1: str = r#"[{"description":"List Apple devices, run driver health checks (`doctor`), rank targets (`route`), or probe tools (`ecosystem`).","inputSchema":{"additionalProperties":false,"properties":{"action":{"default":"devices","enum":["devices","list","doctor","route","ecosystem"],"type":"string"},"driver_override":{"items":{"minLength":1,"type":"string"},"type":"array"},"form_factors":{"items":{"minLength":1,"type":"string"},"type":"array"},"live_health":{"type":"boolean"},"require_native_ax":{"type":"boolean"},"target":{"description":"App path or bundle ID (required for route).","minLength":1,"type":"string"}},"type":"object"},"name":"iosmux_devices"},{"description":"Build, route, lease, install, launch, and capture initial AX and screenshot for an Apple app target.","inputSchema":{"additionalProperties":false,"properties":{"build_host":{"minLength":1,"type":"string"},"configuration":{"default":"Debug","minLength":1,"type":"string"},"destination":{"minLength":1,"type":"string"},"device_id":{"minLength":1,"type":"string"},"form_factors":{"items":{"minLength":1,"type":"string"},"type":"array"},"include_image":{"default":true,"type":"boolean"},"max_dim":{"default":720,"maximum":2160,"minimum":64,"type":"integer"},"mode":{"default":"run","enum":["run","preview","plan"],"type":"string"},"preview":{"anyOf":[{"type":"boolean"},{"enum":["serve-sim","tapflow","peek","webkit","x86sim-hub"],"type":"string"}],"description":"Launch a managed preview service (true or backend name)."},"scheme":{"minLength":1,"type":"string"},"sdk":{"default":"iphonesimulator","minLength":1,"type":"string"},"start_preview":{"description":"Also spawn a managed `peek dev` service in preview mode.","type":"boolean"},"target":{"minLength":1,"type":"string"},"timeout_secs":{"default":300,"maximum":3600,"minimum":5,"type":"integer"},"wait_secs":{"default":0,"maximum":3600,"minimum":0,"type":"integer"}},"required":["target"],"type":"object"},"name":"iosmux_dev"},{"description":"Start, list, stop, probe, or tail logs for managed preview services (`serve-sim`, `tapflow`, `peek`, `webkit`, `x86sim-hub`).","inputSchema":{"additionalProperties":false,"properties":{"action":{"default":"list","enum":["start","list","stop","logs","probe"],"type":"string"},"args":{"items":{"type":"string"},"type":"array"},"backend":{"enum":["serve-sim","tapflow","peek","webkit","x86sim-hub"],"type":"string"},"device_id":{"minLength":1,"type":"string"},"dir":{"minLength":1,"type":"string"},"id":{"minLength":1,"type":"string"},"log_path":{"minLength":1,"type":"string"},"no_tunnel":{"default":false,"type":"boolean"},"path":{"type":"string"},"port":{"maximum":65535,"minimum":1,"type":"integer"},"prune_dead":{"default":false,"type":"boolean"},"remote_port":{"maximum":65535,"minimum":1,"type":"integer"},"ssh_host":{"minLength":1,"type":"string"},"tail":{"default":80,"maximum":2000,"minimum":1,"type":"integer"},"udid":{"minLength":1,"type":"string"}},"type":"object"},"name":"iosmux_service"},{"description":"Run live concurrent health probes across all configured iOS drivers and local host/toolchain preflight checks.","inputSchema":{"additionalProperties":false,"properties":{},"type":"object"},"name":"iosmux_doctor"},{"description":"Probe live VM/container power state and SSH readiness for configured `[hosts.*]` providers.","inputSchema":{"additionalProperties":false,"properties":{"host":{"minLength":1,"type":"string"}},"type":"object"},"name":"iosmux_host_status"},{"description":"Start, park, stop, snapshot, rollback, clone, or inspect locks on a configured host VM.","inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["up","park","stop","snapshot","rollback","clone","lock_status","lock_break"],"type":"string"},"force":{"default":false,"type":"boolean"},"host":{"minLength":1,"type":"string"},"name":{"minLength":1,"type":"string"},"new_id":{"minLength":1,"type":"string"},"wait_ssh":{"default":true,"type":"boolean"}},"required":["host","action"],"type":"object"},"name":"iosmux_host_lifecycle"},{"description":"Manage cross-driver TTL device leases (`list`, `acquire`, `renew`, `release`, `prune`).","inputSchema":{"additionalProperties":false,"properties":{"action":{"default":"list","enum":["list","acquire","renew","release","prune"],"type":"string"},"device_id":{"minLength":1,"type":"string"},"driver":{"enum":["sim","x86sim","fleet","vphone","usb"],"type":"string"},"force":{"default":false,"type":"boolean"},"kind":{"minLength":1,"type":"string"},"note":{"type":"string"},"owner":{"minLength":1,"type":"string"},"target":{"minLength":1,"type":"string"},"ttl_secs":{"default":900,"maximum":86400,"minimum":10,"type":"integer"},"wait_secs":{"default":0,"maximum":3600,"minimum":0,"type":"integer"}},"type":"object"},"name":"iosmux_lease"},{"description":"Inspect `.app`/`.ipa` Mach-O slices, pack/unpack bundles, or plan/execute signing, archive, and ship pipelines.","inputSchema":{"additionalProperties":false,"properties":{"action":{"default":"inspect","enum":["inspect","pack","unpack","ship","archive"],"type":"string"},"api_issuer":{"minLength":1,"type":"string"},"api_key":{"minLength":1,"type":"string"},"archive_destination":{"minLength":1,"type":"string"},"build_timeout_secs":{"maximum":7200,"minimum":10,"type":"integer"},"bundle_id":{"minLength":1,"type":"string"},"codesign_identity":{"minLength":1,"type":"string"},"configuration":{"minLength":1,"type":"string"},"destination":{"default":"local","enum":["local","usb","testflight"],"type":"string"},"device_id":{"minLength":1,"type":"string"},"execute":{"default":false,"description":"Execute ship/archive instead of dry-run.","type":"boolean"},"export_options_plist":{"minLength":1,"type":"string"},"export_path":{"minLength":1,"type":"string"},"host":{"minLength":1,"type":"string"},"lock_phase":{"default":"auto","enum":["auto","build","upload","none"],"type":"string"},"lock_timeout_secs":{"maximum":3600,"minimum":1,"type":"integer"},"out_path":{"minLength":1,"type":"string"},"p12_password_env":{"description":"Env var name holding the .p12 password.","minLength":1,"type":"string"},"p12_path":{"minLength":1,"type":"string"},"path":{"minLength":1,"type":"string"},"profile_path":{"minLength":1,"type":"string"},"scheme":{"minLength":1,"type":"string"},"sdk":{"minLength":1,"type":"string"},"ssh_host":{"minLength":1,"type":"string"},"udid":{"minLength":1,"type":"string"}},"required":["path"],"type":"object"},"name":"iosmux_artifact"},{"description":"Invoke physical USB farm tools (`usbip`, `uhubctl`, `pymobiledevice3`, `devicectl`, WDA, `go-ios`, `maestro-runner`).","inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["usbip_list","usbip_ports","pmd3_list","pmd3_mount_ddi","uhubctl_list","devicectl_list","wda_status","go_ios_list","maestro_runner"],"type":"string"},"endpoint":{"minLength":1,"type":"string"},"flow_path":{"minLength":1,"type":"string"},"host":{"minLength":1,"type":"string"},"platform":{"minLength":1,"type":"string"},"ssh_host":{"minLength":1,"type":"string"},"udid":{"minLength":1,"type":"string"}},"required":["action"],"type":"object"},"name":"iosmux_farm"},{"description":"Start, stop, or inspect per-lane `mitmdump` HTTP proxy sidecars for mocking and traffic capture.","inputSchema":{"additionalProperties":false,"properties":{"action":{"default":"status","enum":["status","start","stop"],"type":"string"},"lane":{"minLength":1,"type":"string"},"listen_host":{"minLength":1,"type":"string"},"port":{"default":8899,"maximum":65535,"minimum":1,"type":"integer"},"record_flows_path":{"minLength":1,"type":"string"},"rules":{"items":{"additionalProperties":false,"properties":{"body":{"type":"string"},"delay_ms":{"maximum":60000,"minimum":0,"type":"integer"},"headers":{"additionalProperties":{"type":"string"},"type":"object"},"method":{"minLength":1,"type":"string"},"status":{"default":200,"maximum":599,"minimum":100,"type":"integer"},"url_pattern":{"minLength":1,"type":"string"}},"required":["url_pattern"],"type":"object"},"type":"array"}},"type":"object"},"name":"iosmux_proxy"}]"#
+priv const RAW_SCHEMAS_CHUNK_2: str = r#"[{"description":"Convert Maestro YAML flows to iosmux Flow TOML (`import`) or export iosmux flows to Maestro YAML (`export`).","inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["import","export"],"type":"string"},"flow_path":{"minLength":1,"type":"string"},"name":{"minLength":1,"type":"string"},"yaml":{"minLength":1,"type":"string"}},"required":["action"],"type":"object"},"name":"iosmux_maestro"},{"description":"Run `simbox` deterministic world commands (`status`, `doctor`, `setup`, `start`, `stop`, `snap`, `fork`, `verify`, `diff`, `raw`).","inputSchema":{"additionalProperties":false,"properties":{"action":{"default":"status","enum":["status","doctor","setup","start","stop","snap","fork","verify","diff","raw"],"type":"string"},"args":{"items":{"type":"string"},"type":"array"},"bin":{"minLength":1,"type":"string"},"dev":{"default":false,"type":"boolean"},"device":{"minLength":1,"type":"string"},"dir":{"minLength":1,"type":"string"},"dry_run":{"default":true,"type":"boolean"},"ignore_load_limit":{"default":false,"type":"boolean"},"out":{"minLength":1,"type":"string"},"profile":{"minLength":1,"type":"string"},"spec":{"minLength":1,"type":"string"},"timeout_secs":{"default":360,"maximum":3600,"minimum":10,"type":"integer"},"world":{"minLength":1,"type":"string"},"world_a":{"minLength":1,"type":"string"},"world_b":{"minLength":1,"type":"string"}},"type":"object"},"name":"iosmux_simbox"},{"description":"Probe installed Apple/iOS ecosystem CLI tools (`xtool`, `peek`, `simless`, `simbox`, `go-ios`, `lume`, etc.) across hosts.","inputSchema":{"additionalProperties":false,"properties":{},"type":"object"},"name":"iosmux_ecosystem"},{"description":"Run the Linux-native SwiftPM iOS builder/deployer (`xtool`) subcommands without macOS.","inputSchema":{"additionalProperties":false,"properties":{"action":{"default":"status","description":"`status`, `raw`, or an xtool subcommand.","minLength":1,"type":"string"},"args":{"items":{"type":"string"},"type":"array"},"cwd":{"minLength":1,"type":"string"}},"type":"object"},"name":"iosmux_xtool"},{"description":"Plan, run, or spawn SwiftUI/simulator preview or WebKit CDP bridge commands (`simless`, `xcode-mcp`, `prefire`, `peek`, `serve-sim`, `tapflow`, `x86sim-hub`, `webkit`).","inputSchema":{"additionalProperties":false,"properties":{"args":{"items":{"type":"string"},"type":"array"},"backend":{"default":"x86sim-hub","enum":["x86sim-hub","peek","simless","xcode-mcp","prefire","serve-sim","tapflow","webkit"],"type":"string"},"background":{"default":false,"type":"boolean"},"dir":{"minLength":1,"type":"string"},"log_path":{"minLength":1,"type":"string"},"peek_action":{"default":"dev","minLength":1,"type":"string"},"port":{"default":7380,"maximum":65435,"minimum":1,"type":"integer"},"prefire_action":{"default":"mcp","minLength":1,"type":"string"},"preview_device":{"minLength":1,"type":"string"},"preview_file":{"minLength":1,"type":"string"},"preview_out":{"minLength":1,"type":"string"},"preview_variant":{"minLength":1,"type":"string"},"probe":{"default":false,"type":"boolean"},"run":{"default":false,"type":"boolean"},"simless_action":{"default":"status","minLength":1,"type":"string"},"ssh_host":{"minLength":1,"type":"string"},"timeout_secs":{"default":180,"maximum":3600,"minimum":5,"type":"integer"},"udid":{"minLength":1,"type":"string"},"xcode_mcp_bin":{"default":"swiftui-preview-cli","minLength":1,"type":"string"}},"type":"object"},"name":"iosmux_preview"},{"description":"Run `@swmansion/argent` CLI commands (`doctor`, `tools`, `run`, `e2e`, `server`) out-of-process.","inputSchema":{"additionalProperties":false,"properties":{"args":{"items":{"type":"string"},"type":"array"},"cwd":{"minLength":1,"type":"string"}},"type":"object"},"name":"iosmux_argent"},{"description":"List Apple simulator runtimes, fetch a build, or pair Watch and iPhone via `x86sim`.","inputSchema":{"additionalProperties":false,"properties":{"action":{"default":"list","enum":["list","fetch","pair"],"type":"string"},"build":{"minLength":1,"type":"string"},"phone":{"minLength":1,"type":"string"},"platform":{"default":"all","enum":["all","ios","watchos","xros","tvos"],"type":"string"},"watch":{"minLength":1,"type":"string"}},"type":"object"},"name":"iosmux_runtime"},{"description":"Rank and select the best configured iOS driver(s) for an `.ipa`, `.app`, project path, or bundle ID.","inputSchema":{"additionalProperties":false,"properties":{"driver_override":{"items":{"minLength":1,"type":"string"},"type":"array"},"form_factors":{"items":{"minLength":1,"type":"string"},"type":"array"},"live_health":{"default":false,"type":"boolean"},"require_native_ax":{"type":"boolean"},"target":{"description":"App target path, git URL, or bundle ID.","minLength":1,"type":"string"}},"required":["target"],"type":"object"},"name":"iosmux_route"},{"description":"Capture the device AX tree (`@eN` refs, rev, occlusion) and an optional annotated JPEG screenshot.","inputSchema":{"additionalProperties":false,"properties":{"annotate":{"default":false,"type":"boolean"},"device_id":{"minLength":1,"type":"string"},"diff":{"default":false,"type":"boolean"},"force_full":{"default":false,"description":"Bypass unchanged-screen short-circuit.","type":"boolean"},"format":{"default":"compact","enum":["compact","diff","json"],"type":"string"},"include_image":{"default":false,"type":"boolean"},"interactive_only":{"default":false,"type":"boolean"},"max_dim":{"default":720,"maximum":2160,"minimum":64,"type":"integer"},"max_nodes":{"maximum":2000,"minimum":1,"type":"integer"}},"type":"object"},"name":"iosmux_observe"},{"description":"Tap a UI element by `@eN` `ref_id`, visible `text`, or `(x, y)` coordinates, with optional settle and AX diff.","inputSchema":{"additionalProperties":false,"properties":{"device_id":{"minLength":1,"type":"string"},"ref_id":{"description":"Element ref (e.g. @e6).","minLength":1,"type":"string"},"return_diff":{"default":false,"description":"Return compact AX diff after tapping.","type":"boolean"},"settle":{"default":false,"type":"boolean"},"text":{"description":"Visible label or role:label query.","minLength":1,"type":"string"},"x":{"minimum":0,"type":"number"},"y":{"minimum":0,"type":"number"}},"type":"object"},"name":"iosmux_tap"}]"#
+priv const RAW_SCHEMAS_CHUNK_3: str = r#"[{"description":"Type text into the focused iOS input field, redacting from logs when `secret=true`.","inputSchema":{"additionalProperties":false,"properties":{"device_id":{"minLength":1,"type":"string"},"secret":{"default":false,"description":"Redact text from logs and recordings.","type":"boolean"},"text":{"type":"string"}},"required":["text"],"type":"object"},"name":"iosmux_type"},{"description":"Send a single navigation or keyboard key (`home`, `back`, `enter`, `escape`, `delete`, `tab`) to the device.","inputSchema":{"additionalProperties":false,"properties":{"device_id":{"minLength":1,"type":"string"},"key":{"minLength":1,"type":"string"}},"required":["key"],"type":"object"},"name":"iosmux_key"},{"description":"Scroll the viewport `up`, `down`, `left`, or `right` by viewport fraction `ratio` (default 0.55).","inputSchema":{"additionalProperties":false,"properties":{"device_id":{"minLength":1,"type":"string"},"direction":{"enum":["up","down","left","right"],"type":"string"},"ratio":{"default":0.55,"maximum":1.0,"minimum":0.05,"type":"number"}},"required":["direction"],"type":"object"},"name":"iosmux_scroll"},{"description":"Open an HTTP/HTTPS URL or custom app deep link on the target iOS device.","inputSchema":{"additionalProperties":false,"properties":{"device_id":{"minLength":1,"type":"string"},"url":{"minLength":1,"type":"string"}},"required":["url"],"type":"object"},"name":"iosmux_open_url"},{"description":"Wait until on-screen UI animations settle via frame diffing or driver settle checks.","inputSchema":{"additionalProperties":false,"properties":{"device_id":{"minLength":1,"type":"string"},"timeout_secs":{"default":10,"maximum":120,"minimum":1,"type":"integer"}},"type":"object"},"name":"iosmux_wait_still"},{"description":"Poll the AX tree until `text` or `screen_id` appears (or disappears when `gone=true`).","inputSchema":{"additionalProperties":false,"properties":{"device_id":{"minLength":1,"type":"string"},"gone":{"default":false,"description":"Wait for condition to disappear.","type":"boolean"},"poll_ms":{"default":300,"maximum":5000,"minimum":50,"type":"integer"},"screen_id":{"description":"Substring to match in screen_identity.","minLength":1,"type":"string"},"text":{"description":"Substring to match in AX label or value.","minLength":1,"type":"string"},"timeout_secs":{"default":15,"maximum":120,"minimum":1,"type":"integer"}},"type":"object"},"name":"iosmux_wait_for"},{"description":"Run immediate deterministic AX assertions (`contains`, `not_contains`, `not_occluded`, `screen_id`).","inputSchema":{"additionalProperties":false,"properties":{"contains":{"items":{"minLength":1,"type":"string"},"type":"array"},"device_id":{"minLength":1,"type":"string"},"not_contains":{"items":{"minLength":1,"type":"string"},"type":"array"},"not_occluded":{"items":{"minLength":1,"type":"string"},"type":"array"},"screen_id":{"minLength":1,"type":"string"},"strict":{"default":true,"type":"boolean"}},"type":"object"},"name":"iosmux_assert"},{"description":"Execute an ordered sequence of UI steps in one turn with an optional final AX/JPEG observation.","inputSchema":{"additionalProperties":false,"properties":{"annotate":{"default":false,"type":"boolean"},"continue_on_error":{"default":false,"type":"boolean"},"device_id":{"minLength":1,"type":"string"},"final_observe":{"default":true,"type":"boolean"},"include_image":{"default":false,"type":"boolean"},"max_dim":{"default":720,"maximum":2160,"minimum":64,"type":"integer"},"steps":{"items":{"additionalProperties":false,"properties":{"biometric_action":{"enum":["enroll","unenroll","match","nomatch"],"type":"string"},"biometric_kind":{"enum":["face","touch","optic"],"type":"string"},"bundle_id":{"minLength":1,"type":"string"},"button":{"enum":["shake","memory_warning","app_switcher","lock","side","volume_up","volume_down","siri","action_button","wallet","mute"],"type":"string"},"clear":{"type":"boolean"},"contains":{"items":{"type":"string"},"type":"array"},"content_size":{"type":"string"},"direction":{"enum":["up","down","left","right"],"type":"string"},"duration_ms":{"maximum":30000,"minimum":50,"type":"integer"},"gone":{"type":"boolean"},"hardware_action":{"enum":["shake","memory_warning","app_switcher","lock","side","volume_up","volume_down","siri","action_button","wallet","mute"],"type":"string"},"interval_secs":{"minimum":0.1,"type":"number"},"key":{"minLength":1,"type":"string"},"lat":{"maximum":90,"minimum":-90,"type":"number"},"lon":{"maximum":180,"minimum":-180,"type":"number"},"mode":{"type":"string"},"ms":{"maximum":10000,"minimum":0,"type":"integer"},"not_contains":{"items":{"type":"string"},"type":"array"},"not_occluded":{"items":{"type":"string"},"type":"array"},"op":{"enum":["open","terminate","tap","type","key","scroll","open_url","wait_still","wait_for","assert","appearance","sleep","long_press","rotate","hardware","content_size","location","privacy","biometric","clipboard_set"],"type":"string"},"orientation":{"enum":["portrait","portrait_upside_down","landscape_left","landscape_right"],"type":"string"},"poll_ms":{"maximum":5000,"minimum":50,"type":"integer"},"privacy_action":{"enum":["grant","revoke","reset"],"type":"string"},"ratio":{"maximum":1.0,"minimum":0.05,"type":"number"},"ref_id":{"minLength":1,"type":"string"},"scenario":{"type":"string"},"screen_id":{"type":"string"},"secret":{"type":"boolean"},"service":{"type":"string"},"size":{"type":"string"},"speed_mps":{"minimum":0,"type":"number"},"strict":{"type":"boolean"},"text":{"type":"string"},"timeout_secs":{"maximum":120,"minimum":1,"type":"integer"},"url":{"minLength":1,"type":"string"},"waypoints":{"items":{"items":{"type":"number"},"maxItems":2,"minItems":2,"type":"array"},"type":"array"},"x":{"minimum":0,"type":"number"},"y":{"minimum":0,"type":"number"}},"required":["op"],"type":"object"},"minItems":1,"type":"array"}},"required":["steps"],"type":"object"},"name":"iosmux_batch"},{"description":"Manage warm `x86sim` pools (`status`, `up`, `take`, `release`, `down`, `ksm`) and macOS `ephemeral_*` CoW clones.","inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["status","up","take","release","down","ksm","ephemeral_checkout","ephemeral_checkin","ephemeral_list","ephemeral_gc"],"type":"string"},"boot":{"default":false,"type":"boolean"},"clone_udid":{"minLength":1,"type":"string"},"count":{"default":2,"maximum":64,"minimum":1,"type":"integer"},"delete":{"default":false,"type":"boolean"},"force":{"default":false,"type":"boolean"},"freeze":{"default":"auto","minLength":1,"type":"string"},"host":{"minLength":1,"type":"string"},"max_clones":{"default":4,"maximum":64,"minimum":1,"type":"integer"},"min_free_ram_pct":{"default":15,"maximum":95,"minimum":0,"type":"integer"},"mode":{"default":"status","minLength":1,"type":"string"},"needs":{"items":{"minLength":1,"type":"string"},"type":"array"},"owner":{"minLength":1,"type":"string"},"phone":{"minLength":1,"type":"string"},"pool":{"default":"default","minLength":1,"type":"string"},"preset":{"default":"fast","minLength":1,"type":"string"},"reconcile_orphans":{"default":false,"type":"boolean"},"reset":{"default":"auto","minLength":1,"type":"string"},"template_udid":{"minLength":1,"type":"string"},"ttl":{"default":1800,"maximum":86400,"minimum":10,"type":"integer"}},"required":["action"],"type":"object"},"name":"iosmux_pool"},{"description":"Run a Phase-A lock-guarded shell build on a host with `IOSMUX_BUILD_JOBS` concurrency control.","inputSchema":{"additionalProperties":false,"properties":{"cmd":{"minLength":1,"type":"string"},"host":{"minLength":1,"type":"string"},"lock_timeout_secs":{"maximum":3600,"minimum":1,"type":"integer"},"skip_sim_shutdown":{"default":false,"type":"boolean"},"timeout_secs":{"maximum":7200,"minimum":1,"type":"integer"}},"required":["host","cmd"],"type":"object"},"name":"iosmux_build"}]"#
+priv const RAW_SCHEMAS_CHUNK_4: str = r#"[{"description":"Fetch recent device console/syslog lines, optionally filtered by `bundle_id`.","inputSchema":{"additionalProperties":false,"properties":{"bundle_id":{"minLength":1,"type":"string"},"device_id":{"minLength":1,"type":"string"},"lines":{"default":80,"maximum":5000,"minimum":1,"type":"integer"}},"type":"object"},"name":"iosmux_logs"},{"description":"Recover a wedged SpringBoard, `backboardd`, or device bridge tunnel without rebooting the host VM.","inputSchema":{"additionalProperties":false,"properties":{"device_id":{"minLength":1,"type":"string"}},"type":"object"},"name":"iosmux_recover"},{"description":"Run parallel visual QA checks on a capture manifest JSON (popups, blanks, duplicates, missing icons).","inputSchema":{"additionalProperties":false,"properties":{"backup":{"default":true,"type":"boolean"},"fix":{"default":false,"type":"boolean"},"manifest_path":{"minLength":1,"type":"string"}},"required":["manifest_path"],"type":"object"},"name":"iosmux_qa"},{"description":"Run low-level driver actions (`prepare`, `install`, `open`, `terminate`, `screenshot`, `appearance`, `alert`, `clipboard_*`, `ax_action`, `park`, `stop`).","inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["prepare","install","open","terminate","ax","tap","type","key","scroll","open_url","wait_still","logs","recover","screenshot","appearance","clipboard_get","clipboard_set","alert","ax_action","park","stop"],"type":"string"},"alert_action":{"default":"status","enum":["status","dismiss","accept","tap"],"type":"string"},"annotate":{"default":false,"type":"boolean"},"ax_action":{"default":"activate","enum":["activate","increment","decrement","scroll_to_visible","show_menu","magic_tap"],"type":"string"},"bundle_id":{"minLength":1,"type":"string"},"confirm_risky":{"default":false,"type":"boolean"},"device_id":{"minLength":1,"type":"string"},"direction":{"enum":["up","down","left","right"],"type":"string"},"format":{"enum":["compact","diff","json"],"type":"string"},"include_image":{"default":true,"type":"boolean"},"key":{"minLength":1,"type":"string"},"label":{"minLength":1,"type":"string"},"lines":{"maximum":5000,"minimum":1,"type":"integer"},"max_dim":{"default":720,"maximum":2160,"minimum":64,"type":"integer"},"mode":{"enum":["light","dark"],"type":"string"},"out_path":{"minLength":1,"type":"string"},"ratio":{"maximum":1.0,"minimum":0.05,"type":"number"},"ref_id":{"minLength":1,"type":"string"},"secret":{"default":false,"type":"boolean"},"target":{"minLength":1,"type":"string"},"text":{"type":"string"},"timeout_secs":{"maximum":120,"minimum":1,"type":"integer"},"url":{"minLength":1,"type":"string"},"x":{"minimum":0,"type":"number"},"y":{"minimum":0,"type":"number"}},"required":["action"],"type":"object"},"name":"iosmux_exec"},{"description":"Perform touch gestures (`long_press`, `drag`, `pinch`), `set_value`, `fill_form`, `rotate`, or `hardware` buttons.","inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["long_press","drag","pinch","set_value","fill_form","rotate","hardware"],"type":"string"},"cx":{"minimum":0,"type":"number"},"cy":{"minimum":0,"type":"number"},"device_id":{"minLength":1,"type":"string"},"duration_ms":{"maximum":30000,"minimum":50,"type":"integer"},"fields":{"additionalProperties":{"type":"string"},"type":"object"},"from":{"additionalProperties":false,"properties":{"ref_id":{"description":"Element ref (e.g. @e6).","minLength":1,"type":"string"},"text":{"description":"Visible label text.","minLength":1,"type":"string"},"x":{"minimum":0,"type":"number"},"y":{"minimum":0,"type":"number"}},"type":"object"},"hardware_action":{"enum":["shake","memory_warning","app_switcher","lock","side","volume_up","volume_down","siri","action_button","wallet","mute"],"type":"string"},"hold_ms":{"default":500,"maximum":10000,"minimum":0,"type":"integer"},"orientation":{"enum":["portrait","portrait_upside_down","landscape_left","landscape_right"],"type":"string"},"r1":{"minimum":1,"type":"number"},"r2":{"minimum":1,"type":"number"},"ref_id":{"minLength":1,"type":"string"},"submit":{"default":false,"type":"boolean"},"text":{"minLength":1,"type":"string"},"to":{"additionalProperties":false,"properties":{"ref_id":{"minLength":1,"type":"string"},"text":{"minLength":1,"type":"string"},"x":{"minimum":0,"type":"number"},"y":{"minimum":0,"type":"number"}},"type":"object"},"value":{"type":"string"},"x":{"minimum":0,"type":"number"},"y":{"minimum":0,"type":"number"}},"required":["action"],"type":"object"},"name":"iosmux_gesture"},{"description":"Configure device appearance, Dynamic Type, a11y toggles, locale/timezone, status bar, GPS, TCC privacy, or keychain reset.","inputSchema":{"additionalProperties":false,"properties":{"appearance":{"enum":["light","dark"],"type":"string"},"content_size":{"enum":["extra-small","small","medium","large","extra-large","extra-extra-large","extra-extra-extra-large","accessibility-medium","accessibility-large","accessibility-extra-large","accessibility-extra-extra-large","accessibility-extra-extra-extra-large","increment","decrement"],"type":"string"},"device_id":{"minLength":1,"type":"string"},"increase_contrast":{"type":"boolean"},"keychain_reset":{"default":false,"type":"boolean"},"language":{"minLength":1,"type":"string"},"locale":{"minLength":1,"type":"string"},"location":{"additionalProperties":false,"properties":{"clear":{"type":"boolean"},"interval_secs":{"minimum":0.1,"type":"number"},"lat":{"maximum":90,"minimum":-90,"type":"number"},"lon":{"maximum":180,"minimum":-180,"type":"number"},"scenario":{"minLength":1,"type":"string"},"speed_mps":{"minimum":0,"type":"number"},"waypoints":{"items":{"items":{"type":"number"},"maxItems":2,"minItems":2,"type":"array"},"type":"array"}},"type":"object"},"privacy":{"items":{"additionalProperties":false,"properties":{"action":{"enum":["grant","revoke","reset"],"type":"string"},"bundle_id":{"minLength":1,"type":"string"},"service":{"minLength":1,"type":"string"}},"required":["action","service"],"type":"object"},"type":"array"},"reduce_motion":{"type":"boolean"},"reduce_transparency":{"type":"boolean"},"status_bar":{"additionalProperties":false,"properties":{"battery_level":{"maximum":100,"minimum":0,"type":"integer"},"battery_state":{"enum":["charging","charged","discharging"],"type":"string"},"cellular_bars":{"maximum":4,"minimum":0,"type":"integer"},"clear":{"type":"boolean"},"data_network":{"type":"string"},"operator_name":{"type":"string"},"time":{"type":"string"},"wifi_bars":{"maximum":3,"minimum":0,"type":"integer"}},"type":"object"},"timezone":{"minLength":1,"type":"string"}},"type":"object"},"name":"iosmux_env"},{"description":"Control OS and app lifecycle (biometrics, APNs push, clipboard, media, file transfer, uninstall, apps, launch, crashes, video).","inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["biometric","push_notification","clipboard_set","clipboard_get","add_media","file_push","file_pull","uninstall","list_apps","app_state","launch_app","crashes","record_video"],"type":"string"},"biometric_action":{"enum":["enroll","unenroll","match","nomatch"],"type":"string"},"biometric_kind":{"default":"face","enum":["face","touch","optic"],"type":"string"},"bundle_id":{"minLength":1,"type":"string"},"device_id":{"minLength":1,"type":"string"},"env":{"additionalProperties":{"type":"string"},"type":"object"},"launch_args":{"items":{"type":"string"},"type":"array"},"limit":{"default":20,"maximum":200,"minimum":1,"type":"integer"},"local_path":{"minLength":1,"type":"string"},"max_secs":{"maximum":600,"minimum":1,"type":"integer"},"out_path":{"minLength":1,"type":"string"},"paths":{"items":{"minLength":1,"type":"string"},"type":"array"},"payload":{"additionalProperties":{},"type":"object"},"record_action":{"default":"status","enum":["start","stop","status","clip"],"type":"string"},"remote_path":{"type":"string"},"seconds":{"default":5,"maximum":120,"minimum":1,"type":"integer"},"terminate_running":{"default":false,"type":"boolean"},"text":{"type":"string"}},"required":["action"],"type":"object"},"name":"iosmux_system"},{"description":"Capture in-app URLSession HTTP traffic and manage zero-proxy mock rules (`capture`, `log`, `clear`, `mock_*`).","inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["capture","log","clear","mock_add","mock_list","mock_remove","mock_clear"],"type":"string"},"body":{"type":"string"},"body_file":{"minLength":1,"type":"string"},"bundle_id":{"minLength":1,"type":"string"},"device_id":{"minLength":1,"type":"string"},"enable":{"type":"boolean"},"fail":{"minLength":1,"type":"string"},"filter":{"type":"string"},"id":{"minLength":1,"type":"string"},"latency_ms":{"maximum":60000,"minimum":0,"type":"integer"},"relaunch":{"default":false,"type":"boolean"},"status":{"maximum":599,"minimum":100,"type":"integer"},"url":{"minLength":1,"type":"string"}},"required":["action"],"type":"object"},"name":"iosmux_network"},{"description":"Inject virtual sensor inputs (`camera`, `motion`, `nfc`, `bluetooth`, `bg_task`, `audio_record`, `haptics`).","inputSchema":{"additionalProperties":false,"properties":{"attitude":{"type":"string"},"bundle_id":{"minLength":1,"type":"string"},"characteristic":{"minLength":1,"type":"string"},"device_id":{"minLength":1,"type":"string"},"expire":{"type":"boolean"},"file":{"minLength":1,"type":"string"},"gravity":{"type":"string"},"identifier":{"minLength":1,"type":"string"},"mode":{"minLength":1,"type":"string"},"name":{"minLength":1,"type":"string"},"out_path":{"minLength":1,"type":"string"},"preset":{"minLength":1,"type":"string"},"secs":{"maximum":120,"minimum":1,"type":"integer"},"sensor":{"enum":["camera","motion","nfc","bluetooth","bg_task","audio_record","haptics"],"type":"string"},"source":{"minLength":1,"type":"string"},"value":{"type":"string"}},"required":["sensor"],"type":"object"},"name":"iosmux_sensors"},{"description":"Run a live iOS accessibility audit (touch targets, VoiceOver labels, duplicates, occlusion, optional Dynamic Type).","inputSchema":{"additionalProperties":false,"properties":{"device_id":{"minLength":1,"type":"string"},"dynamic_type":{"default":false,"type":"boolean"}},"type":"object"},"name":"iosmux_audit"}]"#
+priv const RAW_SCHEMAS_CHUNK_5: str = r#"[{"description":"Profile real-time display frame delivery (FPS, p50/p90/p99 frame gaps, and >33ms jank).","inputSchema":{"additionalProperties":false,"properties":{"device_id":{"minLength":1,"type":"string"},"duration_secs":{"default":3.0,"maximum":60.0,"minimum":0.2,"type":"number"}},"type":"object"},"name":"iosmux_perf"},{"description":"Compare a baseline PNG against a PNG file or live device frame with optional diff overlay JPEG.","inputSchema":{"additionalProperties":false,"properties":{"baseline_path":{"minLength":1,"type":"string"},"current_path":{"minLength":1,"type":"string"},"device_id":{"minLength":1,"type":"string"},"diff_out_path":{"minLength":1,"type":"string"},"include_image":{"default":true,"type":"boolean"},"mask_status_bar":{"default":true,"type":"boolean"},"masks":{"description":"Exclusion rects as \"x,y,w,h\" or {x,y,w,h}.","items":{"anyOf":[{"minLength":7,"type":"string"},{"additionalProperties":false,"properties":{"h":{"minimum":1,"type":"integer"},"w":{"minimum":1,"type":"integer"},"x":{"minimum":0,"type":"integer"},"y":{"minimum":0,"type":"integer"}},"required":["x","y","w","h"],"type":"object"}]},"type":"array"},"max_dim":{"default":720,"maximum":2160,"minimum":64,"type":"integer"},"resize_to_baseline":{"default":false,"type":"boolean"},"threshold_pct":{"default":0.2,"maximum":100.0,"minimum":0.0,"type":"number"},"tolerance":{"default":8,"maximum":255,"minimum":0,"type":"integer"}},"required":["baseline_path"],"type":"object"},"name":"iosmux_visual_diff"},{"description":"Manage `x86sim` reflink snapshots (`list`, `save`, `restore`, `delete`) and device pruning (`device_list`, `device_prune`).","inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["list","save","restore","delete","device_list","device_prune"],"type":"string"},"dry_run":{"default":true,"type":"boolean"},"force":{"default":false,"type":"boolean"},"name":{"minLength":1,"type":"string"},"phone":{"minLength":1,"type":"string"},"sizes":{"default":true,"type":"boolean"}},"required":["action"],"type":"object"},"name":"iosmux_saved"},{"description":"Autonomously explore an iOS app with AX+dHash deduplication, alert dismissal, and HIG/WCAG/blank audits.","inputSchema":{"additionalProperties":false,"properties":{"allow_destructive":{"default":false,"type":"boolean"},"bundle_id":{"minLength":1,"type":"string"},"device_id":{"minLength":1,"type":"string"},"max_screens":{"default":10,"maximum":200,"minimum":1,"type":"integer"},"max_steps":{"default":15,"maximum":500,"minimum":1,"type":"integer"},"out_dir":{"minLength":1,"type":"string"}},"required":["bundle_id"],"type":"object"},"name":"iosmux_crawl"},{"description":"Run a declarative UI flow (`flow_path` or inline `flow`) with vars, JUnit export, or `shrink=true` ddmin minimization.","inputSchema":{"additionalProperties":false,"properties":{"artifacts_dir":{"minLength":1,"type":"string"},"device_id":{"minLength":1,"type":"string"},"flow":{"additionalProperties":false,"properties":{"bundle_id":{"minLength":1,"type":"string"},"name":{"minLength":1,"type":"string"},"steps":{"items":{"additionalProperties":false,"properties":{"action":{"type":"string"},"bundle_id":{"type":"string"},"clear":{"type":"boolean"},"contains":{"items":{"type":"string"},"type":"array"},"continue_on_error":{"type":"boolean"},"direction":{"type":"string"},"duration_ms":{"maximum":60000,"minimum":0,"type":"integer"},"fields":{"additionalProperties":{"type":"string"},"type":"object"},"gone":{"type":"boolean"},"hardware":{"type":"string"},"if_visible":{"type":"string"},"include":{"type":"string"},"inside":{"type":"string"},"key":{"type":"string"},"kind":{"type":"string"},"lat":{"maximum":90,"minimum":-90,"type":"number"},"lon":{"maximum":180,"minimum":-180,"type":"number"},"max_errors":{"minimum":0,"type":"integer"},"mode":{"type":"string"},"name":{"type":"string"},"not_contains":{"items":{"type":"string"},"type":"array"},"op":{"description":"Flow op (e.g. open, tap, type, assert, wait_for).","minLength":1,"type":"string"},"orientation":{"type":"string"},"out_path":{"type":"string"},"payload":{"additionalProperties":{},"type":"object"},"ratio":{"maximum":1.0,"minimum":0.05,"type":"number"},"ref_id":{"type":"string"},"repeat":{"maximum":100,"minimum":1,"type":"integer"},"retries":{"maximum":20,"minimum":0,"type":"integer"},"retry_delay_ms":{"maximum":60000,"minimum":0,"type":"integer"},"secret":{"type":"boolean"},"service":{"type":"string"},"size":{"type":"string"},"submit":{"type":"boolean"},"text":{"type":"string"},"timeout_secs":{"maximum":300,"minimum":1,"type":"integer"},"until_visible":{"type":"string"},"url":{"type":"string"},"x":{"minimum":0,"type":"number"},"y":{"minimum":0,"type":"number"}},"required":["op"],"type":"object"},"minItems":1,"type":"array"},"vars":{"additionalProperties":{"type":"string"},"type":"object"}},"required":["name","steps"],"type":"object"},"flow_path":{"minLength":1,"type":"string"},"junit_path":{"minLength":1,"type":"string"},"keep_prefix":{"default":1,"maximum":100,"minimum":0,"type":"integer"},"max_attempts":{"default":40,"maximum":500,"minimum":1,"type":"integer"},"out_toml":{"minLength":1,"type":"string"},"reset_bundle_id":{"minLength":1,"type":"string"},"shrink":{"default":false,"description":"Minimize failing flow via ddmin.","type":"boolean"},"vars":{"additionalProperties":{"type":"string"},"type":"object"}},"type":"object"},"name":"iosmux_flow"},{"description":"Read, set, or clear session defaults (`device_id`, `bundle_id`) and manage session-scoped TTL leases.","inputSchema":{"additionalProperties":false,"properties":{"action":{"default":"get","enum":["get","set","clear","release","lease_list","lease_acquire","lease_release"],"type":"string"},"bundle_id":{"minLength":1,"type":"string"},"device_id":{"minLength":1,"type":"string"},"driver":{"enum":["sim","x86sim","fleet","vphone","usb"],"type":"string"},"force":{"default":false,"type":"boolean"},"kind":{"minLength":1,"type":"string"},"note":{"type":"string"},"owner":{"minLength":1,"type":"string"},"record_path":{"minLength":1,"type":"string"},"session_id":{"minLength":1,"type":"string"},"target":{"minLength":1,"type":"string"},"ttl_secs":{"default":600,"maximum":86400,"minimum":10,"type":"integer"},"wait_secs":{"default":0,"maximum":3600,"minimum":0,"type":"integer"}},"type":"object"},"name":"iosmux_session"},{"description":"Read, write, or delete keys in an app's sandbox `UserDefaults` plist.","inputSchema":{"additionalProperties":false,"properties":{"action":{"default":"read","enum":["read","write","delete"],"type":"string"},"bundle_id":{"minLength":1,"type":"string"},"device_id":{"minLength":1,"type":"string"},"key":{"minLength":1,"type":"string"},"value":{"type":"string"},"value_type":{"enum":["string","int","float","bool"],"type":"string"}},"type":"object"},"name":"iosmux_defaults"},{"description":"Apply or reset simulated network, thermal, or low-power device conditions.","inputSchema":{"additionalProperties":false,"properties":{"condition":{"enum":["network_3g","network_lte","network_very_bad","network_loss100","network_wifi","thermal_fair","thermal_serious","thermal_critical","low_power_on","low_power_off","reset"],"type":"string"},"device_id":{"minLength":1,"type":"string"}},"required":["condition"],"type":"object"},"name":"iosmux_condition"},{"description":"Benchmark zero-SDK cold app launch TTID and TTFD latency across repeated runs.","inputSchema":{"additionalProperties":false,"properties":{"bundle_id":{"minLength":1,"type":"string"},"device_id":{"minLength":1,"type":"string"},"runs":{"default":3,"maximum":20,"minimum":1,"type":"integer"},"timeout_secs":{"default":20,"maximum":120,"minimum":3,"type":"integer"}},"type":"object"},"name":"iosmux_launch_bench"}]"#

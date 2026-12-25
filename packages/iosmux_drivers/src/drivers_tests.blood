@@ -1,0 +1,749 @@
+namespace iosmux.drivers.tests
+
+// =============================================================================
+// Test fixtures & helpers
+// =============================================================================
+
+priv fn make_node(
+    ref_id: str,
+    role: str,
+    label: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    clickable: bool,
+) -> iosmux.core.AxNode {
+    iosmux.core.AxNode {
+        id: ref_id.clone(),
+        ref_id: .Some(ref_id.clone()),
+        role: role.clone(),
+        label: label.clone(),
+        clickable,
+        frame: iosmux.core.RectF32 { x, y, w, h },
+    }
+}
+
+priv fn make_snap(
+    front_bundle: str,
+    nodes: Vec<iosmux.core.AxNode>,
+) -> iosmux.core.AxSnapshot {
+    iosmux.core.AxSnapshot {
+        source: .X86Sim,
+        point_width: 393.0f32,
+        point_height: 852.0f32,
+        front_bundle_id: .Some(front_bundle.clone()),
+        nodes: nodes.clone(),
+    }.finalize()
+}
+
+/// Build a textured `w x h` RGB24 frame with high luminance variance (non-blank, non-spinner).
+priv fn make_textured_rgb(w: u32, h: u32, seed: u8) -> iosmux.core.RgbFrame {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let rgb = Vec.with_capacity<u8>(wu * hu * 3u64)
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            let checker = ((x / 4u64) + (y / 4u64)) % 2u64
+            let base: u8 = if checker == 0u64 {
+                (30u64 + seed.to_u64() % 40u64).to_u8()
+            } else {
+                (210u64 - seed.to_u64() % 40u64).to_u8()
+            }
+            rgb.push(base)
+            rgb.push(((base.to_u64() + x * 3u64) % 255u64).to_u8())
+            rgb.push(((base.to_u64() + y * 5u64) % 255u64).to_u8())
+        }
+    }
+    iosmux.core.RgbFrame { width: w, height: h, rgb: move rgb }
+}
+
+/// Build a solid-color `w x h` RGB24 frame (detected as `likely_blank = true`).
+priv fn make_solid_rgb(w: u32, h: u32, r: u8, g: u8, b: u8) -> iosmux.core.RgbFrame {
+    let npx = w.to_u64() * h.to_u64()
+    let rgb = Vec.with_capacity<u8>(npx * 3u64)
+    for _ in 0u64..npx {
+        rgb.push(r)
+        rgb.push(g)
+        rgb.push(b)
+    }
+    iosmux.core.RgbFrame { width: w, height: h, rgb: move rgb }
+}
+
+priv fn cleanup_dir(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => () }
+}
+
+// =============================================================================
+// 1. MockDriver + Driver static dispatch & state persistence
+// =============================================================================
+
+test "mock driver dispatch preserves state, redacts secrets, and rejects occluded targets" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let m = iosmux.drivers.mock.MockDriver.new("mock-iphone", .X86Sim)
+        let hidden_btn = iosmux.core.AxNode {
+            id: "covered-btn",
+            ref_id: .Some("@e2"),
+            role: "Button",
+            label: "Hidden Submit",
+            clickable: true,
+            frame: iosmux.core.RectF32 { x: 40.0f32, y: 200.0f32, w: 120.0f32, h: 48.0f32 },
+            occluded: true,
+            under: .Some("SystemSheet"),
+        }
+        m.push_ax(make_snap("com.example.app", [
+            make_node("@e1", "Button", "Continue", 40.0f32, 120.0f32, 140.0f32, 48.0f32, true),
+            hidden_btn,
+        ]))
+
+        let drv = iosmux.drivers.Driver.from_mock(m)
+        assert(drv.id() == "mock-iphone")
+        assert(drv.kind() == iosmux.core.DeviceKind.X86Sim)
+        assert(drv.capabilities().native_ax_tree)
+
+        let snap = drv.snapshot_ax()?
+        assert(snap.nodes.len() == 2u64)
+
+        drv.tap_target(.Text { query: "Continue" })?
+        drv.type_text("top-secret-password", true)?
+        drv.clipboard_set("hello-clip")?
+        assert(drv.clipboard_get()? == "hello-clip")
+
+        drv.defaults_write("com.example.app", "theme", "dark", .None)?
+        let def_val = drv.defaults_read("com.example.app", .Some("theme"))?
+        match def_val {
+            .Str { value } => assert(value == "dark"),
+            _ => assert(false),
+        }
+        drv.defaults_delete("com.example.app", "theme")?
+        let after_del = drv.defaults_read("com.example.app", .Some("theme"))?
+        assert(after_del is .Null)
+
+        // Occluded target must fail cleanly and still preserve recorded_ops.
+        let occluded_failed = try {
+            drv.tap_target(.Text { query: "Hidden Submit" })?
+            false
+        } catch {
+            iosmux.core.IosmuxError.CommandFailed { stderr, .. } => stderr.contains("occluded")
+            _ => false
+        }
+        assert(occluded_failed)
+
+        let stream = drv.stream_command(.Some(9100u16))?
+        assert(stream.len() >= 3u64)
+
+        let .Some(after) = drv.as_mock() else {
+            assert(false)
+            return
+        }
+        assert(after.recorded_ops.len() >= 8u64)
+        let saw_redacted = false
+        let leaked_secret = false
+        for op in after.recorded_ops {
+            if op == "type_text:[REDACTED]" { saw_redacted = true }
+            if op.contains("top-secret-password") { leaked_secret = true }
+        }
+        assert(saw_redacted)
+        assert(!leaked_secret)
+    }
+}
+
+test "usb driver variant returns Unsupported for simulator-only methods" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let dev = iosmux.core.DeviceConfig {
+            id: "usb-iphone",
+            driver: "usb",
+            kind: .PhysicalIphone,
+        }
+        let cfg = iosmux.core.IosmuxConfig.default()
+        let drv = iosmux.drivers.build_driver(dev, cfg)?
+        assert(drv.id() == "usb-iphone")
+        assert(drv.kind() == iosmux.core.DeviceKind.PhysicalIphone)
+
+        let is_unsup = try {
+            drv.set_content_size(.Large)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.Unsupported { op, .. } => op == "set_content_size"
+            _ => false
+        }
+        assert(is_unsup)
+
+        let is_unsup_fps = try {
+            let _ = drv.profile_fps(1.0)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.Unsupported { op, .. } => op == "profile_fps"
+            _ => false
+        }
+        assert(is_unsup_fps)
+    }
+}
+
+// =============================================================================
+// 2. ResilientDriver: retry, auto-recover, circuit breaker open/half-open/close
+// =============================================================================
+
+test "resilient driver retries transient read failures and succeeds" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let m = iosmux.drivers.mock.MockDriver.new("res-read", .X86Sim)
+        m.set_transient_fail("health_check", "timeout:ssh hiccup", 2u64)
+
+        let cfg = iosmux.core.resilience.ResilienceConfig {
+            max_retries: 2u64,
+            base_backoff_ms: 0u64,
+            recovery_threshold: 5u32,
+            circuit_open_threshold: 6u32,
+            cooldown_secs: 15u64,
+            auto_recover: true,
+        }
+        let r = iosmux.drivers.resilient.ResilientDriver.wrap(iosmux.drivers.Driver.from_mock(m), cfg)
+        let rep = r.health_check()?
+        assert(rep.status == iosmux.core.HealthStatus.Ready)
+
+        let met = r.metrics()
+        assert(met.total_ops == 1u64)
+        assert(met.retries == 2u64)
+        assert(met.consecutive_failures == 0u32)
+        assert(met.circuit_state == "closed")
+    }
+}
+
+test "resilient driver does not retry non-transient errors or mutating writes" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let m = iosmux.drivers.mock.MockDriver.new("res-noretry", .X86Sim)
+        m.set_transient_fail("health_check", "unsupported:no health", 3u64)
+        m.set_transient_fail("tap", "timeout:transient tap", 3u64)
+
+        let cfg = iosmux.core.resilience.ResilienceConfig {
+            max_retries: 2u64,
+            base_backoff_ms: 0u64,
+            recovery_threshold: 10u32,
+            circuit_open_threshold: 10u32,
+            cooldown_secs: 15u64,
+            auto_recover: false,
+        }
+        let r = iosmux.drivers.resilient.ResilientDriver.wrap(iosmux.drivers.Driver.from_mock(m), cfg)
+
+        let read_failed = try { let _ = r.health_check()?; false } catch { _ => true }
+        assert(read_failed)
+        assert(r.metrics().retries == 0u64)
+
+        let write_failed = try { r.tap(10.0f32, 20.0f32)?; false } catch { _ => true }
+        assert(write_failed)
+        assert(r.metrics().retries == 0u64)
+        assert(r.metrics().consecutive_failures == 1u32)
+    }
+}
+
+test "resilient driver auto-recovers, opens circuit breaker, and resets via explicit recover" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let m = iosmux.drivers.mock.MockDriver.new("res-cb", .X86Sim)
+        m.recover_ok = false
+        m.set_fail("open", "timeout:transport lost")
+
+        let cfg = iosmux.core.resilience.ResilienceConfig {
+            max_retries: 0u64,
+            base_backoff_ms: 0u64,
+            recovery_threshold: 2u32,
+            circuit_open_threshold: 3u32,
+            cooldown_secs: 60u64,
+            auto_recover: true,
+        }
+        let r = iosmux.drivers.resilient.ResilientDriver.wrap(iosmux.drivers.Driver.from_mock(m), cfg)
+
+        let _ = try { r.open("com.example.a")? } catch { _ => () }
+        assert(r.metrics().consecutive_failures == 1u32)
+        assert(r.metrics().recoveries_attempted == 0u64)
+
+        // 2nd transient failure hits recovery_threshold -> triggers auto_recover (which returns recovered=false).
+        let _ = try { r.open("com.example.a")? } catch { _ => () }
+        assert(r.metrics().consecutive_failures == 2u32)
+        assert(r.metrics().recoveries_attempted == 1u64)
+        assert(r.metrics().recoveries_succeeded == 0u64)
+
+        // 3rd transient failure trips the circuit breaker OPEN.
+        let _ = try { r.open("com.example.a")? } catch { _ => () }
+        assert(r.metrics().circuit_state == "open")
+
+        // Subsequent call must be fast-rejected by open circuit.
+        let rejected = try {
+            r.open("com.example.a")?
+            false
+        } catch {
+            iosmux.core.IosmuxError.CommandFailed { stderr, .. } => stderr.contains("circuit breaker OPEN")
+            _ => false
+        }
+        assert(rejected)
+        assert(r.metrics().circuit_rejects == 1u64)
+
+        // Half-open state after cooldown_secs elapses (verified via metrics_at).
+        if r.breaker.opened_at_ns is .Some(opened) {
+            let after_cooldown = opened + 61_000_000_000i64
+            assert(r.metrics_at(after_cooldown).circuit_state == "half_open")
+        } else {
+            assert(false)
+        }
+
+        // Explicit `recover` bypasses open circuit; once recovery succeeds, circuit closes.
+        match r.inner {
+            .Mock { d } => {
+                let mm = d.clone()
+                mm.recover_ok = true
+                mm.clear_fail("open")
+                r.inner = .Mock { d: move mm }
+            }
+            _ => assert(false),
+        }
+        let rec = r.recover()?
+        assert(rec.recovered)
+        assert(r.metrics().circuit_state == "closed")
+        assert(r.metrics().consecutive_failures == 0u32)
+        r.open("com.example.a")?
+    }
+}
+
+// =============================================================================
+// 3. scroll_to_target & scroll_to_target_inside
+// =============================================================================
+
+test "scroll_to_target scrolls until target appears and scroll_to_target_inside scopes container" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let m = iosmux.drivers.mock.MockDriver.new("scroll-dev", .X86Sim)
+        m.push_ax(make_snap("com.apple.Preferences", [
+            make_node("@e1", "Cell", "Wi-Fi", 20.0f32, 120.0f32, 350.0f32, 48.0f32, true),
+        ]))
+        m.push_ax(make_snap("com.apple.Preferences", [
+            make_node("@e1", "Cell", "Bluetooth", 20.0f32, 120.0f32, 350.0f32, 48.0f32, true),
+        ]))
+        m.push_ax(make_snap("com.apple.Preferences", [
+            make_node("@e1", "Cell", "Developer", 20.0f32, 300.0f32, 350.0f32, 48.0f32, true),
+        ]))
+
+        let drv = iosmux.drivers.Driver.from_mock(m)
+        let found = iosmux.drivers.ops.scroll_to_target(
+            mut drv,
+            .Text { query: "Developer" },
+            5u32,
+            .Down,
+        )?
+        assert(found.label == "Developer")
+
+        let .Some(after) = drv.as_mock() else { assert(false); return }
+        let scroll_count: u64 = 0u64
+        for op in after.recorded_ops {
+            if op.starts_with("scroll:down") { scroll_count += 1u64 }
+        }
+        assert(scroll_count == 2u64)
+
+        // Container-scoped scroll_to_target_inside uses drag inside container bounds.
+        let m2 = iosmux.drivers.mock.MockDriver.new("scroll-inside", .X86Sim)
+        m2.push_ax(make_snap("com.example.shop", [
+            make_node("@e1", "ScrollView", "CartList", 0.0f32, 100.0f32, 390.0f32, 500.0f32, false),
+            make_node("@e2", "Button", "Item 1", 20.0f32, 140.0f32, 300.0f32, 48.0f32, true),
+        ]))
+        m2.push_ax(make_snap("com.example.shop", [
+            make_node("@e1", "ScrollView", "CartList", 0.0f32, 100.0f32, 390.0f32, 500.0f32, false),
+            make_node("@e2", "Button", "Checkout", 20.0f32, 320.0f32, 300.0f32, 48.0f32, true),
+        ]))
+        let drv2 = iosmux.drivers.Driver.from_mock(m2)
+        let found2 = iosmux.drivers.ops.scroll_to_target_inside(
+            mut drv2,
+            "Checkout",
+            .Some("CartList"),
+            .Down,
+            4u32,
+        )?
+        assert(found2.label == "Checkout")
+        let .Some(after2) = drv2.as_mock() else { assert(false); return }
+        let saw_drag = false
+        for op in after2.recorded_ops {
+            if op.starts_with("drag:") { saw_drag = true }
+        }
+        assert(saw_drag)
+    }
+}
+
+// =============================================================================
+// 4. TaskRouter & route_drivers
+// =============================================================================
+
+test "TaskRouter and route_drivers select best device by artifact, leases, and live health" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let m_sim = iosmux.drivers.mock.MockDriver.new("sim-iphone", .IphoneSim)
+        let m_usb = iosmux.drivers.mock.MockDriver.new("usb-iphone", .PhysicalIphone)
+        let m_x86 = iosmux.drivers.mock.MockDriver.new("x86-iphone", .X86Sim)
+        m_usb.health.status = .Unavailable
+
+        let drivers: Vec<iosmux.drivers.Driver> = [
+            iosmux.drivers.Driver.from_mock(m_sim),
+            iosmux.drivers.Driver.from_mock(m_usb),
+            iosmux.drivers.Driver.from_mock(m_x86),
+        ]
+
+        // 1. .ipa artifact prefers physical iPhone when health is not checked.
+        let ipa_req = iosmux.core.RouteRequest {
+            artifact: .Some(.IpaFile { path: "/tmp/App.ipa" }),
+        }
+        let dec_ipa = iosmux.drivers.ops.route_drivers(
+            mut drivers,
+            iosmux.core.IosmuxConfig.default(),
+            ipa_req.clone(),
+        )?
+        assert(dec_ipa.lane == "ipa_lane")
+        assert(!dec_ipa.selected.is_empty())
+        assert(dec_ipa.selected[0u64].device_id == "usb-iphone")
+
+        // 2. Live health routing demotes unavailable usb-iphone so x86-iphone wins for .ipa.
+        let dec_health = iosmux.drivers.ops.route_drivers_with_live_health(
+            mut drivers,
+            ipa_req,
+            [],
+            .None,
+        )?
+        assert(!dec_health.selected.is_empty())
+        assert(dec_health.selected[0u64].device_id == "x86-iphone")
+
+        // 3. Lease isolation skips devices leased by another owner.
+        let lease = iosmux.core.router.RouterLease {
+            lease_id: "L-1",
+            device_id: "sim-iphone",
+            owner: "other-agent",
+            remaining_secs: 120i64,
+        }
+        let router = iosmux.drivers.ops.TaskRouter.from_drivers(drivers)
+        let sim_req = iosmux.core.RouteRequest {
+            artifact: .Some(.BundleId { id: "com.apple.Preferences" }),
+        }
+        let dec_leased = router.route_with_leases(sim_req, [lease], .Some("my-agent"))?
+        assert(dec_leased.selected[0u64].device_id == "x86-iphone")
+    }
+}
+
+// =============================================================================
+// 5. run_flow (interpolation, if_visible, repeat/until_visible, retries, trace HTML)
+// =============================================================================
+
+test "run_flow executes steps with interpolation, retries, control flow, and trace artifacts" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let m = iosmux.drivers.mock.MockDriver.new("flow-dev", .X86Sim)
+        m.rgb_frame = .Some(make_textured_rgb(32u32, 32u32, 11u8))
+        // 1st snap: if_visible("PromoBanner") -> absent (skip)
+        m.push_ax(make_snap("com.apple.Preferences", [
+            make_node("@e1", "Button", "General", 20.0f32, 160.0f32, 350.0f32, 48.0f32, true),
+        ]))
+        // 2nd snap (tap trace lookup): General visible
+        m.push_ax(make_snap("com.apple.Preferences", [
+            make_node("@e1", "Button", "General", 20.0f32, 160.0f32, 350.0f32, 48.0f32, true),
+        ]))
+        // 3rd snap (until_visible check iter 1): About not yet visible -> scroll runs
+        m.push_ax(make_snap("com.apple.Preferences", [
+            make_node("@e1", "Cell", "Software Update", 20.0f32, 160.0f32, 350.0f32, 48.0f32, true),
+        ]))
+        // 4th snap (until_visible check iter 2): About is now visible -> loop exits early
+        m.push_ax(make_snap("com.apple.Preferences", [
+            make_node("@e1", "Heading", "General", 20.0f32, 80.0f32, 200.0f32, 44.0f32, false),
+            make_node("@e2", "Cell", "About", 20.0f32, 160.0f32, 350.0f32, 48.0f32, true),
+        ]))
+        // 5th snap (assert): About present
+        m.push_ax(make_snap("com.apple.Preferences", [
+            make_node("@e1", "Heading", "General", 20.0f32, 80.0f32, 200.0f32, 44.0f32, false),
+            make_node("@e2", "Cell", "About", 20.0f32, 160.0f32, 350.0f32, 48.0f32, true),
+        ]))
+
+        // Inject 1 transient failure on `open` to verify step retries.
+        m.set_transient_fail("open", "timeout:booting", 1u64)
+
+        let spec = iosmux.core.flow.FlowSpec {
+            name: "settings-smoke",
+            bundle_id: .Some("com.apple.Preferences"),
+            vars: Map.new<str, str>(),
+            steps: [
+                iosmux.core.flow.FlowStep { op: "open", retries: 1u64, retry_delay_ms: 0u64 },
+                iosmux.core.flow.FlowStep { op: "tap", text: .Some("Dismiss"), if_visible: .Some("PromoBanner") },
+                iosmux.core.flow.FlowStep { op: "tap", text: .Some(r"${target}") },
+                iosmux.core.flow.FlowStep { op: "scroll", direction: .Some("down"), repeat: .Some(5u64), until_visible: .Some("About") },
+                iosmux.core.flow.FlowStep { op: "type", text: .Some("secret-token"), secret: true },
+                iosmux.core.flow.FlowStep { op: "assert", contains: ["About"], not_contains: ["Crash"] },
+            ],
+        }
+        let vars: Map<str, str> = Map.new<str, str>()
+        vars.insert("target", "General")
+
+        let pid = iosmux.sys.getpid()
+        let ts = iosmux.sys.now_realtime_ns()
+        let out_dir = std.path.join(std.sys.temp_dir(), "iosmux-drivers-flow-test-$pid-$ts")
+
+        let drv = iosmux.drivers.Driver.from_mock(m)
+        let report = iosmux.drivers.ops.run_flow(mut drv, spec, vars, .Some(out_dir.clone()))
+
+        assert(report.passed)
+        assert(report.total_steps == 6u64)
+        assert(report.passed_steps == 6u64)
+        assert(report.failed_steps == 0u64)
+        assert(report.steps[0u64].attempts == 2u64)
+        assert(report.steps[1u64].skipped)
+        assert(report.steps[2u64].tap_point is .Some(_))
+        assert(report.steps[3u64].attempts == 1u64)
+        assert(report.steps[4u64].name == "type [REDACTED]")
+
+        let trace_json = std.path.join(out_dir, "flow-trace.json")
+        let trace_html = std.path.join(out_dir, "flow-trace.html")
+        assert(std.sys.Fs.exists(trace_json) ?? false)
+        assert(std.sys.Fs.exists(trace_html) ?? false)
+        cleanup_dir(out_dir)
+    }
+}
+
+// =============================================================================
+// 6. crawl_app
+// =============================================================================
+
+test "crawl_app dismisses OS alerts, recovers unexpected exits, skips destructive buttons, and builds graph" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let m = iosmux.drivers.mock.MockDriver.new("crawl-dev", .X86Sim)
+        m.push_rgb(make_textured_rgb(64u32, 64u32, 5u8))
+        m.push_rgb(make_textured_rgb(64u32, 64u32, 95u8))
+
+        // Snap 1: SpringBoard permission alert -> dismissed automatically
+        m.push_ax(make_snap("com.apple.springboard", [
+            make_node("@e1", "Alert", "Allow Notifications", 40.0f32, 240.0f32, 310.0f32, 180.0f32, false),
+            make_node("@e2", "Button", "Allow", 180.0f32, 360.0f32, 120.0f32, 48.0f32, true),
+        ]))
+        // Snap 2: Unexpected exit to Safari -> re-opens target bundle
+        m.push_ax(make_snap("com.apple.mobilesafari", [
+            make_node("@e1", "Button", "Reload", 20.0f32, 100.0f32, 100.0f32, 48.0f32, true),
+        ]))
+        // Snap 3: Home screen (S1) with safe "Settings" + destructive "Delete Account"
+        m.push_ax(make_snap("com.example.app", [
+            make_node("@e1", "Heading", "Home", 20.0f32, 60.0f32, 200.0f32, 44.0f32, false),
+            make_node("@e2", "Button", "Delete Account", 20.0f32, 140.0f32, 200.0f32, 48.0f32, true),
+            make_node("@e3", "Button", "Settings", 20.0f32, 220.0f32, 200.0f32, 48.0f32, true),
+        ]))
+        // Snap 4 (post-tap check) & Snap 5 (new screen S2): Settings screen with Back button
+        let settings_snap = make_snap("com.example.app", [
+            make_node("@e1", "Heading", "Settings", 20.0f32, 60.0f32, 200.0f32, 44.0f32, false),
+            make_node("@e2", "Button", "Back", 20.0f32, 140.0f32, 100.0f32, 48.0f32, true),
+        ])
+        m.push_ax(settings_snap.clone())
+        m.push_ax(settings_snap)
+
+        let pid = iosmux.sys.getpid()
+        let ts = iosmux.sys.now_realtime_ns()
+        let out_dir = std.path.join(std.sys.temp_dir(), "iosmux-drivers-crawl-test-$pid-$ts")
+
+        let opts = iosmux.core.crawler.CrawlOptions {
+            bundle_id: "com.example.app",
+            out_dir: out_dir.clone(),
+            max_steps: 3u64,
+            max_screens: 4u64,
+            settle_secs: 1u32,
+            dhash_dup_threshold: 4u32,
+            save_som: true,
+            check_contrast: false,
+            allow_destructive: false,
+        }
+
+        let drv = iosmux.drivers.Driver.from_mock(m)
+        let report = iosmux.drivers.ops.crawl_app(mut drv, opts)?
+
+        assert(report.alerts_dismissed == 1u64)
+        assert(report.unexpected_exits == 1u64)
+        assert(report.unique_screens == 2u64)
+        assert(report.mermaid_graph.contains("flowchart LR"))
+        assert(report.mermaid_graph.contains("Settings"))
+        assert(!report.mermaid_graph.contains("Delete Account"))
+        assert(std.sys.Fs.exists(std.path.join(out_dir, "crawl-graph.mmd")) ?? false)
+        assert(std.sys.Fs.exists(std.path.join(out_dir, "crawl-report.json")) ?? false)
+        cleanup_dir(out_dir)
+    }
+}
+
+// =============================================================================
+// 7. shrink_flow_on_driver (ddmin reduction)
+// =============================================================================
+
+test "shrink_flow_on_driver minimizes a failing flow to prefix plus failing step" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let m = iosmux.drivers.mock.MockDriver.new("shrink-dev", .X86Sim)
+        m.push_ax(make_snap("com.example.app", [
+            make_node("@e1", "Button", "Present", 20.0f32, 120.0f32, 140.0f32, 48.0f32, true),
+        ]))
+
+        let spec = iosmux.core.flow.FlowSpec {
+            name: "flaky-checkout",
+            bundle_id: .Some("com.example.app"),
+            vars: Map.new<str, str>(),
+            steps: [
+                iosmux.core.flow.FlowStep { op: "open" },
+                iosmux.core.flow.FlowStep { op: "scroll", direction: .Some("down") },
+                iosmux.core.flow.FlowStep { op: "clipboard_set", text: .Some("noise-1") },
+                iosmux.core.flow.FlowStep { op: "assert", contains: ["MissingBanner"] },
+                iosmux.core.flow.FlowStep { op: "clipboard_set", text: .Some("noise-2") },
+                iosmux.core.flow.FlowStep { op: "key", key: .Some("enter") },
+            ],
+        }
+
+        let opts = iosmux.core.shrink.ShrinkOptions {
+            keep_prefix: 1u64,
+            max_attempts: 25u64,
+            reset_bundle_id: .Some("com.example.app"),
+        }
+
+        let drv = iosmux.drivers.Driver.from_mock(m)
+        let report = iosmux.drivers.ops.shrink_flow_on_driver(
+            mut drv,
+            spec,
+            Map.new<str, str>(),
+            opts,
+        )
+
+        assert(report.still_fails)
+        assert(report.original_steps == 6u64)
+        assert(report.minimal_steps == 2u64)
+        assert(report.kept_indices.len() == 2u64)
+        assert(report.kept_indices[0u64] == 0u64)
+        assert(report.kept_indices[1u64] == 3u64)
+        assert(report.minimal_flow.steps[0u64].op == "open")
+        assert(report.minimal_flow.steps[1u64].op == "assert")
+        assert(report.minimal_toml.contains("MissingBanner"))
+    }
+}
+
+// =============================================================================
+// 8. measure_cold_launch (TTID & TTFD)
+// =============================================================================
+
+test "measure_cold_launch computes TTID and TTFD from scripted RGB frames" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let m = iosmux.drivers.mock.MockDriver.new("launch-dev", .X86Sim)
+        // Run 1: baseline -> blank splash -> initial display -> settled display
+        let base = make_solid_rgb(32u32, 32u32, 10u8, 10u8, 10u8)
+        let splash = make_solid_rgb(32u32, 32u32, 250u8, 250u8, 250u8)
+        let content = make_textured_rgb(32u32, 32u32, 25u8)
+        m.push_rgb(base.clone())
+        m.push_rgb(splash)
+        m.push_rgb(content.clone())
+        m.push_rgb(content.clone())
+        // Run 2: baseline -> immediate content -> settled content
+        m.push_rgb(base)
+        m.push_rgb(content.clone())
+        m.push_rgb(content)
+
+        let opts = iosmux.drivers.ops.ColdLaunchOptions {
+            runs: 2u64,
+            timeout_secs: 5u64,
+            settle_pause_ms: 0u64,
+            poll_interval_ms: 0u64,
+            quiet_window_ms: 0u64,
+        }
+        let drv = iosmux.drivers.Driver.from_mock(m)
+        let rep = iosmux.drivers.ops.measure_cold_launch(mut drv, "com.example.app", opts)?
+
+        assert(rep.device_id == "launch-dev")
+        assert(rep.bundle_id == "com.example.app")
+        assert(rep.runs == 2u64)
+        assert(rep.samples.len() == 2u64)
+        assert(!rep.samples[0u64].timed_out)
+        assert(!rep.samples[1u64].timed_out)
+        assert(rep.ttid_p50_ms is .Some(_))
+        assert(rep.ttfd_p50_ms is .Some(_))
+    }
+}
+
+// =============================================================================
+// 9. capture_telemetry_snapshot
+// =============================================================================
+
+test "capture_telemetry_snapshot aggregates network errors, crashes, FPS, AX audit, and screen health" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let m = iosmux.drivers.mock.MockDriver.new("tel-dev", .X86Sim)
+        m.rgb_frame = .Some(make_solid_rgb(32u32, 32u32, 255u8, 255u8, 255u8))
+        m.network_val = .Some(iosmux.core.json_obj([
+            ("entries", iosmux.core.json_arr([
+                iosmux.core.json_obj([("status", std.json.Value.from_u64(200u64))]),
+                iosmux.core.json_obj([("status", std.json.Value.from_u64(503u64))]),
+                iosmux.core.json_obj([("status", std.json.Value.from_u64(404u64))]),
+            ])),
+        ]))
+        // Interactive button with empty label triggers a11y error.
+        m.push_ax(make_snap("com.example.app", [
+            make_node("@e1", "Button", "", 20.0f32, 120.0f32, 48.0f32, 48.0f32, true),
+        ]))
+
+        let drv = iosmux.drivers.Driver.from_mock(m)
+        let snap = iosmux.drivers.ops.capture_telemetry_snapshot_with_fps(
+            mut drv,
+            .Some("com.example.app"),
+            1.0,
+        )
+
+        assert(snap.device_id == "tel-dev")
+        assert(snap.bundle_id == .Some("com.example.app"))
+        assert(snap.network_http_errors == 2u64)
+        assert(snap.fps is .Some(_))
+        assert(snap.screen_health is .Some(_))
+        if snap.screen_health is .Some(sh) {
+            assert(sh.likely_blank)
+        }
+        assert(snap.a11y_audit is .Some(_))
+        if snap.a11y_audit is .Some(aud) {
+            assert(aud.error_count >= 1u64)
+        }
+        assert(!snap.alerts.is_empty())
+    }
+}
+
+// =============================================================================
+// 10. build_drivers & run_doctor_reports
+// =============================================================================
+
+test "build_drivers constructs all driver variants, filters disabled, and run_doctor_reports catches errors" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let cfg = iosmux.core.IosmuxConfig {
+            hosts: Map.new<str, iosmux.core.HostConfig>(),
+            devices: [
+                iosmux.core.DeviceConfig { id: "d-sim", driver: "sim", kind: .IphoneSim, enabled: true },
+                iosmux.core.DeviceConfig { id: "d-x86", driver: "x86sim", kind: .X86Sim, enabled: true },
+                iosmux.core.DeviceConfig { id: "d-usb", driver: "usb", kind: .PhysicalIphone, enabled: false },
+                iosmux.core.DeviceConfig { id: "d-vph", driver: "vphone", kind: .Vphone, enabled: true },
+                iosmux.core.DeviceConfig { id: "d-flt", driver: "fleet", kind: .X86Sim, enabled: true },
+                iosmux.core.DeviceConfig { id: "d-mock", driver: "mock", kind: .X86Sim, enabled: true },
+            ],
+        }
+
+        let enabled_only = iosmux.drivers.build_drivers(cfg, false)?
+        assert(enabled_only.len() == 5u64)
+
+        let all_devs = iosmux.drivers.build_drivers(cfg, true)?
+        assert(all_devs.len() == 6u64)
+
+        // Unknown driver fails with IosmuxError.Config.
+        let bad_dev = iosmux.core.DeviceConfig { id: "d-bad", driver: "unknown_kind", kind: .X86Sim }
+        let bad_failed = try {
+            let _ = iosmux.drivers.build_driver(bad_dev, cfg)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.Config { msg } => msg.contains("unknown driver")
+            _ => false
+        }
+        assert(bad_failed)
+
+        // run_doctor_reports converts failing drivers into Unavailable reports without aborting.
+        let ok_m = iosmux.drivers.mock.MockDriver.new("doc-ok", .X86Sim)
+        let fail_m = iosmux.drivers.mock.MockDriver.new("doc-fail", .IphoneSim)
+        fail_m.set_fail("health_check", "timeout:host unreachable")
+
+        let drvs: Vec<iosmux.drivers.Driver> = [
+            iosmux.drivers.Driver.from_mock(ok_m),
+            iosmux.drivers.Driver.from_mock(fail_m),
+        ]
+        let reports = iosmux.drivers.run_doctor_reports(mut drvs)
+        assert(reports.len() == 2u64)
+        assert(reports[0u64].device_id == "doc-ok")
+        assert(reports[0u64].status == iosmux.core.HealthStatus.Ready)
+        assert(reports[1u64].device_id == "doc-fail")
+        assert(reports[1u64].status == iosmux.core.HealthStatus.Unavailable)
+        assert(reports[1u64].summary.contains("timed out"))
+    }
+}

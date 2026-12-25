@@ -1,0 +1,91 @@
+namespace iosmux.core.base64
+
+/// RFC 4648 standard base64 encoder (uses Blood std.enc.base64_str).
+pub fn encode(input: [u8]) -> str {
+    if input.len == 0u64 { return "" }
+    std.enc.base64_str(input, std.enc.Base64.Standard)
+}
+
+/// Strict RFC 4648 base64 decoder that ignores ASCII whitespace and rejects midstream padding.
+pub fn decode(input: str) -> Vec<u8> fails { iosmux.core.IosmuxError } {
+    let bs: [u8] = input
+    let out: Vec<u8> = Vec.with_capacity<u8>((bs.len / 4u64) * 3u64)
+    let c0: u8 = 0u8
+    let c1: u8 = 0u8
+    let c2: u8 = 0u8
+    let c3: u8 = 0u8
+    let chunk_len: u64 = 0u64
+    let total_non_ws: u64 = 0u64
+    let saw_pad: bool = false
+
+    for b in bs {
+        if iosmux.core.is_ascii_ws(b) {
+            continue
+        }
+        if saw_pad {
+            fail iosmux.core.IosmuxError.Parse {
+                context: "base64",
+                detail: "unexpected base64 data after padding",
+            }
+        }
+        let v: u8 = if b == 61u8 {
+            255u8
+        } else if b >= 65u8 && b <= 90u8 {
+            b - 65u8
+        } else if b >= 97u8 && b <= 122u8 {
+            b - 97u8 + 26u8
+        } else if b >= 48u8 && b <= 57u8 {
+            b - 48u8 + 52u8
+        } else if b == 43u8 {
+            62u8
+        } else if b == 47u8 {
+            63u8
+        } else {
+            let hx = iosmux.core.hex_u8_2(b)
+            fail iosmux.core.IosmuxError.Parse {
+                context: "base64",
+                detail: "invalid base64 byte: 0x$hx",
+            }
+        }
+
+        if chunk_len == 0u64 { c0 = v }
+        else if chunk_len == 1u64 { c1 = v }
+        else if chunk_len == 2u64 { c2 = v }
+        else { c3 = v }
+        chunk_len = chunk_len + 1u64
+        total_non_ws = total_non_ws + 1u64
+
+        if chunk_len == 4u64 {
+            if c0 == 255u8 || c1 == 255u8 || (c2 == 255u8 && c3 != 255u8) {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "base64",
+                    detail: "unexpected base64 padding",
+                }
+            }
+            if c2 == 255u8 || c3 == 255u8 {
+                saw_pad = true
+            }
+            let a = c0.to_u32()
+            let bv = c1.to_u32()
+            let cv = if c2 == 255u8 { 0u32 } else { c2.to_u32() }
+            let dv = if c3 == 255u8 { 0u32 } else { c3.to_u32() }
+            let triple = (a << 18u32) | (bv << 12u32) | (cv << 6u32) | dv
+            out.push(((triple >> 16u32) & 0xffu32).to_u8())
+            if c2 != 255u8 {
+                out.push(((triple >> 8u32) & 0xffu32).to_u8())
+            }
+            if c3 != 255u8 {
+                out.push((triple & 0xffu32).to_u8())
+            }
+            chunk_len = 0u64
+        }
+    }
+
+    if chunk_len != 0u64 {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "base64",
+            detail: "invalid base64 length: $total_non_ws",
+        }
+    }
+    out
+}

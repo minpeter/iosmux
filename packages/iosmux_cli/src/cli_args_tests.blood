@@ -1,0 +1,494 @@
+namespace iosmux.cli.args_tests
+
+test "version and help outcomes match crate metadata" {
+    let v1 = iosmux.cli.args.parse_cli(["iosmux", "--version"])
+    match v1 {
+        .Version { text } => assert(text == "iosmux 0.14.0"),
+        _ => assert(false),
+    }
+
+    let v2 = iosmux.cli.args.parse_cli(["-V"])
+    match v2 {
+        .Version { text } => assert(text == "iosmux 0.14.0"),
+        _ => assert(false),
+    }
+
+    let h_root = iosmux.cli.args.parse_cli(["--help"])
+    match h_root {
+        .Help { text } => {
+            assert(text.contains("Usage: iosmux"))
+            assert(text.contains("devices"))
+            assert(text.contains("mcp"))
+            assert(text.contains("ui"))
+        }
+        _ => assert(false),
+    }
+
+    let h_sub = iosmux.cli.args.parse_cli(["mcp", "--help"])
+    match h_sub {
+        .Help { text } => {
+            assert(text.contains("Usage: iosmux mcp"))
+            assert(text.contains("--profile"))
+            assert(text.contains("--http"))
+        }
+        _ => assert(false),
+    }
+
+    let h_word = iosmux.cli.args.parse_cli(["help", "diff"])
+    match h_word {
+        .Help { text } => {
+            assert(text.contains("Usage: iosmux diff"))
+            assert(text.contains("--tolerance"))
+        }
+        _ => assert(false),
+    }
+}
+
+test "global flags and devices --all" {
+    let out = iosmux.cli.args.parse_cli([
+        "iosmux",
+        "--config",
+        "/tmp/custom.toml",
+        "--json",
+        "devices",
+        "--all",
+    ])
+    match out {
+        .Ok { cli } => {
+            assert(cli.config == .Some("/tmp/custom.toml"))
+            assert(cli.json)
+            assert(cli.command == .Devices { all: true })
+        }
+        _ => assert(false),
+    }
+
+    // Global flags placed after subcommand should also be accepted.
+    let out2 = iosmux.cli.args.parse_cli(["devices", "-c", "local.toml", "--json"])
+    match out2 {
+        .Ok { cli } => {
+            assert(cli.config == .Some("local.toml"))
+            assert(cli.json)
+            assert(cli.command == .Devices { all: false })
+        }
+        _ => assert(false),
+    }
+}
+
+test "route with csv form-factors and driver overrides" {
+    let out = iosmux.cli.args.parse_cli([
+        "route",
+        "App.ipa",
+        "--form-factors",
+        "iphone,ipad",
+        "--driver",
+        "x86sim-local,sim-iphone",
+        "--require-native-ax",
+        "--live",
+    ])
+    match out {
+        .Ok { cli } => {
+            match cli.command {
+                .Route { target, form_factors, driver_override, require_native_ax, live } => {
+                    assert(target == "App.ipa")
+                    assert(form_factors == ["iphone", "ipad"])
+                    assert(driver_override == ["x86sim-local", "sim-iphone"])
+                    assert(require_native_ax)
+                    assert(live)
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+}
+
+test "mcp with profile, tool-groups, http, and bearer token env" {
+    let out = iosmux.cli.args.parse_cli([
+        "mcp",
+        "--profile",
+        "agent",
+        "--tool-groups",
+        "core,qa",
+        "--http",
+        "127.0.0.1:8931",
+        "--bearer-token-env",
+        "IOSMUX_TOKEN",
+        "--record",
+        "/tmp/session.jsonl",
+        "--session-idle-timeout-secs",
+        "900",
+    ])
+    match out {
+        .Ok { cli } => {
+            match cli.command {
+                .Mcp { args } => {
+                    assert(args.profile == "agent")
+                    assert(args.tool_groups == ["core", "qa"])
+                    assert(args.http == .Some("127.0.0.1:8931"))
+                    assert(args.bearer_token_env == .Some("IOSMUX_TOKEN"))
+                    assert(args.record == .Some("/tmp/session.jsonl"))
+                    assert(args.session_idle_timeout_secs == 900u64)
+                    assert(!args.allow_insecure_remote)
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+}
+
+test "diff with masks, tolerance, threshold, and flags" {
+    let out = iosmux.cli.args.parse_cli([
+        "diff",
+        "base.png",
+        "curr.png",
+        "--diff-out",
+        "delta.png",
+        "--tolerance",
+        "12",
+        "--threshold",
+        "0.5",
+        "--no-mask-status-bar",
+        "--mask",
+        "0,0,100,40",
+        "--mask",
+        "10,20,30,40",
+        "--resize-to-baseline",
+    ])
+    match out {
+        .Ok { cli } => {
+            match cli.command {
+                .Diff {
+                    baseline,
+                    current,
+                    diff_out,
+                    tolerance,
+                    threshold,
+                    no_mask_status_bar,
+                    masks,
+                    resize_to_baseline,
+                } => {
+                    assert(baseline == "base.png")
+                    assert(current == "curr.png")
+                    assert(diff_out == .Some("delta.png"))
+                    assert(tolerance == 12u8)
+                    assert(threshold == 0.5)
+                    assert(no_mask_status_bar)
+                    assert(masks == ["0,0,100,40", "10,20,30,40"])
+                    assert(resize_to_baseline)
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+}
+
+test "run flow and compile-flow parsing" {
+    let out = iosmux.cli.args.parse_cli([
+        "run",
+        "x86sim-local,sim-iphone",
+        "flows/login.toml",
+        "--var",
+        "USER=alice",
+        "--var",
+        "ENV=staging",
+        "--artifacts",
+        "./out-art",
+        "--junit",
+        "./junit.xml",
+    ])
+    match out {
+        .Ok { cli } => {
+            match cli.command {
+                .Run { device_id, flow, vars, artifacts, junit } => {
+                    assert(device_id == "x86sim-local,sim-iphone")
+                    assert(flow == "flows/login.toml")
+                    assert(vars == ["USER=alice", "ENV=staging"])
+                    assert(artifacts == .Some("./out-art"))
+                    assert(junit == .Some("./junit.xml"))
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+
+    let cf = iosmux.cli.args.parse_cli([
+        "compile-flow",
+        "session.jsonl",
+        "--name",
+        "checkout",
+        "--out",
+        "checkout.toml",
+    ])
+    match cf {
+        .Ok { cli } => {
+            assert(cli.command == .CompileFlow {
+                session: "session.jsonl",
+                name: .Some("checkout"),
+                out: .Some("checkout.toml"),
+            })
+        }
+        _ => assert(false),
+    }
+}
+
+test "maestro import and export" {
+    let imp = iosmux.cli.args.parse_cli(["maestro", "import", "login.yaml", "-o", "login.toml"])
+    match imp {
+        .Ok { cli } => {
+            assert(cli.command == .Maestro {
+                action: .Import { input_yaml: "login.yaml", out: .Some("login.toml") },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let exp = iosmux.cli.args.parse_cli(["maestro", "export", "login.toml"])
+    match exp {
+        .Ok { cli } => {
+            assert(cli.command == .Maestro {
+                action: .Export { input_flow: "login.toml", out: .None },
+            })
+        }
+        _ => assert(false),
+    }
+}
+
+test "exec nested actions and global wait-lease flag" {
+    let tap = iosmux.cli.args.parse_cli([
+        "exec",
+        "x86sim-local",
+        "--wait-lease",
+        "30",
+        "tap",
+        "120.5",
+        "340.0",
+    ])
+    match tap {
+        .Ok { cli } => {
+            match cli.command {
+                .Exec { device_id, wait_lease, action, .. } => {
+                    assert(device_id == "x86sim-local")
+                    assert(wait_lease == 30u64)
+                    assert(action == .Tap { x: 120.5f32, y: 340.0f32 })
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+
+    let ax = iosmux.cli.args.parse_cli([
+        "exec",
+        "sim-iphone",
+        "ax",
+        "--interactive",
+        "--limit",
+        "100",
+        "--wait-lease",
+        "15",
+    ])
+    match ax {
+        .Ok { cli } => {
+            match cli.command {
+                .Exec { device_id, wait_lease, action, .. } => {
+                    assert(device_id == "sim-iphone")
+                    assert(wait_lease == 15u64)
+                    assert(action == .Ax {
+                        all: false,
+                        limit: 100u64,
+                        interactive: true,
+                        split_detail: false,
+                    })
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+
+    let scroll = iosmux.cli.args.parse_cli(["exec", "sim-iphone", "scroll", "down", "--ratio", "0.7"])
+    match scroll {
+        .Ok { cli } => {
+            match cli.command {
+                .Exec { action, .. } => {
+                    assert(action == .Scroll { direction: .Down, ratio: 0.7f32 })
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+
+    let a11y = iosmux.cli.args.parse_cli([
+        "exec",
+        "sim-iphone",
+        "a11y",
+        "--reduce-motion",
+        "true",
+        "--increase-contrast=false",
+    ])
+    match a11y {
+        .Ok { cli } => {
+            match cli.command {
+                .Exec { action, .. } => {
+                    assert(action == .A11y {
+                        increase_contrast: .Some(false),
+                        reduce_transparency: .None,
+                        reduce_motion: .Some(true),
+                    })
+                }
+                _ => assert(false),
+            }
+        }
+        _ => assert(false),
+    }
+}
+
+test "host, farm, x86sim, qa, ui, and usage subcommands" {
+    let h = iosmux.cli.args.parse_cli(["host", "snapshot", "macbox", "clean-v1"])
+    match h {
+        .Ok { cli } => assert(cli.command == .Host { action: .Snapshot { host: "macbox", name: "clean-v1" } }),
+        _ => assert(false),
+    }
+
+    let f = iosmux.cli.args.parse_cli([
+        "farm",
+        "uhubctl",
+        "--ssh-host",
+        "pi-farm",
+        "cycle",
+        "1-1",
+        "2",
+        "--delay",
+        "4",
+    ])
+    match f {
+        .Ok { cli } => {
+            assert(cli.command == .Farm {
+                action: .Uhubctl {
+                    ssh_host: .Some("pi-farm"),
+                    action: .Cycle { location: "1-1", port: 2u8, delay: 4u8 },
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let xpool = iosmux.cli.args.parse_cli([
+        "x86sim",
+        "pool",
+        "--pool",
+        "ci",
+        "take",
+        "--ttl",
+        "600",
+        "--needs",
+        "pasteboard,keychain",
+    ])
+    match xpool {
+        .Ok { cli } => {
+            assert(cli.command == .X86sim {
+                action: .Pool {
+                    pool: "ci",
+                    binary: .None,
+                    action: .Take {
+                        ttl: 600u64,
+                        reset: "apps",
+                        needs: ["pasteboard", "keychain"],
+                    },
+                },
+            })
+        }
+        _ => assert(false),
+    }
+
+    let qa = iosmux.cli.args.parse_cli(["qa", "pilot-manifest.json", "--fix", "--no-backup"])
+    match qa {
+        .Ok { cli } => assert(cli.command == .Qa { manifest: "pilot-manifest.json", fix: true, no_backup: true }),
+        _ => assert(false),
+    }
+
+    let ui = iosmux.cli.args.parse_cli([
+        "ui",
+        "--bind",
+        "0.0.0.0",
+        "--port",
+        "8088",
+        "--bearer-token-env",
+        "UI_TOKEN",
+        "--allowed-host",
+        "ui.internal,iosmux.internal",
+    ])
+    match ui {
+        .Ok { cli } => {
+            assert(cli.command == .Ui {
+                bind: "0.0.0.0",
+                port: 8088u16,
+                bearer_token_env: .Some("UI_TOKEN"),
+                allow_insecure_remote: false,
+                allowed_hosts: ["ui.internal", "iosmux.internal"],
+            })
+        }
+        _ => assert(false),
+    }
+
+    let usage = iosmux.cli.args.parse_cli(["usage", "--dir", "/a", "--dir", "/b", "--days", "30"])
+    match usage {
+        .Ok { cli } => assert(cli.command == .Usage { dirs: ["/a", "/b"], days: 30u32 }),
+        _ => assert(false),
+    }
+}
+
+test "ui_assets HTTP parsing, security middleware, SSE framing, and SPA HTML" {
+    let raw_get = "GET /api/overview?refresh=1&ecosystem=0 HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n"
+    let .Some(req) = iosmux.cli.ui_assets.parse_http_request(raw_get) else {
+        assert(false)
+        return
+    }
+    assert(req.method == "GET")
+    assert(req.path == "/api/overview")
+    assert((req.query.get("refresh") ?? "") == "1")
+    assert((req.query.get("ecosystem") ?? "") == "0")
+
+    let policy = iosmux.cli.ui_assets.UiSecurityPolicy {
+        loopback_bind: true,
+        bearer_token: .None,
+        allowed_hosts: [],
+    }
+    assert(iosmux.cli.ui_assets.check_request_security(policy, req) is .None)
+
+    let evil_raw = "POST /api/leases/release HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    let .Some(evil_req) = iosmux.cli.ui_assets.parse_http_request(evil_raw) else {
+        assert(false)
+        return
+    }
+    let .Some(err_bytes) = iosmux.cli.ui_assets.check_request_security(policy, evil_req) else {
+        assert(false)
+        return
+    }
+    let err_str = try { std.text.from_utf8(err_bytes)? } catch { std.Malformed { .. } => "" }
+    assert(err_str.starts_with("HTTP/1.1 403 Forbidden"))
+
+    let sse = iosmux.cli.ui_assets.format_sse_event(.Some("overview"), "line1\nline2", .Some("42"), .Some(3000u64))
+    assert(sse == "id: 42\nevent: overview\nretry: 3000\ndata: line1\ndata: line2\n\n")
+
+    let html = iosmux.cli.ui_assets.index_html()
+    assert(html.starts_with("<!doctype html>"))
+    assert(html.contains("<title>iosmux · Mission Control</title>"))
+    assert(html.contains("stroke=\"#9cc3ea\""))
+    assert(html.ends_with("</html>\n"))
+}
+
+test "error outcomes for invalid arguments" {
+    let unknown = iosmux.cli.args.parse_cli(["not-a-command"])
+    assert(unknown is .Error { .. })
+
+    let bad_dir = iosmux.cli.args.parse_cli(["exec", "sim-1", "scroll", "diagonal"])
+    assert(bad_dir is .Error { .. })
+
+    let missing_host = iosmux.cli.args.parse_cli(["build", "--cmd", "xcodebuild"])
+    assert(missing_host is .Error { .. })
+}

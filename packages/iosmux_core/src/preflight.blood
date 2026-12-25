@@ -1,0 +1,1378 @@
+namespace iosmux.core.preflight
+
+// Fast, zero-network local host, kernel, runtime-drift, and toolchain preflight checks
+// surfaced by `iosmux doctor` (CLI + MCP).
+//
+// All evaluation logic operates on a pure `HostPreflightProbe` snapshot so every threshold,
+// OS branch, and remediation hint is deterministically unit-testable without mutating host state.
+
+/// Recommended minimum Linux `fs.inotify.max_user_instances` for concurrent `x86sim` pools
+/// (each booted simulator uses ~52-70 instances; default 1024 hits `EMFILE` around 17-20 devices).
+pub const MIN_RECOMMENDED_INOTIFY_INSTANCES: u64 = 4096u64
+
+/// Recommended target value suggested in remediation commands for `fs.inotify.max_user_instances`.
+pub const TARGET_INOTIFY_INSTANCES: u64 = 8192u64
+
+/// Recommended minimum Linux `fs.inotify.max_user_watches` for concurrent simulators & build watchers.
+pub const MIN_RECOMMENDED_INOTIFY_WATCHES: u64 = 65536u64
+
+/// Minimum elapsed age (seconds) before an `x86sim-<pid>.scope` with no guest boot process
+/// (`launchd_sim` / `SpringBoard` / `Carousel` / `PineBoard`) is classified as stuck starting.
+pub const STUCK_X86SIM_BOOT_SECS: u64 = 600u64
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PreflightCategory {
+    HostKernel,
+    Runtime,
+    Toolchain,
+}
+
+/// Criticality of a preflight requirement for the active configuration and local OS.
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PreflightSeverity {
+    /// Required by active configured drivers or host transport (failure breaks configured lanes).
+    Required,
+    /// Recommended for full local capability, scale, or performance.
+    Recommended,
+    /// Optional companion CLI (missing degrades only optional subcommands).
+    Optional,
+}
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PreflightStatus {
+    Ok,
+    Warn,
+    Missing,
+}
+
+@derive(std.Eq, std.Json)
+pub struct PreflightCheck {
+    pub id: str,
+    pub category: PreflightCategory,
+    pub severity: PreflightSeverity,
+    pub status: PreflightStatus,
+    pub current: str,
+    pub requirement: str,
+    @std.Json(omit_empty: true)
+    pub impact: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub remediation: Option<str> = .None,
+    /// Optional ecosystem tool ID suitable for `iosmux doctor --fix --tools <id> --apply`.
+    @std.Json(omit_empty: true)
+    pub fix_tool_id: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Json)
+pub struct RunningX86SimProcess {
+    pub pid: u32,
+    /// `"serve"` or `"sim"`
+    pub role: str,
+    pub version: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct LinuxSwapSummary {
+    pub total_kb: u64 = 0u64,
+    pub zram_kb: u64 = 0u64,
+    pub zram_devices: u64 = 0u64,
+}
+
+pub fn LinuxSwapSummary.default() -> LinuxSwapSummary {
+    LinuxSwapSummary {}
+}
+
+/// Snapshot of a Linux systemd user `x86sim-<pid>.scope` inside `x86sim.slice`.
+@derive(std.Eq, std.Json)
+pub struct X86SimScopeInspection {
+    /// systemd scope unit name (e.g. `"x86sim-1247729.scope"`).
+    pub scope_name: str,
+    /// Numeric launcher PID encoded in the scope unit name.
+    pub scope_pid: u32,
+    /// Live process count reported in `cgroup.procs`.
+    pub proc_count: u64,
+    /// True if any process inside the scope is an `x86sim` launcher or `darling` host runtime.
+    pub has_runtime_proc: bool,
+    /// True if guest boot progressed to `launchd_sim` or the OS shell (`SpringBoard`/`Carousel`/`PineBoard`).
+    pub has_guest_boot_proc: bool,
+    /// Wall-clock age in seconds of the launcher process (populated when checking stuck-starting scopes).
+    @std.Json(omit_empty: true)
+    pub launcher_age_secs: Option<u64> = .None,
+    /// Up to 4 distinct process `comm` names sampled from the scope for concise diagnostics.
+    @std.Json(omit_empty: true)
+    pub sample_comms: Vec<str> = [],
+}
+
+/// True when the scope still holds live stray process(es) (e.g. `sleep`) but no `x86sim`/`darling` runtime.
+pub fn X86SimScopeInspection.is_orphan(s: X86SimScopeInspection) -> bool {
+    s.proc_count > 0u64 && !s.has_runtime_proc
+}
+
+/// True when `x86sim`/`darling` runtime is alive for >= `STUCK_X86SIM_BOOT_SECS` without guest `launchd_sim`.
+pub fn X86SimScopeInspection.is_stuck_starting(s: X86SimScopeInspection) -> bool {
+    if !s.has_runtime_proc || s.has_guest_boot_proc {
+        return false
+    }
+    match s.launcher_age_secs {
+        .Some(age) => age >= STUCK_X86SIM_BOOT_SECS,
+        .None => false,
+    }
+}
+
+/// Non-auto host/kernel/runtime remediation step surfaced alongside `iosmux doctor --fix`.
+@derive(std.Eq, std.Json)
+pub struct HostRemediationAction {
+    pub check_id: str,
+    pub category: PreflightCategory,
+    pub severity: PreflightSeverity,
+    pub status: PreflightStatus,
+    pub summary: str,
+    pub remediation: str,
+}
+
+/// Pure data snapshot collected from the local host and fed into `evaluate_host_preflight`.
+pub struct HostPreflightProbe {
+    pub host_os: str = "",
+    pub host_arch: str = "",
+    pub memory: Option<iosmux.core.sim_guard.HostMemorySnapshot> = .None,
+    pub inotify_max_user_instances: Option<u64> = .None,
+    pub inotify_max_user_watches: Option<u64> = .None,
+    pub udmabuf_rw: Option<bool> = .None,
+    pub kvm_rw: Option<bool> = .None,
+    pub swaps: Option<LinuxSwapSummary> = .None,
+    pub x86sim_installed_version: Option<iosmux.core.x86sim_version.X86SimVersion> = .None,
+    pub running_x86sim_processes: Vec<RunningX86SimProcess> = [],
+    pub x86sim_scopes: Vec<X86SimScopeInspection> = [],
+    pub binaries: Map<str, Option<str>> = Map.new<str, Option<str>>(),
+}
+
+pub fn HostPreflightProbe.default() -> HostPreflightProbe {
+    HostPreflightProbe {}
+}
+
+@derive(std.Eq, std.Json)
+pub struct HostPreflightReport {
+    pub host_os: str,
+    pub host_arch: str,
+    pub ok_count: u64,
+    pub warn_count: u64,
+    pub missing_count: u64,
+    pub required_failures: u64,
+    pub recommended_issues: u64,
+    pub checks: Vec<PreflightCheck>,
+}
+
+/// True if any check reported `Warn` or `Missing`.
+pub fn HostPreflightReport.has_issues(r: HostPreflightReport) -> bool {
+    r.warn_count > 0u64 || r.missing_count > 0u64
+}
+
+/// True if any `Required` check reported `Warn` or `Missing`.
+pub fn HostPreflightReport.has_required_failures(r: HostPreflightReport) -> bool {
+    r.required_failures > 0u64
+}
+
+/// Tool IDs among missing checks that can be remediated via `iosmux doctor --fix --tools ...`.
+pub fn HostPreflightReport.missing_fixable_tool_ids(r: HostPreflightReport) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in r.checks {
+        if c.status == .Missing {
+            if c.fix_tool_id is .Some(id) {
+                out.push(id.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Manual host, kernel, runtime, and non-ecosystem remediation actions for `iosmux doctor --fix`.
+pub fn HostPreflightReport.host_remediation_actions(r: HostPreflightReport) -> Vec<HostRemediationAction> {
+    let out: Vec<HostRemediationAction> = []
+    for c in r.checks {
+        if c.status != .Ok && c.fix_tool_id is .None {
+            if c.remediation is .Some(rem) {
+                out.push(HostRemediationAction {
+                    check_id: c.id.clone(),
+                    category: c.category,
+                    severity: c.severity,
+                    status: c.status,
+                    summary: c.current.clone(),
+                    remediation: rem.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+// =============================================================================
+// Internal helpers
+// =============================================================================
+
+priv fn fmt_f64_1(v: f64) -> str {
+    if !std.f64.is_finite(v) {
+        return "0.0"
+    }
+    let neg = v < 0.0
+    let abs_v = if neg { 0.0 - v } else { v }
+    let scaled = ((abs_v * 10.0) + 0.5).to_u64()
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    let out: str = ""
+    if neg && scaled > 0u64 {
+        out.push("-")
+    }
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    std.text.push_u64(mut out, frac)
+    out
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    let max_u64 = 18446744073709551615u64
+    if a > max_u64 - b { max_u64 } else { a + b }
+}
+
+priv fn x86sim_version_lt(
+    a: iosmux.core.x86sim_version.X86SimVersion,
+    b: iosmux.core.x86sim_version.X86SimVersion,
+) -> bool {
+    if a.major != b.major { return a.major < b.major }
+    if a.minor != b.minor { return a.minor < b.minor }
+    if a.patch != b.patch { return a.patch < b.patch }
+    match (a.prerelease, b.prerelease) {
+        (.None, .None) => false,
+        (.None, .Some(_)) => false,
+        (.Some(_), .None) => true,
+        (.Some(pa), .Some(pb)) => pa < pb,
+    }
+}
+
+priv fn format_compact_duration(secs: u64) -> str {
+    if secs >= 3600u64 {
+        let h = secs / 3600u64
+        let m = (secs % 3600u64) / 60u64
+        return "${h}h${m}m"
+    }
+    if secs >= 60u64 {
+        let m = secs / 60u64
+        return "${m}m"
+    }
+    "${secs}s"
+}
+
+priv fn join_str(items: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(items[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sort_str_vec_dedup(mut items: Vec<str>) -> Vec<str> {
+    // Insertion sort (small list of binaries / version keys) + dedup
+    let i: u64 = 1u64
+    while i < items.len() {
+        let j = i
+        while j > 0u64 && items[j] < items[j - 1u64] {
+            let tmp = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+    let out: Vec<str> = []
+    for item in items {
+        if out.is_empty() || out[out.len() - 1u64] != item {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn sort_running_procs_by_pid(mut procs: Vec<RunningX86SimProcess>) {
+    let i: u64 = 1u64
+    while i < procs.len() {
+        let j = i
+        while j > 0u64 && procs[j].pid < procs[j - 1u64].pid {
+            let tmp = procs[j - 1u64].clone()
+            procs[j - 1u64] = procs[j].clone()
+            procs[j] = tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn sort_scopes_by_pid(mut scopes: Vec<X86SimScopeInspection>) {
+    let i: u64 = 1u64
+    while i < scopes.len() {
+        let j = i
+        while j > 0u64 && scopes[j].scope_pid < scopes[j - 1u64].scope_pid {
+            let tmp = scopes[j - 1u64].clone()
+            scopes[j - 1u64] = scopes[j].clone()
+            scopes[j] = tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lookup_binary(probe: HostPreflightProbe, name: str) -> Option<str> {
+    match probe.binaries.lookup(name) {
+        .Some(v) => v.clone(),
+        .None => .None,
+    }
+}
+
+// =============================================================================
+// Parsers & local Linux scanners
+// =============================================================================
+
+/// Parse Linux `/proc/swaps` content into total & `zram` swap capacity (in KiB).
+pub fn parse_linux_swaps(raw: str) -> LinuxSwapSummary {
+    let summary = LinuxSwapSummary.default()
+    let lines = raw.lines()
+    let idx: u64 = 0u64
+    for line in lines {
+        if idx == 0u64 {
+            idx = idx + 1u64
+            continue
+        }
+        idx = idx + 1u64
+        let parts = iosmux.core.split_whitespace(line)
+        if parts.len() < 3u64 {
+            continue
+        }
+        let filename = parts[0u64]
+        let size_kb = try { std.num.parse_u64(parts[2u64])? } catch { _ => continue }
+        summary.total_kb = saturating_add_u64(summary.total_kb, size_kb)
+        if filename.contains("/zram") {
+            summary.zram_kb = saturating_add_u64(summary.zram_kb, size_kb)
+            summary.zram_devices = saturating_add_u64(summary.zram_devices, 1u64)
+        }
+    }
+    summary
+}
+
+/// Extract version from an extracted `x86sim` launcher path such as
+/// `/home/u/.local/share/x86sim/app/0.18.0/tools/launcher/target/release/x86sim`.
+pub fn extract_x86sim_version_from_argv0(argv0: str) -> Option<str> {
+    let normalized = argv0.replace("\\", "/")
+    let fname = try { std.path.file_name(normalized)? } catch { _ => return .None }
+    if fname != "x86sim" {
+        return .None
+    }
+    let .Some(pair) = iosmux.core.split_once_str(normalized, "/x86sim/app/") else {
+        return .None
+    }
+    let after_app = pair.1
+    let ver_seg = match iosmux.core.split_once_str(after_app, "/") {
+        .Some(p) => p.0,
+        .None => after_app,
+    }
+    let .Some(parsed) = iosmux.core.x86sim_version.parse_x86sim_version(ver_seg) else {
+        return .None
+    }
+    .Some(std.text.show(parsed))
+}
+
+/// Parse a Linux `/proc/<pid>/cmdline` byte slice for top-level running `x86sim` launcher processes
+/// (`x86sim serve ...` or `x86sim ctl boot`). Helper daemons (`ctl simaudio`, `ctl jetsam`,
+/// `ctl mdnsresponder`) and non-`x86sim` processes return `.None`.
+pub fn parse_x86sim_proc_cmdline(pid: u32, raw_cmdline: [u8]) -> Option<RunningX86SimProcess> {
+    let args: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw_cmdline.len {
+        if i == raw_cmdline.len || raw_cmdline[i] == 0u8 {
+            if i > start {
+                args.push(std.text.from_utf8_lossy(raw_cmdline[start..i]))
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if args.is_empty() {
+        return .None
+    }
+    let .Some(version) = extract_x86sim_version_from_argv0(args[0u64]) else {
+        return .None
+    }
+    let arg1: Option<str> = if args.len() > 1u64 { .Some(args[1u64].clone()) } else { .None }
+    let arg2: Option<str> = if args.len() > 2u64 { .Some(args[2u64].clone()) } else { .None }
+    let role: str = match (arg1, arg2) {
+        (.Some("serve"), _) => "serve",
+        (.Some("ctl"), .Some("boot")) => {
+            if args.len() == 3u64 { "sim" } else { return .None }
+        },
+        _ => return .None,
+    }
+    .Some(RunningX86SimProcess {
+        pid,
+        role,
+        version,
+    })
+}
+
+/// Scan `/proc/<pid>/cmdline` on Linux for running top-level `x86sim` (`serve` / `ctl boot`) processes.
+pub fn scan_running_x86sim_processes() -> Vec<RunningX86SimProcess> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/proc")? } catch { _ => return [] }
+    let found: Vec<RunningX86SimProcess> = []
+    for entry in entries {
+        let pid = try { std.num.parse_u32(entry.name)? } catch { _ => continue }
+        let cmdline_path = "/proc/${entry.name}/cmdline"
+        let raw = try { std.sys.Fs.read(cmdline_path)? } catch { _ => continue }
+        if parse_x86sim_proc_cmdline(pid, raw) is .Some(proc_info) {
+            found.push(proc_info)
+        }
+    }
+    sort_running_procs_by_pid(mut found)
+    found
+}
+
+/// Extract numeric PID from a simulator scope name `x86sim-<pid>.scope`.
+/// Ignores shared infrastructure scopes such as `x86sim-mtlvk-*.scope` or `x86sim-serve-*.service`.
+pub fn parse_x86sim_scope_pid(scope_name: str) -> Option<u32> {
+    let .Some(no_prefix) = iosmux.core.strip_prefix_str(scope_name, "x86sim-") else {
+        return .None
+    }
+    let .Some(rest) = iosmux.core.strip_suffix_str(no_prefix, ".scope") else {
+        return .None
+    }
+    if rest.is_empty() {
+        return .None
+    }
+    let bs: [u8] = rest
+    for b in bs {
+        if !iosmux.core.is_ascii_digit(b) {
+            return .None
+        }
+    }
+    try { .Some(std.num.parse_u32(rest)?) } catch { _ => .None }
+}
+
+/// Compute elapsed wall-clock age in seconds for a Linux process from `/proc/<pid>/stat`,
+/// `/proc/uptime` seconds, and `CLK_TCK` ticks/sec.
+pub fn compute_process_age_secs(
+    proc_stat: str,
+    system_uptime_secs: f64,
+    clk_tck: u64,
+) -> Option<u64> {
+    if clk_tck == 0u64 || !std.f64.is_finite(system_uptime_secs) || system_uptime_secs < 0.0 {
+        return .None
+    }
+    // Field 2 `(comm)` can contain spaces or parentheses; fields after the LAST `')'` start at field 3 (state).
+    let .Some(pair) = iosmux.core.rsplit_once_byte(proc_stat, 41u8) else {
+        return .None
+    }
+    let fields = iosmux.core.split_whitespace(pair.1)
+    // Field 22 (`starttime`) is 0-indexed index 19 after field 2 (3 -> 0, ..., 22 -> 19).
+    if fields.len() <= 19u64 {
+        return .None
+    }
+    let start_ticks = try { std.num.parse_u64(fields[19u64])? } catch { _ => return .None }
+    let start_secs: f64 = start_ticks.to_f64() / clk_tck.to_f64()
+    if start_secs > system_uptime_secs {
+        return .Some(0u64)
+    }
+    .Some((system_uptime_secs - start_secs).to_u64())
+}
+
+priv fn read_linux_system_uptime_secs() -> Option<f64> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text("/proc/uptime")? } catch { _ => return .None }
+    let toks = iosmux.core.split_whitespace(raw)
+    if toks.is_empty() {
+        return .None
+    }
+    try { .Some(std.num.parse_f64(toks[0u64])?) } catch { _ => .None }
+}
+
+priv fn linux_clk_tck() -> u64 needs { iosmux.sys.Native } {
+    let val = iosmux.sys.clk_tck()
+    if val > 0i64 { val.to_u64() } else { 100u64 }
+}
+
+/// Scan Linux systemd user cgroup v2 `x86sim.slice` for active `x86sim-<pid>.scope` units,
+/// capturing orphan (stray non-runtime process) and stuck-starting (no `launchd_sim`) scopes.
+pub fn scan_x86sim_systemd_scopes() -> Vec<X86SimScopeInspection> needs { std.sys.Fs, iosmux.sys.Native } {
+    let uid = iosmux.sys.geteuid()
+    let slice_dir = "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/x86sim.slice"
+    let entries = try { std.sys.Fs.list(slice_dir)? } catch { _ => return [] }
+
+    let uptime_loaded = false
+    let uptime_val: Option<f64> = .None
+    let clk_tck = linux_clk_tck()
+    let scopes: Vec<X86SimScopeInspection> = []
+
+    for entry in entries {
+        if !(entry.kind is std.sys.FileKind.Dir) {
+            continue
+        }
+        let .Some(scope_pid) = parse_x86sim_scope_pid(entry.name) else {
+            continue
+        }
+        let procs_path = "$slice_dir/${entry.name}/cgroup.procs"
+        let procs_raw = try { std.sys.Fs.read_text(procs_path)? } catch { _ => continue }
+        let pids: Vec<u32> = []
+        for line in procs_raw.lines() {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                let p_opt: Option<u32> = try { .Some(std.num.parse_u32(trimmed)?) } catch { _ => .None }
+                if p_opt is .Some(p) {
+                    pids.push(p)
+                }
+            }
+        }
+        if pids.is_empty() {
+            continue
+        }
+
+        let has_runtime_proc = false
+        let has_guest_boot_proc = false
+        let sample_comms: Vec<str> = []
+        let boot_pid: Option<u32> = .None
+
+        for pid in pids {
+            let comm_raw = try { std.sys.Fs.read_text("/proc/$pid/comm")? } catch { _ => continue }
+            let comm = comm_raw.trim()
+            if comm == "x86sim-boot" || comm == "x86sim-ctl" || comm == "x86sim" || comm == "darling" || comm == "darlingserver" {
+                has_runtime_proc = true
+                if comm == "x86sim-boot" && boot_pid is .None {
+                    boot_pid = .Some(pid)
+                }
+            }
+            if comm == "launchd_sim" || comm == "SpringBoard" || comm == "Carousel" || comm == "PineBoard" {
+                has_guest_boot_proc = true
+            }
+            if sample_comms.len() < 4u64 && !vec_contains_str(sample_comms, comm) {
+                sample_comms.push(comm.clone())
+            }
+        }
+
+        let launcher_age_secs: Option<u64> = if has_runtime_proc && !has_guest_boot_proc {
+            if !uptime_loaded {
+                uptime_val = read_linux_system_uptime_secs()
+                uptime_loaded = true
+            }
+            let target_pid = match boot_pid {
+                .Some(bp) => bp,
+                .None => scope_pid,
+            }
+            match uptime_val {
+                .Some(up) => {
+                    let stat = try { std.sys.Fs.read_text("/proc/$target_pid/stat")? } catch { _ => "" }
+                    if stat.is_empty() { .None } else { compute_process_age_secs(stat, up, clk_tck) }
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+
+        scopes.push(X86SimScopeInspection {
+            scope_name: entry.name.clone(),
+            scope_pid,
+            proc_count: pids.len(),
+            has_runtime_proc,
+            has_guest_boot_proc,
+            launcher_age_secs,
+            sample_comms,
+        })
+    }
+
+    sort_scopes_by_pid(mut scopes)
+    scopes
+}
+
+priv fn read_linux_sysctl_u64(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    try { .Some(std.num.parse_u64(raw.trim())?) } catch { _ => .None }
+}
+
+priv fn check_device_rw(path: str, is_linux: bool) -> Option<bool> needs { iosmux.sys.Native } {
+    if !is_linux {
+        return .None
+    }
+    let fd = iosmux.sys.open_raw(path, iosmux.sys.OPEN_RDWR, 0u32)
+    if fd >= 0i32 {
+        let _ = iosmux.sys.close_raw(fd)
+        return .Some(true)
+    }
+    .Some(false)
+}
+
+priv fn detect_host_os_arch() -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    let host_os: str = if std.sys.Fs.exists("/proc/version") ?? false {
+        "linux"
+    } else {
+        let out = try {
+            iosmux.core.shell.run_cmd_timeout("uname", ["-s"], [], .None, 2u64)?
+        } catch {
+            _ => iosmux.core.shell.CmdOutput { exit_code: 1i32, stdout: "", stderr: "" }
+        }
+        let s = iosmux.core.ascii_lower(out.stdout.trim())
+        if s == "darwin" {
+            "macos"
+        } else if s.is_empty() {
+            "linux"
+        } else {
+            s
+        }
+    }
+    let arch_out = try {
+        iosmux.core.shell.run_cmd_timeout("uname", ["-m"], [], .None, 2u64)?
+    } catch {
+        _ => iosmux.core.shell.CmdOutput { exit_code: 1i32, stdout: "", stderr: "" }
+    }
+    let raw_arch = iosmux.core.ascii_lower(arch_out.stdout.trim())
+    let host_arch: str = if raw_arch == "x86_64" || raw_arch == "amd64" {
+        "x86_64"
+    } else if raw_arch == "arm64" || raw_arch == "aarch64" {
+        "aarch64"
+    } else if raw_arch.is_empty() {
+        "x86_64"
+    } else {
+        raw_arch
+    }
+    (host_os, host_arch)
+}
+
+priv fn collect_config_binaries(cfg: iosmux.core.IosmuxConfig, include_disabled: bool) -> Vec<str> {
+    let bins: Vec<str> = [
+        "zsign",
+        "xtool",
+        "x86sim",
+        "agent-iphone",
+        "pymobiledevice3",
+        "ssh",
+        "rsync",
+        "docker",
+        "simbox",
+        "mitmdump",
+        "ios_webkit_debug_proxy",
+        "vphone-cli",
+        "codesign",
+    ]
+    for dev in cfg.devices {
+        if !include_disabled && !dev.enabled {
+            continue
+        }
+        if dev.binary is .Some(b) {
+            if !b.trim().is_empty() {
+                bins.push(b.clone())
+            }
+        }
+        if dev.agent_iphone_cmd is .Some(b) {
+            if !b.trim().is_empty() {
+                bins.push(b.clone())
+            }
+        }
+    }
+    sort_str_vec_dedup(mut bins)
+}
+
+/// Collect local host, kernel, runtime-drift, and toolchain probe facts without network I/O.
+pub fn collect_local_preflight_probe(
+    cfg: iosmux.core.IosmuxConfig,
+    include_disabled: bool,
+) -> HostPreflightProbe needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let os_arch = detect_host_os_arch()
+    let host_os = os_arch.0
+    let host_arch = os_arch.1
+    let is_linux = iosmux.core.eq_ignore_ascii_case(host_os, "linux")
+
+    let binaries: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    for bin in collect_config_binaries(cfg, include_disabled) {
+        let resolved = iosmux.core.ecosystem.find_binary_in_path(bin)
+        binaries.insert(bin.clone(), move resolved)
+    }
+
+    let x86sim_bin: str = "x86sim"
+    for d in cfg.devices {
+        if (include_disabled || d.enabled) && d.driver == "x86sim" {
+            if d.binary is .Some(b) {
+                if !b.trim().is_empty() {
+                    x86sim_bin = b.clone()
+                }
+            }
+            break
+        }
+    }
+
+    let x86sim_installed_version: Option<iosmux.core.x86sim_version.X86SimVersion> = if is_linux {
+        match binaries.lookup(x86sim_bin) {
+            .Some(opt_path) => match opt_path {
+                .Some(resolved) => iosmux.core.x86sim_version.detect_x86sim_version_with_env(resolved, []),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let swaps: Option<LinuxSwapSummary> = if is_linux {
+        try {
+            let raw = std.sys.Fs.read_text("/proc/swaps")?
+            .Some(parse_linux_swaps(raw))
+        } catch {
+            _ => .None
+        }
+    } else {
+        .None
+    }
+
+    HostPreflightProbe {
+        host_os,
+        host_arch,
+        memory: if is_linux { iosmux.core.sim_guard.read_local_linux_memory() } else { .None },
+        inotify_max_user_instances: if is_linux { read_linux_sysctl_u64("/proc/sys/fs/inotify/max_user_instances") } else { .None },
+        inotify_max_user_watches: if is_linux { read_linux_sysctl_u64("/proc/sys/fs/inotify/max_user_watches") } else { .None },
+        udmabuf_rw: check_device_rw("/dev/udmabuf", is_linux),
+        kvm_rw: check_device_rw("/dev/kvm", is_linux),
+        swaps,
+        x86sim_installed_version,
+        running_x86sim_processes: if is_linux { scan_running_x86sim_processes() } else { [] },
+        x86sim_scopes: if is_linux { scan_x86sim_systemd_scopes() } else { [] },
+        binaries,
+    }
+}
+
+priv fn check_binary(
+    probe: HostPreflightProbe,
+    id: str,
+    binary: str,
+    severity: PreflightSeverity,
+    impact: str,
+    remediation: str,
+    fix_tool_id: Option<str>,
+) -> PreflightCheck {
+    match lookup_binary(probe, binary) {
+        .Some(path) => PreflightCheck {
+            id: id.clone(),
+            category: .Toolchain,
+            severity,
+            status: .Ok,
+            current: path,
+            requirement: "`$binary` on PATH",
+            impact: .None,
+            remediation: .None,
+            fix_tool_id: .None,
+        },
+        .None => PreflightCheck {
+            id: id.clone(),
+            category: .Toolchain,
+            severity,
+            status: .Missing,
+            current: "`$binary` not found in PATH",
+            requirement: "`$binary` on PATH",
+            impact: .Some(impact.clone()),
+            remediation: .Some(remediation.clone()),
+            fix_tool_id: fix_tool_id.clone(),
+        },
+    }
+}
+
+/// Evaluate all host, kernel, runtime-drift, and toolchain requirements from a probe snapshot.
+pub fn evaluate_host_preflight(
+    cfg: iosmux.core.IosmuxConfig,
+    include_disabled: bool,
+    probe: HostPreflightProbe,
+) -> HostPreflightReport {
+    let is_linux = iosmux.core.eq_ignore_ascii_case(probe.host_os, "linux")
+    let is_macos = iosmux.core.eq_ignore_ascii_case(probe.host_os, "macos")
+    let is_x86_64 = probe.host_arch == "x86_64"
+
+    let active_devices: Vec<iosmux.core.DeviceConfig> = []
+    for d in cfg.devices {
+        if include_disabled || d.enabled {
+            active_devices.push(d.clone())
+        }
+    }
+    let empty_config = cfg.devices.is_empty() && cfg.hosts.is_empty()
+
+    let has_x86sim = false
+    let has_usb = false
+    let has_vphone = false
+    for d in active_devices {
+        if d.driver == "x86sim" { has_x86sim = true }
+        if d.driver == "usb" { has_usb = true }
+        if d.driver == "vphone" { has_vphone = true }
+    }
+
+    let has_ssh_host = false
+    let has_local_macbox = false
+    let has_local_kvm_host = false
+    for kv in cfg.hosts.entries() {
+        let h = kv.1
+        if h.transport == .Ssh {
+            has_ssh_host = true
+        }
+        if h.provider == .Macbox && h.provider_ssh_target is .None {
+            has_local_macbox = true
+        }
+        if h.provider_ssh_target is .None && (h.provider == .Macbox || h.provider == .Qemu) {
+            has_local_kvm_host = true
+        }
+    }
+
+    let checks: Vec<PreflightCheck> = []
+
+    // --- 1. Host / Kernel checks ---
+    if probe.memory is .Some(mem) {
+        let min_pct = iosmux.core.sim_guard.DEFAULT_MIN_FREE_RAM_PCT.to_f64()
+        let ok = mem.free_pct >= min_pct
+        let pct_str = fmt_f64_1(mem.free_pct)
+        let avail_mb = mem.available_mb()
+        let total_mb = mem.total_mb()
+        checks.push(PreflightCheck {
+            id: "host.ram_headroom",
+            category: .HostKernel,
+            severity: .Recommended,
+            status: if ok { .Ok } else { .Warn },
+            current: "${pct_str}% free (${avail_mb}/${total_mb} MiB)",
+            requirement: ">= ${iosmux.core.sim_guard.DEFAULT_MIN_FREE_RAM_PCT}% available RAM",
+            impact: if !ok {
+                .Some("Low host RAM headroom blocks simulator cold-boot admission gate and risks OOM/jetsam kills")
+            } else { .None },
+            remediation: if !ok {
+                .Some("Park idle simulators or free host RAM before booting new devices")
+            } else { .None },
+            fix_tool_id: .None,
+        })
+    }
+
+    if is_linux && (has_x86sim || empty_config) {
+        if probe.inotify_max_user_instances is .Some(max_inst) {
+            let ok = max_inst >= MIN_RECOMMENDED_INOTIFY_INSTANCES
+            checks.push(PreflightCheck {
+                id: "host.inotify_instances",
+                category: .HostKernel,
+                severity: .Recommended,
+                status: if ok { .Ok } else { .Warn },
+                current: "$max_inst",
+                requirement: ">= ${MIN_RECOMMENDED_INOTIFY_INSTANCES} (target ${TARGET_INOTIFY_INSTANCES})",
+                impact: if !ok {
+                    .Some("Each x86sim simulator consumes ~52-70 inotify instances; values <= 1024 hit EMFILE around 17-20 concurrent devices")
+                } else { .None },
+                remediation: if !ok {
+                    .Some("sudo sysctl -w fs.inotify.max_user_instances=${TARGET_INOTIFY_INSTANCES} && echo 'fs.inotify.max_user_instances = ${TARGET_INOTIFY_INSTANCES}' | sudo tee -a /etc/sysctl.d/60-inotify.conf")
+                } else { .None },
+                fix_tool_id: .None,
+            })
+        }
+
+        if probe.inotify_max_user_watches is .Some(max_watches) {
+            let ok = max_watches >= MIN_RECOMMENDED_INOTIFY_WATCHES
+            checks.push(PreflightCheck {
+                id: "host.inotify_watches",
+                category: .HostKernel,
+                severity: .Recommended,
+                status: if ok { .Ok } else { .Warn },
+                current: "$max_watches",
+                requirement: ">= ${MIN_RECOMMENDED_INOTIFY_WATCHES}",
+                impact: if !ok {
+                    .Some("Low inotify watch limit can break file-watching dev loops and multi-simulator pools")
+                } else { .None },
+                remediation: if !ok {
+                    .Some("sudo sysctl -w fs.inotify.max_user_watches=524288")
+                } else { .None },
+                fix_tool_id: .None,
+            })
+        }
+
+        if has_x86sim {
+            if probe.udmabuf_rw is .Some(rw) {
+                checks.push(PreflightCheck {
+                    id: "host.udmabuf",
+                    category: .HostKernel,
+                    severity: .Recommended,
+                    status: if rw { .Ok } else { .Warn },
+                    current: if rw { "/dev/udmabuf rw" } else { "/dev/udmabuf missing or not rw" },
+                    requirement: "/dev/udmabuf read/write access",
+                    impact: if !rw {
+                        .Some("Without /dev/udmabuf rw access, x86sim falls back to slower mirrored GPU framebuffer copies")
+                    } else { .None },
+                    remediation: if !rw {
+                        .Some("Load kernel udmabuf module and grant current user rw permissions on /dev/udmabuf")
+                    } else { .None },
+                    fix_tool_id: .None,
+                })
+            }
+
+            if probe.swaps is .Some(swaps) {
+                let has_zram = swaps.zram_kb > 0u64
+                let zram_gib = fmt_f64_1(swaps.zram_kb.to_f64() / (1024.0 * 1024.0))
+                let total_gib = fmt_f64_1(swaps.total_kb.to_f64() / (1024.0 * 1024.0))
+                let cur_msg: str = if has_zram {
+                    "zram active (${zram_gib} GiB across ${swaps.zram_devices} dev)"
+                } else if swaps.total_kb > 0u64 {
+                    "no zram (disk swap ${total_gib} GiB)"
+                } else {
+                    "no swap / no zram"
+                }
+                checks.push(PreflightCheck {
+                    id: "host.zram_swap",
+                    category: .HostKernel,
+                    severity: .Recommended,
+                    status: if has_zram { .Ok } else { .Warn },
+                    current: cur_msg,
+                    requirement: "zram compressed swap active",
+                    impact: if !has_zram {
+                        .Some("Dense x86sim pools benefit from zram compressed swap (~3x effective headroom for idle simulator pages)")
+                    } else { .None },
+                    remediation: if !has_zram {
+                        .Some("Enable zram swap (e.g. systemd-zram-generator or zram-tools) for higher simulator density")
+                    } else { .None },
+                    fix_tool_id: .None,
+                })
+            }
+        }
+    }
+
+    if is_linux && has_local_kvm_host {
+        if probe.kvm_rw is .Some(rw) {
+            checks.push(PreflightCheck {
+                id: "host.kvm",
+                category: .HostKernel,
+                severity: .Required,
+                status: if rw { .Ok } else { .Missing },
+                current: if rw { "/dev/kvm rw" } else { "/dev/kvm missing or inaccessible" },
+                requirement: "/dev/kvm read/write access",
+                impact: if !rw {
+                    .Some("Local macbox/QEMU KVM host requires /dev/kvm hardware virtualization")
+                } else { .None },
+                remediation: if !rw {
+                    .Some("Enable KVM virtualization in BIOS/kernel and add your user to the `kvm` group")
+                } else { .None },
+                fix_tool_id: .None,
+            })
+        }
+    }
+
+    // --- 2. Runtime version & live process drift checks ---
+    if is_linux && (has_x86sim || (empty_config && is_x86_64)) {
+        let x86sim_bin: str = "x86sim"
+        for d in active_devices {
+            if d.driver == "x86sim" {
+                if d.binary is .Some(b) {
+                    if !b.trim().is_empty() {
+                        x86sim_bin = b.clone()
+                    }
+                }
+                break
+            }
+        }
+        let resolved = lookup_binary(probe, x86sim_bin)
+        let sev: PreflightSeverity = if has_x86sim { .Required } else { .Recommended }
+
+        match (resolved, probe.x86sim_installed_version) {
+            (.None, _) => {
+                checks.push(PreflightCheck {
+                    id: "runtime.x86sim_version",
+                    category: .Runtime,
+                    severity: sev,
+                    status: .Missing,
+                    current: "`$x86sim_bin` not found in PATH",
+                    requirement: "x86sim >= 0.19.1",
+                    impact: .Some("Local Linux VM-less iOS/watchOS/visionOS simulators cannot run without x86sim"),
+                    remediation: .Some("Install x86sim AppImage (>= 0.19.1) from https://github.com/x86sim/x86sim/releases"),
+                    fix_tool_id: .None,
+                })
+            },
+            (.Some(path), .None) => {
+                checks.push(PreflightCheck {
+                    id: "runtime.x86sim_version",
+                    category: .Runtime,
+                    severity: .Recommended,
+                    status: .Warn,
+                    current: "unparseable version ($path)",
+                    requirement: "x86sim >= 0.19.1",
+                    impact: .Some("iosmux cannot verify #844 JIT/AOT cache fix and conservatively disables live JIT/AOT autosave"),
+                    remediation: .Some("Verify `x86sim --version` works or update x86sim from https://github.com/x86sim/x86sim/releases"),
+                    fix_tool_id: .None,
+                })
+            },
+            (.Some(_), .Some(ver)) => {
+                let ok = ver.has_pidns_jitcache_tmp_fix()
+                let ver_str = std.text.show(ver)
+                checks.push(PreflightCheck {
+                    id: "runtime.x86sim_version",
+                    category: .Runtime,
+                    severity: .Recommended,
+                    status: if ok { .Ok } else { .Warn },
+                    current: ver_str.clone(),
+                    requirement: "x86sim >= 0.19.1",
+                    impact: if !ok {
+                        .Some("x86sim < 0.19.1 lacks #844 multi-sim JIT/AOT cache fix (autosave guard forced) and 5x faster PNG capture")
+                    } else { .None },
+                    remediation: if !ok {
+                        .Some("Upgrade x86sim AppImage to >= 0.19.1 from https://github.com/x86sim/x86sim/releases")
+                    } else { .None },
+                    fix_tool_id: .None,
+                })
+
+                // Compare running `x86sim` processes against installed version.
+                if !probe.running_x86sim_processes.is_empty() {
+                    let stale_serves: Map<str, u64> = Map.new<str, u64>()
+                    let stale_sims: Map<str, u64> = Map.new<str, u64>()
+                    let stale_keys: Vec<str> = []
+                    let stale_total: u64 = 0u64
+                    let current_total: u64 = 0u64
+
+                    for proc_info in probe.running_x86sim_processes {
+                        let is_older = match iosmux.core.x86sim_version.parse_x86sim_version(proc_info.version) {
+                            .Some(running) => x86sim_version_lt(running, ver),
+                            .None => false,
+                        }
+                        if is_older {
+                            stale_total = stale_total + 1u64
+                            stale_keys.push(proc_info.version.clone())
+                            if proc_info.role == "serve" {
+                                let prev = stale_serves.lookup(proc_info.version) ?? 0u64
+                                stale_serves.insert(proc_info.version.clone(), prev + 1u64)
+                            } else {
+                                let prev = stale_sims.lookup(proc_info.version) ?? 0u64
+                                stale_sims.insert(proc_info.version.clone(), prev + 1u64)
+                            }
+                        } else {
+                            current_total = current_total + 1u64
+                        }
+                    }
+
+                    if stale_total > 0u64 {
+                        let sorted_keys = sort_str_vec_dedup(mut stale_keys)
+                        let breakdown: Vec<str> = []
+                        for vk in sorted_keys {
+                            let serves = stale_serves.lookup(vk) ?? 0u64
+                            let sims = stale_sims.lookup(vk) ?? 0u64
+                            let parts: Vec<str> = []
+                            if serves > 0u64 {
+                                parts.push("$serves serve")
+                            }
+                            if sims > 0u64 {
+                                parts.push("$sims sim")
+                            }
+                            let joined_parts = join_str(parts, ", ")
+                            breakdown.push("$vk ($joined_parts)")
+                        }
+                        let cur_suffix: str = if current_total > 0u64 {
+                            "; $current_total up-to-date"
+                        } else {
+                            ""
+                        }
+                        let joined_breakdown = join_str(breakdown, "; ")
+                        checks.push(PreflightCheck {
+                            id: "runtime.x86sim_drift",
+                            category: .Runtime,
+                            severity: .Recommended,
+                            status: .Warn,
+                            current: "$stale_total older process(es) on $joined_breakdown vs installed $ver_str$cur_suffix",
+                            requirement: "running x86sim processes == installed $ver_str",
+                            impact: .Some("Older running x86sim serve/simulators keep pre-upgrade behavior until restarted (missing newer AOT/JIT fixes & perf)"),
+                            remediation: .Some("Restart stale x86sim serve (`x86sim serve stop && x86sim serve --bg`) and older simulators (`x86sim restart <NAME>`) when current sessions are idle"),
+                            fix_tool_id: .None,
+                        })
+                    } else {
+                        checks.push(PreflightCheck {
+                            id: "runtime.x86sim_drift",
+                            category: .Runtime,
+                            severity: .Recommended,
+                            status: .Ok,
+                            current: "all $current_total running process(es) match >= $ver_str",
+                            requirement: "running x86sim processes == installed $ver_str",
+                            impact: .None,
+                            remediation: .None,
+                            fix_tool_id: .None,
+                        })
+                    }
+                }
+            },
+        }
+
+        // Inspect Linux systemd user `x86sim.slice` scopes for orphan leftovers or stuck-starting sims.
+        if !probe.x86sim_scopes.is_empty() {
+            let orphans: Vec<X86SimScopeInspection> = []
+            let stuck: Vec<X86SimScopeInspection> = []
+            for s in probe.x86sim_scopes {
+                if s.is_orphan() {
+                    orphans.push(s.clone())
+                }
+                if s.is_stuck_starting() {
+                    stuck.push(s.clone())
+                }
+            }
+
+            if orphans.is_empty() && stuck.is_empty() {
+                checks.push(PreflightCheck {
+                    id: "runtime.x86sim_scopes",
+                    category: .Runtime,
+                    severity: .Recommended,
+                    status: .Ok,
+                    current: "${probe.x86sim_scopes.len()} active scope(s) healthy (0 orphan, 0 stuck)",
+                    requirement: "no orphan or stuck-starting x86sim scopes",
+                    impact: .None,
+                    remediation: .None,
+                    fix_tool_id: .None,
+                })
+            } else {
+                if !orphans.is_empty() {
+                    let desc: Vec<str> = []
+                    let stop_units: Vec<str> = []
+                    for s in orphans {
+                        let comms = if s.sample_comms.is_empty() {
+                            "unknown"
+                        } else {
+                            join_str(s.sample_comms, ",")
+                        }
+                        desc.push("${s.scope_name} (${s.proc_count} proc: $comms)")
+                        stop_units.push(s.scope_name.clone())
+                    }
+                    let desc_str = join_str(desc, ", ")
+                    let stop_str = join_str(stop_units, " ")
+                    checks.push(PreflightCheck {
+                        id: "runtime.x86sim_orphan_scopes",
+                        category: .Runtime,
+                        severity: .Recommended,
+                        status: .Warn,
+                        current: "${orphans.len()} orphan scope(s) with no x86sim/darling runtime: $desc_str",
+                        requirement: "no orphan x86sim-*.scope systemd units",
+                        impact: .Some("Orphan scopes hold leftover processes and cgroup slices from dead simulators"),
+                        remediation: .Some("systemctl --user stop $stop_str"),
+                        fix_tool_id: .None,
+                    })
+                }
+                if !stuck.is_empty() {
+                    let desc: Vec<str> = []
+                    let stop_units: Vec<str> = []
+                    for s in stuck {
+                        let age = match s.launcher_age_secs {
+                            .Some(a) => format_compact_duration(a),
+                            .None => "?",
+                        }
+                        desc.push("${s.scope_name} (age $age, ${s.proc_count} procs)")
+                        stop_units.push(s.scope_name.clone())
+                    }
+                    let mins = STUCK_X86SIM_BOOT_SECS / 60u64
+                    let desc_str = join_str(desc, ", ")
+                    let stop_str = join_str(stop_units, " ")
+                    checks.push(PreflightCheck {
+                        id: "runtime.x86sim_stuck_scopes",
+                        category: .Runtime,
+                        severity: .Recommended,
+                        status: .Warn,
+                        current: "${stuck.len()} scope(s) stuck starting >= ${mins}m without launchd_sim: $desc_str",
+                        requirement: "booted x86sim scopes reach launchd_sim promptly",
+                        impact: .Some("Stuck simulators keep darlingserver/mldr processes, RAM, and inotify instances allocated without ever becoming usable"),
+                        remediation: .Some("Stop stuck simulator(s) via `x86sim stop <NAME>` or `systemctl --user stop $stop_str`"),
+                        fix_tool_id: .None,
+                    })
+                }
+            }
+        }
+    }
+
+    // --- 3. Local Toolchain & Companion CLI checks ---
+    if is_linux {
+        checks.push(check_binary(
+            probe,
+            "tool.zsign",
+            "zsign",
+            .Recommended,
+            "Linux-native .ipa re-signing (`iosmux artifact resign`, `iosmux ship`) unavailable without zsign",
+            "iosmux doctor --fix --tools zsign --apply",
+            .Some("zsign"),
+        ))
+        checks.push(check_binary(
+            probe,
+            "tool.xtool",
+            "xtool",
+            .Recommended,
+            "Linux-native SwiftPM iOS app builds & installs (`iosmux xtool`) unavailable without xtool",
+            "Install xtool from https://github.com/xtool-org/xtool/releases",
+            .None,
+        ))
+    } else if is_macos {
+        checks.push(check_binary(
+            probe,
+            "tool.codesign",
+            "codesign",
+            .Recommended,
+            "macOS .app/.ipa code signing unavailable without codesign (Xcode Command Line Tools)",
+            "xcode-select --install",
+            .None,
+        ))
+        checks.push(check_binary(
+            probe,
+            "tool.zsign",
+            "zsign",
+            .Optional,
+            "Cross-platform .p12/.mobileprovision `.ipa` re-signing fallback unavailable (macOS `codesign` still works)",
+            "iosmux doctor --fix --tools zsign --apply",
+            .Some("zsign"),
+        ))
+    }
+
+    if has_usb {
+        let agent_iphone_bin: str = "agent-iphone"
+        for d in active_devices {
+            if d.driver == "usb" {
+                if d.agent_iphone_cmd is .Some(b) {
+                    if !b.trim().is_empty() {
+                        agent_iphone_bin = b.clone()
+                    }
+                }
+                break
+            }
+        }
+        checks.push(check_binary(
+            probe,
+            "tool.agent-iphone",
+            agent_iphone_bin,
+            .Required,
+            "Configured USB physical iPhone lane(s) cannot operate without agent-iphone",
+            "iosmux doctor --fix --tools agent-iphone --apply",
+            .Some("agent-iphone"),
+        ))
+        checks.push(check_binary(
+            probe,
+            "tool.pymobiledevice3",
+            "pymobiledevice3",
+            .Recommended,
+            "Physical iOS DDI mount, crash pull, and RSD helpers (`iosmux farm pmd3-*`) unavailable",
+            "iosmux doctor --fix --tools pymobiledevice3 --apply",
+            .Some("pymobiledevice3"),
+        ))
+    }
+
+    if has_ssh_host {
+        checks.push(check_binary(
+            probe,
+            "tool.ssh",
+            "ssh",
+            .Required,
+            "Configured SSH remote host(s) cannot be reached without OpenSSH client",
+            "Install openssh-client (e.g. `sudo apt install openssh-client`)",
+            .None,
+        ))
+        checks.push(check_binary(
+            probe,
+            "tool.rsync",
+            "rsync",
+            .Recommended,
+            "Fast incremental remote source staging (`iosmux dev`) unavailable without rsync",
+            "Install rsync (e.g. `sudo apt install rsync`)",
+            .None,
+        ))
+    }
+
+    if is_linux && has_local_macbox {
+        checks.push(check_binary(
+            probe,
+            "tool.docker",
+            "docker",
+            .Required,
+            "Local `macbox` host lifecycle (`iosmux host up/park/stop`) requires docker",
+            "Install Docker Engine and ensure current user can access the Docker socket",
+            .None,
+        ))
+    }
+
+    if has_vphone {
+        checks.push(check_binary(
+            probe,
+            "tool.vphone-cli",
+            "vphone-cli",
+            .Required,
+            "Configured `vphone` device lane(s) require vphone-cli",
+            "Install vphone-cli from https://github.com/Lakr233/vphone-cli",
+            .None,
+        ))
+    }
+
+    // Optional cross-lane QA companion CLIs (informational — never count as required failures).
+    checks.push(check_binary(
+        probe,
+        "tool.simbox",
+        "simbox",
+        .Optional,
+        "Deterministic snap/fork/fault/replay verification (`iosmux simbox`) unavailable",
+        "iosmux doctor --fix --tools simbox --apply",
+        .Some("simbox"),
+    ))
+    checks.push(check_binary(
+        probe,
+        "tool.mitmdump",
+        "mitmdump",
+        .Optional,
+        "Per-lane HTTP mock & HAR capture sidecar (`iosmux proxy`) unavailable",
+        "iosmux doctor --fix --tools mitmdump --apply",
+        .Some("mitmdump"),
+    ))
+    checks.push(check_binary(
+        probe,
+        "tool.ios_webkit_debug_proxy",
+        "ios_webkit_debug_proxy",
+        .Optional,
+        "Safari/WKWebView CDP bridge (`iosmux webkit`) unavailable",
+        "Install ios-webkit-debug-proxy (https://github.com/google/ios-webkit-debug-proxy)",
+        .None,
+    ))
+
+    let ok_count: u64 = 0u64
+    let warn_count: u64 = 0u64
+    let missing_count: u64 = 0u64
+    let required_failures: u64 = 0u64
+    let recommended_issues: u64 = 0u64
+    for c in checks {
+        match c.status {
+            .Ok => { ok_count = ok_count + 1u64 },
+            .Warn => { warn_count = warn_count + 1u64 },
+            .Missing => { missing_count = missing_count + 1u64 },
+        }
+        if c.severity == .Required && c.status != .Ok {
+            required_failures = required_failures + 1u64
+        }
+        if c.severity == .Recommended && c.status != .Ok {
+            recommended_issues = recommended_issues + 1u64
+        }
+    }
+
+    HostPreflightReport {
+        host_os: probe.host_os.clone(),
+        host_arch: probe.host_arch.clone(),
+        ok_count,
+        warn_count,
+        missing_count,
+        required_failures,
+        recommended_issues,
+        checks,
+    }
+}
+
+/// Probe the current local host and evaluate all host, kernel, runtime-drift, and toolchain requirements.
+pub fn probe_host_preflight(
+    cfg: iosmux.core.IosmuxConfig,
+    include_disabled: bool,
+) -> HostPreflightReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let probe = collect_local_preflight_probe(cfg, include_disabled)
+    evaluate_host_preflight(cfg, include_disabled, probe)
+}

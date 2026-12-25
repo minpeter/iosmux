@@ -1,0 +1,657 @@
+namespace iosmux.cli.ui
+
+// Built-in zero-dependency Mission Control Web UI server (`iosmux ui`).
+//
+// Wires `iosmux.cli.ui_assets` (dark-mode SPA HTML, HTTP/1.1 parser & serializer,
+// SSE framing, Host/Origin/Content-Type/Bearer security middleware, and overview
+// JSON builders) to a live `std.sys.Net` TCP listener.
+
+const HEALTH_CACHE_TTL_NS: i64 = 8_000_000_000i64
+const ECOSYSTEM_CACHE_TTL_NS: i64 = 60_000_000_000i64
+const SCREEN_MAX_DIM: u32 = 720u32
+const SCREEN_JPEG_QUALITY: u32 = 78u32
+const RECV_CHUNK_BYTES: u64 = 8192u64
+
+priv struct UiState {
+    config: iosmux.core.IosmuxConfig,
+    drivers: Vec<iosmux.drivers.Driver>,
+    phase_manager: iosmux.core.phase_lock.HostPhaseManager,
+    policy: iosmux.cli.ui_assets.UiSecurityPolicy,
+    health_cache_ns: Option<i64> = .None,
+    health_cache: Vec<iosmux.core.HealthReport> = [],
+    ecosystem_cache_ns: Option<i64> = .None,
+    ecosystem_cache: Option<iosmux.core.ecosystem.EcosystemReport> = .None,
+    point_dims_cache: Map<str, (f32, f32)> = Map.new<str, (f32, f32)>(),
+}
+
+priv fn to_json_value<T: std.Json>(item: T) -> std.json.Value {
+    let encoded = std.json.encode<T>(item)
+    iosmux.core.json_parse_opt(encoded) ?? std.json.Value.Null
+}
+
+priv fn resolve_bind_addr(bind: str, port: u16) -> std.sys.SocketAddr fails { iosmux.core.IosmuxError } {
+    let trimmed = bind.trim()
+    let clean = match iosmux.core.strip_prefix_str(trimmed, "[") {
+        .Some(rest) => iosmux.core.strip_suffix_str(rest, "]") ?? trimmed,
+        .None => trimmed,
+    }
+    let lower = iosmux.core.ascii_lower(clean)
+    if lower == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    if lower == "::1" {
+        return std.sys.SocketAddr.localhost_v6(port)
+    }
+    if lower == "0.0.0.0" {
+        return std.sys.SocketAddr.unspecified(port)
+    }
+    if lower == "::" {
+        return std.sys.SocketAddr.unspecified_v6(port)
+    }
+    try {
+        std.sys.SocketAddr.parse_ip(clean, port)?
+    } catch {
+        std.Malformed { .. } => fail iosmux.core.IosmuxError.Config {
+            msg: "invalid Mission Control UI bind address `$bind:$port`",
+        }
+    }
+}
+
+priv fn format_bind_url_host(bind: str) -> str {
+    let t = bind.trim()
+    if t.contains(":") && !t.starts_with("[") {
+        "[$t]"
+    } else {
+        t
+    }
+}
+
+priv fn sanitize_filename_segment(raw: str) -> str {
+    let out: str = ""
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 95u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    if out.is_empty() { "device" } else { out }
+}
+
+priv fn query_flag_true(query: Map<str, str>, key: str) -> bool {
+    match query.get_view(key) {
+        .Some(v) => {
+            let low = iosmux.core.ascii_lower(v.trim())
+            low == "1" || low == "true" || low == "yes"
+        }
+        .None => false,
+    }
+}
+
+priv fn find_driver_index(drivers: Vec<iosmux.drivers.Driver>, dev_id: str) -> Option<u64> {
+    for i in 0u64..drivers.len() {
+        if drivers[i].id() == dev_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cached_health_reports(
+    mut state: UiState,
+    force_refresh: bool,
+) -> Vec<iosmux.core.HealthReport> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let now = iosmux.sys.now_monotonic_ns()
+    if !force_refresh {
+        if state.health_cache_ns is .Some(ts) {
+            if now - ts < HEALTH_CACHE_TTL_NS && !state.health_cache.is_empty() {
+                return state.health_cache.clone()
+            }
+        }
+    }
+    let drvs = state.drivers.clone()
+    let reports = iosmux.cli.drivers.run_doctor_reports(mut drvs)
+    state.drivers = drvs
+    state.health_cache = reports.clone()
+    state.health_cache_ns = .Some(now)
+    reports
+}
+
+priv fn cached_ecosystem_report(
+    mut state: UiState,
+    include_ecosystem: bool,
+    force_refresh: bool,
+) -> Option<iosmux.core.ecosystem.EcosystemReport> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let now = iosmux.sys.now_monotonic_ns()
+    if !include_ecosystem {
+        return match state.ecosystem_cache {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        }
+    }
+    if !force_refresh {
+        if state.ecosystem_cache_ns is .Some(ts) {
+            if now - ts < ECOSYSTEM_CACHE_TTL_NS {
+                if state.ecosystem_cache is .Some(r) {
+                    return .Some(r.clone())
+                }
+            }
+        }
+    }
+    let probed = iosmux.core.ecosystem.probe_ecosystem_multi_host(state.config.hosts)
+    state.ecosystem_cache = .Some(probed.clone())
+    state.ecosystem_cache_ns = .Some(now)
+    .Some(probed)
+}
+
+priv fn build_live_overview_value(
+    mut state: UiState,
+    force_refresh: bool,
+    include_ecosystem: bool,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let health = cached_health_reports(mut state, force_refresh)
+    let devices_json = iosmux.cli.ui_assets.build_devices_overview_json(
+        state.config,
+        health,
+        state.point_dims_cache,
+    )
+    let host_locks_json = iosmux.cli.ui_assets.build_host_locks_json(
+        state.config,
+        state.phase_manager,
+    )
+    let lease_mgr = iosmux.core.lease.LeaseManager.default_store()
+    let leases: Vec<iosmux.core.lease.DeviceLease> = try {
+        lease_mgr.list()?
+    } catch {
+        _ => []
+    }
+    let services: Vec<iosmux.core.sessions.ManagedService> = try {
+        iosmux.core.sessions.list_managed_services(.None, true)?
+    } catch {
+        _ => []
+    }
+    let ecosystem = cached_ecosystem_report(mut state, include_ecosystem, force_refresh)
+    iosmux.cli.ui_assets.build_overview_json(
+        devices_json,
+        host_locks_json,
+        leases,
+        services,
+        ecosystem,
+    )
+}
+
+priv fn build_status_response(
+    state: UiState,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let lease_mgr = iosmux.core.lease.LeaseManager.default_store()
+    let leases_count: u64 = try {
+        lease_mgr.list()?.len()
+    } catch {
+        _ => 0u64
+    }
+    let services_count: u64 = try {
+        iosmux.core.sessions.list_managed_services(.None, true)?.len()
+    } catch {
+        _ => 0u64
+    }
+    let b = std.json.object()
+    b.push("status", iosmux.core.json_str("ok"))
+    b.push("service", iosmux.core.json_str("iosmux-ui"))
+    b.push("version", iosmux.core.json_str(iosmux.cli.ui_assets.UI_VERSION))
+    b.push("devices_count", std.json.Value.from_u64(state.config.devices.len()))
+    b.push("hosts_count", std.json.Value.from_u64(state.config.hosts.len()))
+    b.push("active_leases", std.json.Value.from_u64(leases_count))
+    b.push("active_services", std.json.Value.from_u64(services_count))
+    iosmux.cli.ui_assets.json_response(200u16, "OK", b.finish())
+}
+
+priv fn resolve_point_dims(state: UiState, dev_id: str, kind: iosmux.core.DeviceKind) -> (f32, f32) {
+    match state.point_dims_cache.get_view(dev_id) {
+        .Some(pt) => (pt.0, pt.1),
+        .None => iosmux.cli.ui_assets.default_point_size_for_kind(kind),
+    }
+}
+
+priv fn encode_rgb_as_jpeg(width: u32, height: u32, rgb: Vec<u8>) -> Option<Vec<u8>> {
+    let (dw, dh, scaled_rgb) = iosmux.core.som.downscale_rgb(width, height, rgb, SCREEN_MAX_DIM)
+    let out_px = dw.to_u64() * dh.to_u64()
+    if out_px == 0u64 || scaled_rgb.len() < out_px * 3u64 {
+        return .None
+    }
+    let rgba = Vec.with_capacity<u8>(out_px * 4u64)
+    for i in 0u64..out_px {
+        let base = i * 3u64
+        rgba.push(scaled_rgb[base])
+        rgba.push(scaled_rgb[base + 1u64])
+        rgba.push(scaled_rgb[base + 2u64])
+        rgba.push(255u8)
+    }
+    let out_img = image.Image { w: dw, h: dh, pixels: move rgba }
+    let jpg: Option<Vec<u8>> = try {
+        .Some(image.jpeg_encode(out_img, SCREEN_JPEG_QUALITY)?)
+    } catch {
+        _ => .None
+    }
+    jpg
+}
+
+priv fn handle_device_screen(
+    mut state: UiState,
+    dev_id: str,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let .Some(idx) = find_driver_index(state.drivers, dev_id) else {
+        return iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", "device `$dev_id` not found")
+    }
+    let drv = state.drivers[idx].clone()
+    let kind = drv.kind()
+    let (pw, ph) = resolve_point_dims(state, dev_id, kind)
+    let hdrs = iosmux.cli.ui_assets.screen_point_headers(pw, ph)
+
+    let rgb_res: Option<iosmux.core.RgbFrame> = try {
+        drv.screenshot_rgb()?
+    } catch {
+        _ => .None
+    }
+    if rgb_res is .Some(frame) {
+        if encode_rgb_as_jpeg(frame.width, frame.height, frame.rgb) is .Some(jpg_bytes) {
+            state.drivers[idx] = drv
+            return iosmux.cli.ui_assets.build_http_response_with_headers(
+                200u16,
+                "OK",
+                "image/jpeg",
+                hdrs,
+                jpg_bytes.view_of(),
+            )
+        }
+    }
+
+    let tmp_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let safe = sanitize_filename_segment(dev_id)
+    let pid = iosmux.sys.getpid()
+    let tmp_path = "$tmp_dir/iosmux-ui-screen-$safe-$pid.png"
+    let shot_err: Option<str> = try {
+        let _meta = drv.screenshot(tmp_path)?
+        .None
+    } catch {
+        e => .Some(e.to_string())
+    }
+    state.drivers[idx] = drv
+    if shot_err is .Some(msg) {
+        return iosmux.cli.ui_assets.json_error_response(502u16, "Bad Gateway", msg)
+    }
+    let png_bytes: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(tmp_path)?)
+    } catch {
+        _ => .None
+    }
+    try { std.sys.Fs.remove(tmp_path)? } catch { _ => {} }
+    match png_bytes {
+        .Some(bytes) => iosmux.cli.ui_assets.build_http_response_with_headers(
+            200u16,
+            "OK",
+            "image/png",
+            hdrs,
+            bytes.view_of(),
+        ),
+        .None => iosmux.cli.ui_assets.json_error_response(
+            502u16,
+            "Bad Gateway",
+            "failed to read captured screenshot for `$dev_id`",
+        ),
+    }
+}
+
+priv fn handle_device_ax(
+    mut state: UiState,
+    dev_id: str,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let .Some(idx) = find_driver_index(state.drivers, dev_id) else {
+        return iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", "device `$dev_id` not found")
+    }
+    let drv = state.drivers[idx].clone()
+    let snap_res: Result<iosmux.core.AxSnapshot, str> = try {
+        .Ok(drv.snapshot_ax()?)
+    } catch {
+        e => .Err(e.to_string())
+    }
+    state.drivers[idx] = drv
+    match snap_res {
+        .Ok(snap) => {
+            if snap.point_width > 0.0f32 && snap.point_height > 0.0f32 {
+                state.point_dims_cache.insert(dev_id.clone(), (snap.point_width, snap.point_height))
+            }
+            let payload = iosmux.cli.ui_assets.build_ax_response_json(dev_id, snap)
+            iosmux.cli.ui_assets.json_response(200u16, "OK", payload)
+        }
+        .Err(msg) => iosmux.cli.ui_assets.json_error_response(502u16, "Bad Gateway", msg),
+    }
+}
+
+priv fn handle_device_tap(
+    mut state: UiState,
+    dev_id: str,
+    body: Vec<u8>,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let coords = match iosmux.cli.ui_assets.parse_tap_coords(body.view_of()) {
+        .Ok(pt) => pt,
+        .Err(msg) => return iosmux.cli.ui_assets.json_error_response(400u16, "Bad Request", msg),
+    }
+    let .Some(idx) = find_driver_index(state.drivers, dev_id) else {
+        return iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", "device `$dev_id` not found")
+    }
+    let drv = state.drivers[idx].clone()
+    let tap_err: Option<str> = try {
+        drv.tap(coords.0, coords.1)?
+        .None
+    } catch {
+        e => .Some(e.to_string())
+    }
+    state.drivers[idx] = drv
+    match tap_err {
+        .None => iosmux.cli.ui_assets.json_response(
+            200u16,
+            "OK",
+            iosmux.cli.ui_assets.build_tap_ok_json(coords.0, coords.1),
+        ),
+        .Some(msg) => iosmux.cli.ui_assets.json_error_response(502u16, "Bad Gateway", msg),
+    }
+}
+
+priv fn handle_lease_release(
+    body: Vec<u8>,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let dev_id = match iosmux.cli.ui_assets.parse_lease_release_device_id(body.view_of()) {
+        .Ok(id) => id,
+        .Err(msg) => return iosmux.cli.ui_assets.json_error_response(400u16, "Bad Request", msg),
+    }
+    let mgr = iosmux.core.lease.LeaseManager.default_store()
+    let rel_res: Result<iosmux.core.lease.DeviceLease, str> = try {
+        .Ok(mgr.release(dev_id, .None, true)?)
+    } catch {
+        e => .Err(e.to_string())
+    }
+    match rel_res {
+        .Ok(lease) => {
+            let b = std.json.object()
+            b.push("ok", std.json.Value.Bool { value: true })
+            b.push("released", to_json_value(lease))
+            iosmux.cli.ui_assets.json_response(200u16, "OK", b.finish())
+        }
+        .Err(msg) => iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", msg),
+    }
+}
+
+priv fn handle_service_start(
+    state: UiState,
+    body: Vec<u8>,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let spec = match iosmux.cli.ui_assets.parse_service_start_spec(body.view_of(), state.config) {
+        .Ok(s) => s,
+        .Err(err) => return iosmux.cli.ui_assets.json_error_response(err.status, err.reason, err.message),
+    }
+    let svc_res: Result<iosmux.core.sessions.ManagedService, str> = try {
+        .Ok(iosmux.core.sessions.start_managed_service(.None, spec)?)
+    } catch {
+        e => .Err(e.to_string())
+    }
+    match svc_res {
+        .Ok(svc) => {
+            let b = std.json.object()
+            b.push("ok", std.json.Value.Bool { value: true })
+            b.push("service", to_json_value(svc))
+            iosmux.cli.ui_assets.json_response(200u16, "OK", b.finish())
+        }
+        .Err(msg) => iosmux.cli.ui_assets.json_error_response(500u16, "Internal Server Error", msg),
+    }
+}
+
+priv fn handle_service_stop(
+    body: Vec<u8>,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let id = iosmux.cli.ui_assets.parse_service_stop_id(body.view_of())
+    let stop_res: Result<Vec<str>, str> = try {
+        .Ok(iosmux.core.sessions.stop_managed_service(.None, id)?)
+    } catch {
+        e => .Err(e.to_string())
+    }
+    match stop_res {
+        .Ok(stopped) => {
+            let arr: Vec<std.json.Value> = []
+            for s in stopped {
+                arr.push(iosmux.core.json_str(s))
+            }
+            let b = std.json.object()
+            b.push("ok", std.json.Value.Bool { value: true })
+            b.push("stopped", iosmux.core.json_arr(arr))
+            iosmux.cli.ui_assets.json_response(200u16, "OK", b.finish())
+        }
+        .Err(msg) => iosmux.cli.ui_assets.json_error_response(500u16, "Internal Server Error", msg),
+    }
+}
+
+priv fn route_http_request(
+    req: iosmux.cli.ui_assets.ParsedHttpRequest,
+    mut state: UiState,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        return iosmux.cli.ui_assets.build_index_html_response()
+    }
+    if req.method == "GET" && (req.path == "/healthz" || req.path == "/health") {
+        return iosmux.cli.ui_assets.build_healthz_response()
+    }
+    if req.method == "GET" && req.path == "/api/status" {
+        return build_status_response(state)
+    }
+    if req.method == "GET" && req.path == "/api/overview" {
+        let refresh = query_flag_true(req.query, "refresh")
+        let include_eco = query_flag_true(req.query, "ecosystem")
+        let overview = build_live_overview_value(mut state, refresh, include_eco)
+        return iosmux.cli.ui_assets.json_response(200u16, "OK", overview)
+    }
+    if req.method == "POST" && req.path == "/api/leases/release" {
+        return handle_lease_release(req.body)
+    }
+    if req.method == "POST" && req.path == "/api/services/start" {
+        return handle_service_start(state, req.body)
+    }
+    if req.method == "POST" && req.path == "/api/services/stop" {
+        return handle_service_stop(req.body)
+    }
+    if iosmux.cli.ui_assets.match_device_route(req.path) is .Some(pair) {
+        let dev_id = pair.0
+        let action = pair.1
+        if req.method == "GET" && (action == "screen" || action == "screen.jpg") {
+            return handle_device_screen(mut state, dev_id)
+        }
+        if req.method == "GET" && action == "ax" {
+            return handle_device_ax(mut state, dev_id)
+        }
+        if req.method == "POST" && action == "tap" {
+            return handle_device_tap(mut state, dev_id, req.body)
+        }
+    }
+    iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", "not found")
+}
+
+priv fn send_all_quiet(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, bytes)?
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn handle_connection(
+    fd: std.os.Fd,
+    mut state: UiState,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, iosmux.sys.Native } {
+    let raw = std.bytes.Bytes.with_capacity(4096u64)
+    let started_ns = iosmux.sys.now_monotonic_ns()
+    let timeout_ns = iosmux.cli.ui_assets.REQUEST_TOTAL_TIMEOUT_SECS.to_i64() * 1_000_000_000i64
+
+    let header_end: u64 = 0u64
+    let content_length: u64 = 0u64
+    let headers_ready = false
+
+    while !headers_ready {
+        if iosmux.sys.now_monotonic_ns() - started_ns > timeout_ns {
+            let resp = iosmux.cli.ui_assets.json_error_response(408u16, "Request Timeout", "request timed out")
+            send_all_quiet(fd, resp.view_of())
+            return
+        }
+        let n: u64 = try {
+            std.sys.Net.recv_upto(fd, mut raw, RECV_CHUNK_BYTES)?
+        } catch {
+            _ => return
+        }
+        if n == 0u64 {
+            return
+        }
+        match iosmux.cli.ui_assets.inspect_http_headers(raw.view_of()) {
+            .Incomplete => continue,
+            .Error { spec } => {
+                let resp = iosmux.cli.ui_assets.json_error_response(spec.status, spec.reason, spec.message)
+                send_all_quiet(fd, resp.view_of())
+                return
+            }
+            .Ready { header_end: he, content_length: cl } => {
+                header_end = he
+                content_length = cl
+                headers_ready = true
+            }
+        }
+    }
+
+    let total_needed = header_end + 4u64 + content_length
+    while raw.len() < total_needed {
+        if iosmux.sys.now_monotonic_ns() - started_ns > timeout_ns {
+            let resp = iosmux.cli.ui_assets.json_error_response(408u16, "Request Timeout", "request body timed out")
+            send_all_quiet(fd, resp.view_of())
+            return
+        }
+        let remaining = total_needed - raw.len()
+        let to_read = if remaining < RECV_CHUNK_BYTES { remaining } else { RECV_CHUNK_BYTES }
+        let n: u64 = try {
+            std.sys.Net.recv_upto(fd, mut raw, to_read)?
+        } catch {
+            _ => return
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+
+    let req_slice = if raw.len() > total_needed {
+        raw.view_range(0u64, total_needed)
+    } else {
+        raw.view_of()
+    }
+    let .Some(req) = iosmux.cli.ui_assets.parse_http_request(req_slice) else {
+        let resp = iosmux.cli.ui_assets.json_error_response(400u16, "Bad Request", "malformed HTTP request")
+        send_all_quiet(fd, resp.view_of())
+        return
+    }
+
+    if iosmux.cli.ui_assets.check_request_security(state.policy, req) is .Some(err_resp) {
+        send_all_quiet(fd, err_resp.view_of())
+        return
+    }
+
+    // Server-Sent Events endpoint: streams current overview snapshot with retry directive.
+    if req.method == "GET" && req.path == "/api/events" {
+        let include_eco = query_flag_true(req.query, "ecosystem")
+        let hdrs = iosmux.cli.ui_assets.build_sse_headers([])
+        send_all_quiet(fd, hdrs.view_of())
+        let overview = build_live_overview_value(mut state, false, include_eco)
+        let ev = iosmux.cli.ui_assets.format_sse_event(
+            .Some("overview"),
+            overview.encode(),
+            .Some("1"),
+            .Some(3000u64),
+        )
+        send_all_quiet(fd, ev)
+        let keepalive = iosmux.cli.ui_assets.format_sse_comment("ok")
+        send_all_quiet(fd, keepalive)
+        try { std.sys.Net.shutdown_write(fd)? } catch { _ => {} }
+        return
+    }
+
+    let response = route_http_request(req, mut state)
+    send_all_quiet(fd, response.view_of())
+    try { std.sys.Net.shutdown_write(fd)? } catch { _ => {} }
+}
+
+/// Start the Mission Control Web UI on a specific `bind` address and `port`.
+pub fn serve_mission_control_ui(
+    bind: str,
+    port: u16,
+    cfg: iosmux.core.IosmuxConfig,
+    opts: iosmux.cli.ui_assets.UiServerOptions,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if iosmux.cli.ui_assets.validate_bind_policy(bind, opts) is .Err(msg) {
+        fail iosmux.core.IosmuxError.Config { msg }
+    }
+    let addr = resolve_bind_addr(bind, port)?
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+            msg: "failed to bind Mission Control UI on $bind:$port: $kind",
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        _ => port
+    }
+
+    let drivers = iosmux.cli.drivers.build_drivers(cfg, true)?
+    let phase_manager = iosmux.core.phase_lock.HostPhaseManager.from_config(cfg)
+    let policy = iosmux.cli.ui_assets.UiSecurityPolicy.from_bind_and_options(bind, opts)
+
+    let host_disp = format_bind_url_host(bind)
+    let auth_label = if policy.bearer_token is .Some(_) {
+        "bearer-auth"
+    } else if policy.loopback_bind {
+        "loopback-only"
+    } else {
+        "insecure-remote"
+    }
+    std.sys.Stdio.eprintln(
+        "iosmux Mission Control UI v${iosmux.cli.ui_assets.UI_VERSION} listening on http://$host_disp:$actual_port/ (${cfg.devices.len()} devices, ${cfg.hosts.len()} hosts, $auth_label)",
+    )
+
+    let state = UiState {
+        config: cfg.clone(),
+        drivers,
+        phase_manager,
+        policy,
+    }
+
+    while true {
+        try {
+            let conn = std.sys.Net.accept(listener)?
+            handle_connection(conn, mut state)
+            std.sys.Net.close_quiet(move conn)
+        } catch {
+            _ => {
+                iosmux.sys.sleep_ms(50u64)
+            }
+        }
+    }
+}
+
+/// Default entrypoint matching the CLI contract (`127.0.0.1:7777`).
+pub fn serve_ui(
+    cfg: iosmux.core.IosmuxConfig,
+    opts: iosmux.cli.ui_assets.UiServerOptions,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    serve_mission_control_ui("127.0.0.1", 7777u16, cfg, opts)?
+}

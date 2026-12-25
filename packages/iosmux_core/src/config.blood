@@ -1,0 +1,721 @@
+namespace iosmux.core
+
+pub const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 300u64
+pub const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 600u64
+pub const DEFAULT_XCTEST_TIMEOUT_SECS: u64 = 900u64
+pub const DEFAULT_MIN_FREE_RAM_PCT: u8 = 15u8
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum HostTransport {
+    Local,
+    Ssh,
+}
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum SimslimMode {
+    Auto,
+    Manual,
+    Off,
+}
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum HostProviderKind {
+    Static,
+    Proxmox,
+    Macbox,
+    Tart,
+    Lume,
+    AgentSim,
+    Qemu,
+    Custom,
+}
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum SimBackend {
+    Auto,
+    AgentDevice,
+    Baguette,
+    SimUse,
+    Axe,
+}
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum X86SimParkMode {
+    Pause,
+    Stop,
+}
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum X86SimFidelity {
+    Fast,
+    High,
+}
+
+@derive(std.Eq, std.Json)
+pub struct HostConfig {
+    pub transport: HostTransport = .Local,
+    pub ssh_target: Option<str> = .None,
+    pub provider: HostProviderKind = .Static,
+    pub provider_ssh_target: Option<str> = .None,
+    pub pve_node: Option<str> = .None,
+    pub vmid: Option<u32> = .None,
+    pub template_vmid: Option<u32> = .None,
+    pub park_to_disk: bool = false,
+    pub default_snapshot: Option<str> = .None,
+    pub container_name: Option<str> = .None,
+    pub qmp_socket: Option<str> = .None,
+    pub vm_name: Option<str> = .None,
+    pub template_image: Option<str> = .None,
+    pub launch_cmd: Option<str> = .None,
+    pub status_cmd: Option<str> = .None,
+    pub up_cmd: Option<str> = .None,
+    pub park_cmd: Option<str> = .None,
+    pub stop_cmd: Option<str> = .None,
+    pub snapshot_cmd: Option<str> = .None,
+    pub rollback_cmd: Option<str> = .None,
+    pub clone_cmd: Option<str> = .None,
+    pub destroy_cmd: Option<str> = .None,
+    pub boot_timeout_secs: u64 = 180u64,
+    pub memory_budget_gb: u32 = 16u32,
+    pub enforce_two_phase: bool = true,
+    pub build_jobs: u32 = 2u32,
+    pub max_concurrent_sims: u64 = 2u64,
+    pub simslim_mode: SimslimMode = .Auto,
+    pub simslim_except: Vec<str> = ["pim", "apps", "search"],
+    pub animation_drag_coefficient: f32 = 0.01f32,
+    pub min_free_ram_pct: u8 = 15u8,
+    pub serialize_cold_boots: bool = true,
+    pub lock_timeout_secs: Option<u64> = .None,
+    pub remote_lock: Option<bool> = .None,
+    pub build_timeout_secs: Option<u64> = .None,
+    pub xctest_timeout_secs: Option<u64> = .None,
+    pub ephemeral_template_udid: Option<str> = .None,
+    pub max_ephemeral_clones: Option<u64> = .None,
+}
+
+pub fn HostConfig.default() -> HostConfig {
+    HostConfig {}
+}
+
+pub fn HostConfig.uses_remote_lock(h: HostConfig) -> bool {
+    match h.remote_lock {
+        .Some(v) => v,
+        .None => h.transport is .Ssh && h.enforce_two_phase,
+    }
+}
+
+pub fn HostConfig.effective_lock_timeout_secs(h: HostConfig) -> u64 {
+    let v = match h.lock_timeout_secs { .Some(x) => x, .None => DEFAULT_LOCK_TIMEOUT_SECS }
+    if v < 1u64 { 1u64 } else { v }
+}
+
+pub fn HostConfig.effective_build_timeout_secs(h: HostConfig) -> u64 {
+    let v = match h.build_timeout_secs { .Some(x) => x, .None => DEFAULT_BUILD_TIMEOUT_SECS }
+    if v < 1u64 { 1u64 } else { v }
+}
+
+pub fn HostConfig.effective_xctest_timeout_secs(h: HostConfig) -> u64 {
+    let v = match h.xctest_timeout_secs { .Some(x) => x, .None => DEFAULT_XCTEST_TIMEOUT_SECS }
+    if v < 1u64 { 1u64 } else { v }
+}
+
+@derive(std.Eq, std.Json)
+pub struct DeviceConfig {
+    pub id: str,
+    pub driver: str,
+    pub kind: DeviceKind,
+    pub enabled: bool = true,
+    pub host: Option<str> = .None,
+    pub udid: Option<str> = .None,
+    pub pixel_density: u8 = 2u8,
+    pub agent_device_cmd: Option<str> = .None,
+    pub sim_backend: SimBackend = .AgentDevice,
+    pub split_view_detail_x_ratio: f32 = 0.34f32,
+    pub split_view_min_diff: f32 = 0.65f32,
+    pub timeout_secs: u64 = 90u64,
+    pub stream_port: Option<u16> = .None,
+    pub binary: Option<str> = .None,
+    pub park_mode: X86SimParkMode = .Pause,
+    pub fidelity: X86SimFidelity = .Fast,
+    pub simfb_max_inflight: u8 = 1u8,
+    pub darling_rpc_spin: u32 = 256u32,
+    pub simfb_surface_lock: bool = false,
+    pub simfb_copy_threads: u8 = 4u8,
+    pub io_boot_max: str = "400M",
+    pub max_uptime_secs: u64 = 82800u64,
+    pub darling_max_mem_mb: u64 = 256u64,
+    pub x86sim_pool: Option<str> = .None,
+    pub x86sim_pool_needs: Vec<str> = [],
+    pub x86sim_features_preset: Option<str> = .None,
+    pub ignore_load_limit: bool = false,
+    pub disable_shared_jitcache_autosave: Option<bool> = .None,
+    pub qmp_socket: Option<str> = .None,
+    pub vphone_cli: Option<str> = .None,
+    pub pregrant_tcc: bool = true,
+    pub park_with_qmp_stop: bool = true,
+    pub agent_iphone_cmd: Option<str> = .None,
+    pub agent_iphone_socket: Option<str> = .None,
+    pub agent_iphone_runtime_dir: Option<str> = .None,
+    pub bridge_control_lock: bool = false,
+    pub device_ip: Option<str> = .None,
+    pub prefer_zero_wda_ios27: bool = true,
+    pub fleet_url: Option<str> = .None,
+    pub fleet_id: Option<str> = .None,
+    // Kept redacted during serialization/debug via sanitized copy helper.
+    pub fleet_token: Option<str> = .None,
+    pub fleet_token_env: Option<str> = .None,
+    pub fleet_owner: Option<str> = .None,
+    pub fleet_bundle_id: Option<str> = .None,
+    pub fleet_ttl_secs: u64 = 300u64,
+    pub fleet_prefer_tier: Option<str> = .None,
+    pub fleet_allow_insecure_http: bool = false,
+}
+
+/// Return a redacted copy of `DeviceConfig` with `fleet_token` stripped (for safe JSON/debug output).
+pub fn DeviceConfig.redacted(d: DeviceConfig) -> DeviceConfig {
+    let out = d.clone()
+    out.fleet_token = .None
+    out
+}
+
+@derive(std.Eq, Copy, std.Json)
+pub struct QaConfig {
+    pub min_body_std: f32 = 3.0f32,
+    pub near_dup_l1_threshold: f32 = 1.0f32,
+    pub same_text_l1_threshold: f32 = 3.5f32,
+    pub cross_mode_l1_threshold: f32 = 0.8f32,
+    pub reject_os_popups: bool = true,
+    pub reject_loading_spinners: bool = true,
+}
+
+pub fn QaConfig.default() -> QaConfig {
+    QaConfig {}
+}
+
+@derive(std.Eq, std.Json)
+pub struct IosmuxConfig {
+    pub hosts: Map<str, HostConfig> = Map.new<str, HostConfig>(),
+    pub devices: Vec<DeviceConfig> = [],
+    pub qa: QaConfig = QaConfig {},
+}
+
+pub fn IosmuxConfig.default() -> IosmuxConfig {
+    IosmuxConfig {}
+}
+
+/// Resolve config path in priority order:
+/// 1. explicit CLI flag (`--config`)
+/// 2. `$IOSMUX_CONFIG`
+/// 3. `./iosmux.local.toml`
+/// 4. `./iosmux.toml`
+/// 5. `$XDG_CONFIG_HOME/iosmux/config.toml` (or `~/.config/iosmux/config.toml`)
+/// 6. `./iosmux.example.toml`
+pub fn resolve_config_path(explicit: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if explicit is .Some(p) {
+        return .Some(p.clone())
+    }
+    if std.sys.Env.var("IOSMUX_CONFIG") is .Some(env_p) {
+        let t = env_p.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    for local in ["iosmux.local.toml", "iosmux.toml"] {
+        if std.sys.Fs.exists(local) ?? false { return .Some(local.clone()) }
+    }
+    let cfg_dir: Option<str> = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(x) => if !x.trim().is_empty() { .Some(x) } else { .None },
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => .Some(std.path.join(h, ".config")),
+            .None => .None,
+        }
+    }
+    if cfg_dir is .Some(d) {
+        let p = std.path.join(std.path.join(d, "iosmux"), "config.toml")
+        if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+    }
+    if std.sys.Fs.exists("iosmux.example.toml") ?? false {
+        return .Some("iosmux.example.toml")
+    }
+    .None
+}
+
+priv fn toml_str_vec(t: toml.Value, key: str) -> Option<Vec<str>> {
+    let .Some(arr) = t.get_array(key) else { return .None }
+    let out: Vec<str> = []
+    for item in arr {
+        match item {
+            .Str { v } => out.push(v.clone()),
+            _ => {}
+        }
+    }
+    .Some(out)
+}
+
+priv fn toml_f32(t: toml.Value, key: str) -> Option<f32> {
+    if t.get_float(key) is .Some(f) { return .Some(f.to_f32()) }
+    if t.get_int(key) is .Some(i) { return .Some(i.to_f64().to_f32()) }
+    .None
+}
+
+priv fn parse_host_transport(s: str) -> HostTransport fails { IosmuxError } {
+    match ascii_lower(s.trim()) {
+        "local" => .Local,
+        "ssh" => .Ssh,
+        _ => fail IosmuxError.Config { msg: "invalid host transport `$s`" },
+    }
+}
+
+priv fn parse_simslim_mode(s: str) -> SimslimMode fails { IosmuxError } {
+    match ascii_lower(s.trim()) {
+        "auto" => .Auto,
+        "manual" => .Manual,
+        "off" => .Off,
+        _ => fail IosmuxError.Config { msg: "invalid simslim_mode `$s`" },
+    }
+}
+
+priv fn parse_host_provider_kind(s: str) -> HostProviderKind fails { IosmuxError } {
+    match ascii_lower(s.trim()).replace("_", "-") {
+        "static" => .Static,
+        "proxmox" => .Proxmox,
+        "macbox" => .Macbox,
+        "tart" => .Tart,
+        "lume" => .Lume,
+        "agent-sim" => .AgentSim,
+        "qemu" => .Qemu,
+        "custom" => .Custom,
+        _ => fail IosmuxError.Config { msg: "invalid host provider `$s`" },
+    }
+}
+
+priv fn parse_sim_backend(s: str) -> SimBackend fails { IosmuxError } {
+    match ascii_lower(s.trim()).replace("_", "-") {
+        "auto" => .Auto,
+        "agent-device" => .AgentDevice,
+        "baguette" => .Baguette,
+        "sim-use" => .SimUse,
+        "axe" => .Axe,
+        _ => fail IosmuxError.Config { msg: "invalid sim_backend `$s`" },
+    }
+}
+
+priv fn parse_x86sim_park_mode(s: str) -> X86SimParkMode fails { IosmuxError } {
+    match ascii_lower(s.trim()) {
+        "pause" => .Pause,
+        "stop" => .Stop,
+        _ => fail IosmuxError.Config { msg: "invalid park_mode `$s`" },
+    }
+}
+
+priv fn parse_x86sim_fidelity(s: str) -> X86SimFidelity fails { IosmuxError } {
+    match ascii_lower(s.trim()) {
+        "fast" => .Fast,
+        "high" => .High,
+        _ => fail IosmuxError.Config { msg: "invalid fidelity `$s`" },
+    }
+}
+
+priv fn parse_host_config(tbl: toml.Value) -> HostConfig fails { IosmuxError } {
+    let h = HostConfig.default()
+    if tbl.get_str("transport") is .Some(s) { h.transport = parse_host_transport(s)? }
+    if tbl.get_str("ssh_target") is .Some(s) { h.ssh_target = .Some(s) }
+    if tbl.get_str("provider") is .Some(s) { h.provider = parse_host_provider_kind(s)? }
+    if tbl.get_str("provider_ssh_target") is .Some(s) { h.provider_ssh_target = .Some(s) }
+    if tbl.get_str("pve_node") is .Some(s) { h.pve_node = .Some(s) }
+    if tbl.get_int("vmid") is .Some(i) { h.vmid = .Some(i.to_u32()) }
+    if tbl.get_int("template_vmid") is .Some(i) { h.template_vmid = .Some(i.to_u32()) }
+    if tbl.get_bool("park_to_disk") is .Some(b) { h.park_to_disk = b }
+    if tbl.get_str("default_snapshot") is .Some(s) { h.default_snapshot = .Some(s) }
+    if tbl.get_str("container_name") is .Some(s) { h.container_name = .Some(s) }
+    if tbl.get_str("qmp_socket") is .Some(s) { h.qmp_socket = .Some(s) }
+    if tbl.get_str("vm_name") is .Some(s) { h.vm_name = .Some(s) }
+    if tbl.get_str("template_image") is .Some(s) { h.template_image = .Some(s) }
+    if tbl.get_str("launch_cmd") is .Some(s) { h.launch_cmd = .Some(s) }
+    if tbl.get_str("status_cmd") is .Some(s) { h.status_cmd = .Some(s) }
+    if tbl.get_str("up_cmd") is .Some(s) { h.up_cmd = .Some(s) }
+    if tbl.get_str("park_cmd") is .Some(s) { h.park_cmd = .Some(s) }
+    if tbl.get_str("stop_cmd") is .Some(s) { h.stop_cmd = .Some(s) }
+    if tbl.get_str("snapshot_cmd") is .Some(s) { h.snapshot_cmd = .Some(s) }
+    if tbl.get_str("rollback_cmd") is .Some(s) { h.rollback_cmd = .Some(s) }
+    if tbl.get_str("clone_cmd") is .Some(s) { h.clone_cmd = .Some(s) }
+    if tbl.get_str("destroy_cmd") is .Some(s) { h.destroy_cmd = .Some(s) }
+    if tbl.get_int("boot_timeout_secs") is .Some(i) { h.boot_timeout_secs = if i < 0i64 { 0u64 } else { i.to_u64() } }
+    if tbl.get_int("memory_budget_gb") is .Some(i) { h.memory_budget_gb = if i < 0i64 { 0u32 } else { i.to_u32() } }
+    if tbl.get_bool("enforce_two_phase") is .Some(b) { h.enforce_two_phase = b }
+    if tbl.get_int("build_jobs") is .Some(i) { h.build_jobs = if i < 0i64 { 0u32 } else { i.to_u32() } }
+    if tbl.get_int("max_concurrent_sims") is .Some(i) { h.max_concurrent_sims = if i < 0i64 { 0u64 } else { i.to_u64() } }
+    if tbl.get_str("simslim_mode") is .Some(s) { h.simslim_mode = parse_simslim_mode(s)? }
+    if toml_str_vec(tbl, "simslim_except") is .Some(v) { h.simslim_except = v }
+    if toml_f32(tbl, "animation_drag_coefficient") is .Some(f) { h.animation_drag_coefficient = f }
+    if tbl.get_int("min_free_ram_pct") is .Some(i) { h.min_free_ram_pct = if i < 0i64 { 0u8 } else if i > 255i64 { 255u8 } else { i.to_u8() } }
+    if tbl.get_bool("serialize_cold_boots") is .Some(b) { h.serialize_cold_boots = b }
+    if tbl.get_int("lock_timeout_secs") is .Some(i) { h.lock_timeout_secs = .Some(if i < 0i64 { 0u64 } else { i.to_u64() }) }
+    if tbl.get_bool("remote_lock") is .Some(b) { h.remote_lock = .Some(b) }
+    if tbl.get_int("build_timeout_secs") is .Some(i) { h.build_timeout_secs = .Some(if i < 0i64 { 0u64 } else { i.to_u64() }) }
+    if tbl.get_int("xctest_timeout_secs") is .Some(i) { h.xctest_timeout_secs = .Some(if i < 0i64 { 0u64 } else { i.to_u64() }) }
+    if tbl.get_str("ephemeral_template_udid") is .Some(s) { h.ephemeral_template_udid = .Some(s) }
+    if tbl.get_int("max_ephemeral_clones") is .Some(i) { h.max_ephemeral_clones = .Some(if i < 0i64 { 0u64 } else { i.to_u64() }) }
+    h
+}
+
+priv fn parse_device_config(tbl: toml.Value) -> DeviceConfig fails { IosmuxError } {
+    let .Some(id) = tbl.get_str("id") else {
+        fail IosmuxError.Config { msg: "device entry missing required `id`" }
+    }
+    let .Some(driver) = tbl.get_str("driver") else {
+        fail IosmuxError.Config { msg: "device `$id` missing required `driver`" }
+    }
+    let .Some(kind_raw) = tbl.get_str("kind") else {
+        fail IosmuxError.Config { msg: "device `$id` missing required `kind`" }
+    }
+    let .Some(kind) = DeviceKind.parse_str(kind_raw) else {
+        fail IosmuxError.Config { msg: "device `$id` has invalid kind `$kind_raw`" }
+    }
+    let d = DeviceConfig { id, driver, kind }
+    if tbl.get_bool("enabled") is .Some(b) { d.enabled = b }
+    if tbl.get_str("host") is .Some(s) { d.host = .Some(s) }
+    if tbl.get_str("udid") is .Some(s) { d.udid = .Some(s) }
+    if tbl.get_int("pixel_density") is .Some(i) { d.pixel_density = if i < 0i64 { 0u8 } else { i.to_u8() } }
+    if tbl.get_str("agent_device_cmd") is .Some(s) { d.agent_device_cmd = .Some(s) }
+    if tbl.get_str("sim_backend") is .Some(s) { d.sim_backend = parse_sim_backend(s)? }
+    if toml_f32(tbl, "split_view_detail_x_ratio") is .Some(f) { d.split_view_detail_x_ratio = f }
+    if toml_f32(tbl, "split_view_min_diff") is .Some(f) { d.split_view_min_diff = f }
+    if tbl.get_int("timeout_secs") is .Some(i) { d.timeout_secs = if i < 0i64 { 0u64 } else { i.to_u64() } }
+    if tbl.get_int("stream_port") is .Some(i) { d.stream_port = .Some(i.to_u16()) }
+    if tbl.get_str("binary") is .Some(s) { d.binary = .Some(s) }
+    if tbl.get_str("park_mode") is .Some(s) { d.park_mode = parse_x86sim_park_mode(s)? }
+    if tbl.get_str("fidelity") is .Some(s) { d.fidelity = parse_x86sim_fidelity(s)? }
+    if tbl.get_int("simfb_max_inflight") is .Some(i) { d.simfb_max_inflight = i.to_u8() }
+    if tbl.get_int("darling_rpc_spin") is .Some(i) { d.darling_rpc_spin = i.to_u32() }
+    if tbl.get_bool("simfb_surface_lock") is .Some(b) { d.simfb_surface_lock = b }
+    if tbl.get_int("simfb_copy_threads") is .Some(i) { d.simfb_copy_threads = i.to_u8() }
+    if tbl.get_str("io_boot_max") is .Some(s) { d.io_boot_max = s }
+    if tbl.get_int("max_uptime_secs") is .Some(i) { d.max_uptime_secs = if i < 0i64 { 0u64 } else { i.to_u64() } }
+    if tbl.get_int("darling_max_mem_mb") is .Some(i) { d.darling_max_mem_mb = if i < 0i64 { 0u64 } else { i.to_u64() } }
+    if tbl.get_str("x86sim_pool") is .Some(s) { d.x86sim_pool = .Some(s) }
+    if toml_str_vec(tbl, "x86sim_pool_needs") is .Some(v) { d.x86sim_pool_needs = v }
+    if tbl.get_str("x86sim_features_preset") is .Some(s) { d.x86sim_features_preset = .Some(s) }
+    if tbl.get_bool("ignore_load_limit") is .Some(b) { d.ignore_load_limit = b }
+    if tbl.get_bool("disable_shared_jitcache_autosave") is .Some(b) { d.disable_shared_jitcache_autosave = .Some(b) }
+    if tbl.get_str("qmp_socket") is .Some(s) { d.qmp_socket = .Some(s) }
+    if tbl.get_str("vphone_cli") is .Some(s) { d.vphone_cli = .Some(s) }
+    if tbl.get_bool("pregrant_tcc") is .Some(b) { d.pregrant_tcc = b }
+    if tbl.get_bool("park_with_qmp_stop") is .Some(b) { d.park_with_qmp_stop = b }
+    if tbl.get_str("agent_iphone_cmd") is .Some(s) { d.agent_iphone_cmd = .Some(s) }
+    if tbl.get_str("agent_iphone_socket") is .Some(s) { d.agent_iphone_socket = .Some(s) }
+    if tbl.get_str("agent_iphone_runtime_dir") is .Some(s) { d.agent_iphone_runtime_dir = .Some(s) }
+    if tbl.get_bool("bridge_control_lock") is .Some(b) { d.bridge_control_lock = b }
+    if tbl.get_str("device_ip") is .Some(s) { d.device_ip = .Some(s) }
+    if tbl.get_bool("prefer_zero_wda_ios27") is .Some(b) { d.prefer_zero_wda_ios27 = b }
+    if tbl.get_str("fleet_url") is .Some(s) { d.fleet_url = .Some(s) }
+    if tbl.get_str("fleet_id") is .Some(s) { d.fleet_id = .Some(s) }
+    if tbl.get_str("fleet_token") is .Some(s) { d.fleet_token = .Some(s) }
+    if tbl.get_str("fleet_token_env") is .Some(s) { d.fleet_token_env = .Some(s) }
+    if tbl.get_str("fleet_owner") is .Some(s) { d.fleet_owner = .Some(s) }
+    if tbl.get_str("fleet_bundle_id") is .Some(s) { d.fleet_bundle_id = .Some(s) }
+    if tbl.get_int("fleet_ttl_secs") is .Some(i) { d.fleet_ttl_secs = if i < 0i64 { 0u64 } else { i.to_u64() } }
+    if tbl.get_str("fleet_prefer_tier") is .Some(s) { d.fleet_prefer_tier = .Some(s) }
+    if tbl.get_bool("fleet_allow_insecure_http") is .Some(b) { d.fleet_allow_insecure_http = b }
+    d
+}
+
+pub fn IosmuxConfig.from_toml_str(raw: str) -> IosmuxConfig fails { IosmuxError } {
+    let doc = try { toml.parse(raw)? } catch {
+        e => fail IosmuxError.Config { msg: "${e.msg} (line ${e.line}, col ${e.col})" }
+    }
+    let cfg = IosmuxConfig.default()
+    if doc.get("hosts") is .Some(hosts_val) {
+        match hosts_val {
+            .Table { entries } => {
+                for entry in entries {
+                    let hc = parse_host_config(entry.value)?
+                    cfg.hosts.insert(entry.key.clone(), move hc)
+                }
+            }
+            _ => fail IosmuxError.Config { msg: "`hosts` must be a TOML table" },
+        }
+    }
+    if doc.get_array("devices") is .Some(devs) {
+        for dev_val in devs {
+            let dc = parse_device_config(dev_val)?
+            cfg.devices.push(move dc)
+        }
+    }
+    if doc.get("qa") is .Some(qa_val) {
+        if toml_f32(qa_val, "min_body_std") is .Some(f) { cfg.qa.min_body_std = f }
+        if toml_f32(qa_val, "near_dup_l1_threshold") is .Some(f) { cfg.qa.near_dup_l1_threshold = f }
+        if toml_f32(qa_val, "same_text_l1_threshold") is .Some(f) { cfg.qa.same_text_l1_threshold = f }
+        if toml_f32(qa_val, "cross_mode_l1_threshold") is .Some(f) { cfg.qa.cross_mode_l1_threshold = f }
+        if qa_val.get_bool("reject_os_popups") is .Some(b) { cfg.qa.reject_os_popups = b }
+        if qa_val.get_bool("reject_loading_spinners") is .Some(b) { cfg.qa.reject_loading_spinners = b }
+    }
+    cfg.validate()?
+    cfg
+}
+
+pub fn IosmuxConfig.from_file(path: str) -> IosmuxConfig needs { std.sys.Fs } fails { IosmuxError } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail IosmuxError.Io { msg: "failed to read config `$path`: $kind" }
+        _ => fail IosmuxError.Io { msg: "failed to read config `$path`: invalid utf-8" }
+    }
+    IosmuxConfig.from_toml_str(raw)?
+}
+
+priv fn is_none_or_blank(opt: Option<str>) -> bool {
+    match opt {
+        .Some(s) => s.trim().is_empty(),
+        .None => true,
+    }
+}
+
+pub fn IosmuxConfig.validate(cfg: IosmuxConfig) fails { IosmuxError } {
+    for kv in cfg.hosts.entries() {
+        let name = kv.0
+        let host = kv.1
+        if host.transport is .Ssh && is_none_or_blank(host.ssh_target) {
+            fail IosmuxError.Config { msg: "host `$name` uses ssh transport without `ssh_target`" }
+        }
+        for ex in host.simslim_except {
+            if eq_ignore_ascii_case(ex, "photos") {
+                fail IosmuxError.Config {
+                    msg: "host `$name` includes `photos` in `simslim_except` — forbidden due to Photos daemon RAM blowup on 16 GB VMs; use `simslim_mode = \"auto\"` instead",
+                }
+            }
+        }
+        if host.build_jobs == 0u32 {
+            fail IosmuxError.Config { msg: "host `$name` has invalid `build_jobs = 0`" }
+        }
+        if host.max_concurrent_sims == 0u64 {
+            fail IosmuxError.Config { msg: "host `$name` has invalid `max_concurrent_sims = 0` (expected >= 1)" }
+        }
+        if host.boot_timeout_secs == 0u64 {
+            fail IosmuxError.Config { msg: "host `$name` has invalid `boot_timeout_secs = 0` (expected >= 1)" }
+        }
+        if host.min_free_ram_pct > 95u8 {
+            fail IosmuxError.Config { msg: "host `$name` has invalid `min_free_ram_pct = ${host.min_free_ram_pct}` (expected 0..=95)" }
+        }
+        if host.lock_timeout_secs is .Some(0u64) {
+            fail IosmuxError.Config { msg: "host `$name` has invalid `lock_timeout_secs = 0` (expected >= 1)" }
+        }
+        if host.build_timeout_secs is .Some(0u64) {
+            fail IosmuxError.Config { msg: "host `$name` has invalid `build_timeout_secs = 0` (expected >= 1)" }
+        }
+        if host.xctest_timeout_secs is .Some(0u64) {
+            fail IosmuxError.Config { msg: "host `$name` has invalid `xctest_timeout_secs = 0` (expected >= 1)" }
+        }
+        if host.remote_lock is .Some(true) && is_none_or_blank(host.ssh_target) {
+            fail IosmuxError.Config { msg: "host `$name` enables `remote_lock = true` without `ssh_target`" }
+        }
+        match host.provider {
+            .Proxmox => {
+                if host.vmid is .None && host.template_vmid is .None {
+                    fail IosmuxError.Config { msg: "host `$name` uses provider `proxmox` without `vmid` or `template_vmid`" }
+                }
+            }
+            .Tart => {
+                if is_none_or_blank(host.vm_name) {
+                    fail IosmuxError.Config { msg: "host `$name` uses provider `tart` without `vm_name`" }
+                }
+            }
+            .Qemu => {
+                if is_none_or_blank(host.qmp_socket) && is_none_or_blank(host.launch_cmd) {
+                    fail IosmuxError.Config { msg: "host `$name` uses provider `qemu` without `qmp_socket` or `launch_cmd`" }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for dev in cfg.devices {
+        if dev.id.trim().is_empty() {
+            fail IosmuxError.Config { msg: "device entry has empty `id`" }
+        }
+        if dev.timeout_secs == 0u64 {
+            fail IosmuxError.Config { msg: "device `${dev.id}` has invalid `timeout_secs = 0` (expected >= 1)" }
+        }
+        if seen.contains(dev.id) {
+            fail IosmuxError.Config { msg: "duplicate device id `${dev.id}`" }
+        }
+        seen.insert(dev.id.clone(), true)
+        if dev.host is .Some(h) {
+            if !cfg.hosts.contains(h) {
+                fail IosmuxError.Config { msg: "device `${dev.id}` references unknown host `$h`" }
+            }
+        }
+        if dev.x86sim_features_preset is .Some(raw_preset) {
+            let preset = raw_preset.trim()
+            if !preset.is_empty() && preset != "full" && preset != "lean" && preset != "minimal" {
+                fail IosmuxError.Config {
+                    msg: "device `${dev.id}` has invalid `x86sim_features_preset = \"$preset\"` (expected `full`, `lean`, or `minimal`)",
+                }
+            }
+        }
+        if dev.driver == "fleet" {
+            let raw_url = match dev.fleet_url {
+                .Some(u) => u.trim(),
+                .None => "",
+            }
+            if raw_url.is_empty() {
+                fail IosmuxError.Config { msg: "device `${dev.id}` uses driver `fleet` without `fleet_url`" }
+            }
+            validate_fleet_coordinator_url(dev.id, raw_url, dev.fleet_allow_insecure_http)?
+            if dev.fleet_ttl_secs < 30u64 || dev.fleet_ttl_secs > 3600u64 {
+                fail IosmuxError.Config {
+                    msg: "device `${dev.id}` has invalid `fleet_ttl_secs = ${dev.fleet_ttl_secs}` (expected 30..=3600)",
+                }
+            }
+            if dev.fleet_prefer_tier is .Some(raw_tier) {
+                let tier = raw_tier.trim()
+                if !tier.is_empty() && tier != "bare-metal" && tier != "cf-container" {
+                    fail IosmuxError.Config {
+                        msg: "device `${dev.id}` has invalid `fleet_prefer_tier = \"$tier\"` (expected `bare-metal` or `cf-container`)",
+                    }
+                }
+            }
+            if dev.fleet_id is .Some(raw_fid) {
+                let fid = raw_fid.trim()
+                if !fid.is_empty() {
+                    let ok = fid.len() <= 64u64
+                    if ok {
+                        let bs: [u8] = fid
+                        for b in bs {
+                            if !is_ascii_alnum(b) && b != 46u8 && b != 95u8 && b != 45u8 {
+                                ok = false
+                                break
+                            }
+                        }
+                    }
+                    if !ok {
+                        fail IosmuxError.Config {
+                            msg: "device `${dev.id}` has invalid `fleet_id = \"$fid\"` (expected 1..=64 ASCII [A-Za-z0-9._-])",
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_port_str(device_id: str, port_str: str) fails { IosmuxError } {
+    if port_str.is_empty() {
+        fail IosmuxError.Config { msg: "device `$device_id` has invalid port `$port_str` in `fleet_url`" }
+    }
+    let pb: [u8] = port_str
+    for b in pb {
+        if !is_ascii_digit(b) {
+            fail IosmuxError.Config { msg: "device `$device_id` has invalid port `$port_str` in `fleet_url`" }
+        }
+    }
+    let p = try { std.num.parse_u64(port_str)? } catch { _ => 0u64 }
+    if p == 0u64 || p > 65535u64 {
+        fail IosmuxError.Config { msg: "device `$device_id` has invalid port `$port_str` in `fleet_url`" }
+    }
+}
+
+/// Validate a `FleetCoordinatorDO` base URL (`https://`, or loopback `http://`, or `http://` when explicitly opted in).
+pub fn validate_fleet_coordinator_url(
+    device_id: str,
+    raw_url: str,
+    allow_insecure_http: bool,
+) fails { IosmuxError } {
+    let trimmed = raw_url.trim()
+    let .Some(parts) = split_once_str(trimmed, "://") else {
+        fail IosmuxError.Config {
+            msg: "device `$device_id` has invalid `fleet_url` (missing http:// or https:// scheme)",
+        }
+    }
+    let scheme = parts.0
+    let rest = parts.1
+    let scheme_lower = ascii_lower(scheme)
+    if scheme_lower != "https" && scheme_lower != "http" {
+        fail IosmuxError.Config {
+            msg: "device `$device_id` has unsupported `fleet_url` scheme `$scheme` (expected https or http)",
+        }
+    }
+    let tb: [u8] = trimmed
+    for b in tb {
+        if is_ascii_ws(b) || is_ascii_control(b) || b == 92u8 {
+            fail IosmuxError.Config {
+                msg: "device `$device_id` has invalid `fleet_url` containing whitespace, control chars, or backslashes",
+            }
+        }
+    }
+    if rest.contains("?") || rest.contains("#") {
+        fail IosmuxError.Config {
+            msg: "device `$device_id` `fleet_url` must be a base URL without query or fragment",
+        }
+    }
+    let authority = match split_once_str(rest, "/") {
+        .Some(p) => p.0,
+        .None => rest.clone(),
+    }
+    if authority.is_empty() || authority.contains("@") {
+        fail IosmuxError.Config {
+            msg: "device `$device_id` has invalid `fleet_url` authority (empty or embedded credentials forbidden)",
+        }
+    }
+
+    let is_loopback = if strip_prefix_str(authority, "[") is .Some(bracketed) {
+        let .Some(bp) = split_once_str(bracketed, "]") else {
+            fail IosmuxError.Config { msg: "device `$device_id` has malformed bracketed IPv6 host in `fleet_url`" }
+        }
+        let ipv6_str = bp.0
+        let after = bp.1
+        if !after.is_empty() {
+            let .Some(port_str) = strip_prefix_str(after, ":") else {
+                fail IosmuxError.Config { msg: "device `$device_id` has unexpected trailing authority characters after `]` in `fleet_url`" }
+            }
+            validate_port_str(device_id, port_str)?
+        }
+        if ipv6_str.is_empty() {
+            fail IosmuxError.Config { msg: "device `$device_id` has invalid IPv6 address `$ipv6_str` in `fleet_url`" }
+        }
+        let ib: [u8] = ipv6_str
+        for b in ib {
+            let ok = is_ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8) || b == 58u8 || b == 46u8
+            if !ok {
+                fail IosmuxError.Config { msg: "device `$device_id` has invalid IPv6 address `$ipv6_str` in `fleet_url`" }
+            }
+        }
+        iosmux.core.http_util.is_loopback_host("[$ipv6_str]")
+    } else {
+        if authority.contains("[") || authority.contains("]") {
+            fail IosmuxError.Config { msg: "device `$device_id` has malformed brackets in `fleet_url` authority" }
+        }
+        let host_part = if split_once_str(authority, ":") is .Some(hp) {
+            if hp.1.contains(":") {
+                fail IosmuxError.Config { msg: "device `$device_id` has unbracketed IPv6 or extra `:` in `fleet_url` authority" }
+            }
+            validate_port_str(device_id, hp.1)?
+            hp.0
+        } else {
+            authority.clone()
+        }
+        let host_ok = !host_part.is_empty() && !host_part.starts_with(".") && !host_part.contains("..")
+        if host_ok {
+            let hb: [u8] = host_part
+            for b in hb {
+                if !is_ascii_alnum(b) && b != 46u8 && b != 45u8 {
+                    host_ok = false
+                    break
+                }
+            }
+        }
+        if !host_ok {
+            fail IosmuxError.Config { msg: "device `$device_id` has invalid host `$host_part` in `fleet_url`" }
+        }
+        iosmux.core.http_util.is_loopback_host(host_part)
+    }
+
+    if scheme_lower == "http" && !is_loopback && !allow_insecure_http {
+        fail IosmuxError.Config {
+            msg: "device `$device_id` refuses non-loopback plain `http://` fleet_url `$trimmed`; use `https://` or set `fleet_allow_insecure_http = true`",
+        }
+    }
+}

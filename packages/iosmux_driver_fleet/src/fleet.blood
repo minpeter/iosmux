@@ -1,0 +1,3510 @@
+namespace iosmux.driver.fleet
+
+/// Maximum artifact size uploaded via `POST /proxy/:leaseId/slot/:slotId/install`
+/// (100 MiB, matching Cloudflare Workers cap).
+pub const MAX_INSTALL_UPLOAD_BYTES: u64 = 104_857_600u64
+
+/// Maximum JSON response body size accepted from coordinator/node-agent (8 MiB).
+pub const MAX_JSON_RESPONSE_BYTES: u64 = 8_388_608u64
+
+/// Maximum PNG screenshot response body size accepted from node-agent (32 MiB).
+pub const MAX_SCREENSHOT_RESPONSE_BYTES: u64 = 33_554_432u64
+
+/// Default coordinator fleet namespace when `fleet_id` is omitted.
+pub const DEFAULT_FLEET_ID: str = "global-fleet"
+
+/// Minimum lease TTL requested from `FleetCoordinatorDO` (seconds).
+pub const MIN_FLEET_TTL_SECS: u64 = 30u64
+
+/// Maximum lease TTL requested from `FleetCoordinatorDO` (seconds).
+pub const MAX_FLEET_TTL_SECS: u64 = 3600u64
+
+/// Minimum client acquire timeout (seconds), matching the DO burst wake budget.
+pub const CLIENT_ACQUIRE_TIMEOUT_SECS: u64 = 360u64
+
+/// Header name carrying the coordinator fleet namespace.
+pub const HEADER_FLEET_ID: str = "x-fleet-id"
+
+/// Optional response headers from `/slot/:id/screenshot` carrying device point geometry and scale.
+pub const HEADER_SCREEN_POINT_WIDTH: str = "x-screen-point-width"
+pub const HEADER_SCREEN_POINT_HEIGHT: str = "x-screen-point-height"
+pub const HEADER_SCREEN_SCALE: str = "x-screen-scale"
+
+/// Default maximum pixel scale used for `X86SimFidelity.Fast`.
+pub const FIDELITY_FAST_MAX_SCALE: u8 = 2u8
+
+/// Client User-Agent sent on all FleetCoordinatorDO requests.
+pub const FLEET_USER_AGENT: str = "iosmux-driver-fleet/0.1.0"
+
+/// libcurl connect timeout in milliseconds (10 seconds).
+const HTTP_CONNECT_TIMEOUT_MS: u64 = 10_000u64
+
+/// libcurl `CURLE_OPERATION_TIMEDOUT` numeric code.
+const CURLE_OPERATION_TIMEDOUT: i32 = 28i32
+
+/// Lease-invalid error codes from `FleetCoordinatorDO` / `node-agent` / `BurstSimulatorContainer`
+/// that clear cached local lease state.
+pub fn stale_lease_codes() -> Vec<str> {
+    [
+        "LEASE_NOT_FOUND",
+        "LEASE_EXPIRED",
+        "LEASE_MISMATCH",
+        "LEASE_NOT_ACTIVE",
+        "LEASE_BACKEND_LOST",
+        "STALE_FENCE_TOKEN",
+        "CONTAINER_NOT_RUNNING",
+        "SLOT_NOT_FOUND",
+        "SLOT_MISMATCH",
+    ]
+}
+
+/// Check if an upstream error code string is one of the 9 stale-lease eviction codes.
+pub fn is_stale_lease_code(code: str) -> bool {
+    code == "LEASE_NOT_FOUND"
+        || code == "LEASE_EXPIRED"
+        || code == "LEASE_MISMATCH"
+        || code == "LEASE_NOT_ACTIVE"
+        || code == "LEASE_BACKEND_LOST"
+        || code == "STALE_FENCE_TOKEN"
+        || code == "CONTAINER_NOT_RUNNING"
+        || code == "SLOT_NOT_FOUND"
+        || code == "SLOT_MISMATCH"
+}
+
+/// Active remote lease metadata cached in memory and persisted across short-lived CLI processes.
+/// Never stores secret bearer tokens.
+@derive(std.Eq, std.Json)
+pub struct ActiveFleetLease {
+    pub lease_id: str,
+    pub node_id: str,
+    pub slot_id: str,
+    pub tier: str,
+    pub expires_at_ms: u64,
+    pub acquired_at_ms: u64,
+    pub bundle_id: Option<str> = .None,
+    pub fleet_url: str,
+    pub fleet_id: str,
+}
+
+/// Cached device screen point geometry and backing pixel scale reported by `/screenshot` or `/status`.
+@derive(std.Eq, Copy)
+pub struct ScreenGeometry {
+    pub point_width: f32,
+    pub point_height: f32,
+    pub scale: f32,
+}
+
+/// Remote `IosDriver` client backed by `infra/cf-do-fleet` (`FleetCoordinatorDO`).
+/// Strictly uses `iosmux.sys.http_request` (libcurl + OpenSSL TLS verification,
+/// `follow_redirects: false`) so 3xx redirects fail closed with SSRF protection.
+pub struct FleetDriver {
+    pub cfg: iosmux.core.DeviceConfig,
+    pub lease: Option<ActiveFleetLease> = .None,
+    pub lease_state_dir: Option<str> = .None,
+    pub screen_geometry: Option<ScreenGeometry> = .None,
+}
+
+impl std.Show for FleetDriver {
+    fn show(x: Self, mut s: str) {
+        s.push("FleetDriver { id: \"")
+        s.push(x.cfg.id)
+        s.push("\", kind: \"")
+        s.push(x.cfg.kind.as_str())
+        s.push("\", fleet_url: ")
+        match x.cfg.fleet_url {
+            .Some(u) => {
+                s.push("\"")
+                s.push(u)
+                s.push("\"")
+            }
+            .None => s.push("None"),
+        }
+        s.push(", fleet_id: \"")
+        s.push(x.fleet_id())
+        s.push("\", token: \"[REDACTED]\" }")
+    }
+}
+
+pub fn FleetDriver.new(cfg: iosmux.core.DeviceConfig) -> FleetDriver {
+    FleetDriver {
+        cfg: cfg.clone(),
+        lease: .None,
+        lease_state_dir: .None,
+        screen_geometry: .None,
+    }
+}
+
+/// Override the directory used to persist active lease metadata across CLI invocations.
+pub fn FleetDriver.with_lease_state_dir(move d: FleetDriver, dir: str) -> FleetDriver {
+    FleetDriver {
+        cfg: d.cfg,
+        lease: d.lease,
+        lease_state_dir: .Some(dir.clone()),
+        screen_geometry: d.screen_geometry,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// General Formatting, Time, & JSON Helpers
+// -----------------------------------------------------------------------------
+
+pub fn now_epoch_ms() -> u64 needs { iosmux.sys.Native } {
+    let ns = iosmux.sys.now_realtime_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    let max_u64: u64 = 18_446_744_073_709_551_615u64
+    if a > max_u64 - b { max_u64 } else { a + b }
+}
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn fmt_u64(v: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, v)
+    s
+}
+
+priv fn fmt_i32(v: i32) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, v.to_i64())
+    s
+}
+
+priv fn temp_base_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(d) {
+        let t = d.trim()
+        if !t.is_empty() { return t }
+    }
+    "/tmp"
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn json_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn json_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn json_as_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            try { .Some(std.num.parse_u64(value.text)?) } catch { _ => .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn json_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn json_value_to_string(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        _ => .None,
+    }
+}
+
+priv fn json_first_str(v: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for k in keys {
+        if json_field(v, k) is .Some(fv) {
+            if json_as_str(fv) is .Some(s) {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_first_nonempty_str(v: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for k in keys {
+        if json_field(v, k) is .Some(fv) {
+            if json_as_str(fv) is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() {
+                    return .Some(t)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_first_bool(v: std.json.Value, keys: Vec<str>) -> Option<bool> {
+    for k in keys {
+        if json_field(v, k) is .Some(fv) {
+            if json_as_bool(fv) is .Some(b) {
+                return .Some(b)
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_first_f64(v: std.json.Value, keys: Vec<str>) -> Option<f64> {
+    for k in keys {
+        if json_field(v, k) is .Some(fv) {
+            if json_as_f64(fv) is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+// -----------------------------------------------------------------------------
+// Validation, Sanitization, Geometry & Protocol Helpers
+// -----------------------------------------------------------------------------
+
+pub fn is_safe_id(value: str) -> bool {
+    let bs: [u8] = value
+    if bs.len == 0u64 || bs.len > 64u64 || value.contains("..") {
+        return false
+    }
+    if !iosmux.core.is_ascii_alnum(bs[0u64]) {
+        return false
+    }
+    for b in bs {
+        let ok = iosmux.core.is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn build_slot_proxy_url(
+    base_url: str,
+    lease: ActiveFleetLease,
+    action_subpath: str,
+) -> str fails { iosmux.core.IosmuxError } {
+    if !is_safe_id(lease.lease_id) || !is_safe_id(lease.slot_id) {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "active fleet lease contains unsafe leaseId or slotId",
+        }
+    }
+    let clean_subpath = trim_start_byte(action_subpath, 47u8)
+    "$base_url/proxy/${lease.lease_id}/slot/${lease.slot_id}/$clean_subpath"
+}
+
+priv fn trim_start_byte(s: str, ch: u8) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    while start < bs.len && bs[start] == ch {
+        start += 1u64
+    }
+    let sub: view str = s[start..bs.len]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+priv fn trim_start_dot_dash(s: str) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    while start < bs.len && (bs[start] == 46u8 || bs[start] == 45u8) {
+        start += 1u64
+    }
+    let sub: view str = s[start..bs.len]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+pub fn sanitize_state_filename(raw: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < raw.len() && count < 64u64 {
+        let dec = std.text.decode_char(raw, pos)
+        let next = pos + dec.len
+        if dec.len == 1u64 {
+            let bs: [u8] = raw
+            let b = bs[pos]
+            if iosmux.core.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 {
+                buf.push_byte(b)
+            } else {
+                buf.push_byte(95u8)
+            }
+        } else {
+            buf.push_byte(95u8)
+        }
+        pos = next
+        count += 1u64
+    }
+    let out = try { buf.to_str()? } catch { std.Malformed { .. } => "fleet" }
+    let trimmed = trim_start_dot_dash(out).replace("..", "_")
+    if trimmed.is_empty() { "fleet" } else { trimmed }
+}
+
+/// Sanitize an install artifact filename so it always satisfies `node-agent`'s strict
+/// `x-iosmux-filename` header policy (no leading `.` or `-`, no `..`, `<= 128` chars,
+/// preserving valid `.ipa` / `.app.zip` suffix case-insensitively).
+pub fn sanitize_upload_filename(raw_name: str, expected_ext: str) -> str {
+    let raw_stem: str = if raw_name.len() > expected_ext.len() {
+        let split_at = raw_name.len() - expected_ext.len()
+        if raw_name.is_char_boundary(split_at) {
+            let tail_v: view str = raw_name[split_at..raw_name.len()]
+            let tail: str = ""
+            tail.push(tail_v)
+            if iosmux.core.eq_ignore_ascii_case(tail, expected_ext) {
+                let head_v: view str = raw_name[0u64..split_at]
+                let head: str = ""
+                head.push(head_v)
+                head
+            } else {
+                raw_name.clone()
+            }
+        } else {
+            raw_name.clone()
+        }
+    } else {
+        raw_name.clone()
+    }
+
+    let buf = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < raw_stem.len() {
+        let dec = std.text.decode_char(raw_stem, pos)
+        let next = pos + dec.len
+        if dec.len == 1u64 {
+            let bs: [u8] = raw_stem
+            let b = bs[pos]
+            if iosmux.core.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 {
+                buf.push_byte(b)
+            } else {
+                buf.push_byte(95u8)
+            }
+        } else {
+            buf.push_byte(95u8)
+        }
+        pos = next
+    }
+    let cleaned = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+    cleaned = trim_start_dot_dash(cleaned)
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_")
+    }
+    let max_stem = if expected_ext.len() >= 128u64 { 1u64 } else { 128u64 - expected_ext.len() }
+    let trimmed_front = trim_start_dot_dash(cleaned)
+    let truncated = iosmux.core.take_chars(trimmed_front, max_stem)
+    let trimmed_end = iosmux.core.trim_end_byte(truncated, 46u8)
+    let stem = if trimmed_end.is_empty() { "app" } else { trimmed_end }
+    "$stem$expected_ext"
+}
+
+pub fn percent_encode_query(raw: str) -> str {
+    let digits: [u8] = "0123456789ABCDEF"
+    let bs: [u8] = raw
+    let buf = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        let unreserved = iosmux.core.is_ascii_alnum(b)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if unreserved {
+            buf.push_byte(b)
+        } else {
+            buf.push_byte(37u8)
+            buf.push_byte(digits[(b.to_u64() >> 4u64) & 15u64])
+            buf.push_byte(digits[b.to_u64() & 15u64])
+        }
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn sanitize_secret_text(raw: str, token: str, secret: Option<str>) -> str {
+    let out = iosmux.core.shell.scrub_secret(raw, token)
+    if secret is .Some(s) {
+        out = iosmux.core.shell.scrub_secret(out, s)
+    }
+    out
+}
+
+pub fn is_http_success(status: i32) -> bool {
+    status >= 200i32 && status < 300i32
+}
+
+pub fn is_http_redirect(status: i32) -> bool {
+    status >= 300i32 && status < 400i32
+}
+
+/// Fail closed on any 3xx redirect status so bearer tokens are never leaked and SSRF is blocked.
+pub fn check_redirect_status(status: i32, cmd_desc: str) fails { iosmux.core.IosmuxError } {
+    if is_http_redirect(status) {
+        let code_s = fmt_i32(status)
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: cmd_desc.clone(),
+            stderr: "coordinator returned unexpected redirect HTTP $code_s (redirects are blocked for token safety)",
+        }
+    }
+}
+
+pub fn is_stale_lease_response(status: i32, payload: std.json.Value) -> bool {
+    if status == 410i32 {
+        return true
+    }
+    if status == 403i32 || status == 404i32 || status == 409i32 || status == 503i32 {
+        if json_first_str(payload, ["code"]) is .Some(code) {
+            return is_stale_lease_code(code)
+        }
+    }
+    false
+}
+
+pub fn format_http_error(
+    cmd: str,
+    status: i32,
+    payload: std.json.Value,
+    token: str,
+    redact_secret: Option<str>,
+) -> iosmux.core.IosmuxError {
+    let code = match json_first_str(payload, ["code"]) {
+        .Some(c) => c,
+        .None => "HTTP_ERROR",
+    }
+    let raw_message = match json_first_str(payload, ["message", "error", "raw"]) {
+        .Some(m) => m,
+        .None => "request failed",
+    }
+    let message = sanitize_secret_text(raw_message, token, redact_secret)
+    let code_s = fmt_i32(status)
+    iosmux.core.IosmuxError.CommandFailed {
+        cmd: cmd.clone(),
+        stderr: "HTTP $code_s ($code): $message",
+    }
+}
+
+pub fn default_scale_for_fidelity(
+    fidelity: iosmux.core.X86SimFidelity,
+    pixel_density: u8,
+) -> f32 {
+    match fidelity {
+        .Fast => {
+            let d = if pixel_density < 1u8 {
+                1u8
+            } else if pixel_density > FIDELITY_FAST_MAX_SCALE {
+                FIDELITY_FAST_MAX_SCALE
+            } else {
+                pixel_density
+            }
+            d.to_f32()
+        }
+        .High => {
+            let d = if pixel_density < 1u8 { 1u8 } else { pixel_density }
+            d.to_f32()
+        }
+    }
+}
+
+/// Validate a header value string against CRLF / NUL / control-char injection.
+pub fn validate_header_value(val: str) -> bool {
+    let bs: [u8] = val
+    for b in bs {
+        if b == 13u8 || b == 10u8 || b == 0u8 || b == 127u8 || (b < 32u8 && b != 9u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse raw HTTP response headers emitted by libcurl into a lowercase-keyed map.
+pub fn parse_raw_http_headers(raw_headers: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    for line in raw_headers.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("HTTP/") {
+            continue
+        }
+        if iosmux.core.split_once_str(trimmed, ":") is .Some(pair) {
+            let k = iosmux.core.ascii_lower(pair.0.trim())
+            let v = pair.1.trim()
+            if !k.is_empty() {
+                out.insert(move k, move v)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_positive_f32_str(raw: str) -> Option<f32> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed = try { std.num.parse_f32(trimmed)? } catch { std.Malformed { .. } => return .None }
+    if std.f32.is_finite(parsed) && parsed > 0.0f32 {
+        .Some(parsed)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_positive_f32_header(headers: Map<str, str>, name: str) -> Option<f32> {
+    let key = iosmux.core.ascii_lower(name)
+    if !headers.contains(key) { return .None }
+    let val = headers.get(key) ?? ""
+    parse_positive_f32_str(val)
+}
+
+priv fn parse_positive_f32_field(obj: std.json.Value, key: str) -> Option<f32> {
+    let .Some(fv) = json_field(obj, key) else { return .None }
+    let parsed: Option<f32> = match fv {
+        .Number { value } => {
+            try { .Some(std.num.parse_f64(value.text)?.to_f32()) } catch { std.Malformed { .. } => .None }
+        }
+        .Str { value } => parse_positive_f32_str(value),
+        _ => .None,
+    }
+    match parsed {
+        .Some(p) => if std.f32.is_finite(p) && p > 0.0f32 { .Some(p) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Extract `(pointWidth, pointHeight, scale)` from a coordinator/slot JSON payload.
+pub fn extract_screen_geometry_from_json(
+    payload: std.json.Value,
+) -> Option<(Option<f32>, Option<f32>, Option<f32>)> {
+    let candidates: Vec<std.json.Value> = [payload.clone()]
+    for sub_key in ["slot", "screen", "lease"] {
+        if json_field(payload, sub_key) is .Some(sub) {
+            candidates.push(move sub)
+        }
+    }
+    for cand in candidates {
+        let pw = parse_positive_f32_field(cand, "pointWidth")
+        let ph = parse_positive_f32_field(cand, "pointHeight")
+        let scale = parse_positive_f32_field(cand, "scale")
+        if pw is .Some(_) || ph is .Some(_) || scale is .Some(_) {
+            return .Some((pw, ph, scale))
+        }
+    }
+    .None
+}
+
+/// Validate PNG magic bytes (`\x89PNG\r\n\x1a\n`), `IHDR` chunk tag, and decode header-only dimensions.
+pub fn validate_png_bytes(bytes: [u8]) -> (u32, u32) fails { iosmux.core.IosmuxError } {
+    let ok_sig = bytes.len >= 24u64
+        && bytes[0u64] == 137u8
+        && bytes[1u64] == 80u8
+        && bytes[2u64] == 78u8
+        && bytes[3u64] == 71u8
+        && bytes[4u64] == 13u8
+        && bytes[5u64] == 10u8
+        && bytes[6u64] == 26u8
+        && bytes[7u64] == 10u8
+        && bytes[12u64] == 73u8
+        && bytes[13u64] == 72u8
+        && bytes[14u64] == 68u8
+        && bytes[15u64] == 82u8
+    if !ok_sig {
+        let n_s = fmt_u64(bytes.len)
+        fail iosmux.core.IosmuxError.Parse {
+            context: "fleet:screenshot",
+            detail: "upstream did not return a valid PNG image ($n_s bytes)",
+        }
+    }
+    let .Some(hdr) = image.probe(bytes, image.Caps {}) else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "fleet:screenshot",
+            detail: "invalid PNG header",
+        }
+    }
+    if !(hdr.format is .Png) {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "fleet:screenshot",
+            detail: "upstream payload did not match PNG format",
+        }
+    }
+    if hdr.w == 0u32 || hdr.h == 0u32 {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "fleet:screenshot",
+            detail: "PNG header reported zero image dimensions",
+        }
+    }
+    (hdr.w, hdr.h)
+}
+
+/// Evaluate `/fleet/status` JSON into `(HealthStatus, summary, healthy_nodes, total_nodes, active_leases)`.
+pub fn evaluate_fleet_health_status(
+    status_json: std.json.Value,
+    active: Option<ActiveFleetLease>,
+    now_ms: u64,
+) -> (iosmux.core.HealthStatus, str, u64, u64, u64) {
+    let active_leases: u64 = match json_field(status_json, "totals") {
+        .Some(t) => match json_field(t, "activeLeases") {
+            .Some(v) => json_as_u64(v) ?? 0u64,
+            .None => 0u64,
+        }
+        .None => 0u64,
+    }
+    let total_nodes: u64 = 0u64
+    let healthy_nodes: u64 = 0u64
+    if json_field(status_json, "nodes") is .Some(nodes_val) {
+        match nodes_val {
+            .List { items } => {
+                total_nodes = items.len()
+                for i in 0u64..items.len() {
+                    let n = items[i]
+                    let healthy = json_first_bool(n, ["healthy"]) ?? false
+                    let admission_allowed = json_first_bool(n, ["admissionAllowed"]) ?? true
+                    let cordoned = json_first_bool(n, ["cordoned"]) ?? false
+                    let circuit_open = match json_field(n, "circuitOpenUntilMs") {
+                        .Some(cv) => match json_as_u64(cv) {
+                            .Some(until) => until > now_ms,
+                            .None => false,
+                        }
+                        .None => false,
+                    }
+                    if healthy && admission_allowed && !cordoned && !circuit_open {
+                        healthy_nodes += 1u64
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if healthy_nodes > 0u64 {
+        match active {
+            .Some(l) => (
+                .Ready,
+                "fleet ready ($healthy_nodes/$total_nodes nodes healthy, active lease ${l.lease_id} on ${l.node_id}/${l.slot_id})",
+                healthy_nodes,
+                total_nodes,
+                active_leases,
+            ),
+            .None => (
+                .Parked,
+                "fleet online ($healthy_nodes/$total_nodes nodes healthy, $active_leases active leases; will acquire slot on prepare)",
+                healthy_nodes,
+                total_nodes,
+                active_leases,
+            ),
+        }
+    } else if total_nodes > 0u64 {
+        (
+            .Degraded,
+            "fleet degraded (0/$total_nodes healthy nodes; circuit open or stale)",
+            healthy_nodes,
+            total_nodes,
+            active_leases,
+        )
+    } else {
+        (
+            .Unavailable,
+            "fleet coordinator online but 0 nodes registered",
+            healthy_nodes,
+            total_nodes,
+            active_leases,
+        )
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Self-Contained x86sim Snapshot / Wait-Still / Bundle ID / IPA Helpers
+// (Mirrors `iosmux-driver-x86sim` & `iosmux-core::artifact::pack_app_to_ipa`)
+// -----------------------------------------------------------------------------
+
+priv fn x86sim_role_is_clickable(role: str) -> bool {
+    match iosmux.core.ascii_lower(role) {
+        "button" | "cell" | "tab" | "link" | "switch" | "icon" | "textfield"
+        | "securetextfield" | "searchfield" | "slider" | "stepper"
+        | "segmentedcontrol" | "checkbox" | "menuitem" | "control"
+        | "toggle" | "picker" => true,
+        _ => false,
+    }
+}
+
+priv fn x86sim_parse_activation_point(el: std.json.Value) -> Option<Vec<f32>> {
+    let pt_opt: Option<std.json.Value> = match json_field(el, "activation_point") {
+        .Some(v) => .Some(v),
+        .None => match json_field(el, "activationPoint") {
+            .Some(v) => .Some(v),
+            .None => json_field(el, "center"),
+        }
+    }
+    let .Some(pt) = pt_opt else { return .None }
+    match pt {
+        .List { items } => {
+            if items.len() >= 2u64 {
+                if json_as_f64(items[0u64]) is .Some(x) && json_as_f64(items[1u64]) is .Some(y) {
+                    return .Some([x.to_f32(), y.to_f32()])
+                }
+            }
+            .None
+        }
+        .Object { .. } => {
+            if json_first_f64(pt, ["x"]) is .Some(x) && json_first_f64(pt, ["y"]) is .Some(y) {
+                return .Some([x.to_f32(), y.to_f32()])
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn x86sim_parse_frame(el: std.json.Value) -> iosmux.core.RectF32 {
+    if json_field(el, "frame") is .Some(f) {
+        match f {
+            .List { items } => {
+                if items.len() >= 4u64 {
+                    return iosmux.core.RectF32 {
+                        x: (json_as_f64(items[0u64]) ?? 0.0).to_f32(),
+                        y: (json_as_f64(items[1u64]) ?? 0.0).to_f32(),
+                        w: (json_as_f64(items[2u64]) ?? 0.0).to_f32(),
+                        h: (json_as_f64(items[3u64]) ?? 0.0).to_f32(),
+                    }
+                }
+            }
+            .Object { .. } => {
+                return iosmux.core.RectF32 {
+                    x: (json_first_f64(f, ["x"]) ?? 0.0).to_f32(),
+                    y: (json_first_f64(f, ["y"]) ?? 0.0).to_f32(),
+                    w: (json_first_f64(f, ["width", "w"]) ?? 0.0).to_f32(),
+                    h: (json_first_f64(f, ["height", "h"]) ?? 0.0).to_f32(),
+                }
+            }
+            _ => {}
+        }
+    }
+    iosmux.core.RectF32 {
+        x: (json_first_f64(el, ["x"]) ?? 0.0).to_f32(),
+        y: (json_first_f64(el, ["y"]) ?? 0.0).to_f32(),
+        w: (json_first_f64(el, ["w"]) ?? 0.0).to_f32(),
+        h: (json_first_f64(el, ["h"]) ?? 0.0).to_f32(),
+    }
+}
+
+priv fn parse_x86sim_snapshot_json(trimmed: str) -> iosmux.core.AxSnapshot fails { iosmux.core.IosmuxError } {
+    let v = try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { at, expected, .. } => {
+            fail iosmux.core.IosmuxError.Parse {
+                context: "x86sim snapshot json",
+                detail: "invalid JSON at byte $at (expected $expected)",
+            }
+        }
+    }
+
+    let elems_val: Option<std.json.Value> = match v {
+        .List { .. } => .Some(v.clone()),
+        .Object { .. } => {
+            if json_field(v, "elements") is .Some(e) && e.is_array() {
+                .Some(e)
+            } else if json_field(v, "nodes") is .Some(n) && n.is_array() {
+                .Some(n)
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+
+    let nodes: Vec<iosmux.core.AxNode> = []
+    if elems_val is .Some(ev) {
+        match ev {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let el = items[i]
+                    let fallback_ref = "@e${i + 1u64}"
+                    let ref_id: Option<str> = match json_first_str(el, ["ref", "ref_id"]) {
+                        .Some(r) => if r.starts_with("@") { .Some(r) } else { .Some("@$r") },
+                        .None => .Some(fallback_ref.clone()),
+                    }
+                    let id = match json_first_str(el, ["id", "identifier"]) {
+                        .Some(s) => s,
+                        .None => match ref_id { .Some(r) => r.clone(), .None => fallback_ref },
+                    }
+                    let is_ocr = (json_first_bool(el, ["ocr"]) ?? false)
+                        || match json_first_str(el, ["layer", "source"]) {
+                            .Some(s) => iosmux.core.eq_ignore_ascii_case(s, "ocr"),
+                            .None => false,
+                        }
+                    let role = if is_ocr {
+                        "ocr"
+                    } else {
+                        match json_first_str(el, ["role", "type"]) {
+                            .Some(r) => r,
+                            .None => "element",
+                        }
+                    }
+                    let label = match json_first_str(el, ["label", "title", "text"]) {
+                        .Some(l) => l,
+                        .None => "",
+                    }
+                    let value: Option<str> = match json_field(el, "value") {
+                        .Some(vv) => json_value_to_string(vv),
+                        .None => .None,
+                    }
+                    let frame = x86sim_parse_frame(el)
+                    let activation_point = x86sim_parse_activation_point(el)
+                    let occluded = json_first_bool(el, ["occluded", "covered"]) ?? false
+                    let under = json_first_str(el, ["under", "covered_by"])
+                    let is_secure = json_first_bool(el, ["is_secure", "secure"]) ?? false
+                    let hidden_content_below = json_first_bool(el, ["hidden_content_below"]) ?? false
+                    let clickable = match json_first_bool(el, ["actionable", "clickable"]) {
+                        .Some(b) => b,
+                        .None => x86sim_role_is_clickable(role),
+                    }
+                    let is_occ = occluded || (under is .Some(_))
+                    nodes.push(iosmux.core.AxNode {
+                        id,
+                        ref_id,
+                        role,
+                        label,
+                        value,
+                        clickable,
+                        frame,
+                        hidden_content_below,
+                        occluded: is_occ,
+                        under,
+                        activation_point,
+                        is_secure,
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let pw: f32 = match json_field(v, "screen") {
+        .Some(sc) => (json_first_f64(sc, ["width"]) ?? (json_first_f64(v, ["point_width", "width"]) ?? 402.0)).to_f32(),
+        .None => (json_first_f64(v, ["point_width", "width"]) ?? 402.0).to_f32(),
+    }
+    let ph: f32 = match json_field(v, "screen") {
+        .Some(sc) => (json_first_f64(sc, ["height"]) ?? (json_first_f64(v, ["point_height", "height"]) ?? 874.0)).to_f32(),
+        .None => (json_first_f64(v, ["point_height", "height"]) ?? 874.0).to_f32(),
+    }
+    let raw_front: Option<str> = match json_first_nonempty_str(v, ["front_bundle_id", "front", "bundle_id"]) {
+        .Some(s) => .Some(s),
+        .None => match json_field(v, "app") {
+            .Some(a) => match a {
+                .Str { value } => .Some(value.clone()),
+                .Object { .. } => json_first_nonempty_str(a, ["bundle_id", "bundleId"]),
+                _ => .None,
+            }
+            .None => .None,
+        }
+    }
+    let front_bundle_id: Option<str> = match raw_front {
+        .Some(s) => {
+            let t = s.trim()
+            if !t.is_empty() && t != "-" { .Some(t) } else { .None }
+        }
+        .None => .None,
+    }
+
+    iosmux.core.AxSnapshot {
+        source: .X86Sim,
+        point_width: pw,
+        point_height: ph,
+        front_bundle_id,
+        nodes: move nodes,
+    }.finalize()
+}
+
+priv fn extract_dims_from_segment(seg: str) -> Option<(f32, f32)> {
+    for tok in iosmux.core.split_whitespace(seg) {
+        let pair_opt: Option<(str, str)> = match iosmux.core.split_once_str(tok, "x") {
+            .Some(p) => .Some(p),
+            .None => iosmux.core.split_once_str(tok, "×"),
+        }
+        if pair_opt is .Some(pair) {
+            let w_opt = parse_positive_f32_str(pair.0)
+            let h_opt = parse_positive_f32_str(pair.1)
+            if w_opt is .Some(w) && h_opt is .Some(h) {
+                return .Some((w, h))
+            }
+        }
+    }
+    .None
+}
+
+priv fn trim_bundle_punct(s: str) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = bs.len
+    while start < end && (bs[start] == 44u8 || bs[start] == 59u8 || bs[start] == 40u8 || bs[start] == 41u8 || bs[start] == 34u8) {
+        start += 1u64
+    }
+    while end > start && (bs[end - 1u64] == 44u8 || bs[end - 1u64] == 59u8 || bs[end - 1u64] == 40u8 || bs[end - 1u64] == 41u8 || bs[end - 1u64] == 34u8) {
+        end -= 1u64
+    }
+    let sub: view str = s[start..end]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+priv fn parse_compact_header_line(line: str) -> Option<(Option<f32>, Option<f32>, Option<str>)> {
+    let is_header = line.starts_with("device ")
+        || line.starts_with("screen ")
+        || (line.contains(" pt") && (line.contains("·") || line.contains("front ")))
+    if !is_header {
+        return .None
+    }
+    let width: Option<f32> = .None
+    let height: Option<f32> = .None
+    let front: Option<str> = .None
+
+    let normalized = line.replace("·", "|")
+    for raw_seg in normalized.split("|") {
+        let seg = raw_seg.trim()
+        if extract_dims_from_segment(seg) is .Some(dims) {
+            width = .Some(dims.0)
+            height = .Some(dims.1)
+        }
+        if iosmux.core.strip_prefix_str(seg, "front ") is .Some(rest) {
+            let toks = iosmux.core.split_whitespace(rest)
+            if !toks.is_empty() {
+                let bundle = trim_bundle_punct(toks[0u64])
+                if !bundle.is_empty() && bundle != "-" {
+                    front = .Some(bundle)
+                }
+            }
+        }
+    }
+    .Some((width, height, front))
+}
+
+priv fn split_first_ws(s: str) -> Option<(str, str)> {
+    let trimmed = s.trim_start()
+    if trimmed.is_empty() { return .None }
+    let bs: [u8] = trimmed
+    let pos: u64 = 0u64
+    while pos < bs.len && !iosmux.core.is_ascii_ws(bs[pos]) {
+        pos += 1u64
+    }
+    let head_v: view str = trimmed[0u64..pos]
+    let tail_v: view str = trimmed[pos..bs.len]
+    let head: str = ""
+    head.push(head_v)
+    let tail: str = ""
+    tail.push(tail_v)
+    .Some((head, tail))
+}
+
+priv fn parse_quoted_str(s: str) -> Option<(str, u64)> {
+    let bs: [u8] = s
+    if bs.len == 0u64 || bs[0u64] != 34u8 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let escaped = false
+    let pos: u64 = 1u64
+    while pos < bs.len {
+        let b = bs[pos]
+        if escaped {
+            out.push_byte(b)
+            escaped = false
+            pos += 1u64
+        } else if b == 92u8 {
+            escaped = true
+            pos += 1u64
+        } else if b == 34u8 {
+            let text = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+            return .Some((text, pos + 1u64))
+        } else {
+            out.push_byte(b)
+            pos += 1u64
+        }
+    }
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    .Some((text, bs.len))
+}
+
+priv fn parse_kv_value(s: str) -> (str, u64) {
+    if s.starts_with("\"") {
+        if parse_quoted_str(s) is .Some(q) {
+            return q
+        }
+    }
+    let bs: [u8] = s
+    let end: u64 = 0u64
+    while end < bs.len && !iosmux.core.is_ascii_ws(bs[end]) && bs[end] != 91u8 && bs[end] != 40u8 {
+        end += 1u64
+    }
+    let sub: view str = s[0u64..end]
+    let out: str = ""
+    out.push(sub)
+    (out, end)
+}
+
+priv fn strip_trailing_point_or_rect(s: str) -> Option<(str, iosmux.core.RectF32, Option<Vec<f32>>)> {
+    let trimmed = s.trim_end()
+    if !trimmed.ends_with(")") { return .None }
+    let open = try { trimmed.rfind("(")? } catch { std.NotFound { .. } => return .None }
+    let inside_v: view str = trimmed[(open + 1u64)..(trimmed.len() - 1u64)]
+    let inside: str = ""
+    inside.push(inside_v)
+    let cleaned = inside.trim()
+    if iosmux.core.strip_suffix_str(cleaned, "points") is .Some(c1) {
+        cleaned = c1.trim()
+    } else if iosmux.core.strip_suffix_str(cleaned, "pt") is .Some(c2) {
+        cleaned = c2.trim()
+    }
+    let parts = cleaned.split(",")
+    let before_v: view str = trimmed[0u64..open]
+    let before: str = ""
+    before.push(before_v)
+
+    if parts.len() == 2u64 {
+        let x = try { std.num.parse_f32(parts[0u64].trim())? } catch { std.Malformed { .. } => return .None }
+        let y = try { std.num.parse_f32(parts[1u64].trim())? } catch { std.Malformed { .. } => return .None }
+        let frame = iosmux.core.RectF32 { x, y, w: 0.0f32, h: 0.0f32 }
+        return .Some((before, frame, .Some([x, y])))
+    }
+    if parts.len() == 4u64 {
+        let x = try { std.num.parse_f32(parts[0u64].trim())? } catch { std.Malformed { .. } => return .None }
+        let y = try { std.num.parse_f32(parts[1u64].trim())? } catch { std.Malformed { .. } => return .None }
+        let w = try { std.num.parse_f32(parts[2u64].trim())? } catch { std.Malformed { .. } => return .None }
+        let h = try { std.num.parse_f32(parts[3u64].trim())? } catch { std.Malformed { .. } => return .None }
+        let frame = iosmux.core.RectF32 { x, y, w, h }
+        let center = frame.center()
+        return .Some((before, frame, .Some([center.0, center.1])))
+    }
+    .None
+}
+
+priv fn parse_bracket_flags(
+    content: str,
+    mut occluded: bool,
+    mut under: Option<str>,
+    mut is_secure: bool,
+    mut hidden_content_below: bool,
+    mut explicit_clickable: Option<bool>,
+) {
+    for raw_part in content.split(",") {
+        let part = raw_part.trim()
+        if part.is_empty() { continue }
+        let lower = iosmux.core.ascii_lower(part)
+        if lower == "covered" || lower == "occluded" {
+            occluded = true
+        } else if iosmux.core.strip_prefix_str(part, "covered:") is .Some(u) {
+            occluded = true
+            let tu = u.trim()
+            if !tu.is_empty() { under = .Some(tu) }
+        } else if iosmux.core.strip_prefix_str(part, "covered=") is .Some(u) {
+            occluded = true
+            let tu = u.trim()
+            if !tu.is_empty() { under = .Some(tu) }
+        } else if iosmux.core.strip_prefix_str(part, "covered by ") is .Some(u) {
+            occluded = true
+            let tu = u.trim()
+            if !tu.is_empty() { under = .Some(tu) }
+        } else if iosmux.core.strip_prefix_str(part, "under:") is .Some(u) {
+            occluded = true
+            let tu = u.trim()
+            if !tu.is_empty() { under = .Some(tu) }
+        } else if iosmux.core.strip_prefix_str(part, "under=") is .Some(u) {
+            occluded = true
+            let tu = u.trim()
+            if !tu.is_empty() { under = .Some(tu) }
+        } else if lower == "secure" {
+            is_secure = true
+        } else if lower == "more-below" || lower == "hidden-below" {
+            hidden_content_below = true
+        } else if lower == "disabled" {
+            explicit_clickable = .Some(false)
+        } else if lower == "actionable" || lower == "clickable" {
+            explicit_clickable = .Some(true)
+        }
+    }
+}
+
+priv fn parse_compact_element_line(line: str) -> Option<iosmux.core.AxNode> {
+    let ref_id: Option<str> = .None
+    let role: str = ""
+    let rest: str = ""
+
+    if line.starts_with("@") {
+        let .Some(p1) = split_first_ws(line) else { return .None }
+        let .Some(p2) = split_first_ws(p1.1.trim_start()) else { return .None }
+        ref_id = .Some(p1.0)
+        let role_tok = p2.0
+        if role_tok.starts_with("[") && role_tok.ends_with("]") && role_tok.len() > 2u64 {
+            let rv: view str = role_tok[1u64..(role_tok.len() - 1u64)]
+            role.push(rv)
+        } else {
+            role = role_tok
+        }
+        rest = p2.1.trim()
+    } else if iosmux.core.strip_prefix_str(line, "[ocr]") is .Some(after_ocr) {
+        role = "ocr"
+        rest = after_ocr.trim()
+    } else {
+        return .None
+    }
+
+    let frame = iosmux.core.RectF32.default()
+    let activation_point: Option<Vec<f32>> = .None
+    if strip_trailing_point_or_rect(rest) is .Some(geom) {
+        rest = geom.0.trim()
+        frame = geom.1
+        activation_point = geom.2
+    }
+
+    let label: str = ""
+    let id: str = ""
+    let value: Option<str> = .None
+    let occluded = false
+    let under: Option<str> = .None
+    let is_secure = false
+    let hidden_content_below = false
+    let explicit_clickable: Option<bool> = .None
+
+    let bs: [u8] = rest
+    let idx: u64 = 0u64
+    let saw_label = false
+    while idx < bs.len {
+        while idx < bs.len && iosmux.core.is_ascii_ws(bs[idx]) {
+            idx += 1u64
+        }
+        if idx >= bs.len { break }
+        let slice_v: view str = rest[idx..bs.len]
+        let slice: str = ""
+        slice.push(slice_v)
+
+        if slice.starts_with("\"") {
+            if parse_quoted_str(slice) is .Some(q) {
+                if !saw_label {
+                    label = q.0
+                    saw_label = true
+                }
+                idx += q.1
+                continue
+            }
+        } else if slice.starts_with("[") {
+            let end_opt: Option<u64> = try { .Some(slice.find("]")?) } catch { std.NotFound { .. } => .None }
+            if end_opt is .Some(end_rel) {
+                let inner_v: view str = slice[1u64..end_rel]
+                let inner: str = ""
+                inner.push(inner_v)
+                parse_bracket_flags(
+                    inner,
+                    mut occluded,
+                    mut under,
+                    mut is_secure,
+                    mut hidden_content_below,
+                    mut explicit_clickable,
+                )
+                idx += end_rel + 1u64
+                continue
+            }
+        }
+
+        if iosmux.core.strip_prefix_str(slice, "id=") is .Some(after_id) {
+            let kv = parse_kv_value(after_id)
+            id = kv.0
+            idx += 3u64 + kv.1
+            continue
+        }
+        if iosmux.core.strip_prefix_str(slice, "value=") is .Some(after_val) {
+            let kv = parse_kv_value(after_val)
+            if !kv.0.is_empty() { value = .Some(kv.0) }
+            idx += 6u64 + kv.1
+            continue
+        }
+        if iosmux.core.strip_prefix_str(slice, "val=") is .Some(after_val) {
+            let kv = parse_kv_value(after_val)
+            if !kv.0.is_empty() { value = .Some(kv.0) }
+            idx += 4u64 + kv.1
+            continue
+        }
+        if iosmux.core.strip_prefix_str(slice, "under=") is .Some(after_under) {
+            let kv = parse_kv_value(after_under)
+            if !kv.0.is_empty() {
+                occluded = true
+                under = .Some(kv.0)
+            }
+            idx += 6u64 + kv.1
+            continue
+        }
+
+        // Skip unrecognized token safely.
+        let step: u64 = 1u64
+        while idx + step < bs.len && !iosmux.core.is_ascii_ws(bs[idx + step]) {
+            step += 1u64
+        }
+        idx += step
+    }
+
+    if id.is_empty() {
+        id = match ref_id { .Some(r) => r.clone(), .None => "" }
+    }
+    let clickable = match explicit_clickable {
+        .Some(b) => b,
+        .None => x86sim_role_is_clickable(role),
+    }
+    let is_occ = occluded || (under is .Some(_))
+
+    .Some(iosmux.core.AxNode {
+        id,
+        ref_id,
+        role,
+        label,
+        value,
+        clickable,
+        frame,
+        hidden_content_below,
+        occluded: is_occ,
+        under,
+        activation_point,
+        is_secure,
+    })
+}
+
+priv fn parse_x86sim_snapshot_compact_text(trimmed: str) -> iosmux.core.AxSnapshot fails { iosmux.core.IosmuxError } {
+    let point_width: f32 = 402.0f32
+    let point_height: f32 = 874.0f32
+    let front_bundle_id: Option<str> = .None
+    let saw_header = false
+    let nodes: Vec<iosmux.core.AxNode> = []
+
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        if parse_compact_header_line(line) is .Some(hdr) {
+            saw_header = true
+            if hdr.0 is .Some(pw) { point_width = pw }
+            if hdr.1 is .Some(ph) { point_height = ph }
+            if hdr.2 is .Some(f) { front_bundle_id = .Some(f) }
+            continue
+        }
+        if parse_compact_element_line(line) is .Some(node) {
+            nodes.push(move node)
+        }
+    }
+
+    if nodes.is_empty() && !saw_header {
+        let preview = iosmux.core.take_chars(trimmed, 160u64)
+        fail iosmux.core.IosmuxError.Parse {
+            context: "x86sim snapshot",
+            detail: "unrecognized snapshot output (0 nodes, no header): $preview",
+        }
+    }
+
+    iosmux.core.AxSnapshot {
+        source: .X86Sim,
+        point_width,
+        point_height,
+        front_bundle_id,
+        nodes: move nodes,
+    }.finalize()
+}
+
+/// Parse `x86sim snapshot --compact` output in EITHER JSON or compact text format.
+pub fn parse_x86sim_snapshot(raw: str) -> iosmux.core.AxSnapshot fails { iosmux.core.IosmuxError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "x86sim snapshot",
+            detail: "empty snapshot output",
+        }
+    }
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        return parse_x86sim_snapshot_json(trimmed)?
+    }
+    parse_x86sim_snapshot_compact_text(trimmed)?
+}
+
+priv fn trim_non_alnum_dot(s: str) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = bs.len
+    while start < end && !iosmux.core.is_ascii_alnum(bs[start]) && bs[start] != 46u8 {
+        start += 1u64
+    }
+    while end > start && !iosmux.core.is_ascii_alnum(bs[end - 1u64]) && bs[end - 1u64] != 46u8 {
+        end -= 1u64
+    }
+    let sub: view str = s[start..end]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+priv fn trim_non_alpha(s: str) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = bs.len
+    while start < end && !is_ascii_alpha(bs[start]) {
+        start += 1u64
+    }
+    while end > start && !is_ascii_alpha(bs[end - 1u64]) {
+        end -= 1u64
+    }
+    let sub: view str = s[start..end]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+priv fn extract_duration_ms(lower: str) -> Option<u64> {
+    let tokens = iosmux.core.split_whitespace(lower)
+    for i in 0u64..tokens.len() {
+        let clean = trim_non_alnum_dot(tokens[i])
+        if iosmux.core.strip_suffix_str(clean, "ms") is .Some(num) {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(num)?) } catch { std.Malformed { .. } => .None }
+            if parsed is .Some(v) && v >= 0.0 {
+                return .Some(std.f64.round(v).to_u64())
+            }
+        }
+        if iosmux.core.strip_suffix_str(clean, "s") is .Some(num) && !num.is_empty() {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(num)?) } catch { std.Malformed { .. } => .None }
+            if parsed is .Some(v) && v >= 0.0 {
+                return .Some(std.f64.round(v * 1000.0).to_u64())
+            }
+        }
+        let parsed: Option<f64> = try { .Some(std.num.parse_f64(clean)?) } catch { std.Malformed { .. } => .None }
+        if parsed is .Some(v) && v >= 0.0 && i + 1u64 < tokens.len() {
+            let unit = trim_non_alpha(tokens[i + 1u64])
+            if unit == "ms" {
+                return .Some(std.f64.round(v).to_u64())
+            }
+            if unit == "s" || unit == "sec" || unit == "secs" {
+                return .Some(std.f64.round(v * 1000.0).to_u64())
+            }
+        }
+    }
+    .None
+}
+
+/// Parse `x86sim wait-still` JSON or text output into `SettleResult`.
+pub fn parse_wait_still_output(raw: str, wall_ms: u64) -> iosmux.core.SettleResult {
+    let trimmed = raw.trim()
+    if iosmux.core.json_parse_opt(trimmed) is .Some(v) {
+        let settled = json_first_bool(v, ["settled", "still"]) ?? true
+        let elapsed_ms = match json_field(v, "elapsed_ms") {
+            .Some(ev) => json_as_u64(ev) ?? wall_ms,
+            .None => wall_ms,
+        }
+        let moved = json_first_bool(v, ["moved"]) ?? (elapsed_ms > 250u64)
+        return iosmux.core.SettleResult {
+            moved,
+            settled,
+            elapsed_ms,
+            detail: trimmed,
+        }
+    }
+
+    let lower = iosmux.core.ascii_lower(trimmed)
+    let settled = !lower.contains("still changing")
+        && !lower.contains("timed out")
+        && !lower.contains("not settled")
+    let elapsed_ms = extract_duration_ms(lower) ?? wall_ms
+    let moved = if lower.contains("already still")
+        || lower.contains("did not move")
+        || lower.contains("nothing moved")
+        || lower.contains("was still")
+    {
+        false
+    } else {
+        elapsed_ms > 250u64 || !settled
+    }
+    iosmux.core.SettleResult {
+        moved,
+        settled,
+        elapsed_ms,
+        detail: trimmed,
+    }
+}
+
+priv fn is_probable_bundle_id(token: str) -> bool {
+    if token.len() < 3u64 || token.contains("/") || token.contains("\\") || token.contains("=") {
+        return false
+    }
+    let lower = iosmux.core.ascii_lower(token)
+    if lower.ends_with(".app")
+        || lower.ends_with(".ipa")
+        || lower.ends_with(".zip")
+        || lower.ends_with(".plist")
+        || lower.ends_with(".xcarchive")
+        || lower.ends_with(".png")
+    {
+        return false
+    }
+    let parts = token.split(".")
+    if parts.len() < 2u64 || parts[0u64].is_empty() {
+        return false
+    }
+    let fb: [u8] = parts[0u64]
+    for b in fb {
+        if !is_ascii_alpha(b) && b != 45u8 {
+            return false
+        }
+    }
+    for i in 1u64..parts.len() {
+        let p = parts[i]
+        if p.is_empty() { return false }
+        let pb: [u8] = p
+        for b in pb {
+            if !iosmux.core.is_ascii_alnum(b) && b != 45u8 && b != 95u8 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn trim_x86_token_punct(tok: str) -> str {
+    let bs: [u8] = tok
+    let start: u64 = 0u64
+    let end: u64 = bs.len
+    while start < end && (bs[start] == 34u8 || bs[start] == 39u8 || bs[start] == 44u8 || bs[start] == 59u8 || bs[start] == 58u8 || bs[start] == 40u8 || bs[start] == 41u8 || bs[start] == 91u8 || bs[start] == 93u8) {
+        start += 1u64
+    }
+    while end > start && (bs[end - 1u64] == 34u8 || bs[end - 1u64] == 39u8 || bs[end - 1u64] == 44u8 || bs[end - 1u64] == 59u8 || bs[end - 1u64] == 58u8 || bs[end - 1u64] == 40u8 || bs[end - 1u64] == 41u8 || bs[end - 1u64] == 91u8 || bs[end - 1u64] == 93u8) {
+        end -= 1u64
+    }
+    let sub: view str = tok[start..end]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+priv fn read_bundle_id_from_app_plist(artifact_path: str) -> Option<str> needs { std.sys.Fs } {
+    let is_dir = try {
+        let st = std.sys.Fs.stat(artifact_path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !is_dir { return .None }
+    let plist_path = std.path.join(artifact_path, "Info.plist")
+    let raw = try { std.sys.Fs.read_text(plist_path)? } catch { _ => return .None }
+    let key_tag = "<key>CFBundleIdentifier</key>"
+    let key_idx = try { raw.find(key_tag)? } catch { std.NotFound { .. } => return .None }
+    let after_v: view str = raw[(key_idx + key_tag.len())..raw.len()]
+    let after: str = ""
+    after.push(after_v)
+    let str_tag = "<string>"
+    let s_start = try { after.find(str_tag)? } catch { std.NotFound { .. } => return .None }
+    let after_s_v: view str = after[(s_start + str_tag.len())..after.len()]
+    let after_s: str = ""
+    after_s.push(after_s_v)
+    let s_end = try { after_s.find("</string>")? } catch { std.NotFound { .. } => return .None }
+    let bid_v: view str = after_s[0u64..s_end]
+    let bid: str = ""
+    bid.push(bid_v)
+    let trimmed = bid.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn path_file_stem(path: str) -> str {
+    let fname = match std.path.file_name_view(path) {
+        .Some(v) => {
+            let s: str = ""
+            s.push(v)
+            s
+        }
+        .None => path.clone(),
+    }
+    match iosmux.core.rsplit_once_byte(fname, 46u8) {
+        .Some(pair) => if pair.0.is_empty() { fname } else { pair.0 },
+        .None => fname,
+    }
+}
+
+/// Extract clean bundle ID from remote install stdout or fallback to `.app/Info.plist`.
+pub fn extract_x86sim_bundle_id(stdout: str, artifact_path: str) -> str needs { std.sys.Fs } {
+    let trimmed = stdout.trim()
+    if iosmux.core.json_parse_opt(trimmed) is .Some(v) {
+        if json_first_nonempty_str(v, ["bundle_id", "bundleId", "CFBundleIdentifier"]) is .Some(bid) {
+            return bid
+        }
+    }
+
+    let lines = trimmed.lines()
+    let li = lines.len()
+    while li > 0u64 {
+        li -= 1u64
+        let l = lines[li].trim()
+        if l.is_empty() { continue }
+        let kv_opt: Option<(str, str)> = match iosmux.core.split_once_str(l, "bundle_id=") {
+            .Some(p) => .Some(p),
+            .None => iosmux.core.split_once_str(l, "bundle id:"),
+        }
+        if kv_opt is .Some(kv) {
+            let toks = iosmux.core.split_whitespace(kv.1)
+            if !toks.is_empty() {
+                let clean = trim_x86_token_punct(toks[0u64])
+                if is_probable_bundle_id(clean) {
+                    return clean
+                }
+            }
+        }
+        let toks = iosmux.core.split_whitespace(l)
+        let ti = toks.len()
+        while ti > 0u64 {
+            ti -= 1u64
+            let clean = trim_x86_token_punct(toks[ti])
+            if is_probable_bundle_id(clean) {
+                return clean
+            }
+        }
+    }
+
+    if read_bundle_id_from_app_plist(artifact_path) is .Some(bid) {
+        return bid
+    }
+
+    let j = lines.len()
+    while j > 0u64 {
+        j -= 1u64
+        let l = lines[j].trim()
+        if !l.is_empty() {
+            return l
+        }
+    }
+    path_file_stem(artifact_path)
+}
+
+priv fn create_private_temp_dir(
+    prefix: str,
+) -> str needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let base = temp_base_dir()
+    let pid = iosmux.sys.getpid()
+    let pid_s = fmt_i32(pid)
+    for _ in 0u64..64u64 {
+        let seq = std.sync.next_unique_id()
+        let ts = now_epoch_ms()
+        let candidate = std.path.join(base, "$prefix-$pid_s-$ts-$seq")
+        let created = try {
+            std.sys.Fs.create_dir_mode(candidate, 0o700u32)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            std.sys.IoError { kind, .. } => {
+                fail iosmux.core.IosmuxError.Io {
+                    msg: "failed to create temp dir `$candidate`: $kind",
+                }
+            }
+        }
+        if created {
+            return candidate
+        }
+    }
+    fail iosmux.core.IosmuxError.Config {
+        msg: "failed to create unique private temp directory for `$prefix`",
+    }
+}
+
+/// Package an uncompressed `.app` bundle directory into a valid `Payload/<Name>.app` `.ipa` zip.
+priv fn pack_app_to_ipa_local(
+    app_dir: str,
+    out_ipa: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let is_dir = try {
+        let st = std.sys.Fs.stat(app_dir)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !is_dir {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "cannot pack `.app` to `.ipa`: `$app_dir` is not a directory",
+        }
+    }
+    let app_name = match std.path.file_name_view(app_dir) {
+        .Some(v) => {
+            let s: str = ""
+            s.push(v)
+            if s.is_empty() { "App.app" } else { s }
+        }
+        .None => "App.app",
+    }
+    let staging = create_private_temp_dir("iosmux-ipa-stage")?
+    defer {
+        try { std.sys.Fs.remove_tree(staging)? } catch { std.sys.IoError { .. } => () }
+    }
+    let payload_dir = std.path.join(staging, "Payload")
+    try { std.sys.Fs.make_dir_all(payload_dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail iosmux.core.IosmuxError.Io { msg: "failed to create Payload staging dir: $kind" }
+        }
+    }
+    let dest_app = std.path.join(payload_dir, app_name)
+    let cp_out = iosmux.core.shell.run_cmd_timeout(
+        "cp",
+        ["-R", "--", app_dir.clone(), dest_app],
+        [],
+        .None,
+        120u64,
+    )?
+    if cp_out.exit_code != 0i32 {
+        let cs = fmt_i32(cp_out.exit_code)
+        fail iosmux.core.IosmuxError.command_failed_with_output(
+            "cp -R (pack_app_to_ipa)",
+            "exit status $cs",
+            cp_out.stdout,
+            cp_out.stderr,
+        )
+    }
+    let zip_out = iosmux.core.shell.run_cmd_timeout(
+        "zip",
+        ["-qry", out_ipa.clone(), "--", "Payload"],
+        [],
+        .Some(staging.clone()),
+        120u64,
+    )?
+    if zip_out.exit_code != 0i32 {
+        let zs = fmt_i32(zip_out.exit_code)
+        fail iosmux.core.IosmuxError.command_failed_with_output(
+            "zip (pack_app_to_ipa)",
+            "exit status $zs",
+            zip_out.stdout,
+            zip_out.stderr,
+        )
+    }
+}
+
+// -----------------------------------------------------------------------------
+// FleetDriver Configuration, State Persistence & HTTP Transport
+// -----------------------------------------------------------------------------
+
+pub fn FleetDriver.fleet_id(d: FleetDriver) -> str {
+    match d.cfg.fleet_id {
+        .Some(fid) => {
+            let t = fid.trim()
+            if t.is_empty() { DEFAULT_FLEET_ID } else { t }
+        }
+        .None => DEFAULT_FLEET_ID,
+    }
+}
+
+pub fn FleetDriver.base_url(d: FleetDriver) -> str fails { iosmux.core.IosmuxError } {
+    let raw = match d.cfg.fleet_url {
+        .Some(u) => u.trim(),
+        .None => "",
+    }
+    if raw.is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "fleet device `${d.cfg.id}` missing `fleet_url`",
+        }
+    }
+    iosmux.core.validate_fleet_coordinator_url(d.cfg.id, raw, d.cfg.fleet_allow_insecure_http)?
+    iosmux.core.trim_end_byte(raw, 47u8)
+}
+
+pub fn FleetDriver.resolve_token(d: FleetDriver) -> str needs { std.sys.Env } fails { iosmux.core.IosmuxError } {
+    if d.cfg.fleet_token is .Some(tok) {
+        let t = tok.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    if d.cfg.fleet_token_env is .Some(env_name) {
+        let en = env_name.trim()
+        if !en.is_empty() {
+            if std.sys.Env.var(en) is .Some(val) {
+                let vt = val.trim()
+                if !vt.is_empty() {
+                    return vt
+                }
+            }
+        }
+    }
+    for fallback in ["IOSMUX_FLEET_TOKEN", "FLEET_API_TOKEN"] {
+        if std.sys.Env.var(fallback) is .Some(val) {
+            let vt = val.trim()
+            if !vt.is_empty() {
+                return vt
+            }
+        }
+    }
+    let hint = match d.cfg.fleet_token_env {
+        .Some(e) => e.clone(),
+        .None => "IOSMUX_FLEET_TOKEN or FLEET_API_TOKEN",
+    }
+    fail iosmux.core.IosmuxError.Config {
+        msg: "fleet device `${d.cfg.id}` missing API bearer token (set `$hint` or `fleet_token`)",
+    }
+}
+
+pub fn FleetDriver.owner_label(d: FleetDriver) -> str needs { std.sys.Env } {
+    if d.cfg.fleet_owner is .Some(owner) {
+        let t = owner.trim()
+        if !t.is_empty() { return t }
+    }
+    let host = match std.sys.Env.var("HOSTNAME") {
+        .Some(h) => {
+            let ht = h.trim()
+            if ht.is_empty() { "local" } else { ht }
+        }
+        .None => "local",
+    }
+    "iosmux:$host:${d.cfg.id}"
+}
+
+pub fn FleetDriver.ttl_secs(d: FleetDriver) -> u64 {
+    clamp_u64(d.cfg.fleet_ttl_secs, MIN_FLEET_TTL_SECS, MAX_FLEET_TTL_SECS)
+}
+
+pub fn FleetDriver.command_timeout_secs(d: FleetDriver) -> u64 {
+    if d.cfg.timeout_secs < 15u64 { 15u64 } else { d.cfg.timeout_secs }
+}
+
+pub fn FleetDriver.acquire_timeout_secs(d: FleetDriver) -> u64 {
+    let cmd_t = d.command_timeout_secs()
+    if cmd_t > CLIENT_ACQUIRE_TIMEOUT_SECS { cmd_t } else { CLIENT_ACQUIRE_TIMEOUT_SECS }
+}
+
+pub fn FleetDriver.default_fidelity_scale(d: FleetDriver) -> f32 {
+    default_scale_for_fidelity(d.cfg.fidelity, d.cfg.pixel_density)
+}
+
+pub fn FleetDriver.effective_scale(d: FleetDriver) -> f32 {
+    if d.screen_geometry is .Some(g) {
+        if std.f32.is_finite(g.scale) && g.scale > 0.0f32 {
+            return g.scale
+        }
+    }
+    d.default_fidelity_scale()
+}
+
+pub fn FleetDriver.update_screen_geometry(
+    mut d: FleetDriver,
+    point_width: Option<f32>,
+    point_height: Option<f32>,
+    scale: Option<f32>,
+) {
+    if point_width is .None && point_height is .None && scale is .None {
+        return
+    }
+    let cur = match d.screen_geometry {
+        .Some(g) => g,
+        .None => ScreenGeometry { point_width: 0.0f32, point_height: 0.0f32, scale: 0.0f32 },
+    }
+    let next_w = point_width ?? cur.point_width
+    let next_h = point_height ?? cur.point_height
+    let next_s = scale ?? cur.scale
+    if next_s > 0.0f32 || (next_w > 0.0f32 && next_h > 0.0f32) {
+        d.screen_geometry = .Some(ScreenGeometry {
+            point_width: next_w,
+            point_height: next_h,
+            scale: next_s,
+        })
+    }
+}
+
+pub fn FleetDriver.update_screen_geometry_from_headers(mut d: FleetDriver, raw_headers: str) {
+    let hdrs = parse_raw_http_headers(raw_headers)
+    let pw = parse_positive_f32_header(hdrs, HEADER_SCREEN_POINT_WIDTH)
+    let ph = parse_positive_f32_header(hdrs, HEADER_SCREEN_POINT_HEIGHT)
+    let scale = parse_positive_f32_header(hdrs, HEADER_SCREEN_SCALE)
+    d.update_screen_geometry(pw, ph, scale)
+}
+
+pub fn FleetDriver.update_screen_geometry_from_json(mut d: FleetDriver, payload: std.json.Value) {
+    if extract_screen_geometry_from_json(payload) is .Some(geom) {
+        d.update_screen_geometry(geom.0, geom.1, geom.2)
+    }
+}
+
+pub fn FleetDriver.state_dir_path(d: FleetDriver) -> str needs { std.sys.Env, iosmux.sys.Native } {
+    if d.lease_state_dir is .Some(dir) {
+        return dir.clone()
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(runtime_dir) {
+        let rt = runtime_dir.trim()
+        if !rt.is_empty() {
+            return std.path.join(std.path.join(rt, "iosmux"), "fleet-leases")
+        }
+    }
+    let uid = iosmux.sys.getuid()
+    let uid_s = fmt_u64(uid.to_u64())
+    std.path.join(temp_base_dir(), "iosmux-fleet-leases-$uid_s")
+}
+
+pub fn FleetDriver.state_file_path(d: FleetDriver) -> str needs { std.sys.Env, iosmux.sys.Native } {
+    let name = sanitize_state_filename(d.cfg.id)
+    std.path.join(d.state_dir_path(), "$name.json")
+}
+
+pub fn FleetDriver.lock_file_path(d: FleetDriver) -> str needs { std.sys.Env, iosmux.sys.Native } {
+    let name = sanitize_state_filename(d.cfg.id)
+    std.path.join(d.state_dir_path(), "$name.lock")
+}
+
+/// Ensure the lease state directory exists, is NOT a symlink, and has `0o700` permissions.
+priv fn ensure_safe_state_dir(d: FleetDriver) -> Option<str> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let dir = d.state_dir_path()
+    let lstat_res: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dir)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if lstat_res is .Some(st) {
+        if !(st.kind is .Dir) {
+            return .None
+        }
+        if (st.mode & 0o077u16) != 0u16 {
+            let _ = iosmux.sys.chmod_path(dir, 0o700u32)
+        }
+        return .Some(dir)
+    }
+
+    if std.path.parent_view(dir) is .Some(pv) {
+        if !pv.is_empty() {
+            let parent: str = ""
+            parent.push(pv)
+            let ok_parent = try { std.sys.Fs.make_dir_all(parent)?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !ok_parent { return .None }
+        }
+    }
+    let mk_ok = try {
+        std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => true
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok { return .None }
+
+    let st_after: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dir)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match st_after {
+        .Some(st) => if st.kind is .Dir { .Some(dir) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Acquire cross-process exclusive advisory lock (`flock`) on sibling `.lock` file.
+/// Returns open fd on success; caller must close it with `iosmux.sys.close_raw(fd)`.
+priv fn acquire_lease_file_lock(d: FleetDriver) -> Option<i32> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    if ensure_safe_state_dir(d) is .None {
+        return .None
+    }
+    let lock_path = d.lock_file_path()
+    let lstat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(lock_path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if lstat_opt is .Some(st) {
+        if st.kind is .Symlink {
+            return .None
+        }
+    }
+    let flags = iosmux.sys.OPEN_RDWR | iosmux.sys.OPEN_CREAT | iosmux.sys.OPEN_NOFOLLOW
+    let fd = iosmux.sys.open_raw(lock_path, flags, 0o600u32)
+    if fd < 0i32 {
+        return .None
+    }
+    let rc = iosmux.sys.flock_raw(fd, iosmux.sys.FLOCK_EX)
+    if rc != 0i32 {
+        let _ = iosmux.sys.close_raw(fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+pub fn FleetDriver.load_persisted_lease(
+    d: FleetDriver,
+    base_url: str,
+    fleet_id: str,
+) -> Option<ActiveFleetLease> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    if ensure_safe_state_dir(d) is .None {
+        return .None
+    }
+    let path = d.state_file_path()
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .File) {
+        return .None
+    }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let lease = try { std.json.decode<ActiveFleetLease>(raw)? } catch { std.json.Bad { .. } => return .None }
+    if lease.fleet_url != base_url || lease.fleet_id != fleet_id {
+        return .None
+    }
+    if !is_safe_id(lease.lease_id) || !is_safe_id(lease.slot_id) {
+        return .None
+    }
+    if lease.expires_at_ms <= saturating_add_u64(now_epoch_ms(), 5_000u64) {
+        // Strictly read-only: never unlink without holding file lock.
+        return .None
+    }
+    .Some(lease)
+}
+
+pub fn FleetDriver.persist_lease(
+    d: FleetDriver,
+    lease: ActiveFleetLease,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let .Some(dir) = ensure_safe_state_dir(d) else { return }
+    let path = d.state_file_path()
+    let payload = std.json.encode_pretty<ActiveFleetLease>(lease)
+    let safe_name = sanitize_state_filename(d.cfg.id)
+    let pid_s = fmt_i32(iosmux.sys.getpid())
+    let seq = std.sync.next_unique_id()
+    let tmp_path = std.path.join(dir, ".$safe_name.tmp.$pid_s.$seq")
+
+    let flags = iosmux.sys.OPEN_RDWR | iosmux.sys.OPEN_CREAT | iosmux.sys.OPEN_NOFOLLOW | iosmux.sys.OPEN_TRUNC
+    let fd = iosmux.sys.open_raw(tmp_path, flags, 0o600u32)
+    if fd < 0i32 {
+        return
+    }
+    let bs: [u8] = payload
+    let wr = iosmux.sys.fd_write_all(fd, bs)
+    let _ = iosmux.sys.close_raw(fd)
+    if wr < 0i64 {
+        try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => () }
+        return
+    }
+    let _ = iosmux.sys.chmod_path(tmp_path, 0o600u32)
+    try { std.sys.Fs.rename(tmp_path, path)? } catch {
+        std.sys.IoError { .. } => {
+            try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+}
+
+priv fn clear_persisted_lease_if_matches(
+    d: FleetDriver,
+    expected_lease_id: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    if ensure_safe_state_dir(d) is .None {
+        return
+    }
+    let path = d.state_file_path()
+    if expected_lease_id is .Some(expected) {
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(st) = st_opt else { return }
+        if !(st.kind is .File) { return }
+        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+        if raw_opt is .Some(raw) {
+            let disk_opt: Option<ActiveFleetLease> = try {
+                .Some(std.json.decode<ActiveFleetLease>(raw)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if disk_opt is .Some(disk_lease) {
+                if disk_lease.lease_id != expected {
+                    // Another process already refreshed the on-disk lease with a newer leaseId; do NOT clobber it.
+                    return
+                }
+            }
+        }
+    }
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn FleetDriver.clear_cached_lease(
+    mut d: FleetDriver,
+    expected_lease_id: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let lock_fd = acquire_lease_file_lock(d)
+    defer {
+        if lock_fd is .Some(fd) {
+            let _ = iosmux.sys.close_raw(fd)
+        }
+    }
+    let should_clear_mem = match expected_lease_id {
+        .Some(target) => match d.lease {
+            .Some(current) => current.lease_id == target,
+            .None => false,
+        }
+        .None => true,
+    }
+    if should_clear_mem {
+        d.lease = .None
+        d.screen_geometry = .None
+    }
+    clear_persisted_lease_if_matches(d, expected_lease_id)
+}
+
+pub fn FleetDriver.auth_headers(
+    d: FleetDriver,
+    token: str,
+) -> Vec<(str, str)> fails { iosmux.core.IosmuxError } {
+    let auth_val = "Bearer $token"
+    if !validate_header_value(auth_val) {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "fleet device `${d.cfg.id}` has invalid characters in API bearer token",
+        }
+    }
+    let fid = d.fleet_id()
+    if !validate_header_value(fid) {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "fleet device `${d.cfg.id}` has invalid characters in `fleet_id`",
+        }
+    }
+    [
+        ("User-Agent", FLEET_USER_AGENT),
+        ("Authorization", auth_val),
+        (HEADER_FLEET_ID, fid),
+    ]
+}
+
+priv fn send_fleet_http(
+    d: FleetDriver,
+    method: str,
+    url: str,
+    timeout_secs: u64,
+    extra_headers: Vec<(str, str)>,
+    body_bytes: [u8],
+    redact_secret: Option<str>,
+    cmd_desc: str,
+) -> (iosmux.sys.HttpResponse, str) needs { std.sys.Env, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let token = d.resolve_token()?
+    let headers = d.auth_headers(token)?
+    for kv in extra_headers {
+        if !validate_header_value(kv.0) || !validate_header_value(kv.1) {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "fleet device `${d.cfg.id}` attempted to send invalid HTTP header",
+            }
+        }
+        headers.push((kv.0.clone(), kv.1.clone()))
+    }
+    let eff_timeout_secs = if timeout_secs < 1u64 { 1u64 } else { timeout_secs }
+    let total_timeout_ms = eff_timeout_secs * 1000u64
+
+    // Strictly use audited libcurl + OpenSSL TLS with `follow_redirects: false` (SSRF fail-closed).
+    let resp = iosmux.sys.http_request(
+        method,
+        url,
+        headers,
+        body_bytes,
+        HTTP_CONNECT_TIMEOUT_MS,
+        total_timeout_ms,
+        false,
+    )
+
+    if resp.curl_code != 0i32 {
+        if resp.curl_code == CURLE_OPERATION_TIMEDOUT {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: cmd_desc.clone(),
+                timeout_secs: eff_timeout_secs,
+            }
+        }
+        let raw_err = if resp.error.is_empty() {
+            "curl error ${fmt_i32(resp.curl_code)}"
+        } else {
+            resp.error.clone()
+        }
+        let detail = sanitize_secret_text(raw_err, token, redact_secret)
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: cmd_desc.clone(),
+            stderr: detail,
+        }
+    }
+
+    check_redirect_status(resp.status, cmd_desc)?
+    (move resp, token)
+}
+
+priv fn check_bounded_body(
+    resp: iosmux.sys.HttpResponse,
+    max_bytes: u64,
+    cmd_desc: str,
+) fails { iosmux.core.IosmuxError } {
+    if resp.body.len() > max_bytes {
+        let got_s = fmt_u64(resp.body.len())
+        let cap_s = fmt_u64(max_bytes)
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: cmd_desc.clone(),
+            stderr: "response body ($got_s bytes) exceeds $cap_s-byte safety cap",
+        }
+    }
+}
+
+priv fn decode_json_response(
+    resp: iosmux.sys.HttpResponse,
+    token: str,
+    redact_secret: Option<str>,
+    cmd_desc: str,
+) -> (i32, std.json.Value) fails { iosmux.core.IosmuxError } {
+    let status = resp.status
+    check_bounded_body(resp, MAX_JSON_RESPONSE_BYTES, cmd_desc)?
+    let body_text = std.text.from_utf8_lossy(resp.body.view_of())
+    let safe_body = sanitize_secret_text(body_text, token, redact_secret)
+    let parsed = match iosmux.core.json_parse_opt(safe_body) {
+        .Some(v) => v,
+        .None => {
+            let b = std.json.object()
+            b.push("ok", std.json.Value.Bool { value: is_http_success(status) })
+            b.push("raw", iosmux.core.json_str(safe_body))
+            b.finish()
+        }
+    }
+    (status, parsed)
+}
+
+// -----------------------------------------------------------------------------
+// Lease Lifecycle & Coordinator RPC Methods
+// -----------------------------------------------------------------------------
+
+/// Return the currently cached active lease (checking persisted CLI state if not loaded).
+pub fn FleetDriver.active_lease(
+    mut d: FleetDriver,
+) -> Option<ActiveFleetLease> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let base_url = try { d.base_url()? } catch { _ => return .None }
+    let fleet_id = d.fleet_id()
+    if d.lease.clone() is .Some(current) {
+        if current.expires_at_ms > saturating_add_u64(now_epoch_ms(), 5_000u64) {
+            return .Some(current)
+        }
+    }
+    if d.load_persisted_lease(base_url, fleet_id) is .Some(loaded) {
+        d.lease = .Some(loaded.clone())
+        return .Some(loaded)
+    }
+    .None
+}
+
+/// Query `GET /fleet/status` on the configured coordinator.
+pub fn FleetDriver.fleet_status(
+    d: FleetDriver,
+) -> std.json.Value needs { std.sys.Env, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let base_url = d.base_url()?
+    let url = "$base_url/fleet/status"
+    let empty: Vec<u8> = []
+    let (resp, token) = send_fleet_http(
+        d,
+        "GET",
+        url,
+        15u64,
+        [],
+        empty.view_of(),
+        .None,
+        "fleet:status",
+    )?
+    let (status, payload) = decode_json_response(resp, token, .None, "fleet:status")?
+    if !is_http_success(status) {
+        fail format_http_error("fleet:status", status, payload, token, .None)
+    }
+    payload
+}
+
+/// Query `GET /proxy/:leaseId/slot/:slotId/status` for the active leased slot and refresh
+/// cached screen geometry (`pointWidth`, `pointHeight`, `scale`) if reported.
+pub fn FleetDriver.slot_status(
+    mut d: FleetDriver,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let payload = d.proxy_json("GET", "status", 15u64, .None, .None, "fleet:slot_status")?
+    d.update_screen_geometry_from_json(payload)
+    payload
+}
+
+/// Explicitly renew the active lease (or acquire one if none is held).
+pub fn FleetDriver.renew_lease(
+    mut d: FleetDriver,
+    ttl_secs_override: Option<u64>,
+) -> ActiveFleetLease needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let base_url = d.base_url()?
+    let fleet_id = d.fleet_id()
+    let raw_ttl = ttl_secs_override ?? d.ttl_secs()
+    let ttl_secs = clamp_u64(raw_ttl, MIN_FLEET_TTL_SECS, MAX_FLEET_TTL_SECS)
+
+    let current_opt: Option<ActiveFleetLease> = {
+        let lock_fd = acquire_lease_file_lock(d)
+        defer {
+            if lock_fd is .Some(fd) {
+                let _ = iosmux.sys.close_raw(fd)
+            }
+        }
+        if d.load_persisted_lease(base_url, fleet_id) is .Some(loaded) {
+            d.lease = .Some(loaded)
+        }
+        d.lease.clone()
+    }
+
+    let .Some(current) = current_opt else {
+        return d.ensure_active_lease(.None)?
+    }
+
+    let lock_fd = acquire_lease_file_lock(d)
+    defer {
+        if lock_fd is .Some(fd) {
+            let _ = iosmux.sys.close_raw(fd)
+        }
+    }
+
+    let url = "$base_url/leases/${current.lease_id}/renew"
+    let body_b = std.json.object()
+    body_b.push("ttlMs", std.json.Value.from_u64(ttl_secs * 1000u64))
+    let body_str = std.json.Value.encode(body_b.finish())
+    let body_bytes: [u8] = body_str
+    let (resp, token) = send_fleet_http(
+        d,
+        "POST",
+        url,
+        20u64,
+        [("Content-Type", "application/json")],
+        body_bytes,
+        .None,
+        "fleet:renew",
+    )?
+    let (status, payload) = decode_json_response(resp, token, .None, "fleet:renew")?
+    if is_http_success(status) {
+        let new_expires: u64 = match json_field(payload, "lease") {
+            .Some(l) => match json_field(l, "expiresAtMs") {
+                .Some(ev) => json_as_u64(ev) ?? saturating_add_u64(now_epoch_ms(), ttl_secs * 1000u64),
+                .None => saturating_add_u64(now_epoch_ms(), ttl_secs * 1000u64),
+            }
+            .None => saturating_add_u64(now_epoch_ms(), ttl_secs * 1000u64),
+        }
+        let updated = ActiveFleetLease {
+            lease_id: current.lease_id,
+            node_id: current.node_id,
+            slot_id: current.slot_id,
+            tier: current.tier,
+            expires_at_ms: new_expires,
+            acquired_at_ms: current.acquired_at_ms,
+            bundle_id: current.bundle_id,
+            fleet_url: current.fleet_url,
+            fleet_id: current.fleet_id,
+        }
+        d.lease = .Some(updated.clone())
+        d.persist_lease(updated)
+        return updated
+    }
+    if status == 404i32 || status == 409i32 || status == 410i32 {
+        let stale_id = current.lease_id.clone()
+        d.lease = .None
+        clear_persisted_lease_if_matches(d, .Some(stale_id))
+    }
+    fail format_http_error("fleet:renew", status, payload, token, .None)
+}
+
+/// Ensure an active, non-expired lease is held, renewing near expiry or acquiring a fresh one.
+pub fn FleetDriver.ensure_active_lease(
+    mut d: FleetDriver,
+    bundle_hint: Option<str>,
+) -> ActiveFleetLease needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let base_url = d.base_url()?
+    let fleet_id = d.fleet_id()
+    let ttl_secs = d.ttl_secs()
+    let ttl_ms = ttl_secs * 1000u64
+    let renew_margin_ms = clamp_u64((ttl_ms * 2u64) / 5u64, 15_000u64, 60_000u64)
+
+    let lock_fd = acquire_lease_file_lock(d)
+    defer {
+        if lock_fd is .Some(fd) {
+            let _ = iosmux.sys.close_raw(fd)
+        }
+    }
+
+    if d.load_persisted_lease(base_url, fleet_id) is .Some(loaded) {
+        d.lease = .Some(loaded)
+    }
+
+    if d.lease.clone() is .Some(current) {
+        let now_ms = now_epoch_ms()
+        if current.expires_at_ms > saturating_add_u64(now_ms, renew_margin_ms) {
+            return current
+        }
+        let renew_url = "$base_url/leases/${current.lease_id}/renew"
+        let renew_b = std.json.object()
+        renew_b.push("ttlMs", std.json.Value.from_u64(ttl_ms))
+        let renew_str = std.json.Value.encode(renew_b.finish())
+        let renew_bytes: [u8] = renew_str
+        let (r_resp, r_tok) = send_fleet_http(
+            d,
+            "POST",
+            renew_url,
+            20u64,
+            [("Content-Type", "application/json")],
+            renew_bytes,
+            .None,
+            "fleet:renew",
+        )?
+        let (r_status, r_payload) = decode_json_response(r_resp, r_tok, .None, "fleet:renew")?
+        if is_http_success(r_status) {
+            let new_exp: u64 = match json_field(r_payload, "lease") {
+                .Some(l) => match json_field(l, "expiresAtMs") {
+                    .Some(ev) => json_as_u64(ev) ?? saturating_add_u64(now_epoch_ms(), ttl_ms),
+                    .None => saturating_add_u64(now_epoch_ms(), ttl_ms),
+                }
+                .None => saturating_add_u64(now_epoch_ms(), ttl_ms),
+            }
+            let updated = ActiveFleetLease {
+                lease_id: current.lease_id.clone(),
+                node_id: current.node_id.clone(),
+                slot_id: current.slot_id.clone(),
+                tier: current.tier.clone(),
+                expires_at_ms: new_exp,
+                acquired_at_ms: current.acquired_at_ms,
+                bundle_id: current.bundle_id.clone(),
+                fleet_url: current.fleet_url.clone(),
+                fleet_id: current.fleet_id.clone(),
+            }
+            d.lease = .Some(updated.clone())
+            d.persist_lease(updated)
+            return updated
+        }
+        if r_status == 404i32 || r_status == 409i32 || r_status == 410i32 {
+            let stale_id = current.lease_id.clone()
+            d.lease = .None
+            clear_persisted_lease_if_matches(d, .Some(stale_id))
+        } else {
+            fail format_http_error("fleet:renew", r_status, r_payload, r_tok, .None)
+        }
+    }
+
+    // Acquire a fresh remote simulator slot lease.
+    let seq = std.sync.next_unique_id()
+    let safe_dev = sanitize_state_filename(d.cfg.id)
+    let idemp_key = "iosmux-$safe_dev-${now_epoch_ms()}-$seq"
+    let extra_headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("idempotency-key", idemp_key),
+    ]
+
+    let effective_bundle: Option<str> = match bundle_hint {
+        .Some(bh) => {
+            let t = bh.trim()
+            if !t.is_empty() {
+                .Some(t)
+            } else {
+                match d.cfg.fleet_bundle_id {
+                    .Some(fb) => { let ft = fb.trim(); if !ft.is_empty() { .Some(ft) } else { .None } }
+                    .None => .None,
+                }
+            }
+        }
+        .None => match d.cfg.fleet_bundle_id {
+            .Some(fb) => { let ft = fb.trim(); if !ft.is_empty() { .Some(ft) } else { .None } }
+            .None => .None,
+        }
+    }
+
+    let req_b = std.json.object()
+    req_b.push("owner", iosmux.core.json_str(d.owner_label()))
+    req_b.push("ttlMs", std.json.Value.from_u64(ttl_ms))
+    if effective_bundle is .Some(bid) {
+        req_b.push("bundleId", iosmux.core.json_str(bid))
+    }
+    if d.cfg.fleet_prefer_tier is .Some(raw_tier) {
+        let tier = raw_tier.trim()
+        if !tier.is_empty() {
+            req_b.push("preferredTier", iosmux.core.json_str(tier))
+        }
+    }
+    let acq_str = std.json.Value.encode(req_b.finish())
+    let acq_bytes: [u8] = acq_str
+    let acquire_url = "$base_url/leases/acquire"
+    let (resp, token) = send_fleet_http(
+        d,
+        "POST",
+        acquire_url,
+        d.acquire_timeout_secs(),
+        extra_headers,
+        acq_bytes,
+        .None,
+        "fleet:acquire",
+    )?
+    let (status, payload) = decode_json_response(resp, token, .None, "fleet:acquire")?
+    if !is_http_success(status) {
+        fail format_http_error("fleet:acquire", status, payload, token, .None)
+    }
+
+    let .Some(lease_obj) = json_field(payload, "lease") else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "fleet:acquire",
+            detail: "response missing `lease` object",
+        }
+    }
+    let .Some(lease_id_raw) = json_first_nonempty_str(lease_obj, ["leaseId"]) else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "fleet:acquire",
+            detail: "response missing valid `lease.leaseId`",
+        }
+    }
+    if !is_safe_id(lease_id_raw) {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "fleet:acquire",
+            detail: "response missing valid `lease.leaseId`",
+        }
+    }
+    let .Some(slot_id_raw) = json_first_nonempty_str(lease_obj, ["slotId"]) else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "fleet:acquire",
+            detail: "response missing valid `lease.slotId`",
+        }
+    }
+    if !is_safe_id(slot_id_raw) {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "fleet:acquire",
+            detail: "response missing valid `lease.slotId`",
+        }
+    }
+    let node_id = match json_first_str(lease_obj, ["nodeId"]) {
+        .Some(n) => n,
+        .None => "unknown",
+    }
+    let tier = match json_first_str(lease_obj, ["tier"]) {
+        .Some(t) => t,
+        .None => "bare-metal",
+    }
+    let expires_at_ms = match json_field(lease_obj, "expiresAtMs") {
+        .Some(v) => json_as_u64(v) ?? saturating_add_u64(now_epoch_ms(), ttl_ms),
+        .None => saturating_add_u64(now_epoch_ms(), ttl_ms),
+    }
+    let acquired_at_ms = match json_field(lease_obj, "acquiredAtMs") {
+        .Some(v) => json_as_u64(v) ?? now_epoch_ms(),
+        .None => now_epoch_ms(),
+    }
+
+    let active = ActiveFleetLease {
+        lease_id: lease_id_raw,
+        node_id,
+        slot_id: slot_id_raw,
+        tier,
+        expires_at_ms,
+        acquired_at_ms,
+        bundle_id: effective_bundle,
+        fleet_url: base_url,
+        fleet_id,
+    }
+    d.lease = .Some(active.clone())
+    d.screen_geometry = .None
+    d.update_screen_geometry_from_json(payload)
+    d.persist_lease(active)
+    active
+}
+
+priv fn FleetDriver.proxy_json(
+    mut d: FleetDriver,
+    method: str,
+    action_subpath: str,
+    timeout_secs: u64,
+    json_body: Option<std.json.Value>,
+    redact_secret: Option<str>,
+    cmd_desc: str,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    d.proxy_json_with_bundle_hint(
+        .None,
+        method,
+        action_subpath,
+        timeout_secs,
+        json_body,
+        redact_secret,
+        cmd_desc,
+    )?
+}
+
+priv fn FleetDriver.proxy_json_with_bundle_hint(
+    mut d: FleetDriver,
+    bundle_hint: Option<str>,
+    method: str,
+    action_subpath: str,
+    timeout_secs: u64,
+    json_body: Option<std.json.Value>,
+    redact_secret: Option<str>,
+    cmd_desc: str,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let lease = d.ensure_active_lease(bundle_hint)?
+    let base_url = d.base_url()?
+    let url = build_slot_proxy_url(base_url, lease, action_subpath)?
+
+    let extra_headers: Vec<(str, str)> = []
+    let body_str: str = ""
+    if json_body is .Some(v) {
+        extra_headers.push(("Content-Type", "application/json"))
+        body_str = std.json.Value.encode(v)
+    }
+    let body_bytes: [u8] = body_str
+
+    let (resp, token) = send_fleet_http(
+        d,
+        method,
+        url,
+        timeout_secs,
+        extra_headers,
+        body_bytes,
+        redact_secret,
+        cmd_desc,
+    )?
+    let (status, payload) = decode_json_response(resp, token, redact_secret, cmd_desc)?
+    if !is_http_success(status) {
+        if is_stale_lease_response(status, payload) {
+            d.clear_cached_lease(.Some(lease.lease_id.clone()))
+        }
+        fail format_http_error(cmd_desc, status, payload, token, redact_secret)
+    }
+    if action_subpath == "status" {
+        d.update_screen_geometry_from_json(payload)
+    }
+    payload
+}
+
+priv fn FleetDriver.release_active_lease(
+    mut d: FleetDriver,
+    reason: str,
+    clear_on_error: bool,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let base_url = d.base_url()?
+    let fleet_id = d.fleet_id()
+
+    let lock_fd = acquire_lease_file_lock(d)
+    defer {
+        if lock_fd is .Some(fd) {
+            let _ = iosmux.sys.close_raw(fd)
+        }
+    }
+
+    if d.load_persisted_lease(base_url, fleet_id) is .Some(loaded) {
+        d.lease = .Some(loaded)
+    }
+    let .Some(current) = d.lease.clone() else {
+        return
+    }
+
+    let url = "$base_url/leases/${current.lease_id}/release"
+    let body_b = std.json.object()
+    body_b.push("reason", iosmux.core.json_str(reason))
+    let body_str = std.json.Value.encode(body_b.finish())
+    let body_bytes: [u8] = body_str
+
+    let req_res: Result<(iosmux.sys.HttpResponse, str), iosmux.core.IosmuxError> = try {
+        .Ok(send_fleet_http(
+            d,
+            "POST",
+            url,
+            30u64,
+            [("Content-Type", "application/json")],
+            body_bytes,
+            .None,
+            "fleet:release",
+        )?)
+    } catch {
+        e => .Err(e)
+    }
+
+    match req_res {
+        .Ok(pair) => {
+            let (status, payload) = decode_json_response(pair.0, pair.1, .None, "fleet:release")?
+            if is_http_success(status) || status == 404i32 || status == 410i32 {
+                let released_id = current.lease_id.clone()
+                d.lease = .None
+                d.screen_geometry = .None
+                clear_persisted_lease_if_matches(d, .Some(released_id))
+                return
+            }
+            if clear_on_error {
+                let released_id = current.lease_id.clone()
+                d.lease = .None
+                d.screen_geometry = .None
+                clear_persisted_lease_if_matches(d, .Some(released_id))
+            }
+            fail format_http_error("fleet:release", status, payload, pair.1, .None)
+        }
+        .Err(err) => {
+            if clear_on_error {
+                let released_id = current.lease_id.clone()
+                d.lease = .None
+                d.screen_geometry = .None
+                clear_persisted_lease_if_matches(d, .Some(released_id))
+            }
+            fail err
+        }
+    }
+}
+
+priv fn FleetDriver.tap_via_ax_resolution(
+    mut d: FleetDriver,
+    target: iosmux.core.TapTarget,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let snap = d.snapshot_ax()?
+    let node_opt: Option<iosmux.core.AxNode> = match target {
+        .Text { query } => snap.find_first_selector(query),
+        _ => snap.resolve_target(target),
+    }
+    let .Some(node) = node_opt else {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "${d.cfg.id}:tap_target",
+            stderr: "target not found in current AX tree",
+        }
+    }
+    if node.occluded {
+        let under_s = match node.under {
+            .Some(u) => u.clone(),
+            .None => "an overlapping overlay",
+        }
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "${d.cfg.id}:tap_target",
+            stderr: "target \"${node.label}\" is occluded by $under_s",
+        }
+    }
+    let pt = node.tap_point()
+    d.tap(pt.0, pt.1)?
+}
+
+// -----------------------------------------------------------------------------
+// IosDriver Interface Methods on FleetDriver
+// -----------------------------------------------------------------------------
+
+pub fn FleetDriver.id(d: FleetDriver) -> str {
+    d.cfg.id.clone()
+}
+
+pub fn FleetDriver.kind(d: FleetDriver) -> iosmux.core.DeviceKind {
+    d.cfg.kind
+}
+
+pub fn FleetDriver.host_name(d: FleetDriver) -> Option<str> {
+    d.cfg.host.clone()
+}
+
+pub fn FleetDriver.capabilities(_d: FleetDriver) -> iosmux.core.DriverCapabilities {
+    iosmux.core.DriverCapabilities {
+        supports_source_build: false,
+        supports_arm64_ipa: true,
+        supports_simulator_app: true,
+        native_ax_tree: true,
+        instant_appearance: true,
+        deterministic_status_bar: false,
+        fast_resume: true,
+        split_view: false,
+        zero_wda: true,
+    }
+}
+
+pub fn FleetDriver.health_check(
+    mut d: FleetDriver,
+) -> iosmux.core.HealthReport needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let checked_at = iosmux.core.now_rfc3339_utc()
+    let fleet_id = d.fleet_id()
+
+    let base_res: Result<str, iosmux.core.IosmuxError> = try { .Ok(d.base_url()?) } catch { e => .Err(e) }
+    let base_url = match base_res {
+        .Ok(u) => u,
+        .Err(e) => {
+            return iosmux.core.HealthReport {
+                device_id: d.cfg.id.clone(),
+                kind: d.cfg.kind,
+                status: .Unavailable,
+                summary: "invalid fleet config: ${e.to_string()}",
+                details: ["fleet_id=$fleet_id"],
+                checked_at,
+            }
+        }
+    }
+
+    let status_res: Result<std.json.Value, iosmux.core.IosmuxError> = try { .Ok(d.fleet_status()?) } catch { e => .Err(e) }
+    let status_json = match status_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            return iosmux.core.HealthReport {
+                device_id: d.cfg.id.clone(),
+                kind: d.cfg.kind,
+                status: .Unavailable,
+                summary: "fleet coordinator unreachable: ${e.to_string()}",
+                details: ["fleet_url=$base_url", "fleet_id=$fleet_id"],
+                checked_at,
+            }
+        }
+    }
+    d.update_screen_geometry_from_json(status_json)
+
+    let active = d.active_lease()
+    let eval = evaluate_fleet_health_status(status_json, active.clone(), now_epoch_ms())
+    let details: Vec<str> = [
+        "fleet_url=$base_url",
+        "fleet_id=$fleet_id",
+        "nodes=${eval.2}/${eval.3}",
+        "active_leases=${eval.4}",
+    ]
+    if active is .Some(l) {
+        details.push("held_lease=${l.lease_id} slot=${l.slot_id} node=${l.node_id} tier=${l.tier}")
+    }
+
+    iosmux.core.HealthReport {
+        device_id: d.cfg.id.clone(),
+        kind: d.cfg.kind,
+        status: eval.0,
+        summary: eval.1,
+        details: move details,
+        checked_at,
+    }
+}
+
+pub fn FleetDriver.prepare(
+    mut d: FleetDriver,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let _ = d.ensure_active_lease(.None)?
+}
+
+pub fn FleetDriver.install(
+    mut d: FleetDriver,
+    artifact: iosmux.core.AppArtifact,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match artifact {
+        .BundleId { id } => id.clone(),
+        .IpaFile { path } | .AppBundle { path } => {
+            let lease = d.ensure_active_lease(.None)?
+            let base_url = d.base_url()?
+
+            let is_dir = try {
+                let st = std.sys.Fs.stat(path)?
+                st.kind is .Dir
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+
+            let temp_pack_dir: Option<str> = .None
+            defer {
+                if temp_pack_dir is .Some(td) {
+                    try { std.sys.Fs.remove_tree(td)? } catch { std.sys.IoError { .. } => () }
+                }
+            }
+
+            let upload_path: str = ""
+            let upload_filename: str = ""
+            if is_dir {
+                let raw_stem = path_file_stem(path)
+                let out_name = sanitize_upload_filename("$raw_stem.ipa", ".ipa")
+                let tmp_dir = create_private_temp_dir("iosmux-fleet-pack")?
+                let tmp_file = std.path.join(tmp_dir, out_name)
+                temp_pack_dir = .Some(tmp_dir)
+                pack_app_to_ipa_local(path, tmp_file)?
+                upload_path = tmp_file
+                upload_filename = out_name
+            } else {
+                let raw_name = match std.path.file_name_view(path) {
+                    .Some(v) => {
+                        let s: str = ""
+                        s.push(v)
+                        if s.is_empty() { "app.ipa" } else { s }
+                    }
+                    .None => "app.ipa",
+                }
+                let lower = iosmux.core.ascii_lower(raw_name)
+                let ext = if lower.ends_with(".app.zip") {
+                    ".app.zip"
+                } else if lower.ends_with(".ipa") {
+                    ".ipa"
+                } else {
+                    fail iosmux.core.IosmuxError.Unsupported {
+                        driver: d.cfg.id.clone(),
+                        op: "install($path): expected .ipa, .app.zip, or .app dir",
+                    }
+                }
+                upload_path = path.clone()
+                upload_filename = sanitize_upload_filename(raw_name, ext)
+            }
+
+            let meta = try { std.sys.Fs.stat(upload_path)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    fail iosmux.core.IosmuxError.Io {
+                        msg: "failed to stat install artifact `$upload_path`: $kind",
+                    }
+                }
+            }
+            if meta.len == 0u64 {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "install artifact `$upload_path` is empty",
+                }
+            }
+            if meta.len > MAX_INSTALL_UPLOAD_BYTES {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "install artifact `$upload_path` (${meta.len} bytes) exceeds 100 MiB limit",
+                }
+            }
+
+            let bytes = try { std.sys.Fs.read(upload_path)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    fail iosmux.core.IosmuxError.Io {
+                        msg: "failed to read install artifact `$upload_path`: $kind",
+                    }
+                }
+            }
+            if !validate_header_value(upload_filename) {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "invalid artifact filename header",
+                }
+            }
+
+            let extra_headers: Vec<(str, str)> = [
+                ("Content-Type", "application/octet-stream"),
+                ("x-iosmux-filename", upload_filename),
+            ]
+            let url = build_slot_proxy_url(base_url, lease, "install")?
+            let cmd_t = d.command_timeout_secs()
+            let install_timeout = if cmd_t > 150u64 { cmd_t } else { 150u64 }
+            let (resp, token) = send_fleet_http(
+                d,
+                "POST",
+                url,
+                install_timeout,
+                extra_headers,
+                bytes.view_of(),
+                .None,
+                "fleet:install",
+            )?
+            let (status, payload) = decode_json_response(resp, token, .None, "fleet:install")?
+            if !is_http_success(status) {
+                if is_stale_lease_response(status, payload) {
+                    d.clear_cached_lease(.Some(lease.lease_id.clone()))
+                }
+                fail format_http_error("fleet:install", status, payload, token, .None)
+            }
+            if json_first_nonempty_str(payload, ["bundleId"]) is .Some(bid) {
+                return bid
+            }
+            let stdout = match json_first_str(payload, ["stdout"]) {
+                .Some(s) => s,
+                .None => "",
+            }
+            extract_x86sim_bundle_id(stdout, path)
+        }
+        _ => fail iosmux.core.IosmuxError.Unsupported {
+            driver: d.cfg.id.clone(),
+            op: "install(${artifact.describe()})",
+        },
+    }
+}
+
+pub fn FleetDriver.open(
+    mut d: FleetDriver,
+    bundle_id: str,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let b = std.json.object()
+    b.push("bundleId", iosmux.core.json_str(bundle_id))
+    b.push("terminateRunning", std.json.Value.Bool { value: true })
+    let cmd_t = d.command_timeout_secs()
+    let eff_t = if cmd_t < 45u64 { cmd_t } else { 45u64 }
+    let _ = d.proxy_json_with_bundle_hint(
+        .Some(bundle_id.clone()),
+        "POST",
+        "open",
+        eff_t,
+        .Some(b.finish()),
+        .None,
+        "fleet:open",
+    )?
+}
+
+pub fn FleetDriver.terminate(
+    mut d: FleetDriver,
+    bundle_id: str,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    // Never cold-acquire or wake a remote simulator just to terminate an app.
+    let .Some(lease) = d.active_lease() else {
+        return
+    }
+    let base_url = d.base_url()?
+    let url = build_slot_proxy_url(base_url, lease, "terminate")?
+    let b = std.json.object()
+    b.push("bundleId", iosmux.core.json_str(bundle_id))
+    let body_str = std.json.Value.encode(b.finish())
+    let body_bytes: [u8] = body_str
+
+    let (resp, token) = send_fleet_http(
+        d,
+        "POST",
+        url,
+        20u64,
+        [("Content-Type", "application/json")],
+        body_bytes,
+        .None,
+        "fleet:terminate",
+    )?
+    let (status, payload) = decode_json_response(resp, token, .None, "fleet:terminate")?
+    if !is_http_success(status) {
+        if is_stale_lease_response(status, payload) {
+            d.clear_cached_lease(.Some(lease.lease_id.clone()))
+            // Backing lease/slot is already gone, so the app is not running.
+            return
+        }
+        fail format_http_error("fleet:terminate", status, payload, token, .None)
+    }
+}
+
+pub fn FleetDriver.snapshot_ax(
+    mut d: FleetDriver,
+) -> iosmux.core.AxSnapshot needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let payload = d.proxy_json("GET", "ax", 30u64, .None, .None, "fleet:snapshot_ax")?
+    let raw = match json_first_str(payload, ["raw"]) {
+        .Some(r) => r,
+        .None => "",
+    }
+    parse_x86sim_snapshot(raw)?
+}
+
+pub fn FleetDriver.screenshot(
+    mut d: FleetDriver,
+    out_path: str,
+) -> iosmux.core.FrameMeta needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let lease = d.ensure_active_lease(.None)?
+    let base_url = d.base_url()?
+    let url = build_slot_proxy_url(base_url, lease, "screenshot")?
+    let empty: Vec<u8> = []
+
+    let (resp, token) = send_fleet_http(
+        d,
+        "GET",
+        url,
+        30u64,
+        [],
+        empty.view_of(),
+        .None,
+        "fleet:screenshot",
+    )?
+    let status = resp.status
+    let raw_headers = resp.raw_headers.clone()
+    if !is_http_success(status) {
+        let (_, payload) = decode_json_response(resp, token, .None, "fleet:screenshot")?
+        if is_stale_lease_response(status, payload) {
+            d.clear_cached_lease(.Some(lease.lease_id.clone()))
+        }
+        fail format_http_error("fleet:screenshot", status, payload, token, .None)
+    }
+
+    check_bounded_body(resp, MAX_SCREENSHOT_RESPONSE_BYTES, "fleet:screenshot")?
+    let png_bytes = resp.body
+    let dims = validate_png_bytes(png_bytes.view_of())?
+    d.update_screen_geometry_from_headers(raw_headers)
+
+    if std.path.parent_view(out_path) is .Some(pv) {
+        if !pv.is_empty() {
+            let pdir: str = ""
+            pdir.push(pv)
+            try { std.sys.Fs.make_dir_all(pdir)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    fail iosmux.core.IosmuxError.Io {
+                        msg: "failed to create screenshot dir `$pdir`: $kind",
+                    }
+                }
+            }
+        }
+    }
+    let nbytes = png_bytes.len()
+    try { std.sys.Fs.write(out_path, png_bytes)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail iosmux.core.IosmuxError.Io {
+                msg: "failed to write screenshot `$out_path`: $kind",
+            }
+        }
+    }
+    iosmux.core.FrameMeta {
+        path: out_path.clone(),
+        width: dims.0,
+        height: dims.1,
+        bytes: nbytes,
+        captured_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+pub fn FleetDriver.screenshot_rgb(
+    _d: FleetDriver,
+) -> Option<iosmux.core.RgbFrame> fails { iosmux.core.IosmuxError } {
+    .None
+}
+
+pub fn FleetDriver.tap(
+    mut d: FleetDriver,
+    x: f32,
+    y: f32,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let scale = d.effective_scale()
+    let px = std.f32.round(x * scale).to_f64()
+    let py = std.f32.round(y * scale).to_f64()
+    let b = std.json.object()
+    b.push("x", std.json.Value.from_f64(px))
+    b.push("y", std.json.Value.from_f64(py))
+    let _ = d.proxy_json("POST", "tap", 20u64, .Some(b.finish()), .None, "fleet:tap")?
+}
+
+priv fn has_line_or_nul(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b == 13u8 || b == 10u8 || b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_bare_e_ref(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len <= 1u64 || bs[0u64] != 101u8 {
+        return false
+    }
+    for i in 1u64..bs.len {
+        if !iosmux.core.is_ascii_digit(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn FleetDriver.tap_target(
+    mut d: FleetDriver,
+    target: iosmux.core.TapTarget,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match target {
+        .Point { x, y } => d.tap(x, y)?,
+        .Ref { ref_id } => {
+            let trimmed = ref_id.trim()
+            let normalized = if is_bare_e_ref(trimmed) {
+                "@$trimmed"
+            } else {
+                trimmed
+            }
+            if normalized.is_empty()
+                || normalized.starts_with("-")
+                || normalized.len() > 512u64
+                || has_line_or_nul(normalized)
+            {
+                return d.tap_via_ax_resolution(target)?
+            }
+            let b = std.json.object()
+            b.push("target", iosmux.core.json_str(normalized))
+            let _ = d.proxy_json("POST", "tap", 20u64, .Some(b.finish()), .None, "fleet:tap_target")?
+        }
+        .Text { query } => {
+            let trimmed = query.trim()
+            // Structured selectors, leading-'-' queries, multi-line labels, or long queries
+            // (blocked by node-agent against CLI flag/format injection) resolve locally via AX tree.
+            let is_plain_text = iosmux.core.selector.Selector.parse(trimmed) is .Text { .. }
+            if trimmed.is_empty()
+                || trimmed.starts_with("-")
+                || trimmed.len() > 512u64
+                || has_line_or_nul(trimmed)
+                || !is_plain_text
+            {
+                return d.tap_via_ax_resolution(target)?
+            }
+            let b = std.json.object()
+            b.push("target", iosmux.core.json_str(trimmed))
+            let _ = d.proxy_json("POST", "tap", 20u64, .Some(b.finish()), .None, "fleet:tap_target")?
+        }
+    }
+}
+
+pub fn FleetDriver.type_text(
+    mut d: FleetDriver,
+    text: str,
+    secret: bool,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let b = std.json.object()
+    b.push("text", iosmux.core.json_str(text))
+    b.push("secret", std.json.Value.Bool { value: secret })
+    let redact: Option<str> = if secret { .Some(text.clone()) } else { .None }
+    let _ = d.proxy_json("POST", "type", 20u64, .Some(b.finish()), redact, "fleet:type_text")?
+}
+
+pub fn FleetDriver.press_key(
+    mut d: FleetDriver,
+    key: iosmux.core.KeyAction,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let key_str = match key {
+        .Home => "home",
+        .Back | .Escape => "escape",
+        .Enter => "return",
+        .Delete => "delete",
+        .Tab => "tab",
+        .Named { name } => name.clone(),
+    }
+    let b = std.json.object()
+    b.push("key", iosmux.core.json_str(key_str))
+    let _ = d.proxy_json("POST", "key", 20u64, .Some(b.finish()), .None, "fleet:press_key")?
+}
+
+pub fn FleetDriver.open_url(
+    mut d: FleetDriver,
+    url: str,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let b = std.json.object()
+    b.push("url", iosmux.core.json_str(url))
+    let _ = d.proxy_json("POST", "open-url", 20u64, .Some(b.finish()), .None, "fleet:open_url")?
+}
+
+pub fn FleetDriver.wait_still(
+    mut d: FleetDriver,
+    timeout_secs: u32,
+) -> iosmux.core.SettleResult needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let secs = clamp_u32(timeout_secs, 1u32, 30u32)
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let b = std.json.object()
+    b.push("timeoutSecs", std.json.Value.from_u64(secs.to_u64()))
+    let payload = d.proxy_json(
+        "POST",
+        "wait-still",
+        secs.to_u64() + 20u64,
+        .Some(b.finish()),
+        .None,
+        "fleet:wait_still",
+    )?
+    let raw = match json_first_str(payload, ["raw"]) {
+        .Some(r) => r,
+        .None => "",
+    }
+    let end_ns = iosmux.sys.now_monotonic_ns()
+    let wall_ms = if end_ns > start_ns { ((end_ns - start_ns) / 1_000_000i64).to_u64() } else { 0u64 }
+    parse_wait_still_output(raw, wall_ms)
+}
+
+pub fn FleetDriver.logs(
+    mut d: FleetDriver,
+    bundle_id: Option<str>,
+    lines: u64,
+) -> str needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let clamped_lines = clamp_u64(lines, 1u64, 2000u64)
+    let subpath = match bundle_id {
+        .Some(bid) => {
+            let t = bid.trim()
+            if !t.is_empty() {
+                "logs?bundleId=${percent_encode_query(t)}&lines=$clamped_lines"
+            } else {
+                "logs?lines=$clamped_lines"
+            }
+        }
+        .None => "logs?lines=$clamped_lines",
+    }
+    let payload = d.proxy_json("GET", subpath, 25u64, .None, .None, "fleet:logs")?
+    match json_first_str(payload, ["logs"]) {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+pub fn FleetDriver.recover(
+    mut d: FleetDriver,
+) -> iosmux.core.RecoverResult needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let cmd_t = d.command_timeout_secs()
+    let eff_t = if cmd_t > 145u64 { cmd_t } else { 145u64 }
+    let payload = d.proxy_json(
+        "POST",
+        "recover",
+        eff_t,
+        .Some(std.json.object().finish()),
+        .None,
+        "fleet:recover",
+    )?
+    let end_ns = iosmux.sys.now_monotonic_ns()
+    let elapsed_ms = if end_ns > start_ns { ((end_ns - start_ns) / 1_000_000i64).to_u64() } else { 0u64 }
+    let detail = match json_first_str(payload, ["detail"]) {
+        .Some(s) => s,
+        .None => "",
+    }
+    iosmux.core.RecoverResult {
+        recovered: true,
+        method: "fleet-x86sim-recover",
+        elapsed_ms,
+        detail,
+    }
+}
+
+pub fn FleetDriver.scroll(
+    mut d: FleetDriver,
+    dir: iosmux.core.ScrollDir,
+    distance_ratio: f32,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let direction = dir.as_str()
+    let ratio: f64 = if std.f32.is_finite(distance_ratio) && distance_ratio > 0.0f32 {
+        let clamped = if distance_ratio > 5.0f32 { 5.0f32 } else { distance_ratio }
+        clamped.to_f64()
+    } else {
+        0.7
+    }
+    let b = std.json.object()
+    b.push("direction", iosmux.core.json_str(direction))
+    b.push("distanceRatio", std.json.Value.from_f64(ratio))
+    let _ = d.proxy_json("POST", "scroll", 20u64, .Some(b.finish()), .None, "fleet:scroll")?
+}
+
+pub fn FleetDriver.set_appearance(
+    mut d: FleetDriver,
+    mode: iosmux.core.Appearance,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let b = std.json.object()
+    b.push("mode", iosmux.core.json_str(mode.as_str()))
+    let _ = d.proxy_json("POST", "appearance", 20u64, .Some(b.finish()), .None, "fleet:set_appearance")?
+}
+
+pub fn FleetDriver.park(
+    mut d: FleetDriver,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    d.release_active_lease("park", false)?
+}
+
+pub fn FleetDriver.force_stop(
+    mut d: FleetDriver,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    d.release_active_lease("force_stop", true)?
+}
+
+pub fn FleetDriver.on_lease_acquired(_d: FleetDriver, _owner: str, _ttl_secs: u64, _reason: str) {}
+pub fn FleetDriver.on_lease_renewed(_d: FleetDriver, _owner: str, _ttl_secs: u64) {}
+pub fn FleetDriver.on_lease_released(_d: FleetDriver, _owner: str) {}
+
+pub fn FleetDriver.fill_form(
+    mut d: FleetDriver,
+    fields: Vec<(str, str)>,
+    submit: bool,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    for pair in fields {
+        let target_label = pair.0
+        let value = pair.1
+        if target_label.starts_with("@") {
+            let target = iosmux.core.TapTarget.Ref { ref_id: target_label.clone() }
+            let secret_from_ax = try {
+                let snap = d.snapshot_ax()?
+                match snap.resolve_target(target) {
+                    .Some(node) => node.is_secure || iosmux.core.is_secure_role_or_label(node.role, node.label),
+                    .None => false,
+                }
+            } catch {
+                _ => false
+            }
+            d.tap_target(target)?
+            d.type_text(value, secret_from_ax)?
+        } else {
+            let target = iosmux.core.TapTarget.Text { query: target_label.clone() }
+            let is_sec = iosmux.core.is_secure_role_or_label("", target_label)
+            d.tap_target(target)?
+            d.type_text(value, is_sec)?
+        }
+    }
+    if submit {
+        d.press_key(.Enter)?
+    }
+}
+
+pub fn FleetDriver.launch_app(
+    mut d: FleetDriver,
+    bundle_id: str,
+    opts: iosmux.core.LaunchOptions,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if !opts.args.is_empty() || !opts.env.is_empty() {
+        fail iosmux.core.IosmuxError.Unsupported {
+            driver: d.cfg.id.clone(),
+            op: "launch_app (args/env)",
+        }
+    }
+    if opts.terminate_running {
+        let _ = try { d.terminate(bundle_id)? } catch { _ => () }
+    }
+    d.open(bundle_id)?
+}
+
+pub fn FleetDriver.ax_audit(
+    mut d: FleetDriver,
+    _dynamic_type: bool,
+) -> iosmux.core.audit.AxAuditReport needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let snap = d.snapshot_ax()?
+    iosmux.core.audit.audit_ax_snapshot(snap)
+}
+
+pub fn FleetDriver.key_combo(
+    mut d: FleetDriver,
+    keys: Vec<str>,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let parts: Vec<str> = []
+    for k in keys {
+        let t = iosmux.core.ascii_lower(k.trim())
+        if !t.is_empty() {
+            parts.push(t)
+        }
+    }
+    if parts.is_empty() {
+        fail iosmux.core.IosmuxError.Config { msg: "key_combo requires at least one key" }
+    }
+    let combo: str = ""
+    for i in 0u64..parts.len() {
+        if i > 0u64 { combo.push("+") }
+        combo.push(parts[i])
+    }
+    d.press_key(.Named { name: combo })?
+}
+
+// -----------------------------------------------------------------------------
+// Unsupported IosDriver Extra Operations (Concrete Uniform Surface)
+// -----------------------------------------------------------------------------
+
+pub fn FleetDriver.stream_command(d: FleetDriver, _port: Option<u16>) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "stream" }
+}
+
+pub fn FleetDriver.long_press(d: FleetDriver, _target: iosmux.core.TapTarget, _duration_ms: u64) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "long_press" }
+}
+
+pub fn FleetDriver.drag(d: FleetDriver, _from: iosmux.core.TapTarget, _to: iosmux.core.TapTarget, _hold_ms: u64, _duration_ms: u64) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "drag" }
+}
+
+pub fn FleetDriver.pinch(d: FleetDriver, _cx: f32, _cy: f32, _r1: f32, _r2: f32, _duration_ms: u64) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "pinch" }
+}
+
+pub fn FleetDriver.edge_swipe(d: FleetDriver, _edge: iosmux.core.EdgeSwipeKind) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "edge_swipe" }
+}
+
+pub fn FleetDriver.set_value(d: FleetDriver, _target: iosmux.core.TapTarget, _value: str) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_value" }
+}
+
+pub fn FleetDriver.set_orientation(d: FleetDriver, _orientation: iosmux.core.DeviceOrientation) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_orientation" }
+}
+
+pub fn FleetDriver.hardware_action(d: FleetDriver, _action: iosmux.core.HardwareAction) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "hardware_action" }
+}
+
+pub fn FleetDriver.set_content_size(d: FleetDriver, _size: iosmux.core.DynamicTypeSize) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_content_size" }
+}
+
+pub fn FleetDriver.set_a11y_settings(d: FleetDriver, _settings: iosmux.core.A11ySettings) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_a11y_settings" }
+}
+
+pub fn FleetDriver.set_locale(d: FleetDriver, _language: Option<str>, _locale: Option<str>, _timezone: Option<str>) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_locale" }
+}
+
+pub fn FleetDriver.set_status_bar(d: FleetDriver, _spec: iosmux.core.StatusBarSpec) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_status_bar" }
+}
+
+pub fn FleetDriver.privacy(d: FleetDriver, _action: iosmux.core.PrivacyAction, _service: str, _bundle_id: Option<str>) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "privacy" }
+}
+
+pub fn FleetDriver.biometric(d: FleetDriver, _action: iosmux.core.BiometricAction, _kind: iosmux.core.BiometricKind) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "biometric" }
+}
+
+pub fn FleetDriver.push_notification(d: FleetDriver, _bundle_id: str, _payload: std.json.Value) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "push_notification" }
+}
+
+pub fn FleetDriver.keychain_reset(d: FleetDriver) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "keychain_reset" }
+}
+
+pub fn FleetDriver.set_location(d: FleetDriver, _spec: iosmux.core.LocationSpec) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_location" }
+}
+
+pub fn FleetDriver.clipboard_set(d: FleetDriver, _text: str) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "clipboard_set" }
+}
+
+pub fn FleetDriver.clipboard_get(d: FleetDriver) -> str fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "clipboard_get" }
+}
+
+pub fn FleetDriver.add_media(d: FleetDriver, _paths: Vec<str>) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "add_media" }
+}
+
+pub fn FleetDriver.file_push(d: FleetDriver, _local: str, _remote: str) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "file_push" }
+}
+
+pub fn FleetDriver.file_pull(d: FleetDriver, _remote: str, _local: str) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "file_pull" }
+}
+
+pub fn FleetDriver.uninstall(d: FleetDriver, _bundle_id: str) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "uninstall" }
+}
+
+pub fn FleetDriver.list_apps(d: FleetDriver) -> Vec<iosmux.core.InstalledApp> fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "list_apps" }
+}
+
+pub fn FleetDriver.app_state(d: FleetDriver, _bundle_id: Option<str>) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "app_state" }
+}
+
+pub fn FleetDriver.crashes(d: FleetDriver, _process_or_bundle: Option<str>, _limit: u64) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "crashes" }
+}
+
+pub fn FleetDriver.record_video(d: FleetDriver, _action: iosmux.core.RecordAction) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "record_video" }
+}
+
+pub fn FleetDriver.profile_fps(d: FleetDriver, _duration_secs: f64) -> iosmux.core.FpsProfileReport fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "profile_fps" }
+}
+
+pub fn FleetDriver.network_ctl(d: FleetDriver, _action: iosmux.core.NetworkAction) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "network_ctl" }
+}
+
+pub fn FleetDriver.sensor_ctl(d: FleetDriver, _action: iosmux.core.SensorAction) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "sensor_ctl" }
+}
+
+pub fn FleetDriver.clone_device(d: FleetDriver, _new_name: str) -> str fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "clone_device" }
+}
+
+pub fn FleetDriver.erase_device(d: FleetDriver) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "erase_device" }
+}
+
+pub fn FleetDriver.defaults_read(d: FleetDriver, _bundle_id: str, _key: Option<str>) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "defaults_read" }
+}
+
+pub fn FleetDriver.defaults_write(d: FleetDriver, _bundle_id: str, _key: str, _value: std.json.Value) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "defaults_write" }
+}
+
+pub fn FleetDriver.defaults_delete(d: FleetDriver, _bundle_id: str, _key: str) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "defaults_delete" }
+}
+
+pub fn FleetDriver.trust_cert(d: FleetDriver, _cert_path: str) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "trust_cert" }
+}
+
+pub fn FleetDriver.set_condition(d: FleetDriver, _cond: iosmux.core.DeviceCondition) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "set_condition" }
+}
+
+pub fn FleetDriver.handle_alert(d: FleetDriver, _action: str) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "handle_alert" }
+}
+
+pub fn FleetDriver.ax_action(d: FleetDriver, _target: iosmux.core.TapTarget, _action: str) fails { iosmux.core.IosmuxError } {
+    fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "ax_action" }
+}

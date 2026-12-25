@@ -1,0 +1,1051 @@
+namespace iosmux.cli.cmd_qa
+
+// QA, flow compilation/execution, HTML report generation, visual diff,
+// multi-variant UI matrix, exploratory crawl, screenshot manifest QA,
+// telemetry trace, ddmin flow shrinking, Maestro import/export, sharded
+// XCTest execution, and Simbox subcommands ported from
+// `crates/iosmux-cli/src/cmd_qa.rs`.
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn sanitize_filename_segment(s: str) -> str {
+    let out: str = ""
+    let bs: [u8] = s
+    for b in bs {
+        let is_alnum = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        if is_alnum || b == 45u8 || b == 95u8 {
+            let buf = std.bytes.Bytes.with_capacity(1u64)
+            buf.push_byte(b)
+            let ch = try { buf.to_str()? } catch { _ => "_" }
+            out.push(ch)
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { "cell" } else { out }
+}
+
+priv fn default_html_output_path(input: str) -> str {
+    try {
+        std.path.with_extension(input, "html")?
+    } catch {
+        std.NotFound { .. } => "$input.html"
+    }
+}
+
+priv fn sorted_u64_map_lines(m: Map<str, u64>) -> Vec<str> {
+    let keys = m.keys()
+    iosmux.core.sort_strings(mut keys)
+    let out: Vec<str> = []
+    for k in keys {
+        let v = m.get(k) ?? 0u64
+        out.push("$k=$v")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Flow compilation, HTML report generation, and visual diff (no config needed)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_compile_flow(
+    session: str,
+    name: Option<str>,
+    out: Option<str>,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    let actions = iosmux.core.flow.load_recorded_session_jsonl(session)?
+    let flow_name = match name {
+        .Some(n) if !n.trim().is_empty() => n.trim(),
+        _ => iosmux.cli.drivers.file_stem_or_default(session, "recorded-flow"),
+    }
+    let spec = iosmux.core.flow.compile_session_to_flow(flow_name, actions)
+    let toml_text = iosmux.core.flow.render_flow_toml(spec)?
+
+    if out is .Some(out_path) {
+        iosmux.cli.drivers.write_text_file(out_path, toml_text)?
+    }
+
+    if json_mode {
+        iosmux.cli.drivers.print_json_value(iosmux.core.json_obj([
+            ("session", iosmux.core.json_str(session)),
+            ("flow_name", iosmux.core.json_str(spec.name)),
+            ("steps", std.json.Value.from_u64(spec.steps.len())),
+            ("out", iosmux.cli.drivers.json_opt_str(out)),
+            ("toml", iosmux.core.json_str(toml_text)),
+        ]))?
+    } else if out is .Some(out_path) {
+        iosmux.cli.drivers.println_out("Compiled ${spec.steps.len()} step(s) from `$session` -> `$out_path`")?
+    } else {
+        iosmux.cli.drivers.write_out(toml_text)?
+        if !toml_text.ends_with("\n") {
+            iosmux.cli.drivers.write_out("\n")?
+        }
+    }
+}
+
+pub fn generate_report_file(
+    input: str,
+    out: Option<str>,
+) -> (str, str, u64) needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let raw = iosmux.cli.drivers.read_text_file(input)?
+    let val = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        e => fail iosmux.core.IosmuxError.Parse {
+            context: input.clone(),
+            detail: "invalid report JSON (expected ${e.expected} at byte ${e.at})",
+        }
+    }
+    let (html, kind) = iosmux.core.report.render_report_auto(val)?
+    let out_path = match out {
+        .Some(p) if !p.trim().is_empty() => p.trim(),
+        _ => default_html_output_path(input),
+    }
+    iosmux.cli.drivers.write_text_file(out_path, html)?
+    (out_path, kind, html.len())
+}
+
+pub fn cmd_report(
+    input: str,
+    out: Option<str>,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    let (out_path, kind, bytes) = generate_report_file(input, out)?
+    if json_mode {
+        iosmux.cli.drivers.print_json_value(iosmux.core.json_obj([
+            ("input", iosmux.core.json_str(input)),
+            ("output", iosmux.core.json_str(out_path)),
+            ("kind", iosmux.core.json_str(kind)),
+            ("bytes", std.json.Value.from_u64(bytes)),
+        ]))?
+    } else {
+        iosmux.cli.drivers.println_out("Generated $kind HTML report -> `$out_path` ($bytes bytes)")?
+    }
+}
+
+pub fn cmd_diff(
+    baseline: str,
+    current: str,
+    diff_out: Option<str>,
+    tolerance: u8,
+    threshold: f64,
+    no_mask_status_bar: bool,
+    masks: Vec<str>,
+    resize_to_baseline: bool,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    let parsed_masks: Vec<iosmux.core.diff.DiffMask> = []
+    for raw_mask in masks {
+        match iosmux.core.diff.DiffMask.parse(raw_mask) {
+            .Some(m) => parsed_masks.push(m),
+            .None => fail iosmux.core.IosmuxError.Config {
+                msg: "invalid --mask `$raw_mask` (expected `x,y,w,h`)",
+            },
+        }
+    }
+
+    let base_rgb = iosmux.cli.drivers.decode_image_to_rgb(baseline)?
+    let cur_rgb = iosmux.cli.drivers.decode_image_to_rgb(current)?
+    let opts = iosmux.core.diff.VisualDiffOptions {
+        tolerance,
+        threshold_pct: threshold,
+        mask_status_bar: !no_mask_status_bar,
+        masks: move parsed_masks,
+        resize_to_baseline,
+    }
+    let (report, overlay_opt) = iosmux.core.diff.compare_rgb_frames(
+        base_rgb,
+        cur_rgb,
+        opts,
+        diff_out.is_some(),
+    )
+
+    if diff_out is .Some(out_path) {
+        if overlay_opt is .Some(ov) {
+            iosmux.cli.drivers.ensure_parent_dir(out_path)?
+            let png = iosmux.cli.drivers.encode_rgb_png(ov.width, ov.height, ov.rgb.view_of())?
+            try {
+                std.sys.Fs.write(out_path, png)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+                    msg: "failed to write diff image `$out_path`: $kind",
+                }
+            }
+        }
+    }
+
+    if json_mode {
+        iosmux.cli.drivers.print_json<iosmux.core.diff.VisualDiffReport>(report)?
+    } else {
+        let verdict = if report.passed { "PASS" } else { "FAIL" }
+        iosmux.cli.drivers.println_out(
+            "Visual Diff [$verdict]: changed=${iosmux.cli.drivers.fmt_f64_fixed(report.changed_pct, 3u8)}% (threshold=${iosmux.cli.drivers.fmt_f64_fixed(report.threshold_pct, 3u8)}%, ${report.changed_pixels}/${report.compared_pixels} px, mean_l1=${iosmux.cli.drivers.fmt_f64_fixed(report.mean_l1, 2u8)}, max_diff=${report.max_channel_diff})",
+        )?
+        if diff_out is .Some(out_path) {
+            iosmux.cli.drivers.println_out("Diff overlay written -> `$out_path`")?
+        }
+    }
+
+    if !report.passed {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "diff",
+            stderr: "visual diff failed: ${iosmux.cli.drivers.fmt_f64_fixed(report.changed_pct, 3u8)}% pixels changed (threshold ${iosmux.cli.drivers.fmt_f64_fixed(report.threshold_pct, 3u8)}%)",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declarative flow execution (`iosmux run`)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_run(
+    cfg: iosmux.core.IosmuxConfig,
+    device_id: str,
+    flow: str,
+    vars: Vec<str>,
+    artifacts: Option<str>,
+    junit: Option<str>,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let .Some(dev) = iosmux.cli.drivers.find_device_cfg(cfg, device_id) else {
+        fail iosmux.core.IosmuxError.DeviceNotFound { device: device_id.clone() }
+    }
+    let drv = iosmux.cli.drivers.build_driver(dev, cfg)?
+    let spec = iosmux.core.flow.load_flow_file(flow)?
+    let overrides = iosmux.cli.drivers.parse_var_overrides(vars)?
+
+    if artifacts is .Some(art_dir) {
+        try {
+            std.sys.Fs.make_dir_all(art_dir)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+                msg: "failed to create artifacts directory `$art_dir`: $kind",
+            }
+        }
+    }
+
+    let report = iosmux.drivers.ops.run_flow(mut drv, spec, overrides, artifacts.clone())
+
+    if junit is .Some(junit_path) {
+        let xml = iosmux.core.flow.render_junit_xml([report.clone()])
+        iosmux.cli.drivers.write_text_file(junit_path, xml)?
+    }
+
+    if artifacts is .Some(art_dir) {
+        let json_path = std.path.join(art_dir, "report.json")
+        iosmux.cli.drivers.write_text_file(
+            json_path,
+            std.json.encode_pretty<iosmux.core.flow.FlowRunReport>(report.clone()),
+        )?
+        let html = iosmux.core.report.render_flow_trace_html(report.clone())
+        let html_path = std.path.join(art_dir, "report.html")
+        iosmux.cli.drivers.write_text_file(html_path, html)?
+    }
+
+    if json_mode {
+        iosmux.cli.drivers.print_json<iosmux.core.flow.FlowRunReport>(report.clone())?
+    } else {
+        let verdict = if report.passed { "PASS" } else { "FAIL" }
+        iosmux.cli.drivers.println_out(
+            "Flow `${report.flow_name}` [$verdict] on $device_id (${report.passed_steps}/${report.total_steps} passed, ${report.elapsed_ms}ms)",
+        )?
+        for st in report.steps {
+            let st_tag = if st.skipped { "SKIP" } else if st.passed { "OK  " } else { "FAIL" }
+            let nm = if !st.name.is_empty() { st.name } else { st.op }
+            iosmux.cli.drivers.println_out("  [$st_tag] #${st.index} $nm (${st.elapsed_ms}ms)")?
+            if st.error is .Some(err) {
+                iosmux.cli.drivers.println_out("         error: $err")?
+            }
+        }
+    }
+
+    if !report.passed {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "run $device_id $flow",
+            stderr: "${report.failed_steps} step(s) failed in flow `${report.flow_name}`",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-variant QA matrix (`iosmux matrix`)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_matrix(
+    cfg: iosmux.core.IosmuxConfig,
+    args: iosmux.cli.args.MatrixArgs,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let .Some(dev) = iosmux.cli.drivers.find_device_cfg(cfg, args.device_id) else {
+        fail iosmux.core.IosmuxError.DeviceNotFound { device: args.device_id.clone() }
+    }
+    let drv = iosmux.cli.drivers.build_driver(dev, cfg)?
+
+    try {
+        std.sys.Fs.make_dir_all(args.out_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+            msg: "failed to create matrix output dir `${args.out_dir}`: $kind",
+        }
+    }
+
+    let appearances: Vec<str> = if args.appearances.is_empty() { ["light", "dark"] } else { args.appearances.clone() }
+    let sizes: Vec<str> = if args.sizes.is_empty() { ["large"] } else { args.sizes.clone() }
+    let orientations: Vec<str> = if args.orientations.is_empty() { ["portrait"] } else { args.orientations.clone() }
+
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let cell_vals: Vec<std.json.Value> = []
+    let dark_checks: Vec<std.json.Value> = []
+    let light_frames: Map<str, iosmux.core.RgbFrame> = Map.new<str, iosmux.core.RgbFrame>()
+    let total_errors: u64 = 0u64
+    let total_warnings: u64 = 0u64
+
+    for orient_raw in orientations {
+        if iosmux.core.DeviceOrientation.parse_str(orient_raw) is .Some(orient) {
+            try { drv.set_orientation(orient)? } catch { _ => {} }
+        }
+        for size_raw in sizes {
+            if iosmux.core.DynamicTypeSize.parse_str(size_raw) is .Some(dt) {
+                try { drv.set_content_size(dt)? } catch { _ => {} }
+            }
+            let pair_key = "$orient_raw|$size_raw"
+            for app_raw in appearances {
+                if iosmux.core.Appearance.parse_str(app_raw) is .Some(ap) {
+                    try { drv.set_appearance(ap)? } catch { _ => {} }
+                }
+                if !args.bundle_id.trim().is_empty() {
+                    try { drv.open(args.bundle_id)? } catch { _ => {} }
+                }
+                try { let _ = drv.wait_still(2u32)? } catch { _ => {} }
+
+                let cell_name = "${sanitize_filename_segment(orient_raw)}_${sanitize_filename_segment(size_raw)}_${sanitize_filename_segment(app_raw)}"
+                let raw_png = std.path.join(args.out_dir, "$cell_name.png")
+                let som_png = std.path.join(args.out_dir, "${cell_name}_som.png")
+
+                let _ = drv.screenshot(raw_png)?
+                let frame = iosmux.cli.drivers.decode_image_to_rgb(raw_png)?
+                let health = iosmux.core.vision.analyze_screen_health(frame.width, frame.height, frame.rgb.view_of())
+
+                let snap_opt: Option<iosmux.core.AxSnapshot> = try {
+                    .Some(drv.snapshot_ax()?)
+                } catch {
+                    _ => .None
+                }
+
+                let a11y_errors: u64 = 0u64
+                let a11y_warnings: u64 = 0u64
+                let contrast_failures: u64 = 0u64
+                let som_written: Option<str> = .None
+
+                if snap_opt is .Some(snap) {
+                    let audit = iosmux.core.audit.audit_ax_snapshot(snap)
+                    a11y_errors = audit.error_count
+                    a11y_warnings = audit.warning_count
+                    total_errors = total_errors + a11y_errors
+                    total_warnings = total_warnings + a11y_warnings
+
+                    let contrast = iosmux.core.vision.estimate_ax_contrast(
+                        frame.width,
+                        frame.height,
+                        frame.rgb.view_of(),
+                        snap,
+                        4.5,
+                    )
+                    contrast_failures = contrast.len()
+
+                    let som_buf = frame.rgb.clone()
+                    iosmux.core.som.render_som_overlay(frame.width, frame.height, mut som_buf, snap, false)
+                    let som_bytes = iosmux.cli.drivers.encode_rgb_png(frame.width, frame.height, som_buf.view_of())?
+                    let wrote_som = try {
+                        std.sys.Fs.write(som_png, som_bytes)?
+                        true
+                    } catch {
+                        _ => false
+                    }
+                    if wrote_som {
+                        som_written = .Some(som_png.clone())
+                    }
+                }
+
+                let norm_app = iosmux.core.ascii_lower(app_raw.trim())
+                if norm_app == "light" {
+                    light_frames.insert(pair_key.clone(), frame)
+                } else if norm_app == "dark" {
+                    if light_frames.lookup(pair_key) is .Some(light_rgb) {
+                        let (diff_rep, _) = iosmux.core.diff.compare_rgb_frames(
+                            light_rgb,
+                            frame,
+                            iosmux.core.diff.VisualDiffOptions {
+                                tolerance: 8u8,
+                                threshold_pct: 5.0,
+                                mask_status_bar: true,
+                                masks: [],
+                                resize_to_baseline: true,
+                            },
+                            false,
+                        )
+                        let adapted = diff_rep.changed_pct >= 5.0 || diff_rep.mean_l1 >= 5.0
+                        dark_checks.push(iosmux.core.json_obj([
+                            ("orientation", iosmux.core.json_str(orient_raw)),
+                            ("content_size", iosmux.core.json_str(size_raw)),
+                            ("changed_pct", std.json.Value.from_f64(diff_rep.changed_pct)),
+                            ("mean_l1", std.json.Value.from_f64(diff_rep.mean_l1)),
+                            ("dark_mode_adapted", iosmux.cli.drivers.json_bool(adapted)),
+                        ]))
+                    }
+                }
+
+                cell_vals.push(iosmux.core.json_obj([
+                    ("cell", iosmux.core.json_str(cell_name)),
+                    ("orientation", iosmux.core.json_str(orient_raw)),
+                    ("content_size", iosmux.core.json_str(size_raw)),
+                    ("appearance", iosmux.core.json_str(app_raw)),
+                    ("raw_png", iosmux.core.json_str(raw_png)),
+                    ("som_png", iosmux.cli.drivers.json_opt_str(som_written)),
+                    ("a11y_errors", std.json.Value.from_u64(a11y_errors)),
+                    ("a11y_warnings", std.json.Value.from_u64(a11y_warnings)),
+                    ("contrast_failures", std.json.Value.from_u64(contrast_failures)),
+                    ("screen_health", iosmux.cli.drivers.to_json_value<iosmux.core.vision.ScreenHealthHeuristic>(health)),
+                ]))
+            }
+        }
+    }
+
+    let elapsed_ns = iosmux.sys.now_monotonic_ns() - start_ns
+    let elapsed_ms = if elapsed_ns > 0i64 { (elapsed_ns / 1_000_000i64).to_u64() } else { 0u64 }
+    let cell_count = cell_vals.len()
+
+    let payload = iosmux.core.json_obj([
+        ("device_id", iosmux.core.json_str(args.device_id)),
+        ("bundle_id", iosmux.core.json_str(args.bundle_id)),
+        ("out_dir", iosmux.core.json_str(args.out_dir)),
+        ("elapsed_ms", std.json.Value.from_u64(elapsed_ms)),
+        ("total_a11y_errors", std.json.Value.from_u64(total_errors)),
+        ("total_a11y_warnings", std.json.Value.from_u64(total_warnings)),
+        ("cells", iosmux.core.json_arr(cell_vals)),
+        ("dark_mode_checks", iosmux.core.json_arr(dark_checks)),
+    ])
+
+    let json_path = std.path.join(args.out_dir, "matrix.json")
+    iosmux.cli.drivers.write_text_file(
+        json_path,
+        std.json.encode_pretty<std.json.Value>(payload.clone()),
+    )?
+    let html = iosmux.core.report.render_matrix_html(payload.clone())
+    let html_path = std.path.join(args.out_dir, "report.html")
+    iosmux.cli.drivers.write_text_file(html_path, html)?
+
+    if json_mode {
+        iosmux.cli.drivers.print_json_value(payload)?
+    } else {
+        iosmux.cli.drivers.println_out(
+            "QA Matrix complete on ${args.device_id}: $cell_count cell(s), $total_errors a11y error(s), $total_warnings warning(s) (${elapsed_ms}ms)",
+        )?
+        iosmux.cli.drivers.println_out("  JSON: $json_path")?
+        iosmux.cli.drivers.println_out("  HTML: $html_path")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Autonomous exploratory crawl (`iosmux crawl`)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_crawl(
+    cfg: iosmux.core.IosmuxConfig,
+    args: iosmux.cli.args.CrawlArgs,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let .Some(dev) = iosmux.cli.drivers.find_device_cfg(cfg, args.device_id) else {
+        fail iosmux.core.IosmuxError.DeviceNotFound { device: args.device_id.clone() }
+    }
+    let drv = iosmux.cli.drivers.build_driver(dev, cfg)?
+    let opts = iosmux.core.crawler.CrawlOptions {
+        bundle_id: args.bundle_id.clone(),
+        out_dir: args.out_dir.clone(),
+        max_steps: args.max_steps,
+        max_screens: args.max_screens,
+        allow_destructive: args.allow_destructive,
+    }
+    let report = iosmux.drivers.ops.crawl_app(mut drv, opts)?
+
+    try {
+        std.sys.Fs.make_dir_all(args.out_dir)?
+    } catch {
+        _ => {}
+    }
+    let json_path = std.path.join(args.out_dir, "crawl.json")
+    iosmux.cli.drivers.write_text_file(
+        json_path,
+        std.json.encode_pretty<iosmux.core.crawler.CrawlReport>(report.clone()),
+    )?
+    let html = iosmux.core.report.render_crawl_html(report.clone())
+    let html_path = std.path.join(args.out_dir, "report.html")
+    iosmux.cli.drivers.write_text_file(html_path, html)?
+
+    if json_mode {
+        iosmux.cli.drivers.print_json<iosmux.core.crawler.CrawlReport>(report)?
+    } else {
+        iosmux.cli.drivers.println_out(
+            "Crawl complete [${report.device_id} / ${report.bundle_id}]: ${report.unique_screens} screen(s), ${report.steps_executed} step(s), ${report.total_a11y_errors} a11y err, ${report.total_contrast_failures} contrast fail (${report.elapsed_ms}ms)",
+        )?
+        iosmux.cli.drivers.println_out("  JSON: $json_path")?
+        iosmux.cli.drivers.println_out("  HTML: $html_path")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot manifest QA (`iosmux qa`)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_qa(
+    cfg: iosmux.core.IosmuxConfig,
+    manifest: str,
+    fix: bool,
+    no_backup: bool,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let report = iosmux.qa.audit_manifest(manifest, cfg.qa, fix, !no_backup)?
+    if json_mode {
+        iosmux.cli.drivers.print_json<iosmux.qa.QaReport>(report)?
+        return
+    }
+
+    iosmux.cli.drivers.println_out("Manifest QA: ${report.manifest_path}")?
+    iosmux.cli.drivers.println_out(
+        "  raw=${report.raw_screens} clean=${report.clean_screens} removed=${report.removed_screens} apps=${report.apps_with_screens} missing_icons=${report.missing_icons} fixed=${report.fixed}",
+    )?
+    iosmux.cli.drivers.println_out(
+        "  elapsed=${report.elapsed_ms}ms (${iosmux.cli.drivers.fmt_f64_fixed(report.screens_per_sec, 1u8)} screens/s, dhash_pruned=${report.dhash_pruned_pairs})",
+    )?
+    let by_r = sorted_u64_map_lines(report.by_reason)
+    if !by_r.is_empty() {
+        iosmux.cli.drivers.println_out("  by_reason: ${std.text.join(by_r, ", ")}")?
+    }
+    let by_d = sorted_u64_map_lines(report.by_device)
+    if !by_d.is_empty() {
+        iosmux.cli.drivers.println_out("  by_device: ${std.text.join(by_d, ", ")}")?
+    }
+    let by_m = sorted_u64_map_lines(report.by_mode)
+    if !by_m.is_empty() {
+        iosmux.cli.drivers.println_out("  by_mode:   ${std.text.join(by_m, ", ")}")?
+    }
+    if !report.sample_findings.is_empty() {
+        iosmux.cli.drivers.println_out("  sample findings (${report.sample_findings.len()}):")?
+        for f in report.sample_findings {
+            iosmux.cli.drivers.println_out("    - ${f.slug}/${f.screen_id}: ${f.reason}")?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry snapshot (`iosmux trace`)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_trace(
+    cfg: iosmux.core.IosmuxConfig,
+    device_id: str,
+    bundle_id: Option<str>,
+    fps_secs: f64,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let .Some(dev) = iosmux.cli.drivers.find_device_cfg(cfg, device_id) else {
+        fail iosmux.core.IosmuxError.DeviceNotFound { device: device_id.clone() }
+    }
+    let drv = iosmux.cli.drivers.build_driver(dev, cfg)?
+    let snap = iosmux.drivers.ops.capture_telemetry_snapshot_with_fps(mut drv, bundle_id, fps_secs)
+
+    if json_mode {
+        iosmux.cli.drivers.print_json<iosmux.core.telemetry.TelemetrySnapshot>(snap)?
+        return
+    }
+
+    let bid_s = snap.bundle_id ?? "(auto)"
+    iosmux.cli.drivers.println_out("Telemetry [$device_id / $bid_s @ ${snap.captured_at}]:")?
+    if snap.fps is .Some(f) {
+        iosmux.cli.drivers.println_out(
+            "  FPS:      ${iosmux.cli.drivers.fmt_f64_fixed(f.delivered_fps, 1u8)} fps (${f.frames_delivered} frames, p99=${iosmux.cli.drivers.fmt_f64_fixed(f.gap_p99_ms, 1u8)}ms, jank>33ms=${f.jank_frames_over_33ms})",
+        )?
+    }
+    if snap.screen_health is .Some(sh) {
+        iosmux.cli.drivers.println_out(
+            "  Screen:   blank=${sh.likely_blank} spinner=${sh.likely_loading_spinner} dhash=${sh.dhash_hex}",
+        )?
+    }
+    if snap.a11y_audit is .Some(au) {
+        iosmux.cli.drivers.println_out(
+            "  A11y:     passed=${au.passed} errors=${au.error_count} warnings=${au.warning_count} (${au.interactive_nodes} interactive)",
+        )?
+    }
+    iosmux.cli.drivers.println_out(
+        "  HTTP err: ${snap.network_http_errors}   Contrast findings: ${snap.contrast_findings.len()}",
+    )?
+    if !snap.alerts.is_empty() {
+        iosmux.cli.drivers.println_out("  Alerts:")?
+        for a in snap.alerts {
+            iosmux.cli.drivers.println_out("    - $a")?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Delta-debugging flow shrinker (`iosmux shrink`)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_shrink(
+    cfg: iosmux.core.IosmuxConfig,
+    args: iosmux.cli.args.ShrinkArgs,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let .Some(dev) = iosmux.cli.drivers.find_device_cfg(cfg, args.device_id) else {
+        fail iosmux.core.IosmuxError.DeviceNotFound { device: args.device_id.clone() }
+    }
+    let drv = iosmux.cli.drivers.build_driver(dev, cfg)?
+    let spec = iosmux.core.flow.load_flow_file(args.flow)?
+    let overrides = iosmux.cli.drivers.parse_var_overrides(args.vars)?
+    let opts = iosmux.core.shrink.ShrinkOptions {
+        keep_prefix: args.keep_prefix,
+        max_attempts: args.max_attempts,
+        reset_bundle_id: args.reset_bundle_id.clone(),
+    }
+
+    let report = iosmux.drivers.ops.shrink_flow_on_driver(mut drv, spec, overrides, opts)
+
+    if args.out is .Some(out_path) {
+        iosmux.cli.drivers.write_text_file(out_path, report.minimal_toml)?
+    }
+
+    if json_mode {
+        iosmux.cli.drivers.print_json<iosmux.core.shrink.ShrinkReport>(report)?
+    } else {
+        iosmux.cli.drivers.println_out(
+            "Shrink `${report.flow_name}`: ${report.original_steps} -> ${report.minimal_steps} steps (${report.attempts} attempts, still_fails=${report.still_fails})",
+        )?
+        if args.out is .Some(out_path) {
+            iosmux.cli.drivers.println_out("Wrote minimal repro flow -> `$out_path`")?
+        } else {
+            iosmux.cli.drivers.write_out(report.minimal_toml)?
+            if !report.minimal_toml.ends_with("\n") {
+                iosmux.cli.drivers.write_out("\n")?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Maestro YAML import/export (`iosmux maestro`)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_maestro(
+    action: iosmux.cli.args.MaestroAction,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    match action {
+        .Import { input_yaml, out } => {
+            let yaml = iosmux.cli.drivers.read_text_file(input_yaml)?
+            let flow_name = iosmux.cli.drivers.file_stem_or_default(input_yaml, "maestro-import")
+            let spec = iosmux.core.maestro.import_maestro_yaml(flow_name, yaml)?
+            let toml_text = iosmux.core.flow.render_flow_toml(spec)?
+
+            if out is .Some(out_path) {
+                iosmux.cli.drivers.write_text_file(out_path, toml_text)?
+            }
+
+            if json_mode {
+                iosmux.cli.drivers.print_json_value(iosmux.core.json_obj([
+                    ("mode", iosmux.core.json_str("import")),
+                    ("input", iosmux.core.json_str(input_yaml)),
+                    ("output", iosmux.cli.drivers.json_opt_str(out)),
+                    ("flow_name", iosmux.core.json_str(spec.name)),
+                    ("steps", std.json.Value.from_u64(spec.steps.len())),
+                    ("toml", iosmux.core.json_str(toml_text)),
+                ]))?
+            } else if out is .Some(out_path) {
+                iosmux.cli.drivers.println_out("Imported Maestro YAML (${spec.steps.len()} steps) -> `$out_path`")?
+            } else {
+                iosmux.cli.drivers.write_out(toml_text)?
+                if !toml_text.ends_with("\n") {
+                    iosmux.cli.drivers.write_out("\n")?
+                }
+            }
+        }
+        .Export { input_flow, out } => {
+            let spec = iosmux.core.flow.load_flow_file(input_flow)?
+            let yaml_text = iosmux.core.maestro.export_maestro_yaml(spec)
+
+            if out is .Some(out_path) {
+                iosmux.cli.drivers.write_text_file(out_path, yaml_text)?
+            }
+
+            if json_mode {
+                iosmux.cli.drivers.print_json_value(iosmux.core.json_obj([
+                    ("mode", iosmux.core.json_str("export")),
+                    ("input", iosmux.core.json_str(input_flow)),
+                    ("output", iosmux.cli.drivers.json_opt_str(out)),
+                    ("flow_name", iosmux.core.json_str(spec.name)),
+                    ("steps", std.json.Value.from_u64(spec.steps.len())),
+                    ("yaml", iosmux.core.json_str(yaml_text)),
+                ]))?
+            } else if out is .Some(out_path) {
+                iosmux.cli.drivers.println_out("Exported Maestro YAML (${spec.steps.len()} steps) -> `$out_path`")?
+            } else {
+                iosmux.cli.drivers.write_out(yaml_text)?
+                if !yaml_text.ends_with("\n") {
+                    iosmux.cli.drivers.write_out("\n")?
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sharded XCTest execution (`iosmux xctest`)
+// ---------------------------------------------------------------------------
+
+priv fn run_xctest_shards(
+    shards: Vec<iosmux.core.xctest.XctestShardSpec>,
+    hcfg: iosmux.core.HostConfig,
+    eff_timeout: u64,
+    lease_mgr: iosmux.core.lease.LeaseManager,
+    mut heartbeats: Vec<iosmux.core.lease.LeaseHeartbeatState>,
+    mut reports: Vec<iosmux.core.xctest.XctestShardReport>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    for sh in shards {
+        for i in 0u64..heartbeats.len() {
+            let hb = heartbeats[i].clone()
+            hb.pulse()
+            let _ = hb.tick_if_due(lease_mgr)
+            heartbeats[i] = hb
+        }
+        let cmd = iosmux.core.xctest.build_xctest_command(sh)
+        let t0 = iosmux.sys.now_monotonic_ns()
+        let sh_res: Result<str, iosmux.core.IosmuxError> = try {
+            .Ok(iosmux.driver.sim.commands.run_host_shell_with_timeout_secs(hcfg, cmd, eff_timeout)?)
+        } catch {
+            e => .Err(e)
+        }
+        let dt_ns = iosmux.sys.now_monotonic_ns() - t0
+        let elapsed_ms = if dt_ns > 0i64 { (dt_ns / 1_000_000i64).to_u64() } else { 0u64 }
+        match sh_res {
+            .Ok(out_txt) => {
+                let (tests_run, failures) = iosmux.core.xctest.parse_xctest_counts(out_txt)
+                let passed = failures == 0u64
+                reports.push(iosmux.core.xctest.XctestShardReport {
+                    device_id: sh.device_id.clone(),
+                    udid: sh.udid.clone(),
+                    passed,
+                    tests_run,
+                    failures,
+                    elapsed_ms,
+                    command: cmd,
+                    summary: if passed {
+                        "$tests_run test(s) passed"
+                    } else {
+                        "$failures failure(s) out of $tests_run test(s)"
+                    },
+                })
+            }
+            .Err(e) => {
+                let msg = e.to_string()
+                let (tests_run, failures) = iosmux.core.xctest.parse_xctest_counts(msg)
+                reports.push(iosmux.core.xctest.XctestShardReport {
+                    device_id: sh.device_id.clone(),
+                    udid: sh.udid.clone(),
+                    passed: false,
+                    tests_run,
+                    failures: if failures > 0u64 { failures } else { 1u64 },
+                    elapsed_ms,
+                    command: cmd,
+                    summary: msg,
+                })
+            }
+        }
+    }
+}
+
+pub fn cmd_xctest(
+    cfg: iosmux.core.IosmuxConfig,
+    phase_mgr: iosmux.core.phase_lock.HostPhaseManager,
+    args: iosmux.cli.args.XctestArgs,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let .Some(hcfg) = cfg.hosts.lookup(args.host) else {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "unknown host `${args.host}` in iosmux.toml",
+        }
+    }
+
+    // Resolve `(device_id, udid)` simulator destinations on `args.host`.
+    let destinations: Vec<(str, str)> = []
+    if args.devices.is_empty() {
+        for d in cfg.devices {
+            if !d.enabled { continue }
+            if (d.host ?? "") != args.host { continue }
+            if !d.kind.is_simulator() { continue }
+            if d.udid is .Some(u) {
+                if !u.trim().is_empty() {
+                    destinations.push((d.id.clone(), u.trim()))
+                }
+            }
+        }
+    } else {
+        for did in args.devices {
+            let .Some(d) = iosmux.cli.drivers.find_device_cfg(cfg, did) else {
+                fail iosmux.core.IosmuxError.DeviceNotFound { device: did.clone() }
+            }
+            let .Some(u) = d.udid else {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "device `$did` has no simulator UDID configured for xctest",
+                }
+            }
+            destinations.push((d.id.clone(), u.trim()))
+        }
+    }
+
+    let shards = iosmux.core.xctest.plan_xctest_shards(
+        destinations,
+        args.xctestrun,
+        args.only_testing,
+        args.result_dir,
+    )?
+
+    if args.dry_run {
+        if json_mode {
+            let svals: Vec<std.json.Value> = []
+            for sh in shards {
+                let cmd = iosmux.core.xctest.build_xctest_command(sh)
+                svals.push(iosmux.core.json_obj([
+                    ("device_id", iosmux.core.json_str(sh.device_id)),
+                    ("udid", iosmux.core.json_str(sh.udid)),
+                    ("command", iosmux.core.json_str(cmd)),
+                    ("spec", iosmux.cli.drivers.to_json_value<iosmux.core.xctest.XctestShardSpec>(sh)),
+                ]))
+            }
+            iosmux.cli.drivers.print_json_value(iosmux.core.json_obj([
+                ("host", iosmux.core.json_str(args.host)),
+                ("dry_run", iosmux.cli.drivers.json_bool(true)),
+                ("shards", iosmux.core.json_arr(svals)),
+            ]))?
+        } else {
+            iosmux.cli.drivers.println_out("XCTest shard plan (dry-run, host=${args.host}, ${shards.len()} shard(s)):")?
+            for sh in shards {
+                let cmd = iosmux.core.xctest.build_xctest_command(sh)
+                iosmux.cli.drivers.println_out("  [${sh.device_id} / ${sh.udid}] $cmd")?
+            }
+        }
+        return
+    }
+
+    let eff_timeout = args.timeout_secs ?? hcfg.effective_xctest_timeout_secs()
+    let wait_secs = args.wait_secs ?? 0u64
+    let lock_timeout_secs = hcfg.effective_lock_timeout_secs()
+    let max_idle_secs = iosmux.cli.drivers.xctest_heartbeat_max_idle_secs(
+        wait_secs,
+        lock_timeout_secs,
+        eff_timeout,
+    )
+
+    // Acquire leases in canonical sorted order to avoid multi-device deadlocks.
+    let lease_mgr = iosmux.core.lease.LeaseManager.default_store()
+    let held_leases: Vec<iosmux.core.lease.DeviceLease> = []
+    let heartbeats: Vec<iosmux.core.lease.LeaseHeartbeatState> = []
+    let use_auto_lease = !args.no_auto_lease && iosmux.core.lease.LeaseManager.auto_lease_enabled()
+
+    if use_auto_lease {
+        let dev_ids: Vec<str> = []
+        for sh in shards { dev_ids.push(sh.device_id.clone()) }
+        let ordered = iosmux.cli.drivers.canonical_xctest_lease_order(dev_ids)
+        let owner = iosmux.core.lease.LeaseManager.default_owner("xctest")
+        let note: Option<str> = .Some("iosmux xctest host=${args.host}")
+
+        let acq_err: Option<iosmux.core.IosmuxError> = .None
+        for did in ordered {
+            let l_res: Result<iosmux.core.lease.DeviceLease, iosmux.core.IosmuxError> = try {
+                if wait_secs > 0u64 {
+                    .Ok(lease_mgr.acquire_wait(did, owner, 300u64, note, wait_secs)?)
+                } else {
+                    .Ok(lease_mgr.acquire(did, owner, 300u64, note)?)
+                }
+            } catch {
+                e => .Err(e)
+            }
+            match l_res {
+                .Ok(l) => {
+                    let hb = iosmux.core.lease.LeaseHeartbeatState.start(
+                        l.device_id.clone(),
+                        l.owner.clone(),
+                        l.fencing_token,
+                        300u64,
+                        max_idle_secs,
+                    )
+                    held_leases.push(l)
+                    heartbeats.push(hb)
+                }
+                .Err(e) => {
+                    acq_err = .Some(e)
+                    break
+                }
+            }
+        }
+        if acq_err is .Some(err) {
+            for l in held_leases {
+                try { let _ = lease_mgr.release_if_fencing_matches(l.device_id, l.owner, l.fencing_token)? } catch { _ => {} }
+            }
+            fail err
+        }
+    }
+
+    // Execute shards under Phase B host guard (if enabled on host).
+    let mut_pm = phase_mgr.clone()
+    let reports: Vec<iosmux.core.xctest.XctestShardReport> = []
+    let exec_err: Option<iosmux.core.IosmuxError> = .None
+
+    if hcfg.enforce_two_phase {
+        let guard = mut_pm.guard_for(args.host)
+        let permit_res: Result<iosmux.core.phase_lock.CrawlPermit, iosmux.core.IosmuxError> = try {
+            .Ok(guard.acquire_crawl_for_op("xctest:${args.host}", guard.default_timeout_ms())?)
+        } catch {
+            e => .Err(e)
+        }
+        match permit_res {
+            .Err(e) => { exec_err = .Some(e) }
+            .Ok(permit) => {
+                if permit.is_remote_lock_lost() {
+                    exec_err = .Some(iosmux.core.IosmuxError.PhaseViolation {
+                        host: args.host.clone(),
+                        detail: "remote phase lock lost before starting xctest shards",
+                    })
+                } else {
+                    run_xctest_shards(shards, hcfg, eff_timeout, lease_mgr, mut heartbeats, mut reports)
+                    if permit.is_remote_lock_lost() {
+                        exec_err = .Some(iosmux.core.IosmuxError.PhaseViolation {
+                            host: args.host.clone(),
+                            detail: "remote phase lock lost during xctest execution",
+                        })
+                    }
+                }
+                iosmux.cli.drivers.release_crawl_permit_for_guard(move permit, guard)
+            }
+        }
+    } else {
+        run_xctest_shards(shards, hcfg, eff_timeout, lease_mgr, mut heartbeats, mut reports)
+    }
+
+    // Stop heartbeats & release all acquired auto-leases.
+    for i in 0u64..heartbeats.len() {
+        let hb = heartbeats[i].clone()
+        hb.stop()
+        heartbeats[i] = hb
+    }
+    for l in held_leases {
+        try { let _ = lease_mgr.release_if_fencing_matches(l.device_id, l.owner, l.fencing_token)? } catch { _ => {} }
+    }
+
+    if exec_err is .Some(err) {
+        fail err
+    }
+
+    let total_run: u64 = 0u64
+    let total_fail: u64 = 0u64
+    let all_passed = true
+    for r in reports {
+        total_run = total_run + r.tests_run
+        total_fail = total_fail + r.failures
+        if !r.passed { all_passed = false }
+    }
+
+    if json_mode {
+        let rvals: Vec<std.json.Value> = []
+        for r in reports {
+            rvals.push(iosmux.cli.drivers.to_json_value<iosmux.core.xctest.XctestShardReport>(r))
+        }
+        iosmux.cli.drivers.print_json_value(iosmux.core.json_obj([
+            ("host", iosmux.core.json_str(args.host)),
+            ("passed", iosmux.cli.drivers.json_bool(all_passed)),
+            ("tests_run", std.json.Value.from_u64(total_run)),
+            ("failures", std.json.Value.from_u64(total_fail)),
+            ("shards", iosmux.core.json_arr(rvals)),
+        ]))?
+    } else {
+        let verdict = if all_passed { "PASS" } else { "FAIL" }
+        iosmux.cli.drivers.println_out(
+            "XCTest [$verdict] on ${args.host}: $total_run tests, $total_fail failures across ${reports.len()} shard(s)",
+        )?
+        for r in reports {
+            let st = if r.passed { "OK  " } else { "FAIL" }
+            iosmux.cli.drivers.println_out("  [$st] ${r.device_id} (${r.elapsed_ms}ms): ${r.summary}")?
+        }
+    }
+
+    if !all_passed {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "xctest ${args.host}",
+            stderr: "$total_fail XCTest failure(s) across ${reports.len()} shard(s)",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Simbox CLI wrapper (`iosmux simbox`)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_simbox(
+    bin: Option<str>,
+    action: iosmux.cli.args.SimboxAction,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let res = match action {
+        .Status => iosmux.core.simbox.simbox_status(bin)?,
+        .Doctor { profile } => iosmux.core.simbox.simbox_doctor(bin, profile, json_mode)?,
+        .Setup {
+            device,
+            dry_run,
+            dev,
+            yes,
+        } => iosmux.core.simbox.simbox_setup(bin, device, dry_run, dev, yes)?,
+        .Start {
+            device,
+            timeout,
+            ignore_load_limit,
+        } => iosmux.core.simbox.simbox_start(bin, device, timeout, ignore_load_limit)?,
+        .Stop { device } => iosmux.core.simbox.simbox_stop(bin, device)?,
+        .Snap { dir, out } => iosmux.core.simbox.simbox_snap(bin, dir, out)?,
+        .Fork { world, out } => iosmux.core.simbox.simbox_fork(bin, world, out)?,
+        .Verify { spec, world } => iosmux.core.simbox.simbox_verify(bin, spec, world)?,
+        .Diff { world_a, world_b } => iosmux.core.simbox.simbox_diff(bin, world_a, world_b)?,
+        .Raw {
+            ignore_load_limit,
+            args,
+        } => iosmux.core.simbox.simbox_exec(bin, args, ignore_load_limit, .None)?,
+    }
+
+    if json_mode {
+        iosmux.cli.drivers.print_json<iosmux.core.simbox.SimboxCommandResult>(res.clone())?
+    } else {
+        if !res.stdout.is_empty() {
+            iosmux.cli.drivers.write_out(res.stdout)?
+            if !res.stdout.ends_with("\n") {
+                iosmux.cli.drivers.write_out("\n")?
+            }
+        }
+        if !res.stderr.is_empty() {
+            iosmux.cli.drivers.eprint_err(res.stderr)
+            if !res.stderr.ends_with("\n") {
+                iosmux.cli.drivers.eprint_err("\n")
+            }
+        }
+    }
+
+    if !res.ok {
+        fail iosmux.core.IosmuxError.command_failed_with_output(
+            res.command,
+            "exit ${res.exit_code}",
+            res.stdout,
+            res.stderr,
+        )
+    }
+}

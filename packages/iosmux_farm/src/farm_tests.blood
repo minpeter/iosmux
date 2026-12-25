@@ -1,0 +1,109 @@
+namespace iosmux.farm
+
+test "parses wda endpoint netmuxd go-ios maestro and reloc args" {
+    let c1 = WdaClient.from_endpoint("http://127.0.0.1:8100/")?
+    assert(c1.host == "127.0.0.1")
+    assert(c1.port == 8100u16)
+
+    let c2 = WdaClient.from_endpoint("100.64.0.42")?
+    assert(c2.host == "100.64.0.42")
+    assert(c2.port == 8100u16)
+
+    let args = netmuxd_command("0.0.0.0", 27015u16, true)
+    assert(args == ["--host", "0.0.0.0", "--port", "27015", "--disable-unix"])
+
+    assert(go_ios_tunnel_command(.None) == ["ios", "tunnel", "start"])
+    assert(
+        maestro_runner_args("./flows/smoke.yaml", .Some("UDID-9"), .Some("ios"))
+            == ["--platform", "ios", "--device", "UDID-9", "test", "./flows/smoke.yaml"]
+    )
+    assert(
+        reloc_url_scheme("start", .Some(37.5665), .Some(126.978))
+            == "reloc://start?lat=37.5665&lon=126.978"
+    )
+    assert(reloc_url_scheme("stop", .None, .None) == "reloc://stop")
+    assert(reloc_url_scheme("route", .None, .None) == "reloc://route")
+    assert(reloc_url_scheme("favorite", .None, .None) == "reloc://favorite")
+}
+
+test "rejects invalid usbip busids and wda endpoints" {
+    validate_busid("1-2.3")?
+
+    let bad_busid = try {
+        validate_busid("1-2; rm -rf /")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_busid)
+
+    let bad_port = try {
+        let _ = WdaClient.from_endpoint("http://127.0.0.1:99999/")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_port)
+
+    let empty_host = try {
+        let _ = WdaClient.from_endpoint("http://:8100/")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(empty_host)
+}
+
+test "wda client round trips status tap and screenshot" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let td = std.r#test.TempDir.with_prefix("iosmux-farm-wda-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let port_file = td.join("port.txt")?
+        let out_png = td.join("shot.png")?
+
+        let png_bytes: Vec<u8> = [
+            0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+            0x44u8, 0x45u8, 0x4du8, 0x4fu8,
+        ]
+        let png_b64 = iosmux.core.base64.encode(png_bytes.view_of())
+
+        let py_script = "import http.server, json, sys\nport_path, b64 = sys.argv[1], sys.argv[2]\nclass H(http.server.BaseHTTPRequestHandler):\n    def log_message(self, *a): pass\n    def _send(self, obj):\n        raw = json.dumps(obj).encode()\n        self.send_response(200)\n        self.send_header('Content-Type', 'application/json')\n        self.send_header('Content-Length', str(len(raw)))\n        self.end_headers()\n        self.wfile.write(raw)\n    def do_GET(self):\n        if self.path == '/status': self._send({'sessionId': 'sess-1', 'value': {'ready': True}})\n        elif self.path == '/screenshot': self._send({'value': b64})\n        else: self._send({'value': None})\n    def do_POST(self):\n        n = int(self.headers.get('Content-Length', '0'))\n        if n > 0: self.rfile.read(n)\n        self._send({'value': None})\nsrv = http.server.HTTPServer(('127.0.0.1', 0), H)\nwith open(port_path, 'w') as f: f.write(str(srv.server_address[1]))\nfor _ in range(4): srv.handle_request()\n"
+
+        let pid = iosmux.sys.spawn_background(
+            ["python3", "-c", py_script, port_file.clone(), png_b64],
+            ".",
+            "/dev/null",
+            "/dev/null",
+        )
+        assert(pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(pid, iosmux.sys.SIGTERM) }
+
+        let port_str: str = ""
+        for _ in 0u64..60u64 {
+            if std.sys.Fs.exists(port_file) ?? false {
+                let raw = try { std.sys.Fs.read_text(port_file)? } catch {
+                    std.sys.IoError { .. } => ""
+                    std.Malformed { .. } => ""
+                }
+                let trimmed = raw.trim()
+                if !trimmed.is_empty() {
+                    port_str = trimmed
+                    break
+                }
+            }
+            iosmux.sys.sleep_ms(50u64)
+        }
+        assert(!port_str.is_empty())
+        let port = std.num.parse_u64(port_str)?.to_u16()
+
+        let client = WdaClient.new("127.0.0.1", port)
+        let st = client.status()?
+        assert(iosmux.core.json_get_str(st, "sessionId") == .Some("sess-1"))
+
+        let tap = client.tap(120.0f32, 240.0f32)?
+        assert(tap.get_view("value") is .Some(_))
+
+        let written = client.screenshot_png(out_png)?
+        assert(written == 12u64)
+    }
+}

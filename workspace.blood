@@ -1,0 +1,18 @@
+/// Multi-package Blood workspace for `iosmux` (ported from the 11-crate Rust workspace).
+Workspace {
+    members: [
+        "packages/iosmux_sys",
+        "packages/iosmux_core",
+        "packages/iosmux_host",
+        "packages/iosmux_farm",
+        "packages/iosmux_qa",
+        "packages/iosmux_driver_vphone",
+        "packages/iosmux_driver_fleet",
+        "packages/iosmux_driver_usb",
+        "packages/iosmux_driver_sim",
+        "packages/iosmux_driver_x86sim",
+        "packages/iosmux_drivers",
+        "packages/iosmux_mcp",
+        "packages/iosmux_cli",
+    ]
+}

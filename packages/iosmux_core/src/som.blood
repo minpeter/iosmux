@@ -1,0 +1,349 @@
+namespace iosmux.core.som
+
+priv fn palette_color(idx: u64) -> (u8, u8, u8) {
+    match idx % 7u64 {
+        0u64 => (255u8, 87u8, 34u8),
+        1u64 => (0u8, 188u8, 212u8),
+        2u64 => (233u8, 30u8, 99u8),
+        3u64 => (76u8, 175u8, 80u8),
+        4u64 => (63u8, 81u8, 181u8),
+        5u64 => (255u8, 193u8, 7u8),
+        _ => (156u8, 39u8, 176u8),
+    }
+}
+
+priv fn round_clamp_u64(v: f32, max_val: u64) -> u64 {
+    if v <= 0.0f32 { return 0u64 }
+    let r = (v + 0.5f32).to_u64()
+    if r > max_val { max_val } else { r }
+}
+
+priv fn sub_sat(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Fast integer box-area downscale of an RGB24 buffer so `max(width, height) <= max_dim`.
+pub fn downscale_rgb(width: u32, height: u32, rgb: [u8], max_dim: u32) -> (u32, u32, Vec<u8>) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let needed = w * h * 3u64
+    if w == 0u64 || h == 0u64 || rgb.len < needed {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(rgb.len)
+        for b in rgb { copy.push(b) }
+        return (width, height, move copy)
+    }
+    let max_d: u64 = if max_dim < 64u32 { 64u64 } else { max_dim.to_u64() }
+    if w <= max_d && h <= max_d {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(needed)
+        for i in 0u64..needed { copy.push(rgb[i]) }
+        return (width, height, move copy)
+    }
+
+    let dw: u64 = if w >= h { max_d } else { max_u64((w * max_d) / h, 1u64) }
+    let dh: u64 = if w >= h { max_u64((h * max_d) / w, 1u64) } else { max_d }
+
+    let out = iosmux.sys.zero_bytes(dw * dh * 3u64)
+    let src_row_bytes = w * 3u64
+
+    // Fast specialized 2x2 box average when halving exact dimensions (e.g. 2x Retina -> 1x).
+    if dw * 2u64 == w && dh * 2u64 == h {
+        for dy in 0u64..dh {
+            let r0_off = (dy * 2u64) * src_row_bytes
+            let r1_off = (dy * 2u64 + 1u64) * src_row_bytes
+            let out_off = dy * dw * 3u64
+            for dx in 0u64..dw {
+                let s = dx * 6u64
+                let d = out_off + dx * 3u64
+                let r = (rgb[r0_off + s].to_u32() + rgb[r0_off + s + 3u64].to_u32()
+                    + rgb[r1_off + s].to_u32() + rgb[r1_off + s + 3u64].to_u32() + 2u32) >> 2u32
+                let g = (rgb[r0_off + s + 1u64].to_u32() + rgb[r0_off + s + 4u64].to_u32()
+                    + rgb[r1_off + s + 1u64].to_u32() + rgb[r1_off + s + 4u64].to_u32() + 2u32) >> 2u32
+                let b = (rgb[r0_off + s + 2u64].to_u32() + rgb[r0_off + s + 5u64].to_u32()
+                    + rgb[r1_off + s + 2u64].to_u32() + rgb[r1_off + s + 5u64].to_u32() + 2u32) >> 2u32
+                out[d] = r.to_u8()
+                out[d + 1u64] = g.to_u8()
+                out[d + 2u64] = b.to_u8()
+            }
+        }
+        return (dw.to_u32(), dh.to_u32(), move out)
+    }
+
+    let x_starts: Vec<u64> = Vec.with_capacity<u64>(dw)
+    let x_ends: Vec<u64> = Vec.with_capacity<u64>(dw)
+    for dx in 0u64..dw {
+        let sx0 = (dx * w) / dw
+        let sx1 = min_u64(max_u64(((dx + 1u64) * w) / dw, sx0 + 1u64), w)
+        x_starts.push(sx0 * 3u64)
+        x_ends.push(sx1 * 3u64)
+    }
+
+    for dy in 0u64..dh {
+        let sy0 = (dy * h) / dh
+        let sy1 = min_u64(max_u64(((dy + 1u64) * h) / dh, sy0 + 1u64), h)
+        let y_count = (sy1 - sy0).to_u32()
+        let out_row = dy * dw * 3u64
+
+        for dx in 0u64..dw {
+            let sx0_b = x_starts[dx]
+            let sx1_b = x_ends[dx]
+            let r_sum: u32 = 0u32
+            let g_sum: u32 = 0u32
+            let b_sum: u32 = 0u32
+            let area = y_count * ((sx1_b - sx0_b) / 3u64).to_u32()
+
+            for sy in sy0..sy1 {
+                let row_off = sy * src_row_bytes
+                let p = row_off + sx0_b
+                let end = row_off + sx1_b
+                while p + 2u64 < end {
+                    r_sum = r_sum + rgb[p].to_u32()
+                    g_sum = g_sum + rgb[p + 1u64].to_u32()
+                    b_sum = b_sum + rgb[p + 2u64].to_u32()
+                    p = p + 3u64
+                }
+            }
+
+            let half = area >> 1u32
+            let dst = out_row + dx * 3u64
+            out[dst] = ((r_sum + half) / area).to_u8()
+            out[dst + 1u64] = ((g_sum + half) / area).to_u8()
+            out[dst + 2u64] = ((b_sum + half) / area).to_u8()
+        }
+    }
+
+    (dw.to_u32(), dh.to_u32(), move out)
+}
+
+/// Draw Set-of-Mark (`@eN`) bounding boxes and readable 5x7 pixel-font badges onto an RGB24 buffer.
+pub fn render_som_overlay(
+    width: u32,
+    height: u32,
+    mut rgb: Vec<u8>,
+    snap: iosmux.core.AxSnapshot,
+    interactive_only: bool,
+) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w < 16u64 || h < 16u64 || rgb.len() < w * h * 3u64 {
+        return
+    }
+    let pw = if snap.point_width > 1.0f32 { snap.point_width } else { 402.0f32 }
+    let ph = if snap.point_height > 1.0f32 { snap.point_height } else { 874.0f32 }
+    let sx = w.to_f64().to_f32() / pw
+    let sy = h.to_f64().to_f32() / ph
+
+    let color_idx: u64 = 0u64
+    let placed_badges: Vec<(u64, u64, u64, u64)> = []
+
+    for i in 0u64..snap.nodes.len() {
+        let node = snap.nodes[i]
+        if interactive_only && !node.clickable { continue }
+        if node.frame.y > 0.0f32 && node.frame.y < 54.0f32 && node.frame.h <= 44.0f32 {
+            continue
+        }
+
+        let x0: u64 = 0u64
+        let y0: u64 = 0u64
+        let x1: u64 = 0u64
+        let y1: u64 = 0u64
+        if node.frame.w > 1.0f32 && node.frame.h > 1.0f32 {
+            x0 = round_clamp_u64(node.frame.x * sx, w - 1u64)
+            y0 = round_clamp_u64(node.frame.y * sy, h - 1u64)
+            x1 = round_clamp_u64((node.frame.x + node.frame.w) * sx, w - 1u64)
+            y1 = round_clamp_u64((node.frame.y + node.frame.h) * sy, h - 1u64)
+        } else {
+            let pt = node.tap_point()
+            if pt.0 <= 0.0f32 && pt.1 <= 0.0f32 { continue }
+            let cx = round_clamp_u64(pt.0 * sx, w - 1u64)
+            let cy = round_clamp_u64(pt.1 * sy, h - 1u64)
+            x0 = sub_sat(cx, 14u64)
+            y0 = sub_sat(cy, 10u64)
+            x1 = min_u64(cx + 14u64, w - 1u64)
+            y1 = min_u64(cy + 10u64, h - 1u64)
+        }
+
+        if x1 <= x0 + 2u64 || y1 <= y0 + 2u64 { continue }
+
+        let color: (u8, u8, u8) = if node.occluded {
+            (220u8, 38u8, 38u8)
+        } else {
+            let role_l = iosmux.core.ascii_lower(node.role)
+            if role_l.contains("textfield") || role_l.contains("search") {
+                (0u8, 188u8, 212u8)
+            } else if role_l.contains("switch") || role_l.contains("toggle") {
+                (76u8, 175u8, 80u8)
+            } else {
+                let c = palette_color(color_idx)
+                color_idx = color_idx + 1u64
+                c
+            }
+        }
+
+        draw_rect_outline(mut rgb, w, h, x0, y0, x1, y1, color, 2u64)
+
+        let tag = node.display_ref(i)
+        let scale: u64 = if w >= 750u64 { 2u64 } else { 1u64 }
+        let glyph_w = 5u64 * scale
+        let glyph_h = 7u64 * scale
+        let char_step = glyph_w + scale
+        let pad_x = 2u64 * scale
+        let pad_y = 2u64 * scale
+        let text_w = sub_sat(tag.len() * char_step, scale)
+        let badge_w = text_w + pad_x * 2u64
+        let badge_h = glyph_h + pad_y * 2u64
+
+        let bx = min_u64(x0, sub_sat(w, badge_w + 1u64))
+        let by = if y0 >= badge_h { y0 - badge_h } else { min_u64(y0, sub_sat(h, badge_h + 1u64)) }
+
+        for _ in 0u64..8u64 {
+            let bx1 = min_u64(bx + badge_w, w)
+            let by1 = min_u64(by + badge_h, h)
+            let col_px1: Option<(u64, u64)> = .None
+            for pb in placed_badges {
+                if bx < pb.2 && bx1 > pb.0 && by < pb.3 && by1 > pb.1 {
+                    col_px1 = .Some((pb.2, pb.3))
+                    break
+                }
+            }
+            let .Some(hit) = col_px1 else { break }
+            let next_x = hit.0 + 2u64
+            if next_x + badge_w < w {
+                bx = next_x
+            } else {
+                bx = min_u64(x0, sub_sat(w, badge_w + 1u64))
+                let next_y = hit.1 + 2u64
+                if next_y + badge_h < h {
+                    by = next_y
+                } else {
+                    break
+                }
+            }
+        }
+        placed_badges.push((bx, by, min_u64(bx + badge_w, w), min_u64(by + badge_h, h)))
+
+        fill_rect(mut rgb, w, h, bx, by, min_u64(bx + badge_w, w), min_u64(by + badge_h, h), color)
+
+        let fg = if luminance(color) > 170u32 { (16u8, 16u8, 16u8) } else { (255u8, 255u8, 255u8) }
+        let tb: [u8] = tag
+        for ci in 0u64..tb.len {
+            let gx = bx + pad_x + ci * char_step
+            let gy = by + pad_y
+            draw_glyph_5x7(mut rgb, w, h, gx, gy, tb[ci], scale, fg)
+        }
+    }
+}
+
+priv fn luminance(c: (u8, u8, u8)) -> u32 {
+    (2126u32 * c.0.to_u32() + 7152u32 * c.1.to_u32() + 722u32 * c.2.to_u32()) / 10000u32
+}
+
+priv fn set_px(mut rgb: Vec<u8>, w: u64, h: u64, x: u64, y: u64, color: (u8, u8, u8)) {
+    if x < w && y < h {
+        let off = (y * w + x) * 3u64
+        rgb[off] = color.0
+        rgb[off + 1u64] = color.1
+        rgb[off + 2u64] = color.2
+    }
+}
+
+priv fn fill_rect(
+    mut rgb: Vec<u8>,
+    w: u64,
+    h: u64,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    color: (u8, u8, u8),
+) {
+    let xe = min_u64(x1, w)
+    let ye = min_u64(y1, h)
+    for y in y0..ye {
+        for x in x0..xe {
+            let off = (y * w + x) * 3u64
+            rgb[off] = color.0
+            rgb[off + 1u64] = color.1
+            rgb[off + 2u64] = color.2
+        }
+    }
+}
+
+priv fn draw_rect_outline(
+    mut rgb: Vec<u8>,
+    w: u64,
+    h: u64,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    color: (u8, u8, u8),
+    thickness: u64,
+) {
+    let xm = min_u64(x1, w - 1u64)
+    let ym = min_u64(y1, h - 1u64)
+    for t in 0u64..thickness {
+        let top = min_u64(y0 + t, h - 1u64)
+        let bot = min_u64(sub_sat(y1, t), h - 1u64)
+        for x in x0..(xm + 1u64) {
+            set_px(mut rgb, w, h, x, top, color)
+            set_px(mut rgb, w, h, x, bot, color)
+        }
+        let left = min_u64(x0 + t, w - 1u64)
+        let right = min_u64(sub_sat(x1, t), w - 1u64)
+        for y in y0..(ym + 1u64) {
+            set_px(mut rgb, w, h, left, y, color)
+            set_px(mut rgb, w, h, right, y, color)
+        }
+    }
+}
+
+priv fn glyph_row_5x7(ch: u8, ry: u64) -> u8 {
+    match ch {
+        64u8 => match ry { 0u64 => 14u8, 1u64 => 17u8, 2u64 => 23u8, 3u64 => 21u8, 4u64 => 23u8, 5u64 => 16u8, _ => 14u8 }, // '@'
+        101u8 | 69u8 => match ry { 0u64 => 0u8, 1u64 => 0u8, 2u64 => 14u8, 3u64 => 17u8, 4u64 => 31u8, 5u64 => 16u8, _ => 14u8 }, // 'e'/'E'
+        48u8 => match ry { 0u64 => 14u8, 1u64 => 17u8, 2u64 => 19u8, 3u64 => 21u8, 4u64 => 25u8, 5u64 => 17u8, _ => 14u8 }, // '0'
+        49u8 => match ry { 0u64 => 4u8, 1u64 => 12u8, 2u64 => 4u8, 3u64 => 4u8, 4u64 => 4u8, 5u64 => 4u8, _ => 14u8 }, // '1'
+        50u8 => match ry { 0u64 => 14u8, 1u64 => 17u8, 2u64 => 1u8, 3u64 => 6u8, 4u64 => 8u8, 5u64 => 16u8, _ => 31u8 }, // '2'
+        51u8 => match ry { 0u64 => 30u8, 1u64 => 1u8, 2u64 => 1u8, 3u64 => 14u8, 4u64 => 1u8, 5u64 => 1u8, _ => 30u8 }, // '3'
+        52u8 => match ry { 0u64 => 2u8, 1u64 => 6u8, 2u64 => 10u8, 3u64 => 18u8, 4u64 => 31u8, 5u64 => 2u8, _ => 2u8 }, // '4'
+        53u8 => match ry { 0u64 => 31u8, 1u64 => 16u8, 2u64 => 30u8, 3u64 => 1u8, 4u64 => 1u8, 5u64 => 17u8, _ => 14u8 }, // '5'
+        54u8 => match ry { 0u64 => 14u8, 1u64 => 16u8, 2u64 => 30u8, 3u64 => 17u8, 4u64 => 17u8, 5u64 => 17u8, _ => 14u8 }, // '6'
+        55u8 => match ry { 0u64 => 31u8, 1u64 => 1u8, 2u64 => 2u8, 3u64 => 4u8, 4u64 => 8u8, 5u64 => 8u8, _ => 8u8 }, // '7'
+        56u8 => match ry { 0u64 => 14u8, 1u64 => 17u8, 2u64 => 17u8, 3u64 => 14u8, 4u64 => 17u8, 5u64 => 17u8, _ => 14u8 }, // '8'
+        57u8 => match ry { 0u64 => 14u8, 1u64 => 17u8, 2u64 => 17u8, 3u64 => 15u8, 4u64 => 1u8, 5u64 => 1u8, _ => 14u8 }, // '9'
+        _ => match ry { 0u64 => 0u8, 1u64 => 14u8, 2u64 => 10u8, 3u64 => 10u8, 4u64 => 10u8, 5u64 => 14u8, _ => 0u8 },
+    }
+}
+
+priv fn draw_glyph_5x7(
+    mut rgb: Vec<u8>,
+    w: u64,
+    h: u64,
+    x: u64,
+    y: u64,
+    ch: u8,
+    scale: u64,
+    color: (u8, u8, u8),
+) {
+    for ry in 0u64..7u64 {
+        let bits = glyph_row_5x7(ch, ry)
+        for rx in 0u64..5u64 {
+            let shift = (4u64 - rx).to_u8()
+            if ((bits >> shift) & 1u8) == 1u8 {
+                for sy in 0u64..scale {
+                    for sx in 0u64..scale {
+                        set_px(mut rgb, w, h, x + rx * scale + sx, y + ry * scale + sy, color)
+                    }
+                }
+            }
+        }
+    }
+}

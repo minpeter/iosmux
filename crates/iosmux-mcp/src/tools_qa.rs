@@ -391,22 +391,25 @@ impl McpServer {
                     .get("dir")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "snap requires `dir`".to_string())?;
-                let out = args
-                    .get("out")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "snap requires `out`".to_string())?;
-                iosmux_core::simbox_snap(bin, dir, out).await
+                let epoch_ms = args.get("epoch_ms").and_then(Value::as_u64).or_else(|| {
+                    args.get("out")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                });
+                iosmux_core::simbox_snap_world(bin, dir, epoch_ms).await
             }
             "fork" => {
                 let world = args
                     .get("world")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "fork requires `world`".to_string())?;
-                let out = args
-                    .get("out")
+                let label = args
+                    .get("label")
+                    .or_else(|| args.get("out"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| "fork requires `out`".to_string())?;
-                iosmux_core::simbox_fork(bin, world, out).await
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                iosmux_core::simbox_fork_digest(bin, world, label).await
             }
             "verify" => {
                 let spec = args
@@ -417,7 +420,9 @@ impl McpServer {
                     .get("world")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "verify requires `world`".to_string())?;
-                iosmux_core::simbox_verify(bin, spec, world).await
+                let before = args.get("before").and_then(Value::as_str);
+                let spec_sha256 = args.get("spec_sha256").and_then(Value::as_str);
+                iosmux_core::simbox_verify_with_options(bin, spec, world, before, spec_sha256).await
             }
             "diff" => {
                 let a = args
@@ -430,13 +435,88 @@ impl McpServer {
                     .ok_or_else(|| "diff requires `world_b`".to_string())?;
                 iosmux_core::simbox_diff(bin, a, b).await
             }
+            "chaos" => {
+                let world = args.get("world").and_then(Value::as_str).unwrap_or("");
+                let profile = args.get("profile").and_then(Value::as_str);
+                let extra_args = string_array(&args, "args");
+                iosmux_core::simbox_chaos(bin, world, profile, &extra_args).await
+            }
+            "equiv" => {
+                let world_a = args
+                    .get("world_a")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "equiv requires `world_a`".to_string())?;
+                let world_b = args
+                    .get("world_b")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "equiv requires `world_b`".to_string())?;
+                let spec = args.get("spec").and_then(Value::as_str);
+                let extra_args = string_array(&args, "args");
+                iosmux_core::simbox_equiv(bin, world_a, world_b, spec, &extra_args).await
+            }
+            "shrink" => {
+                let spec = args
+                    .get("spec")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "shrink requires `spec`".to_string())?;
+                let world = args
+                    .get("world")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "shrink requires `world`".to_string())?;
+                let trace = args.get("trace").and_then(Value::as_str);
+                let extra_args = string_array(&args, "args");
+                iosmux_core::simbox_shrink(bin, spec, world, trace, &extra_args).await
+            }
+            "bisect" => {
+                let spec = args
+                    .get("spec")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "bisect requires `spec`".to_string())?;
+                let good_world = args
+                    .get("good_world")
+                    .or_else(|| args.get("world_a"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "bisect requires `good_world`".to_string())?;
+                let bad_world = args
+                    .get("bad_world")
+                    .or_else(|| args.get("world_b"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "bisect requires `bad_world`".to_string())?;
+                let extra_args = string_array(&args, "args");
+                iosmux_core::simbox_bisect(bin, spec, good_world, bad_world, &extra_args).await
+            }
+            "recover_staging" | "recover-staging" => {
+                let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+                let extra_args = string_array(&args, "args");
+                iosmux_core::simbox_recover_staging(bin, dry_run, &extra_args).await
+            }
+            "play" => {
+                let trace = args
+                    .get("trace")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "play requires `trace`".to_string())?;
+                let device = args.get("device").and_then(Value::as_str);
+                let extra_args = string_array(&args, "args");
+                iosmux_core::simbox_play(bin, trace, device, &extra_args).await
+            }
+            "driver" => {
+                let driver_action = args
+                    .get("driver_action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "driver requires `driver_action` (probe|devices|capture|restore|reconcile)"
+                            .to_string()
+                    })?;
+                let extra_args = string_array(&args, "args");
+                iosmux_core::simbox_driver(bin, driver_action, &extra_args).await
+            }
             "raw" => {
                 let raw_args = string_array(&args, "args");
                 iosmux_core::simbox_exec(bin, &raw_args, ignore_load, Some(300)).await
             }
             other => {
                 return Err(format!(
-                    "unsupported simbox action `{other}` (use status|doctor|setup|start|stop|snap|fork|verify|diff|raw)"
+                    "unsupported simbox action `{other}` (use status|doctor|setup|start|stop|snap|fork|verify|diff|chaos|equiv|shrink|bisect|recover_staging|play|driver|raw)"
                 ));
             }
         }

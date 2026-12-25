@@ -2,6 +2,27 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.15.0] — 2026-12-25
+
+### Highlights — Ecosystem Catch-Up, Dual-Transport `VphoneDriver`, MCP `2026-07-28`, Warm Clone Pools & Native MJPEG Mission Control
+
+- **Dual-Transport `VphoneDriver` (`iosmux-driver-vphone`, `iosmux-core`)**:
+  - Split `VphoneDriver` into verified transports: **macOS `Lakr233/vphone-cli` v3.4.x** (`vphone.sock` async JSON-line client + live `display.geometry` viewport scaling + `input.type` RPC + `vphone-launchpad-cli` fallback) and **Linux `YahiaAngelo/vphone-linux` + QEMU QMP** (`vphone` CLI + `qmp.rs`).
+  - Added optional `DeviceConfig::vphone_transport` and `vphone_socket` overrides, eliminating hardcoded `448x932` geometry assumptions on Duo/iPad/Watch/Vision targets.
+- **MCP `2026-07-28` Dual-Mode Protocol & `simbox v0.5.0` (`iosmux-mcp`, `iosmux-core`, `iosmux-cli`)**:
+  - Added dual-mode MCP `2026-07-28` alongside `2025-11-25`: zero-handshake `server/discover`, stateless per-request `_meta` (`io.modelcontextprotocol/protocolVersion`, `clientCapabilities`, `logLevel`) on stdio and Streamable HTTP (`POST /mcp` with ephemeral per-request session cleanup), `resultType: "complete"` envelope, and bounded async `tasks/*` (`get`, `list`, `cancel`, `update`, `result`) while keeping `McpProfile::Agent` at **18,490 bytes** (well below the 32 KiB budget).
+  - Upgraded `simbox` integration to `v0.5.0` (removed invalid `--out` from `snap`/`fork`, injected `SIMBOX_X86SIM_TAG`, added `chaos`, `equiv`, `shrink`, `bisect`, `recover-staging`, `play`, `driver`, and `verify --before/--spec-sha256`).
+- **Native Multipart MJPEG Live Stream, Mission Control UI Wiring & `serve-sim` Guard (`iosmux-cli`)**:
+  - Added `GET /api/devices/:id/stream.mjpeg` (`multipart/x-mixed-replace; boundary=iosmuxframe`, `?fps=1..15`, `?quality=30..90`, `?max_width=240..1440`, capped concurrent streams, clean abort on disconnect) and exposed `mjpeg_url` / `serve_sim_supported` in `/api/overview` across `x86sim`, `sim`, `usb`, and `vphone`.
+  - Wired a minimalist **Live** (`L`) toggle + progressive-disclosure FPS selector (`3`/`6`/`10`/`15 fps`) into the redesigned Mission Control UI with seamless crosshair click-to-tap, automatic socket teardown on toggle-off / device switch / `visibilitychange` / `beforeunload`, and UI + API `serve-sim` Apple Silicon guards (`is_serve_sim_supported`) so `x86_64` `macbox` and Linux devices never blindly invoke arm64-only binaries.
+- **Simulator, Warm Clone Pool & `simslim v0.19.0` Upgrades (`iosmux-driver-sim`, `iosmux-core`)**:
+  - Fixed `SimBackend::Baguette` to `v0.6.1` CLI syntax (`launch --udid --bundle-id`, `describe-ui`, `tap`/`swipe`/`type`/`key`/`press`, `screenshot --output`, `interface appearance`, stdout `{"ok":false}` exit-3 parsing) + persistent `baguette input --udid` NDJSON helpers; fixed `AXe v2.3.0` `axe settings set --appearance`; added `agent-device open --no-snapshot`.
+  - Upgraded `SimDriver` for `simslim v0.19.0` (`--no-reboot` / pre-boot `--no-boot`, `SIMSLIM_BOOT_TIMEOUT`, `HostConfig::simslim_profile`, `simslim auto report --json`), fixed daemon signature mappings (`push`→`store`, `maps`→`apps`, `location`→`None`, `linkd`→`widgets`), and upgraded iOS 27+ dyld cache & `FB25870208` `sharedCacheUnshared` detection.
+  - Added `simslim clone` CoW (with `simctl clone` fallback), `min_free_ram_pct` pre-boot admission gate with soft warm-slot eviction, and a **Warm Ephemeral Clone Pool** (`HostConfig::warm_idle_secs`, `--app-affinity`, `evict-warm`).
+- **`x86Sim v0.20.0`, USB Strict Lock Default, `rxc` Signing, `mitmproxy v12.3.2` & Fleet/Host Upgrades (`iosmux-core`, `iosmux-driver-x86sim`, `iosmux-driver-usb`, `iosmux-farm`, `iosmux-host`, `infra/cf-do-fleet`)**:
+  - Updated `x86sim` hygiene to `v0.20.0` (recommended min `0.20.0`, legacy-only `SIMFB_COPY_THREADS`, `"kind": "retail"` guard, `record_video` `frames`/`lost_frames`, CF Containers 8 vCPU / 24576 MiB / 40000 MB limits, 20 GB snapshot guard, and 30-day TTL audit/keep-alive/prune).
+  - Defaulted `DeviceConfig::bridge_control_lock` to `true` on USB devices for `agent-iphone >= 0.4.33` strict lock policy, added pure-Rust `rxc` signing (`--backend rxc`) & `rxc devicectl` install fallback, added `mitmproxy >= 12.3.1` CVE warning + `--hardump` / `--http3`/`--no-http3` + chaos fault injection, fixed `PreviewAction::XcodeMcp` (`--action render|status|info`, exit-3 hint, `XcodeMCPKit`) & `Tapflow` default port `4000`, added `simless v0.8.0` Kitless auto-init, and upgraded `pymobiledevice3 v11.83.2`, `GeoPort` (superseding discontinued `Reloc`), `openai/tart 2.43.0 --vsock-socket`, `trycua/cua` `lume-v0.11.5`, and [docs/ECOSYSTEM-MAP.md](docs/ECOSYSTEM-MAP.md).
+
 ## [0.14.0] — 2026-12-25
 
 ### Highlights — Bidirectional `agent-iphone` Control Lock Bridge, CLI `--wait-lease`, MCP Idle Lease Reaper & Reverse-Proxy UI

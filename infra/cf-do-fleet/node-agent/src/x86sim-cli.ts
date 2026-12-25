@@ -13,10 +13,18 @@ export const TUNED_X86SIM_ENV: Readonly<Record<string, string>> = Object.freeze(
   SIMFB_MAX_INFLIGHT: "1",
   DARLING_RPC_SPIN: "256",
   SIMFB_SURFACE_LOCK: "0",
-  SIMFB_COPY_THREADS: "4",
   X86SIM_IO_BOOT_MAX: "400M",
   X86SIM_IO_TEST_MAX: "400M",
 });
+
+/**
+ * Legacy tuning variables injected ONLY when `x86sim < 0.20.0` is detected.
+ * `SIMFB_COPY_THREADS` was removed in `x86sim v0.20.0` (`#896`, replaced by a single ring copy).
+ */
+export const LEGACY_X86SIM_ENV_PRE_0_20: Readonly<Record<string, string>> =
+  Object.freeze({
+    SIMFB_COPY_THREADS: "4",
+  });
 
 export const SLOT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 export const BUNDLE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
@@ -59,6 +67,15 @@ export const PIDNS_JITCACHE_FIX_MIN_VERSION: Readonly<X86SimVersion> = Object.fr
   patch: 1,
   prerelease: null,
 });
+
+/** First `x86sim` release where `SIMFB_COPY_THREADS` was removed (`#896`, single ring copy). */
+export const SIMFB_COPY_THREADS_REMOVED_MIN_VERSION: Readonly<X86SimVersion> =
+  Object.freeze({
+    major: 0,
+    minor: 20,
+    patch: 0,
+    prerelease: null,
+  });
 
 export function round2(value: number): number {
   return Math.round(value * 100) / 100;
@@ -127,6 +144,17 @@ export function parseX86SimVersion(raw: string): X86SimVersion | null {
   };
 }
 
+function isVersionAtLeast(
+  version: X86SimVersion | null | undefined,
+  min: Readonly<X86SimVersion>,
+): boolean {
+  if (!version) return false;
+  if (version.major !== min.major) return version.major > min.major;
+  if (version.minor !== min.minor) return version.minor > min.minor;
+  if (version.patch !== min.patch) return version.patch > min.patch;
+  return version.prerelease === null || version.prerelease.toLowerCase() === "dirty";
+}
+
 /**
  * Returns `true` iff `version` includes the cross-PID-namespace `O_EXCL` random-suffix JIT/AOT
  * cache temp-file fix (`x86sim >= 0.19.1`, upstream `#844` + `dynarmic#19` / `#851`).
@@ -134,12 +162,27 @@ export function parseX86SimVersion(raw: string): X86SimVersion | null {
 export function hasPidnsJitCacheTmpFix(
   version: X86SimVersion | null | undefined,
 ): boolean {
+  return isVersionAtLeast(version, PIDNS_JITCACHE_FIX_MIN_VERSION);
+}
+
+/**
+ * Returns `true` iff `version` has removed `SIMFB_COPY_THREADS` (`x86sim >= 0.20.0`, upstream `#896`).
+ */
+export function hasRemovedSimfbCopyThreads(
+  version: X86SimVersion | null | undefined,
+): boolean {
+  return isVersionAtLeast(version, SIMFB_COPY_THREADS_REMOVED_MIN_VERSION);
+}
+
+/**
+ * Returns `true` iff legacy `SIMFB_COPY_THREADS=4` should be injected (`x86sim < 0.20.0` only).
+ * Omitted when `x86sim >= 0.20.0` or when version is unknown (`v0.20.0+` is the default target).
+ */
+export function shouldInjectLegacySimfbCopyThreads(
+  version: X86SimVersion | null | undefined,
+): boolean {
   if (!version) return false;
-  const min = PIDNS_JITCACHE_FIX_MIN_VERSION;
-  if (version.major !== min.major) return version.major > min.major;
-  if (version.minor !== min.minor) return version.minor > min.minor;
-  if (version.patch !== min.patch) return version.patch > min.patch;
-  return version.prerelease === null || version.prerelease.toLowerCase() === "dirty";
+  return !hasRemovedSimfbCopyThreads(version);
 }
 
 /**
@@ -426,6 +469,20 @@ export async function buildX86SimSpawnEnv(
 ): Promise<{ fullEnv: NodeJS.ProcessEnv; injected: Record<string, string> }> {
   const baseEnv = options.baseEnv ?? process.env;
   const injected: Record<string, string> = { ...TUNED_X86SIM_ENV };
+  const effectiveVersion =
+    options.detectedVersion !== undefined
+      ? options.detectedVersion
+      : binary.context?.version
+        ? parseX86SimVersion(binary.context.version)
+        : null;
+
+  if (shouldInjectLegacySimfbCopyThreads(effectiveVersion)) {
+    for (const [key, val] of Object.entries(LEGACY_X86SIM_ENV_PRE_0_20)) {
+      if (baseEnv[key] === undefined) {
+        injected[key] = val;
+      }
+    }
+  }
 
   const shouldDisableAutosave = shouldDisableSharedJitCacheAutosave({
     explicit: options.disableSharedJitCacheAutosave,

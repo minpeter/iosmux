@@ -115,9 +115,32 @@ struct ResolvedBinCache {
 
 pub use ax::parse_x86sim_snapshot;
 pub use commands::{
-    classify_x86sim_device_kind, extract_bundle_id, parse_json_tolerant, parse_wait_still_output,
-    parse_x86sim_saved_list,
+    X86SimDeviceMode, X86SimListedDevice, X86SimRecordResult, annotate_x86sim_device_list,
+    classify_x86sim_device_entry, classify_x86sim_device_kind, extract_bundle_id,
+    is_x86sim_retail_entry, is_x86sim_retail_kind, parse_json_tolerant, parse_wait_still_output,
+    parse_x86sim_device_list, parse_x86sim_device_mode, parse_x86sim_record_json,
+    parse_x86sim_record_output, parse_x86sim_saved_list,
 };
+
+/// Minimum `x86sim` release that removed `SIMFB_COPY_THREADS` in favor of a single-piece
+/// ring copy (`x86sim/x86sim#896`, shipped in `v0.20.0`).
+pub const LEGACY_SIMFB_COPY_THREADS_REMOVED_VERSION: (u64, u64, u64) = (0, 20, 0);
+
+/// Returns `true` when legacy `SIMFB_COPY_THREADS` should still be injected (`x86sim < 0.20.0`
+/// or unknown-legacy version). Omitted on `>= 0.20.0` where `#896` switched to single-piece copy.
+pub fn should_inject_legacy_simfb_copy_threads(detected_version: Option<&X86SimVersion>) -> bool {
+    let Some(ver) = detected_version else {
+        return true;
+    };
+    match (ver.major, ver.minor, ver.patch).cmp(&LEGACY_SIMFB_COPY_THREADS_REMOVED_VERSION) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => match ver.prerelease.as_deref() {
+            None => false,
+            Some(pre) => !pre.eq_ignore_ascii_case("dirty"),
+        },
+    }
+}
 pub use pool::{
     JetsamMarkPruneReport, count_jetsam_mark_files, format_inotify_instance_warning,
     inspect_darlingserver_mem_mb, parse_mtlvk_state_content, parse_proc_stat_uptime,
@@ -184,13 +207,12 @@ impl X86SimDriver {
         let mut guard = self.resolved_bin.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref cached) = *guard {
             let path = Path::new(&cached.bin);
-            let path_still_ok = if raw_launcher_context(path).is_some()
-                || path.components().count() > 1
-            {
-                is_executable_file(path)
-            } else {
-                true
-            };
+            let path_still_ok =
+                if raw_launcher_context(path).is_some() || path.components().count() > 1 {
+                    is_executable_file(path)
+                } else {
+                    true
+                };
             let app_dir_unchanged = cached
                 .app_dir
                 .as_ref()
@@ -284,13 +306,16 @@ impl X86SimDriver {
                 }
                 .to_string(),
             ),
-            (
-                "SIMFB_COPY_THREADS",
-                self.cfg.simfb_copy_threads.max(1).to_string(),
-            ),
             ("X86SIM_IO_BOOT_MAX", self.cfg.io_boot_max.clone()),
             ("X86SIM_IO_TEST_MAX", self.cfg.io_boot_max.clone()),
         ];
+        // Legacy `< 0.20.0` knob removed upstream in `x86sim v0.20.0` (`#896` single-piece ring copy).
+        if should_inject_legacy_simfb_copy_threads(detected_version) {
+            pairs.push((
+                "SIMFB_COPY_THREADS",
+                self.cfg.simfb_copy_threads.max(1).to_string(),
+            ));
+        }
         if self.cfg.ignore_load_limit {
             pairs.push(("X86SIM_MAX_LOAD", "0".to_string()));
         }
@@ -310,11 +335,7 @@ impl X86SimDriver {
 
     /// Build Linux x86_64 performance tuning env vars (Polaris/RDNA Vulkan + Darling RPC + I/O cap).
     pub fn tuned_env_pairs(&self) -> Vec<(&'static str, String)> {
-        let version = if self.cfg.disable_shared_jitcache_autosave.is_some() {
-            None
-        } else {
-            self.detected_version()
-        };
+        let version = self.detected_version();
         self.tuned_env_pairs_for_version(version.as_ref())
     }
 
@@ -706,10 +727,14 @@ impl X86SimDriver {
         Ok(json!({ "ok": true, "deleted": name, "raw": raw.trim() }))
     }
 
-    /// List all provisioned `x86sim` devices (`x86sim device list --json`).
+    /// List all provisioned `x86sim` devices (`x86sim device list --json`), tagging any
+    /// `v0.20.0+` `#866` `"kind": "retail"` entries so callers never misclassify them as
+    /// full-AX simulators.
     pub async fn device_list(&self) -> Result<Value> {
-        self.run_cli_json_tolerant(&["device", "list", "--json"])
-            .await
+        let raw = self
+            .run_cli_json_tolerant(&["device", "list", "--json"])
+            .await?;
+        Ok(annotate_x86sim_device_list(raw))
     }
 
     /// List available ARM64 device models (`x86sim device models`).
@@ -863,7 +888,8 @@ impl IosDriver for X86SimDriver {
             self.cfg.disable_shared_jitcache_autosave,
             detected_ver.as_ref(),
         );
-        let jitcache_guard_label = match (self.cfg.disable_shared_jitcache_autosave, &detected_ver) {
+        let jitcache_guard_label = match (self.cfg.disable_shared_jitcache_autosave, &detected_ver)
+        {
             (Some(true), _) => "on (explicit)".to_string(),
             (Some(false), _) => "off (explicit)".to_string(),
             (None, Some(v)) if !jitcache_guard_on => format!("off (auto, x86sim {v} >= 0.19.1)"),
@@ -971,7 +997,14 @@ impl IosDriver for X86SimDriver {
             let model = p.get("model").and_then(Value::as_str).unwrap_or("iPhone");
             let os = p.get("os").and_then(Value::as_str).unwrap_or("iOS 27.x");
             let state = p.get("state").and_then(Value::as_str).unwrap_or("off");
-            let st = if !ready {
+            let is_retail = is_x86sim_retail_entry(p);
+            if is_retail {
+                details.push(
+                    "device_mode=retail (x86sim#866; source-built retail iOS/macOS image lacks simctl/AX simulator IPC)"
+                        .into(),
+                );
+            }
+            let st = if !ready || is_retail {
                 HealthStatus::Degraded
             } else {
                 match state.to_ascii_lowercase().as_str() {
@@ -980,7 +1013,13 @@ impl IosDriver for X86SimDriver {
                     _ => HealthStatus::Degraded,
                 }
             };
-            let suffix = if ready { "" } else { " (host check degraded)" };
+            let suffix = if is_retail {
+                " (retail mode: no simctl/AX)"
+            } else if ready {
+                ""
+            } else {
+                " (host check degraded)"
+            };
             (st, format!("{name} ({model}, {os}) state={state}{suffix}"))
         } else if !ready {
             (
@@ -2069,8 +2108,7 @@ impl IosDriver for X86SimDriver {
                     .await?
             }
         };
-        Ok(parse_json_tolerant(&raw, "x86sim record")
-            .unwrap_or_else(|_| json!({ "ok": true, "raw": raw.trim() })))
+        Ok(parse_x86sim_record_json(&raw))
     }
 
     async fn profile_fps(&self, duration_secs: f64) -> Result<FpsProfileReport> {
@@ -2475,13 +2513,36 @@ max_uptime_secs = 82800
     #[test]
     fn tuned_env_sets_polaris_and_io_knobs() {
         let drv = X86SimDriver::new(test_device_config("x86sim"));
-        let envs = drv.tuned_env_pairs();
-        assert!(envs.contains(&("SIMFB_MAX_INFLIGHT", "1".into())));
-        assert!(envs.contains(&("DARLING_RPC_SPIN", "256".into())));
-        assert!(envs.contains(&("SIMFB_SURFACE_LOCK", "0".into())));
-        assert!(envs.contains(&("SIMFB_COPY_THREADS", "4".into())));
-        assert!(envs.contains(&("X86SIM_IO_BOOT_MAX", "400M".into())));
-        assert!(envs.contains(&("X86SIM_IO_TEST_MAX", "400M".into())));
+        let v19_1 = iosmux_core::parse_x86sim_version("0.19.1").unwrap();
+        let v20_0 = iosmux_core::parse_x86sim_version("0.20.0").unwrap();
+        let v20_0_rc1 = iosmux_core::parse_x86sim_version("0.20.0-rc1").unwrap();
+        let v20_0_dirty = iosmux_core::parse_x86sim_version("0.20.0-dirty").unwrap();
+        let v20_1 = iosmux_core::parse_x86sim_version("0.20.1").unwrap();
+
+        // Legacy `< 0.20.0` (and unknown-legacy `None` / `0.20.0-rc1`) still injects `SIMFB_COPY_THREADS=4`.
+        for ver in [None, Some(&v19_1), Some(&v20_0_rc1)] {
+            let envs = drv.tuned_env_pairs_for_version(ver);
+            assert!(envs.contains(&("SIMFB_MAX_INFLIGHT", "1".into())));
+            assert!(envs.contains(&("DARLING_RPC_SPIN", "256".into())));
+            assert!(envs.contains(&("SIMFB_SURFACE_LOCK", "0".into())));
+            assert!(
+                envs.contains(&("SIMFB_COPY_THREADS", "4".into())),
+                "expected legacy SIMFB_COPY_THREADS for version {ver:?}"
+            );
+            assert!(envs.contains(&("X86SIM_IO_BOOT_MAX", "400M".into())));
+            assert!(envs.contains(&("X86SIM_IO_TEST_MAX", "400M".into())));
+        }
+
+        // `>= 0.20.0` (`#896` single-piece ring copy) omits legacy `SIMFB_COPY_THREADS`.
+        for ver in [Some(&v20_0), Some(&v20_0_dirty), Some(&v20_1)] {
+            let envs = drv.tuned_env_pairs_for_version(ver);
+            assert!(
+                !envs.iter().any(|(k, _)| *k == "SIMFB_COPY_THREADS"),
+                "SIMFB_COPY_THREADS must be omitted on x86sim {ver:?} (>= 0.20.0 #896)"
+            );
+            assert!(envs.contains(&("SIMFB_MAX_INFLIGHT", "1".into())));
+            assert!(envs.contains(&("X86SIM_IO_BOOT_MAX", "400M".into())));
+        }
 
         let resolved_bin = drv.bin();
         assert_eq!(
@@ -2660,19 +2721,40 @@ max_uptime_secs = 82800
         };
 
         let cases = [
-            ("v018", "x86Sim 0.18.0 (Darling abc, userns mode)", true),
-            ("v0190", "x86Sim 0.19.0 (Darling abc, userns mode)", true),
+            (
+                "v018",
+                "x86Sim 0.18.0 (Darling abc, userns mode)",
+                true,
+                true,
+            ),
+            (
+                "v0190",
+                "x86Sim 0.19.0 (Darling abc, userns mode)",
+                true,
+                true,
+            ),
             (
                 "v0191rc1",
                 "x86Sim 0.19.1-rc1 (Darling abc, userns mode)",
                 true,
+                true,
             ),
-            ("v0191", "x86Sim 0.19.1 (Darling abc, userns mode)", false),
-            ("v0200", "x86Sim 0.20.0 (Darling abc, userns mode)", false),
-            ("garbage", "x86Sim unknown-dev-build", true),
+            (
+                "v0191",
+                "x86Sim 0.19.1 (Darling abc, userns mode)",
+                false,
+                true,
+            ),
+            (
+                "v0200",
+                "x86Sim 0.20.0 (Darling abc, userns mode)",
+                false,
+                false,
+            ),
+            ("garbage", "x86Sim unknown-dev-build", true, true),
         ];
 
-        for (name, banner, expect_guard) in cases {
+        for (name, banner, expect_guard, expect_copy_threads) in cases {
             let bin = make_fake_x86sim(name, banner);
             let cfg: DeviceConfig = serde_json::from_value(json!({
                 "id": format!("x86-{name}"),
@@ -2697,6 +2779,11 @@ max_uptime_secs = 82800
                     .any(|(k, v)| *k == "X86SIM_A64_AOT_LIVE" && v == "0"),
                 expect_guard,
                 "AOT_LIVE mismatch for {name} ({banner})"
+            );
+            assert_eq!(
+                pairs.iter().any(|(k, _)| *k == "SIMFB_COPY_THREADS"),
+                expect_copy_threads,
+                "SIMFB_COPY_THREADS mismatch for {name} ({banner})"
             );
         }
 
@@ -2882,10 +2969,8 @@ exit 0
     async fn raw_launcher_upgrade_auto_refreshes_cached_binary_and_version() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "iosmux-x86sim-upgrade-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("iosmux-x86sim-upgrade-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let data_home = dir.join("share");
         let v1_dir = data_home.join("x86sim/app/0.19.1/tools/launcher/target/release");
@@ -2946,6 +3031,88 @@ exit 0
             "expected upgraded 0.20.0 details in {:?}",
             rep2.details
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v020_device_list_health_check_retail_guard_and_record_video_vfr_fields() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-x86sim-v020-hygiene-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mock = dir.join("mock-x86sim-v020.sh");
+        std::fs::write(
+            &mock,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf 'x86Sim 0.20.1 (Darling abc, userns mode)\n'
+  exit 0
+fi
+if [ "$1" = "device" ] && [ "$2" = "list" ]; then
+  printf '{"devices":[{"name":"sim-main","model":"iPhone 17 Pro","os":"iOS 27.3","state":"booted"},{"name":"retail-ios","kind":"retail","model":"iPhone 17 Pro","os":"iOS 27.2.1","state":"booted"}]}\n'
+  exit 0
+fi
+if [ "$1" = "check" ]; then
+  printf '{"ready":true,"phones":[{"name":"retail-ios","kind":"retail","model":"iPhone 17 Pro","os":"iOS 27.2.1","state":"booted"}]}\n'
+  exit 0
+fi
+if [ "$1" = "record" ]; then
+  printf '{"ok":true,"path":"/tmp/vfr.mp4","duration_secs":3.2,"frames":180,"lost_frames":1}\n'
+  exit 0
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&mock).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock, perms).unwrap();
+
+        let mock_str = mock.to_string_lossy().into_owned();
+        let mut cfg = test_device_config(&mock_str);
+        cfg.udid = Some("retail-ios".into());
+        let drv = X86SimDriver::new(cfg);
+
+        // 1. SIMFB_COPY_THREADS omitted on v0.20.1
+        assert!(
+            !drv.tuned_env_pairs()
+                .iter()
+                .any(|(k, _)| *k == "SIMFB_COPY_THREADS")
+        );
+
+        // 2. device_list tags retail device vs simulator cleanly
+        let list = drv.device_list().await.unwrap();
+        let devs = list["devices"].as_array().unwrap();
+        assert_eq!(devs[0]["is_retail"], false);
+        assert_eq!(devs[0]["iosmux_kind"], "x86sim");
+        assert_eq!(devs[1]["kind"], "retail");
+        assert_eq!(devs[1]["is_retail"], true);
+        assert_eq!(devs[1]["supports_simctl"], false);
+        assert_eq!(devs[1]["supports_ax"], false);
+        assert!(devs[1]["iosmux_kind"].is_null());
+
+        // 3. health_check surfaces Degraded warning for retail device
+        let health = drv.health_check().await.unwrap();
+        assert_eq!(health.status, HealthStatus::Degraded);
+        assert!(health.summary.contains("retail mode: no simctl/AX"));
+        assert!(
+            health
+                .details
+                .iter()
+                .any(|d| d.contains("device_mode=retail"))
+        );
+
+        // 4. record_video safely accepts v0.20.1+ `#911` `frames` & `lost_frames`
+        let rec = drv.record_video(&RecordAction::Stop).await.unwrap();
+        assert_eq!(rec["ok"], true);
+        assert_eq!(rec["frames"], 180);
+        assert_eq!(rec["lost_frames"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

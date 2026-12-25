@@ -434,12 +434,17 @@ pub fn build_testflight_upload_command(
     cmd
 }
 
-/// Build the best available Linux/macOS physical USB `.ipa` install command (`xtool` -> `ios` -> `agent-iphone`).
-pub fn build_usb_install_command(
+/// Build the best available Linux/macOS physical USB `.ipa` install command
+/// (`xtool` -> `rxc devicectl` -> `ios` (`go-ios`) -> `agent-iphone`) using a custom binary lookup.
+pub fn build_usb_install_command_with_lookup<F>(
     ipa_path: &Path,
     udid: Option<&str>,
-) -> Option<(String, Vec<String>)> {
-    if find_binary_in_path("xtool").is_some() {
+    mut find_bin: F,
+) -> Option<(String, Vec<String>)>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if find_bin("xtool").is_some() {
         let mut cmd = vec![
             "xtool".into(),
             "install".into(),
@@ -451,7 +456,22 @@ pub fn build_usb_install_command(
         }
         return Some(("xtool".into(), cmd));
     }
-    if find_binary_in_path("ios").is_some() {
+    if find_bin("rxc").is_some() {
+        let mut cmd = vec![
+            "rxc".into(),
+            "devicectl".into(),
+            "device".into(),
+            "install".into(),
+            "app".into(),
+        ];
+        if let Some(u) = udid.filter(|s| !s.trim().is_empty()) {
+            cmd.push("--device".into());
+            cmd.push(u.to_string());
+        }
+        cmd.push(ipa_path.display().to_string());
+        return Some(("rxc".into(), cmd));
+    }
+    if find_bin("ios").is_some() {
         let mut cmd = vec![
             "ios".into(),
             "install".into(),
@@ -462,7 +482,7 @@ pub fn build_usb_install_command(
         }
         return Some(("go-ios".into(), cmd));
     }
-    if find_binary_in_path("agent-iphone").is_some() {
+    if find_bin("agent-iphone").is_some() {
         let mut cmd = vec!["agent-iphone".into()];
         if let Some(u) = udid.filter(|s| !s.trim().is_empty()) {
             cmd.push("--udid".into());
@@ -473,6 +493,15 @@ pub fn build_usb_install_command(
         return Some(("agent-iphone".into(), cmd));
     }
     None
+}
+
+/// Build the best available Linux/macOS physical USB `.ipa` install command
+/// (`xtool` -> `rxc devicectl` -> `ios` (`go-ios`) -> `agent-iphone`).
+pub fn build_usb_install_command(
+    ipa_path: &Path,
+    udid: Option<&str>,
+) -> Option<(String, Vec<String>)> {
+    build_usb_install_command_with_lookup(ipa_path, udid, find_binary_in_path)
 }
 
 fn sh_quote(s: &str) -> String {
@@ -866,8 +895,10 @@ pub async fn run_ship_pipeline_with_lease_manager(
                 "codesign"
             } else if find_binary_in_path("zsign").is_some() {
                 "zsign"
+            } else if find_binary_in_path("rxc").is_some() {
+                "rxc"
             } else {
-                "zsign (not installed)"
+                "zsign/rxc (not installed)"
             };
             let signed_out = opts.output_ipa.clone().unwrap_or_else(|| {
                 let stem = current_ipa
@@ -961,11 +992,11 @@ pub async fn run_ship_pipeline_with_lease_manager(
                 }
                 stages.push(ShipStageResult {
                     stage: "resign".into(),
-                    ok: signer != "zsign (not installed)",
+                    ok: signer != "zsign/rxc (not installed)",
                     executed: false,
                     command: Some(format!("{signer} -> {}", signed_out.display())),
-                    detail: if signer == "zsign (not installed)" {
-                        "dry-run: `zsign` binary not found in PATH (install zsign or run on macOS with --codesign-identity)".into()
+                    detail: if signer == "zsign/rxc (not installed)" {
+                        "dry-run: neither `zsign` nor `rxc` binary found in PATH (install zsign/rxctools or run on macOS with --codesign-identity)".into()
                     } else {
                         format!(
                             "dry-run: would re-sign `{}` -> `{}` via `{signer}`",
@@ -1054,7 +1085,7 @@ pub async fn run_ship_pipeline_with_lease_manager(
                         executed: false,
                         command: None,
                         detail:
-                            "no USB installer found in PATH (`xtool`, `ios`, or `agent-iphone`)"
+                            "no USB installer found in PATH (`xtool`, `rxc`, `ios`, or `agent-iphone`)"
                                 .into(),
                     });
                 }
@@ -2151,5 +2182,83 @@ mod tests {
         let _ = std::fs::remove_file(app_dir.with_extension("ipa"));
         let _ = std::fs::remove_dir_all(&lock_dir);
         let _ = std::fs::remove_dir_all(&lease_dir);
+    }
+
+    #[test]
+    fn usb_install_command_follows_xtool_rxc_go_ios_agent_iphone_chain() {
+        let ipa = Path::new("/tmp/Demo.ipa");
+        let udid = Some("00008140-TEST");
+
+        // 1. xtool wins when present
+        let (tool, cmd) =
+            build_usb_install_command_with_lookup(ipa, udid, |b| Some(format!("/usr/bin/{b}")))
+                .unwrap();
+        assert_eq!(tool, "xtool");
+        assert_eq!(
+            cmd,
+            vec![
+                "xtool",
+                "install",
+                "/tmp/Demo.ipa",
+                "--udid",
+                "00008140-TEST"
+            ]
+        );
+
+        // 2. rxc devicectl next when xtool absent
+        let (tool, cmd) = build_usb_install_command_with_lookup(ipa, udid, |b| {
+            (b != "xtool").then(|| format!("/usr/bin/{b}"))
+        })
+        .unwrap();
+        assert_eq!(tool, "rxc");
+        assert_eq!(
+            cmd,
+            vec![
+                "rxc",
+                "devicectl",
+                "device",
+                "install",
+                "app",
+                "--device",
+                "00008140-TEST",
+                "/tmp/Demo.ipa",
+            ]
+        );
+
+        // 3. go-ios (`ios`) next when xtool & rxc absent
+        let (tool, cmd) = build_usb_install_command_with_lookup(ipa, udid, |b| {
+            matches!(b, "ios" | "agent-iphone").then(|| format!("/usr/bin/{b}"))
+        })
+        .unwrap();
+        assert_eq!(tool, "go-ios");
+        assert_eq!(
+            cmd,
+            vec![
+                "ios",
+                "install",
+                "--path=/tmp/Demo.ipa",
+                "--udid=00008140-TEST"
+            ]
+        );
+
+        // 4. agent-iphone fallback
+        let (tool, cmd) = build_usb_install_command_with_lookup(ipa, udid, |b| {
+            (b == "agent-iphone").then(|| format!("/usr/bin/{b}"))
+        })
+        .unwrap();
+        assert_eq!(tool, "agent-iphone");
+        assert_eq!(
+            cmd,
+            vec![
+                "agent-iphone",
+                "--udid",
+                "00008140-TEST",
+                "install",
+                "/tmp/Demo.ipa"
+            ]
+        );
+
+        // 5. None when none installed
+        assert!(build_usb_install_command_with_lookup(ipa, udid, |_| None).is_none());
     }
 }

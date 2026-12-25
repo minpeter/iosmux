@@ -7,9 +7,328 @@ use std::time::Instant;
 use iosmux_core::{
     HostTransport, IosmuxError, KeyAction, Result, SimBackend, is_transient_ssh_stderr,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdin, ChildStdout};
+
+pub const BAGUETTE_DEFAULT_VIEWPORT_W: f32 = 393.0;
+pub const BAGUETTE_DEFAULT_VIEWPORT_H: f32 = 852.0;
+
+/// Structured command for `baguette input --udid <udid>` persistent NDJSON pipe mode.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BaguetteInputCommand {
+    Tap {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        duration: Option<f64>,
+    },
+    Swipe {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        width: f32,
+        height: f32,
+        duration: f64,
+    },
+    TypeText {
+        text: String,
+    },
+    Key {
+        code: u32,
+    },
+    Press {
+        button: String,
+    },
+}
+
+fn baguette_viewport_dims(viewport: (f32, f32)) -> (f32, f32) {
+    let w = if viewport.0.is_finite() && viewport.0 > 0.0 {
+        viewport.0
+    } else {
+        BAGUETTE_DEFAULT_VIEWPORT_W
+    };
+    let h = if viewport.1.is_finite() && viewport.1 > 0.0 {
+        viewport.1
+    } else {
+        BAGUETTE_DEFAULT_VIEWPORT_H
+    };
+    (w, h)
+}
+
+fn format_viewport_dim(v: f32) -> String {
+    if (v - v.round()).abs() < 1e-4 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+enum BaguetteKeyDispatch {
+    Press(String),
+    Key(String),
+}
+
+fn baguette_key_dispatch(key: &KeyAction) -> BaguetteKeyDispatch {
+    match key {
+        KeyAction::Home => BaguetteKeyDispatch::Press("home".into()),
+        KeyAction::Enter => BaguetteKeyDispatch::Key("40".into()),
+        KeyAction::Escape | KeyAction::Back => BaguetteKeyDispatch::Key("41".into()),
+        KeyAction::Delete => BaguetteKeyDispatch::Key("42".into()),
+        KeyAction::Tab => BaguetteKeyDispatch::Key("43".into()),
+        KeyAction::Named(raw) => {
+            let trimmed = raw.trim();
+            match trimmed.to_ascii_lowercase().as_str() {
+                "home" | "lock" | "siri" | "side-button" | "apple-pay" | "volume-up"
+                | "volume-down" => BaguetteKeyDispatch::Press(trimmed.to_ascii_lowercase()),
+                "enter" | "return" => BaguetteKeyDispatch::Key("40".into()),
+                "escape" | "esc" => BaguetteKeyDispatch::Key("41".into()),
+                "delete" | "backspace" => BaguetteKeyDispatch::Key("42".into()),
+                "tab" => BaguetteKeyDispatch::Key("43".into()),
+                "space" => BaguetteKeyDispatch::Key("44".into()),
+                "right" => BaguetteKeyDispatch::Key("79".into()),
+                "left" => BaguetteKeyDispatch::Key("80".into()),
+                "down" => BaguetteKeyDispatch::Key("81".into()),
+                "up" => BaguetteKeyDispatch::Key("82".into()),
+                _ => BaguetteKeyDispatch::Key(trimmed.to_string()),
+            }
+        }
+    }
+}
+
+/// Build arguments for `baguette input [--udid <udid>]` persistent NDJSON pipe mode.
+pub fn build_baguette_input_pipe_args(udid: Option<&str>) -> Vec<String> {
+    let mut args = vec!["input".to_string()];
+    if let Some(u) = udid.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--udid".to_string());
+        args.push(u.to_string());
+    }
+    args
+}
+
+/// Format a single [`BaguetteInputCommand`] as a compact NDJSON line (without trailing newline).
+pub fn format_baguette_ndjson_command(cmd: &BaguetteInputCommand) -> Result<String> {
+    let val = match cmd {
+        BaguetteInputCommand::Tap {
+            x,
+            y,
+            width,
+            height,
+            duration,
+        } => {
+            if !x.is_finite() || !y.is_finite() {
+                return Err(IosmuxError::Config(
+                    "baguette tap coordinates must be finite numbers".into(),
+                ));
+            }
+            let (w, h) = baguette_viewport_dims((*width, *height));
+            let mut obj = json!({
+                "cmd": "tap",
+                "x": x,
+                "y": y,
+                "width": w,
+                "height": h,
+            });
+            if let Some(secs) = duration {
+                if !secs.is_finite() || *secs < 0.0 {
+                    return Err(IosmuxError::Config(
+                        "baguette tap duration must be a non-negative finite number".into(),
+                    ));
+                }
+                obj["duration"] = json!(secs);
+            }
+            obj
+        }
+        BaguetteInputCommand::Swipe {
+            x1,
+            y1,
+            x2,
+            y2,
+            width,
+            height,
+            duration,
+        } => {
+            if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+                return Err(IosmuxError::Config(
+                    "baguette swipe coordinates must be finite numbers".into(),
+                ));
+            }
+            if !duration.is_finite() || *duration <= 0.0 {
+                return Err(IosmuxError::Config(
+                    "baguette swipe duration must be a positive finite number".into(),
+                ));
+            }
+            let (w, h) = baguette_viewport_dims((*width, *height));
+            json!({
+                "cmd": "swipe",
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "width": w,
+                "height": h,
+                "duration": duration,
+            })
+        }
+        BaguetteInputCommand::TypeText { text } => json!({
+            "cmd": "type",
+            "text": text,
+        }),
+        BaguetteInputCommand::Key { code } => json!({
+            "cmd": "key",
+            "code": code,
+        }),
+        BaguetteInputCommand::Press { button } => {
+            let b = button.trim();
+            if b.is_empty() {
+                return Err(IosmuxError::Config(
+                    "baguette press button must not be empty".into(),
+                ));
+            }
+            json!({
+                "cmd": "press",
+                "button": b,
+            })
+        }
+    };
+    serde_json::to_string(&val).map_err(IosmuxError::Json)
+}
+
+/// Format a batch of [`BaguetteInputCommand`]s into a newline-delimited NDJSON stream payload.
+pub fn format_baguette_ndjson_batch(cmds: &[BaguetteInputCommand]) -> Result<String> {
+    let mut out = String::new();
+    for cmd in cmds {
+        out.push_str(&format_baguette_ndjson_command(cmd)?);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn extract_baguette_error_detail(val: &Value) -> String {
+    if let Some(err_val) = val.get("error") {
+        if let Some(s) = err_val.as_str()
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_string();
+        }
+        if let Some(obj) = err_val.as_object() {
+            let code = obj
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let msg = obj
+                .get("message")
+                .or_else(|| obj.get("detail"))
+                .or_else(|| obj.get("reason"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let hint = obj
+                .get("hint")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let mut parts = Vec::new();
+            if let Some(c) = code {
+                parts.push(format!("[{c}]"));
+            }
+            if let Some(m) = msg {
+                parts.push(m.to_string());
+            }
+            if let Some(h) = hint {
+                parts.push(format!("(hint: {h})"));
+            }
+            if !parts.is_empty() {
+                return parts.join(" ");
+            }
+        }
+        if !err_val.is_null() {
+            return err_val.to_string();
+        }
+    }
+    if let Some(msg) = val
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return msg.to_string();
+    }
+    "baguette reported command failure (`ok: false`)".to_string()
+}
+
+fn try_parse_json_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    let start = trimmed.find('{')?;
+    let slice = &trimmed[start..];
+    if let Ok(v) = serde_json::from_str::<Value>(slice) {
+        return Some(v);
+    }
+    let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<Value>();
+    stream.next().and_then(std::result::Result::ok)
+}
+
+/// Inspect `baguette` stdout for structured `{"ok":false,"error":...}` failures (typically
+/// emitted alongside exit code `3`) and surface actionable error details.
+pub fn parse_baguette_result(stdout: &str, display_cmd: &str) -> Result<String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if let Some(val) = try_parse_json_object(trimmed)
+        && val.get("ok").and_then(Value::as_bool) == Some(false)
+    {
+        return Err(IosmuxError::CommandFailed {
+            cmd: display_cmd.to_string(),
+            stderr: extract_baguette_error_detail(&val),
+        });
+    }
+    Ok(stdout.to_string())
+}
+
+/// Parse a single NDJSON response line emitted by `baguette input --udid <udid>`.
+pub fn parse_baguette_ndjson_response(line: &str, display_cmd: &str) -> Result<Value> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err(IosmuxError::Parse {
+            context: display_cmd.to_string(),
+            detail: "empty NDJSON response line from baguette input".into(),
+        });
+    }
+    let val: Value = serde_json::from_str(trimmed).map_err(|e| IosmuxError::Parse {
+        context: display_cmd.to_string(),
+        detail: format!("invalid JSON from baguette input: {e}"),
+    })?;
+    if val.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(IosmuxError::CommandFailed {
+            cmd: display_cmd.to_string(),
+            stderr: extract_baguette_error_detail(&val),
+        });
+    }
+    Ok(val)
+}
+
+pub(crate) fn enrich_baguette_command_error(err: IosmuxError, display_cmd: &str) -> IosmuxError {
+    match err {
+        IosmuxError::CommandFailed { cmd, stderr } => {
+            if let Err(parsed) = parse_baguette_result(&stderr, display_cmd) {
+                return parsed;
+            }
+            IosmuxError::CommandFailed { cmd, stderr }
+        }
+        other => other,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UiOp<'a> {
@@ -127,7 +446,7 @@ pub(crate) fn build_backend_command(
                 .unwrap_or("agent-device");
             (cmd.to_string(), !is_prebound_wrapper(cmd, transport))
         }
-        SimBackend::Baguette => ("baguette".to_string(), true),
+        SimBackend::Baguette => ("baguette".to_string(), false),
         SimBackend::SimUse => ("sim-use".to_string(), false),
         SimBackend::Axe => ("axe".to_string(), false),
     };
@@ -143,6 +462,7 @@ pub(crate) fn build_backend_command(
             UiOp::Open(bundle_id) => {
                 args.push("open".into());
                 args.push((*bundle_id).to_string());
+                args.push("--no-snapshot".into());
             }
             UiOp::Snapshot => {
                 args.push("snapshot".into());
@@ -198,64 +518,126 @@ pub(crate) fn build_backend_command(
                 args.push((*mode).to_string());
             }
         },
-        SimBackend::Baguette => match op {
-            UiOp::Open(bundle_id) => {
-                args.push("open".into());
-                args.push((*bundle_id).to_string());
-            }
-            UiOp::Snapshot => {
-                args.push("snapshot".into());
-                args.push("--json".into());
-            }
-            UiOp::Screenshot(path) => {
-                args.push("screenshot".into());
-                args.push((*path).to_string());
-            }
-            UiOp::Tap { x, y } => {
-                args.push("tap".into());
-                args.push(x.clone());
-                args.push(y.clone());
-            }
-            UiOp::PressRef(ref_id) => {
-                args.push("tap".into());
-                args.push((*ref_id).to_string());
-            }
-            UiOp::LongPressPoint { x, y, duration_ms } => {
-                args.push("longpress".into());
-                args.push(x.clone());
-                args.push(y.clone());
-                if *duration_ms > 0 {
-                    args.push(duration_ms.to_string());
+        SimBackend::Baguette => {
+            // Verified `baguette` v0.6.1 CLI syntax: subcommand first, `--udid <UDID>` after.
+            let (bw, bh) = baguette_viewport_dims(viewport);
+            let w_str = format_viewport_dim(bw);
+            let h_str = format_viewport_dim(bh);
+            let push_udid = |args: &mut Vec<String>| {
+                if let Some(u) = udid_clean {
+                    args.push("--udid".into());
+                    args.push(u.to_string());
+                }
+            };
+            match op {
+                UiOp::Open(bundle_id) => {
+                    args.push("launch".into());
+                    push_udid(&mut args);
+                    args.push("--bundle-id".into());
+                    args.push((*bundle_id).to_string());
+                }
+                UiOp::Snapshot => {
+                    args.push("describe-ui".into());
+                    push_udid(&mut args);
+                }
+                UiOp::Screenshot(path) => {
+                    args.push("screenshot".into());
+                    push_udid(&mut args);
+                    args.push("--output".into());
+                    args.push((*path).to_string());
+                }
+                UiOp::Tap { x, y } => {
+                    args.push("tap".into());
+                    push_udid(&mut args);
+                    args.push("--x".into());
+                    args.push(x.clone());
+                    args.push("--y".into());
+                    args.push(y.clone());
+                    args.push("--width".into());
+                    args.push(w_str);
+                    args.push("--height".into());
+                    args.push(h_str);
+                }
+                UiOp::PressRef(ref_id) => {
+                    args.push("tap".into());
+                    push_udid(&mut args);
+                    args.push("--label".into());
+                    args.push((*ref_id).to_string());
+                }
+                UiOp::LongPressPoint { x, y, duration_ms } => {
+                    args.push("tap".into());
+                    push_udid(&mut args);
+                    args.push("--x".into());
+                    args.push(x.clone());
+                    args.push("--y".into());
+                    args.push(y.clone());
+                    args.push("--width".into());
+                    args.push(w_str);
+                    args.push("--height".into());
+                    args.push(h_str);
+                    let secs = ((*duration_ms).max(100) as f64) / 1000.0;
+                    args.push("--duration".into());
+                    args.push(format!("{secs:.2}"));
+                }
+                UiOp::LongPressRef {
+                    ref_id,
+                    duration_ms,
+                } => {
+                    args.push("tap".into());
+                    push_udid(&mut args);
+                    args.push("--label".into());
+                    args.push((*ref_id).to_string());
+                    let secs = ((*duration_ms).max(100) as f64) / 1000.0;
+                    args.push("--duration".into());
+                    args.push(format!("{secs:.2}"));
+                }
+                UiOp::Scroll { dir, distance } => {
+                    let (sx, sy, ex, ey) = axe_scroll_swipe_coords(dir, distance, bw, bh);
+                    args.push("swipe".into());
+                    push_udid(&mut args);
+                    args.push("--x1".into());
+                    args.push(format!("{sx:.1}"));
+                    args.push("--y1".into());
+                    args.push(format!("{sy:.1}"));
+                    args.push("--x2".into());
+                    args.push(format!("{ex:.1}"));
+                    args.push("--y2".into());
+                    args.push(format!("{ey:.1}"));
+                    args.push("--width".into());
+                    args.push(w_str);
+                    args.push("--height".into());
+                    args.push(h_str);
+                    args.push("--duration".into());
+                    args.push("0.25".into());
+                }
+                UiOp::TypeText(text) => {
+                    args.push("type".into());
+                    push_udid(&mut args);
+                    args.push("--text".into());
+                    args.push((*text).to_string());
+                }
+                UiOp::PressKey(key) => match baguette_key_dispatch(key) {
+                    BaguetteKeyDispatch::Press(button) => {
+                        args.push("press".into());
+                        push_udid(&mut args);
+                        args.push("--button".into());
+                        args.push(button);
+                    }
+                    BaguetteKeyDispatch::Key(code) => {
+                        args.push("key".into());
+                        push_udid(&mut args);
+                        args.push("--code".into());
+                        args.push(code);
+                    }
+                },
+                UiOp::SetAppearance(mode) => {
+                    args.push("interface".into());
+                    push_udid(&mut args);
+                    args.push("appearance".into());
+                    args.push((*mode).to_string());
                 }
             }
-            UiOp::LongPressRef {
-                ref_id,
-                duration_ms,
-            } => {
-                args.push("longpress".into());
-                args.push((*ref_id).to_string());
-                if *duration_ms > 0 {
-                    args.push(duration_ms.to_string());
-                }
-            }
-            UiOp::Scroll { dir, distance } => {
-                args.push("scroll".into());
-                args.push((*dir).to_string());
-                args.push(distance.clone());
-            }
-            UiOp::TypeText(text) => {
-                args.push("type".into());
-                args.push((*text).to_string());
-            }
-            UiOp::PressKey(key) => {
-                args.push("key".into());
-                args.push(canonical_key_name(key).to_string());
-            }
-            UiOp::SetAppearance(mode) => {
-                args.push("appearance".into());
-                args.push((*mode).to_string());
-            }
-        },
+        }
         SimBackend::SimUse => {
             // `sim-use` uses Swift ArgumentParser: subcommand first, `--device <UDID>` after.
             match op {
@@ -499,7 +881,9 @@ pub(crate) fn build_backend_command(
                     }
                 },
                 UiOp::SetAppearance(mode) => {
-                    args.push("appearance".into());
+                    args.push("settings".into());
+                    args.push("set".into());
+                    args.push("--appearance".into());
                     args.push((*mode).to_string());
                 }
             }
@@ -745,7 +1129,7 @@ mod tests {
         assert_eq!(bin, "/tmp/t3-device-open-bound-sim");
         assert_eq!(args, vec!["press", "120.0", "340.5"]);
 
-        // Baguette backend dispatches to `baguette` with --udid
+        // Baguette v0.6.1 backend dispatches `swipe --udid <U> --x1 ... --width ... --height ... --duration 0.25`
         let (bin, args) = build_backend_command(
             SimBackend::Baguette,
             Some("agent-device"),
@@ -758,16 +1142,21 @@ mod tests {
             },
         );
         assert_eq!(bin, "baguette");
+        assert_eq!(args[0], "swipe");
         assert_eq!(
-            args,
-            vec![
-                "--udid",
-                "11111111-2222-3333-4444-555555555555",
-                "scroll",
-                "down",
-                "1.00"
-            ]
+            &args[1..3],
+            &["--udid", "11111111-2222-3333-4444-555555555555"]
         );
+        assert!(args.contains(&"--x1".to_string()));
+        assert!(args.contains(&"--y1".to_string()));
+        assert!(args.contains(&"--x2".to_string()));
+        assert!(args.contains(&"--y2".to_string()));
+        assert!(args.contains(&"--width".to_string()));
+        assert!(args.contains(&"402".to_string()));
+        assert!(args.contains(&"--height".to_string()));
+        assert!(args.contains(&"874".to_string()));
+        assert!(args.contains(&"--duration".to_string()));
+        assert!(args.contains(&"0.25".to_string()));
 
         // SimUse backend places subcommand first and `--device <UDID>` after (ArgumentParser CLI)
         let (bin, args) = build_backend_command(
@@ -1064,6 +1453,395 @@ mod tests {
         assert!(
             ipad_scroll_args.contains(&"516.0".to_string()),
             "expected iPad center x=516.0 in {ipad_scroll_args:?}"
+        );
+    }
+
+    #[test]
+    fn baguette_v061_cli_commands_and_axe_and_agent_device_upgrades() {
+        let udid = Some("11111111-2222-3333-4444-555555555555");
+
+        // launch
+        let (bin, args) = build_backend_command(
+            SimBackend::Baguette,
+            None,
+            udid,
+            HostTransport::Ssh,
+            (402.0, 874.0),
+            &UiOp::Open("com.apple.Preferences"),
+        );
+        assert_eq!(bin, "baguette");
+        assert_eq!(
+            args,
+            vec![
+                "launch",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555",
+                "--bundle-id",
+                "com.apple.Preferences"
+            ]
+        );
+
+        // describe-ui
+        let (_, args) = build_backend_command(
+            SimBackend::Baguette,
+            None,
+            udid,
+            HostTransport::Ssh,
+            (402.0, 874.0),
+            &UiOp::Snapshot,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "describe-ui",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555"
+            ]
+        );
+
+        // tap with viewport fallback (0, 0) -> 393 x 852
+        let (_, args) = build_backend_command(
+            SimBackend::Baguette,
+            None,
+            udid,
+            HostTransport::Local,
+            (0.0, 0.0),
+            &UiOp::Tap {
+                x: "120.5".into(),
+                y: "240.0".into(),
+            },
+        );
+        assert_eq!(
+            args,
+            vec![
+                "tap",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555",
+                "--x",
+                "120.5",
+                "--y",
+                "240.0",
+                "--width",
+                "393",
+                "--height",
+                "852"
+            ]
+        );
+
+        // long-press uses tap --duration <sec>
+        let (_, args) = build_backend_command(
+            SimBackend::Baguette,
+            None,
+            udid,
+            HostTransport::Local,
+            (402.0, 874.0),
+            &UiOp::LongPressPoint {
+                x: "100.0".into(),
+                y: "200.0".into(),
+                duration_ms: 850,
+            },
+        );
+        assert_eq!(
+            args,
+            vec![
+                "tap",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555",
+                "--x",
+                "100.0",
+                "--y",
+                "200.0",
+                "--width",
+                "402",
+                "--height",
+                "874",
+                "--duration",
+                "0.85"
+            ]
+        );
+
+        // type
+        let (_, args) = build_backend_command(
+            SimBackend::Baguette,
+            None,
+            udid,
+            HostTransport::Local,
+            (402.0, 874.0),
+            &UiOp::TypeText("hello world"),
+        );
+        assert_eq!(
+            args,
+            vec![
+                "type",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555",
+                "--text",
+                "hello world"
+            ]
+        );
+
+        // key vs press
+        let (_, enter_args) = build_backend_command(
+            SimBackend::Baguette,
+            None,
+            udid,
+            HostTransport::Local,
+            (402.0, 874.0),
+            &UiOp::PressKey(&KeyAction::Enter),
+        );
+        assert_eq!(
+            enter_args,
+            vec![
+                "key",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555",
+                "--code",
+                "40"
+            ]
+        );
+
+        let (_, home_args) = build_backend_command(
+            SimBackend::Baguette,
+            None,
+            udid,
+            HostTransport::Local,
+            (402.0, 874.0),
+            &UiOp::PressKey(&KeyAction::Home),
+        );
+        assert_eq!(
+            home_args,
+            vec![
+                "press",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555",
+                "--button",
+                "home"
+            ]
+        );
+
+        let lock_key = KeyAction::Named("lock".into());
+        let (_, lock_args) = build_backend_command(
+            SimBackend::Baguette,
+            None,
+            udid,
+            HostTransport::Local,
+            (402.0, 874.0),
+            &UiOp::PressKey(&lock_key),
+        );
+        assert_eq!(
+            lock_args,
+            vec![
+                "press",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555",
+                "--button",
+                "lock"
+            ]
+        );
+
+        // screenshot
+        let (_, shot_args) = build_backend_command(
+            SimBackend::Baguette,
+            None,
+            udid,
+            HostTransport::Local,
+            (402.0, 874.0),
+            &UiOp::Screenshot("/tmp/shot.png"),
+        );
+        assert_eq!(
+            shot_args,
+            vec![
+                "screenshot",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555",
+                "--output",
+                "/tmp/shot.png"
+            ]
+        );
+
+        // interface appearance
+        let (_, app_args) = build_backend_command(
+            SimBackend::Baguette,
+            None,
+            udid,
+            HostTransport::Local,
+            (402.0, 874.0),
+            &UiOp::SetAppearance("dark"),
+        );
+        assert_eq!(
+            app_args,
+            vec![
+                "interface",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555",
+                "appearance",
+                "dark"
+            ]
+        );
+
+        // AXe v2.3.0 settings set --appearance
+        let (axe_bin, axe_app_args) = build_backend_command(
+            SimBackend::Axe,
+            None,
+            udid,
+            HostTransport::Ssh,
+            (402.0, 874.0),
+            &UiOp::SetAppearance("dark"),
+        );
+        assert_eq!(axe_bin, "axe");
+        assert_eq!(
+            axe_app_args,
+            vec![
+                "settings",
+                "set",
+                "--appearance",
+                "dark",
+                "--udid",
+                "11111111-2222-3333-4444-555555555555"
+            ]
+        );
+
+        // AgentDevice v0.22.14 open appends --no-snapshot
+        let (ad_bin, ad_open_args) = build_backend_command(
+            SimBackend::AgentDevice,
+            Some("agent-device"),
+            udid,
+            HostTransport::Ssh,
+            (402.0, 874.0),
+            &UiOp::Open("com.apple.Preferences"),
+        );
+        assert_eq!(ad_bin, "agent-device");
+        assert_eq!(
+            ad_open_args,
+            vec![
+                "--udid",
+                "11111111-2222-3333-4444-555555555555",
+                "open",
+                "com.apple.Preferences",
+                "--no-snapshot"
+            ]
+        );
+    }
+
+    #[test]
+    fn baguette_error_parsing_and_ndjson_pipe_protocol() {
+        // String error envelope
+        let err1 = parse_baguette_result(
+            r#"{"ok":false,"error":"simulator UDID not booted"}"#,
+            "baguette tap",
+        )
+        .unwrap_err();
+        assert!(err1.to_string().contains("simulator UDID not booted"));
+
+        // Structured object error envelope with code/message/hint
+        let err2 = parse_baguette_result(
+            r#"{"ok":false,"error":{"code":"DEVICE_NOT_BOOTED","message":"device is Shutdown","hint":"boot with simctl boot"}}"#,
+            "baguette describe-ui",
+        )
+        .unwrap_err();
+        let msg2 = err2.to_string();
+        assert!(msg2.contains("[DEVICE_NOT_BOOTED]"));
+        assert!(msg2.contains("device is Shutdown"));
+        assert!(msg2.contains("boot with simctl boot"));
+
+        // Enriching CommandFailed stderr containing stdout JSON from exit code 3
+        let raw_cmd_err = IosmuxError::CommandFailed {
+            cmd: "baguette tap".into(),
+            stderr: r#"exit 3 | stdout: {"ok":false,"error":{"code":"BAD_COORD","message":"x out of bounds"}}"#.into(),
+        };
+        let enriched = enrich_baguette_command_error(raw_cmd_err, "baguette tap");
+        assert!(enriched.to_string().contains("[BAD_COORD]"));
+        assert!(enriched.to_string().contains("x out of bounds"));
+
+        // Success payloads pass through untouched
+        let ok_out = parse_baguette_result(r#"{"ok":true,"nodes":[]}"#, "baguette").unwrap();
+        assert!(ok_out.contains("\"ok\":true"));
+
+        // Persistent NDJSON input pipe args & payloads
+        assert_eq!(
+            build_baguette_input_pipe_args(Some("UDID-1")),
+            vec!["input", "--udid", "UDID-1"]
+        );
+        assert_eq!(build_baguette_input_pipe_args(None), vec!["input"]);
+
+        let batch = format_baguette_ndjson_batch(&[
+            BaguetteInputCommand::Tap {
+                x: 100.0,
+                y: 200.0,
+                width: 0.0,
+                height: 0.0,
+                duration: Some(0.5),
+            },
+            BaguetteInputCommand::Swipe {
+                x1: 200.0,
+                y1: 600.0,
+                x2: 200.0,
+                y2: 200.0,
+                width: 402.0,
+                height: 874.0,
+                duration: 0.25,
+            },
+            BaguetteInputCommand::TypeText {
+                text: "line1\nline2".into(),
+            },
+            BaguetteInputCommand::Key { code: 40 },
+            BaguetteInputCommand::Press {
+                button: "home".into(),
+            },
+        ])
+        .unwrap();
+        let lines: Vec<&str> = batch.lines().collect();
+        assert_eq!(lines.len(), 5);
+        let tap_v: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(tap_v["cmd"], "tap");
+        assert_eq!(tap_v["width"], 393.0);
+        assert_eq!(tap_v["height"], 852.0);
+        assert_eq!(tap_v["duration"], 0.5);
+
+        let swipe_v: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(swipe_v["cmd"], "swipe");
+        assert_eq!(swipe_v["x1"], 200.0);
+        assert_eq!(swipe_v["y2"], 200.0);
+
+        let type_v: Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(type_v["cmd"], "type");
+        assert_eq!(type_v["text"], "line1\nline2");
+
+        let key_v: Value = serde_json::from_str(lines[3]).unwrap();
+        assert_eq!(key_v["cmd"], "key");
+        assert_eq!(key_v["code"], 40);
+
+        let press_v: Value = serde_json::from_str(lines[4]).unwrap();
+        assert_eq!(press_v["cmd"], "press");
+        assert_eq!(press_v["button"], "home");
+
+        // NDJSON response parsing
+        let ok_resp =
+            parse_baguette_ndjson_response(r#"{"ok":true,"seq":1}"#, "baguette input").unwrap();
+        assert_eq!(ok_resp["seq"], 1);
+        let err_resp = parse_baguette_ndjson_response(
+            r#"{"ok":false,"error":"pipe closed"}"#,
+            "baguette input",
+        )
+        .unwrap_err();
+        assert!(err_resp.to_string().contains("pipe closed"));
+
+        // Invalid inputs rejected
+        assert!(
+            format_baguette_ndjson_command(&BaguetteInputCommand::Press {
+                button: "   ".into(),
+            })
+            .is_err()
+        );
+        assert!(
+            format_baguette_ndjson_command(&BaguetteInputCommand::Tap {
+                x: f32::NAN,
+                y: 10.0,
+                width: 393.0,
+                height: 852.0,
+                duration: None,
+            })
+            .is_err()
         );
     }
 }

@@ -14,8 +14,10 @@ use iosmux_core::{
     IosDriver, IosmuxConfig, LeaseManager, RgbFrame, ShrinkOptions, VisualDiffOptions,
     build_xctest_command, compare_rgb_frames, export_maestro_yaml, import_maestro_yaml,
     load_flow_file, parse_xctest_counts, plan_xctest_shards, render_flow_toml, render_som_overlay,
-    shrink_flow_on_driver, simbox_diff, simbox_doctor, simbox_exec, simbox_fork, simbox_setup,
-    simbox_snap, simbox_start, simbox_status, simbox_stop, simbox_verify,
+    shrink_flow_on_driver, simbox_bisect, simbox_chaos, simbox_diff, simbox_doctor, simbox_driver,
+    simbox_equiv, simbox_exec, simbox_fork_digest, simbox_play, simbox_recover_staging,
+    simbox_setup, simbox_shrink, simbox_snap_world, simbox_start, simbox_status, simbox_stop,
+    simbox_verify_with_options,
 };
 use iosmux_driver_sim::run_host_shell_with_timeout_secs;
 use serde_json::{Value, json};
@@ -484,13 +486,63 @@ pub async fn cmd_simbox(bin: Option<String>, action: SimboxAction, json_mode: bo
             ignore_load_limit,
         } => simbox_start(bin.as_deref(), &device, timeout, ignore_load_limit).await?,
         SimboxAction::Stop { device } => simbox_stop(bin.as_deref(), &device).await?,
-        SimboxAction::Snap { dir, out } => simbox_snap(bin.as_deref(), &dir, &out).await?,
-        SimboxAction::Fork { world, out } => simbox_fork(bin.as_deref(), &world, &out).await?,
-        SimboxAction::Verify { spec, world } => {
-            simbox_verify(bin.as_deref(), &spec, &world).await?
+        SimboxAction::Snap { dir, epoch_ms } => {
+            simbox_snap_world(bin.as_deref(), &dir, epoch_ms).await?
+        }
+        SimboxAction::Fork { digest, label } => {
+            simbox_fork_digest(bin.as_deref(), &digest, label.as_deref()).await?
+        }
+        SimboxAction::Verify {
+            spec,
+            world,
+            before,
+            spec_sha256,
+        } => {
+            simbox_verify_with_options(
+                bin.as_deref(),
+                &spec,
+                &world,
+                before.as_deref(),
+                spec_sha256.as_deref(),
+            )
+            .await?
         }
         SimboxAction::Diff { world_a, world_b } => {
             simbox_diff(bin.as_deref(), &world_a, &world_b).await?
+        }
+        SimboxAction::Chaos {
+            world,
+            profile,
+            args,
+        } => simbox_chaos(bin.as_deref(), &world, profile.as_deref(), &args).await?,
+        SimboxAction::Equiv {
+            world_a,
+            world_b,
+            spec,
+            args,
+        } => simbox_equiv(bin.as_deref(), &world_a, &world_b, spec.as_deref(), &args).await?,
+        SimboxAction::Shrink {
+            spec,
+            world,
+            trace,
+            args,
+        } => simbox_shrink(bin.as_deref(), &spec, &world, trace.as_deref(), &args).await?,
+        SimboxAction::Bisect {
+            spec,
+            good,
+            bad,
+            args,
+        } => simbox_bisect(bin.as_deref(), &spec, &good, &bad, &args).await?,
+        SimboxAction::RecoverStaging { dry_run, args } => {
+            simbox_recover_staging(bin.as_deref(), dry_run, &args).await?
+        }
+        SimboxAction::Play {
+            trace_or_script,
+            device,
+            args,
+        } => simbox_play(bin.as_deref(), &trace_or_script, device.as_deref(), &args).await?,
+        SimboxAction::Driver { action, args } => {
+            simbox_driver(bin.as_deref(), &action, &args).await?
         }
         SimboxAction::Raw {
             ignore_load_limit,

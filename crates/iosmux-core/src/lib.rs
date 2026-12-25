@@ -38,9 +38,9 @@ pub mod xctest;
 
 pub use artifact::{
     ArtifactPipelineReport, LaneCompatibility, MachoAnalysis, ProvisioningProfileInfo,
-    ResignOptions, ResignResult, analyze_macho_bytes, analyze_macho_file,
-    inspect_artifact_for_lanes, pack_app_to_ipa, parse_mobileprovision_bytes, resign_artifact,
-    unpack_ipa_to_app,
+    ResignOptions, ResignResult, SignBackend, analyze_macho_bytes, analyze_macho_file,
+    build_rxc_sign_args, inspect_artifact_for_lanes, pack_app_to_ipa, parse_mobileprovision_bytes,
+    resign_artifact, resign_artifact_with_backend, unpack_ipa_to_app,
 };
 pub use audit::{AuditSeverity, AxAuditIssue, AxAuditReport, audit_ax_snapshot};
 pub use config::{
@@ -64,13 +64,15 @@ pub use diff::{
 };
 pub use driver::IosDriver;
 pub use ecosystem::{
-    EcosystemCategory, EcosystemFixAction, EcosystemFixExecution, EcosystemReport,
-    EcosystemToolProbe, EcosystemToolSpec, ExternalToolOutput, SpawnedProcessInfo,
-    apply_ecosystem_installs, build_peek_command, build_prefire_command, build_serve_sim_command,
-    build_simless_command, build_tapflow_command, build_webkit_proxy_command,
-    build_xcode_mcp_preview_command, ecosystem_catalog, find_binary_in_path,
-    plan_ecosystem_installs, preview_tier_info, probe_ecosystem, probe_ecosystem_multi_host,
-    probe_http_get_text, run_argent, run_command_vec, run_xtool, spawn_background_command,
+    DEFAULT_TAPFLOW_PORT, EcosystemCategory, EcosystemFixAction, EcosystemFixExecution,
+    EcosystemReport, EcosystemToolProbe, EcosystemToolSpec, ExternalToolOutput,
+    MIN_SAFE_MITMPROXY_VERSION, SpawnedProcessInfo, apply_ecosystem_installs, build_peek_command,
+    build_prefire_command, build_serve_sim_command, build_simless_command, build_tapflow_command,
+    build_webkit_proxy_command, build_xcode_mcp_preview_command,
+    build_xcode_mcp_preview_command_v2, ecosystem_catalog, find_binary_in_path,
+    mitmproxy_version_warning, parse_mitmproxy_version, plan_ecosystem_installs, preview_tier_info,
+    probe_ecosystem, probe_ecosystem_multi_host, probe_http_get_text, run_argent, run_command_vec,
+    run_xtool, spawn_background_command,
 };
 pub use error::{IosmuxError, Result};
 pub use flow::{
@@ -92,14 +94,16 @@ pub use preflight::{
     MIN_RECOMMENDED_INOTIFY_INSTANCES, MIN_RECOMMENDED_INOTIFY_WATCHES, PreflightCategory,
     PreflightCheck, PreflightSeverity, PreflightStatus, RunningX86SimProcess,
     STUCK_X86SIM_BOOT_SECS, TARGET_INOTIFY_INSTANCES, X86SimScopeInspection,
+    check_macos_coresimulator_permissions, check_mitmdump_version, check_xtool_rsvg_convert,
     collect_local_preflight_probe, compute_process_age_secs, evaluate_host_preflight,
-    extract_x86sim_version_from_argv0, parse_linux_swaps, parse_x86sim_proc_cmdline,
-    parse_x86sim_scope_pid, probe_host_preflight, scan_running_x86sim_processes,
-    scan_x86sim_systemd_scopes,
+    extract_x86sim_version_from_argv0, format_stale_jetsam_mark_diagnostic, parse_linux_swaps,
+    parse_x86sim_proc_cmdline, parse_x86sim_scope_pid, probe_host_preflight,
+    scan_running_x86sim_processes, scan_x86sim_systemd_scopes, should_warn_stale_jetsam_marks,
 };
 pub use proxy::{
-    ProxyMockRule, ProxySession, ProxyStartSpec, generate_mitm_addon_py, list_proxy_sidecars,
-    load_mock_rules_file, start_proxy_sidecar, stop_proxy_sidecar,
+    ProxyMockRule, ProxySession, ProxyStartSpec, build_mitmdump_args, generate_mitm_addon_py,
+    generate_mitm_addon_py_with_options, list_proxy_sidecars, load_mock_rules_file,
+    start_proxy_sidecar, stop_proxy_sidecar,
 };
 pub use remote_lock::{
     DEFAULT_REMOTE_HEARTBEAT_INTERVAL_SECS, DEFAULT_REMOTE_LEASE_TTL_SECS,
@@ -131,8 +135,9 @@ pub use shell::{
 pub use ship::{
     ArchiveOptions, ArchiveReport, ShipDestination, ShipHostLockInfo, ShipLockPhase, ShipOptions,
     ShipReport, ShipStageResult, build_archive_command, build_export_archive_command,
-    build_testflight_upload_command, build_usb_install_command, run_archive_pipeline,
-    run_ship_pipeline, run_ship_pipeline_with_lease_manager,
+    build_testflight_upload_command, build_usb_install_command,
+    build_usb_install_command_with_lookup, run_archive_pipeline, run_ship_pipeline,
+    run_ship_pipeline_with_lease_manager,
 };
 pub use shrink::{
     ShrinkOptions, ShrinkReport, ddmin_indices, shrink_flow_on_driver, shrink_flow_with_predicate,
@@ -140,14 +145,20 @@ pub use shrink::{
 pub use sim_guard::{
     DEFAULT_MIN_FREE_RAM_PCT, DaemonLogDiagnosis, DaemonMissingFinding, DyldCacheHealth,
     DyldCacheStatus, HostMemorySnapshot, MACOS_DYLD_CACHE_PROBE_SHELL, MACOS_MEMORY_PROBE_SHELL,
-    MemoryGateResult, analyze_dyld_shared_cache_probe, diagnose_disabled_daemon_logs,
-    evaluate_memory_gate, parse_linux_meminfo, parse_macos_memory_probe, read_local_linux_memory,
+    MemoryGateResult, SimslimAutoReport, SimslimAutoWakeup, analyze_dyld_shared_cache_probe,
+    build_macos_dyld_cache_probe_shell, build_simslim_auto_report_command,
+    diagnose_disabled_daemon_logs, evaluate_memory_gate, parse_linux_meminfo,
+    parse_macos_memory_probe, parse_simslim_auto_report, read_local_linux_memory,
 };
 pub use simbox::{
-    SimboxCommandResult, build_setup_args, build_simbox_env, build_simbox_env_for_version,
-    extract_json_tolerant, resolve_simbox_bin, simbox_diff, simbox_doctor, simbox_exec,
-    simbox_fork, simbox_setup, simbox_snap, simbox_start, simbox_status, simbox_stop,
-    simbox_verify,
+    SimboxCommandResult, build_bisect_args, build_chaos_args, build_driver_args, build_equiv_args,
+    build_fork_args, build_play_args, build_recover_staging_args, build_setup_args,
+    build_shrink_args, build_simbox_env, build_simbox_env_for_version, build_snap_args,
+    build_verify_args, extract_json_tolerant, resolve_simbox_bin, simbox_bisect, simbox_chaos,
+    simbox_diff, simbox_doctor, simbox_driver, simbox_equiv, simbox_exec, simbox_fork,
+    simbox_fork_digest, simbox_play, simbox_recover_staging, simbox_setup, simbox_shrink,
+    simbox_snap, simbox_snap_world, simbox_start, simbox_status, simbox_stop, simbox_verify,
+    simbox_verify_with_options,
 };
 pub use som::{downscale_rgb, render_som_overlay};
 pub use telemetry::{TelemetrySnapshot, capture_telemetry_snapshot, extract_http_error_count};
@@ -173,8 +184,9 @@ pub use vision::{
     format_dhash, hamming_distance, srgb_relative_luminance,
 };
 pub use x86sim_version::{
-    PIDNS_JITCACHE_FIX_MIN_VERSION, X86SimVersion, detect_default_x86sim_version,
-    detect_x86sim_version_with_env, parse_x86sim_version, should_disable_shared_jitcache_autosave,
+    PIDNS_JITCACHE_FIX_MIN_VERSION, RECOMMENDED_MIN_VERSION, X86SimVersion,
+    detect_default_x86sim_version, detect_x86sim_version_with_env, parse_x86sim_version,
+    should_disable_shared_jitcache_autosave,
 };
 pub use xctest::{
     XctestShardReport, XctestShardSpec, build_xctest_command, parse_xctest_counts,

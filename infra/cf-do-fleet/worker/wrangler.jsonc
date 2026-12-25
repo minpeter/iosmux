@@ -4,7 +4,10 @@
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "iosmux-cf-do-fleet",
   "main": "src/worker-entry.ts",
-  "compatibility_date": "2026-04-01",
+  "compatibility_date": "2026-12-24",
+  // NOTE (Cloudflare Observability log billing, effective 2026-12-01):
+  // Container stdout/stderr logs are billed through Workers Observability. Keep burst container
+  // stdout concise (avoid debug/trace loops) or lower `head_sampling_rate` in high-volume fleets.
   "observability": {
     "enabled": true
   },
@@ -45,9 +48,11 @@
 
   // Optional Cloudflare Containers overflow runtime binding (priority-2 burst pool, $0 when sleeping).
   // Uses `scheduling_policy: "durable_object"` so `BurstSimulatorContainer` can dynamically pick
-  // `standard-3` (2 vCPU / 8 GiB / 16 GB) for warm-snapshot burst slots and `standard-4`
-  // (4 vCPU / 12 GiB / 20 GB) for snapshot/EPYC AOT builds, call `interceptOutboundHttp`, and
-  // call `snapshotContainer()` / restore `containerSnapshot: { id }`.
+  // `standard-3` (2 vCPU / 8 GiB / 16 GB) or larger custom profiles up to Cloudflare's 2026-12-21
+  // doubled limits (8 vCPU / 24576 MiB RAM / 40000 MB disk, disk-to-RAM ratio cap removed — e.g.
+  // `{"vcpu":2,"memoryMib":8192,"diskMb":24000}` for burst or `{"vcpu":8,"memoryMib":24576,"diskMb":40000}`
+  // for fast EPYC snapshot/AOT builds), call `interceptOutboundHttp`, and call `snapshotContainer()` /
+  // restore `containerSnapshot: { id }` (20 GB max snapshot payload, 30-day inactivity TTL).
   // `build_context: ".."` sets Docker build context to `infra/cf-do-fleet/` so
   // `COPY node-agent/src/agent.ts` and `COPY worker/containers/burst-sim/*` resolve cleanly.
   // Uncomment when enabling live container burst in an authorized Cloudflare account with Docker:
@@ -92,11 +97,14 @@
     // Leave unset by default so BurstSimulatorContainer auto-scales readiness timeout:
     // 15s local/volume, 60s when X86SIM_SNAPSHOT_ID is set, 180s for cold R2 hydration.
     // "BURST_READY_TIMEOUT_MS": "60000",
+    // Preset (`"standard-3"`) or JSON custom spec (e.g. `'{"vcpu":2,"memoryMib":8192,"diskMb":24000}'`).
     "BURST_INSTANCE_TYPE": "standard-3",
     "X86SIM_RUNTIME_R2_HOST": "runtime.r2",
     "X86SIM_BURST_DEVICE_NAME": "cf-warm",
     "X86SIM_BURST_TUNING": "1",
-    // Set to your Warm Snapshot v2 ID (produced by `scripts/build-cf-snapshot.py`) for fast ~1-42s restores:
+    // Set to your Warm Snapshot v2 ID (produced by `scripts/build-cf-snapshot.py`) for fast ~1-42s restores.
+    // IMPORTANT: CF Container snapshots have a 30-day inactivity TTL (reset on restore) and 20 GB max payload;
+    // run `scripts/build-cf-snapshot.py --audit-snapshots --ttl-warn-days 21` periodically during quiet months.
     // "X86SIM_SNAPSHOT_ID": "",
     // Keep `"false"` in steady-state production; enable temporarily only while staging R2 chunks / snapshots:
     "ALLOW_BURST_ADMIN": "false"

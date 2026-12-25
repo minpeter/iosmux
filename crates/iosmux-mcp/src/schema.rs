@@ -696,13 +696,18 @@ pub fn tool_schemas() -> Value {
                                     "additionalProperties": { "type": "string" }
                                 },
                                 "body": { "type": "string" },
-                                "delay_ms": { "type": "integer", "minimum": 0, "maximum": 60000 }
+                                "delay_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
+                                "jitter_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
+                                "drop_probability": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                "reset_connection": { "type": "boolean", "default": false }
                             },
                             "required": ["url_pattern"],
                             "additionalProperties": false
                         }
                     },
-                    "record_flows_path": { "type": "string", "minLength": 1 }
+                    "record_flows_path": { "type": "string", "minLength": 1 },
+                    "hardump_path": { "type": "string", "minLength": 1 },
+                    "http3": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }
@@ -727,13 +732,31 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_simbox",
-            "description": "Run `simbox` deterministic world commands (`status`, `doctor`, `setup`, `start`, `stop`, `snap`, `fork`, `verify`, `diff`, `raw`).",
+            "description": "Run `simbox` v0.5.0 deterministic world commands (`status`, `doctor`, `setup`, `start`, `stop`, `snap`, `fork`, `verify`, `diff`, `chaos`, `equiv`, `shrink`, `bisect`, `recover_staging`, `play`, `driver`, `raw`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["status", "doctor", "setup", "start", "stop", "snap", "fork", "verify", "diff", "raw"],
+                        "enum": [
+                            "status",
+                            "doctor",
+                            "setup",
+                            "start",
+                            "stop",
+                            "snap",
+                            "fork",
+                            "verify",
+                            "diff",
+                            "chaos",
+                            "equiv",
+                            "shrink",
+                            "bisect",
+                            "recover_staging",
+                            "play",
+                            "driver",
+                            "raw"
+                        ],
                         "default": "status"
                     },
                     "bin": { "type": "string", "minLength": 1 },
@@ -745,10 +768,21 @@ pub fn tool_schemas() -> Value {
                     "timeout_secs": { "type": "integer", "minimum": 10, "maximum": 3600, "default": 360 },
                     "dir": { "type": "string", "minLength": 1 },
                     "out": { "type": "string", "minLength": 1 },
+                    "epoch_ms": { "type": "integer", "minimum": 0 },
+                    "label": { "type": "string", "minLength": 1 },
                     "world": { "type": "string", "minLength": 1 },
+                    "before": { "type": "string", "minLength": 1 },
                     "spec": { "type": "string", "minLength": 1 },
+                    "spec_sha256": { "type": "string", "minLength": 1 },
                     "world_a": { "type": "string", "minLength": 1 },
                     "world_b": { "type": "string", "minLength": 1 },
+                    "good_world": { "type": "string", "minLength": 1 },
+                    "bad_world": { "type": "string", "minLength": 1 },
+                    "trace": { "type": "string", "minLength": 1 },
+                    "driver_action": {
+                        "type": "string",
+                        "enum": ["probe", "devices", "capture", "restore", "reconcile"]
+                    },
                     "args": { "type": "array", "items": { "type": "string" } }
                 },
                 "additionalProperties": false
@@ -1014,7 +1048,7 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "up", "take", "release", "down", "ksm", "ephemeral_checkout", "ephemeral_checkin", "ephemeral_list", "ephemeral_gc"] },
+                    "action": { "type": "string", "enum": ["status", "up", "take", "release", "down", "ksm", "ephemeral_checkout", "ephemeral_checkin", "ephemeral_list", "ephemeral_gc", "ephemeral_evict_warm"] },
                     "pool": { "type": "string", "minLength": 1, "default": "default" },
                     "count": { "type": "integer", "minimum": 1, "maximum": 64, "default": 2 },
                     "preset": { "type": "string", "minLength": 1, "default": "fast" },
@@ -1033,7 +1067,11 @@ pub fn tool_schemas() -> Value {
                     "max_clones": { "type": "integer", "minimum": 1, "maximum": 64, "default": 4 },
                     "boot": { "type": "boolean", "default": false },
                     "force": { "type": "boolean", "default": false },
-                    "reconcile_orphans": { "type": "boolean", "default": false }
+                    "reconcile_orphans": { "type": "boolean", "default": false },
+                    "app_affinity": { "type": "string", "minLength": 1 },
+                    "warm_idle_secs": { "type": "integer", "minimum": 0, "maximum": 86400 },
+                    "installed_apps": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                    "max_evict": { "type": "integer", "minimum": 0, "maximum": 64 }
                 },
                 "required": ["action"],
                 "additionalProperties": false

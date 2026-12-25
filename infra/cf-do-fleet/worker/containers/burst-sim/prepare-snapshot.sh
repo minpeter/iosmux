@@ -16,6 +16,9 @@ FOREIGN_AOT_HASH="${FOREIGN_AOT_HASH:-}"
 AOT_UPDATE_BUDGET_MB="${AOT_UPDATE_BUDGET_MB:-0}"
 STOP_SIMULATORS="${STOP_SIMULATORS:-1}"
 UNMOUNT_RUNTIME="${UNMOUNT_RUNTIME:-1}"
+# Cloudflare Containers max snapshot payload ceiling (20 GB, 2026-12-21).
+MAX_SNAPSHOT_BYTES="${MAX_SNAPSHOT_BYTES:-20000000000}"
+ENFORCE_SNAPSHOT_SIZE_CAP="${ENFORCE_SNAPSHOT_SIZE_CAP:-1}"
 
 find_latest_app_dir() {
   local best=""
@@ -105,9 +108,10 @@ if [[ "${STOP_SIMULATORS}" == "1" ]]; then
 
     # Optional Stage-2 native CPU AOT pre-translation (e.g. AMD EPYC 9684X AVX-512)
     # bounded by `--budget <MB>` while SquashFS runtime is still mounted.
-    # Note: x86sim >= v0.19.1 (#850) packs ~1,718 libraries (~2.9 GB default vs ~2.5 GB / 115 libs
-    # in v0.19.0) into the first AOT image, so `--budget` cleanly bounds disk footprint on 16 GB
-    # `standard-3` microVMs while capturing the fuller library set.
+    # Note: x86sim >= v0.19.1 (#850) packs ~1,718 libraries (~2.9 GB default) into the first AOT
+    # image, and v0.20.0 bumps codegen ABI to 0x58 while making installed apps default to live JIT
+    # (#895, skipping 4.5 GB per-app AOT rewrites). `--budget` bounds disk footprint within the
+    # 16 GB `standard-3` disk and 20 GB Cloudflare Containers snapshot payload cap.
     if [[ "${AOT_UPDATE_BUDGET_MB}" =~ ^[1-9][0-9]*$ ]]; then
       AOT_WORKERS="$(nproc 2>/dev/null || echo 4)"
       echo "[prepare-snapshot] running native x86sim aot update --budget ${AOT_UPDATE_BUDGET_MB} --workers ${AOT_WORKERS}..." >&2
@@ -144,4 +148,17 @@ if [[ -d /tmp/xdg-10001 ]]; then
 fi
 
 sync
+
+# Guard against Cloudflare Containers' 20 GB max snapshot payload cap before snapshotContainer().
+if [[ "${MAX_SNAPSHOT_BYTES}" =~ ^[1-9][0-9]*$ ]]; then
+  USED_BYTES="$(df -B1 --output=used / 2>/dev/null | tail -n 1 | tr -dc '0-9' || true)"
+  if [[ -n "${USED_BYTES}" ]]; then
+    echo "[prepare-snapshot] rootfs used=${USED_BYTES} bytes (cap=${MAX_SNAPSHOT_BYTES} bytes)" >&2
+    if [[ "${ENFORCE_SNAPSHOT_SIZE_CAP}" == "1" ]] && (( USED_BYTES > MAX_SNAPSHOT_BYTES )); then
+      echo "[prepare-snapshot] ERROR: rootfs used (${USED_BYTES} B) exceeds Cloudflare 20 GB snapshot cap (${MAX_SNAPSHOT_BYTES} B)" >&2
+      exit 1
+    fi
+  fi
+fi
+
 echo "[prepare-snapshot] container ready for snapshotContainer()" >&2

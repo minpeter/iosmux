@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+use crate::ecosystem::find_binary_in_path;
 use crate::error::{IosmuxError, Result};
 use crate::inspect::{extract_zip_entry_bytes, parse_zip_central_directory};
 
@@ -102,6 +103,18 @@ pub struct ResignOptions {
     /// macOS `codesign` identity when using Apple codesign instead of `zsign`.
     pub codesign_identity: Option<String>,
     pub zsign_bin: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignBackend {
+    /// Automatically choose `codesign` (when `codesign_identity` is set), explicit `rxc`
+    /// (when `zsign_bin` ends in `rxc`), `zsign` (if on PATH), or pure-Rust `rxc sign app` fallback.
+    #[default]
+    Auto,
+    Codesign,
+    Rxc,
+    Zsign,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1030,128 +1043,40 @@ async fn copy_app_bundle(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Re-sign an `.ipa` or `.app` using `zsign` (cross-platform Linux/macOS) or macOS `codesign`.
-/// When using `codesign`, always signs the `.app` bundle BEFORE packing into an `.ipa` and
-/// honors `opts.output_path`. Never echoes `.p12` password in returned error messages.
-pub async fn resign_artifact(opts: &ResignOptions) -> Result<ResignResult> {
-    if let Some(ref ident) = opts.codesign_identity {
-        let out_is_ipa = opts
-            .output_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("ipa"));
-
-        if !opts.input_path.is_dir() {
-            // Input is an `.ipa`: unpack -> embed profile -> codesign `.app` -> pack to `output_path`
-            let stage = create_unique_private_stage_dir("iosmux-codesign")?;
-            let res = async {
-                let app_dir = unpack_ipa_to_app(&opts.input_path, &stage).await?;
-                if let Some(ref mp) = opts.mobileprovision_path {
-                    std::fs::copy(mp, app_dir.join("embedded.mobileprovision"))?;
-                }
-                let detail = run_codesign_app(ident, &app_dir).await?;
-                let packed = pack_app_to_ipa(&app_dir, &opts.output_path).await?;
-                Ok::<_, IosmuxError>((packed, detail))
-            }
-            .await;
-            let _ = std::fs::remove_dir_all(&stage);
-            let (packed, detail) = res?;
-            return Ok(ResignResult {
-                tool: "codesign".into(),
-                input_path: opts.input_path.display().to_string(),
-                output_path: packed.display().to_string(),
-                bundle_id_override: opts.bundle_id_override.clone(),
-                detail,
-            });
-        }
-
-        if out_is_ipa {
-            // Input is a `.app`, output is an `.ipa`: stage copy -> sign `.app` FIRST -> pack `.ipa`
-            let stage = create_unique_private_stage_dir("iosmux-codesign")?;
-            let app_name = opts
-                .input_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("App.app");
-            let staged_app = stage.join(app_name);
-            let res = async {
-                copy_app_bundle(&opts.input_path, &staged_app).await?;
-                if let Some(ref mp) = opts.mobileprovision_path {
-                    std::fs::copy(mp, staged_app.join("embedded.mobileprovision"))?;
-                }
-                let detail = run_codesign_app(ident, &staged_app).await?;
-                let packed = pack_app_to_ipa(&staged_app, &opts.output_path).await?;
-                Ok::<_, IosmuxError>((packed, detail))
-            }
-            .await;
-            let _ = std::fs::remove_dir_all(&stage);
-            let (packed, detail) = res?;
-            return Ok(ResignResult {
-                tool: "codesign".into(),
-                input_path: opts.input_path.display().to_string(),
-                output_path: packed.display().to_string(),
-                bundle_id_override: opts.bundle_id_override.clone(),
-                detail,
-            });
-        }
-
-        let target_app =
-            if !opts.output_path.as_os_str().is_empty() && opts.output_path != opts.input_path {
-                if opts.output_path.exists() {
-                    let _ = std::fs::remove_dir_all(&opts.output_path);
-                }
-                if let Some(parent) = opts.output_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                copy_app_bundle(&opts.input_path, &opts.output_path).await?;
-                opts.output_path.clone()
-            } else {
-                opts.input_path.clone()
-            };
-        if let Some(ref mp) = opts.mobileprovision_path {
-            std::fs::copy(mp, target_app.join("embedded.mobileprovision"))?;
-        }
-        let detail = run_codesign_app(ident, &target_app).await?;
-        return Ok(ResignResult {
-            tool: "codesign".into(),
-            input_path: opts.input_path.display().to_string(),
-            output_path: target_app.display().to_string(),
-            bundle_id_override: opts.bundle_id_override.clone(),
-            detail,
-        });
-    }
-
-    let zsign = opts.zsign_bin.as_deref().unwrap_or("zsign");
-    let mut args: Vec<String> = Vec::new();
+/// Build pure-Rust `rxc sign app` arguments (`software-mansion-labs/rxctools`).
+pub fn build_rxc_sign_args(opts: &ResignOptions) -> Vec<String> {
+    let mut args = vec!["sign".to_string(), "app".to_string()];
     if let Some(ref p12) = opts.p12_path {
-        args.push("-k".into());
+        args.push("--p12".into());
         args.push(p12.display().to_string());
     }
     if let Some(ref pw) = opts.p12_password {
-        args.push("-p".into());
+        args.push("--p12-password".into());
         args.push(pw.clone());
     }
     if let Some(ref mp) = opts.mobileprovision_path {
-        args.push("-m".into());
+        args.push("--provisioning-profile".into());
         args.push(mp.display().to_string());
     }
     if let Some(ref bid) = opts.bundle_id_override {
-        args.push("-b".into());
+        args.push("--bundle-id".into());
         args.push(bid.clone());
     }
     if let Some(ref bname) = opts.bundle_name_override {
-        args.push("-n".into());
+        args.push("--bundle-name".into());
         args.push(bname.clone());
     }
-    args.push("-o".into());
+    args.push("--output".into());
     args.push(opts.output_path.display().to_string());
     args.push(opts.input_path.display().to_string());
+    args
+}
 
+async fn run_rxc_sign(opts: &ResignOptions, rxc_bin: &str) -> Result<ResignResult> {
+    let args = build_rxc_sign_args(opts);
     let out = tokio::time::timeout(
         Duration::from_secs(180),
-        Command::new(zsign)
+        Command::new(rxc_bin)
             .args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1159,10 +1084,10 @@ pub async fn resign_artifact(opts: &ResignOptions) -> Result<ResignResult> {
     )
     .await
     .map_err(|_| IosmuxError::Timeout {
-        cmd: "zsign".into(),
+        cmd: "rxc sign app".into(),
         timeout_secs: 180,
     })?
-    .map_err(|e| IosmuxError::spawn_failed(zsign, e))?;
+    .map_err(|e| IosmuxError::spawn_failed(rxc_bin, e))?;
 
     let sanitize = |s: &str| -> String {
         if let Some(ref pw) = opts.p12_password
@@ -1176,7 +1101,7 @@ pub async fn resign_artifact(opts: &ResignOptions) -> Result<ResignResult> {
 
     if !out.status.success() {
         return Err(IosmuxError::command_failed_with_output(
-            "zsign [args redacted]",
+            "rxc sign app [args redacted]",
             out.status,
             &sanitize(&String::from_utf8_lossy(&out.stdout)),
             &sanitize(&String::from_utf8_lossy(&out.stderr)),
@@ -1184,12 +1109,226 @@ pub async fn resign_artifact(opts: &ResignOptions) -> Result<ResignResult> {
     }
 
     Ok(ResignResult {
-        tool: zsign.to_string(),
+        tool: rxc_bin.to_string(),
         input_path: opts.input_path.display().to_string(),
         output_path: opts.output_path.display().to_string(),
         bundle_id_override: opts.bundle_id_override.clone(),
         detail: sanitize(String::from_utf8_lossy(&out.stdout).trim()),
     })
+}
+
+/// Re-sign an `.ipa` or `.app` using the selected [`SignBackend`] (`codesign`, pure-Rust `rxc sign app`,
+/// or cross-platform `zsign`). Never echoes `.p12` passwords in returned errors or detail strings.
+pub async fn resign_artifact_with_backend(
+    opts: &ResignOptions,
+    backend: SignBackend,
+    rxc_bin: Option<&str>,
+) -> Result<ResignResult> {
+    let explicit_zsign_is_rxc = opts.zsign_bin.as_deref().is_some_and(|b| {
+        Path::new(b)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("rxc"))
+    });
+
+    let resolved_backend = match backend {
+        SignBackend::Auto => {
+            if opts.codesign_identity.is_some() {
+                SignBackend::Codesign
+            } else if explicit_zsign_is_rxc {
+                SignBackend::Rxc
+            } else if opts.zsign_bin.is_some() || find_binary_in_path("zsign").is_some() {
+                SignBackend::Zsign
+            } else if find_binary_in_path(rxc_bin.unwrap_or("rxc")).is_some() {
+                SignBackend::Rxc
+            } else {
+                SignBackend::Zsign
+            }
+        }
+        other => other,
+    };
+
+    match resolved_backend {
+        SignBackend::Codesign => {
+            let ident = opts.codesign_identity.as_deref().ok_or_else(|| {
+                IosmuxError::Config(
+                    "codesign backend requires `codesign_identity` to be set".into(),
+                )
+            })?;
+            let out_is_ipa = opts
+                .output_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ipa"));
+
+            if !opts.input_path.is_dir() {
+                let stage = create_unique_private_stage_dir("iosmux-codesign")?;
+                let res = async {
+                    let app_dir = unpack_ipa_to_app(&opts.input_path, &stage).await?;
+                    if let Some(ref mp) = opts.mobileprovision_path {
+                        std::fs::copy(mp, app_dir.join("embedded.mobileprovision"))?;
+                    }
+                    let detail = run_codesign_app(ident, &app_dir).await?;
+                    let packed = pack_app_to_ipa(&app_dir, &opts.output_path).await?;
+                    Ok::<_, IosmuxError>((packed, detail))
+                }
+                .await;
+                let _ = std::fs::remove_dir_all(&stage);
+                let (packed, detail) = res?;
+                return Ok(ResignResult {
+                    tool: "codesign".into(),
+                    input_path: opts.input_path.display().to_string(),
+                    output_path: packed.display().to_string(),
+                    bundle_id_override: opts.bundle_id_override.clone(),
+                    detail,
+                });
+            }
+
+            if out_is_ipa {
+                let stage = create_unique_private_stage_dir("iosmux-codesign")?;
+                let app_name = opts
+                    .input_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("App.app");
+                let staged_app = stage.join(app_name);
+                let res = async {
+                    copy_app_bundle(&opts.input_path, &staged_app).await?;
+                    if let Some(ref mp) = opts.mobileprovision_path {
+                        std::fs::copy(mp, staged_app.join("embedded.mobileprovision"))?;
+                    }
+                    let detail = run_codesign_app(ident, &staged_app).await?;
+                    let packed = pack_app_to_ipa(&staged_app, &opts.output_path).await?;
+                    Ok::<_, IosmuxError>((packed, detail))
+                }
+                .await;
+                let _ = std::fs::remove_dir_all(&stage);
+                let (packed, detail) = res?;
+                return Ok(ResignResult {
+                    tool: "codesign".into(),
+                    input_path: opts.input_path.display().to_string(),
+                    output_path: packed.display().to_string(),
+                    bundle_id_override: opts.bundle_id_override.clone(),
+                    detail,
+                });
+            }
+
+            let target_app = if !opts.output_path.as_os_str().is_empty()
+                && opts.output_path != opts.input_path
+            {
+                if opts.output_path.exists() {
+                    let _ = std::fs::remove_dir_all(&opts.output_path);
+                }
+                if let Some(parent) = opts.output_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                copy_app_bundle(&opts.input_path, &opts.output_path).await?;
+                opts.output_path.clone()
+            } else {
+                opts.input_path.clone()
+            };
+            if let Some(ref mp) = opts.mobileprovision_path {
+                std::fs::copy(mp, target_app.join("embedded.mobileprovision"))?;
+            }
+            let detail = run_codesign_app(ident, &target_app).await?;
+            Ok(ResignResult {
+                tool: "codesign".into(),
+                input_path: opts.input_path.display().to_string(),
+                output_path: target_app.display().to_string(),
+                bundle_id_override: opts.bundle_id_override.clone(),
+                detail,
+            })
+        }
+        SignBackend::Rxc => {
+            let bin = rxc_bin
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    explicit_zsign_is_rxc
+                        .then_some(opts.zsign_bin.as_deref())
+                        .flatten()
+                })
+                .unwrap_or("rxc");
+            run_rxc_sign(opts, bin).await
+        }
+        SignBackend::Zsign | SignBackend::Auto => {
+            let zsign = opts.zsign_bin.as_deref().unwrap_or("zsign");
+            let mut args: Vec<String> = Vec::new();
+            if let Some(ref p12) = opts.p12_path {
+                args.push("-k".into());
+                args.push(p12.display().to_string());
+            }
+            if let Some(ref pw) = opts.p12_password {
+                args.push("-p".into());
+                args.push(pw.clone());
+            }
+            if let Some(ref mp) = opts.mobileprovision_path {
+                args.push("-m".into());
+                args.push(mp.display().to_string());
+            }
+            if let Some(ref bid) = opts.bundle_id_override {
+                args.push("-b".into());
+                args.push(bid.clone());
+            }
+            if let Some(ref bname) = opts.bundle_name_override {
+                args.push("-n".into());
+                args.push(bname.clone());
+            }
+            args.push("-o".into());
+            args.push(opts.output_path.display().to_string());
+            args.push(opts.input_path.display().to_string());
+
+            let out = tokio::time::timeout(
+                Duration::from_secs(180),
+                Command::new(zsign)
+                    .args(&args)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output(),
+            )
+            .await
+            .map_err(|_| IosmuxError::Timeout {
+                cmd: "zsign".into(),
+                timeout_secs: 180,
+            })?
+            .map_err(|e| IosmuxError::spawn_failed(zsign, e))?;
+
+            let sanitize = |s: &str| -> String {
+                if let Some(ref pw) = opts.p12_password
+                    && !pw.is_empty()
+                {
+                    s.replace(pw, "[REDACTED]")
+                } else {
+                    s.to_string()
+                }
+            };
+
+            if !out.status.success() {
+                return Err(IosmuxError::command_failed_with_output(
+                    "zsign [args redacted]",
+                    out.status,
+                    &sanitize(&String::from_utf8_lossy(&out.stdout)),
+                    &sanitize(&String::from_utf8_lossy(&out.stderr)),
+                ));
+            }
+
+            Ok(ResignResult {
+                tool: zsign.to_string(),
+                input_path: opts.input_path.display().to_string(),
+                output_path: opts.output_path.display().to_string(),
+                bundle_id_override: opts.bundle_id_override.clone(),
+                detail: sanitize(String::from_utf8_lossy(&out.stdout).trim()),
+            })
+        }
+    }
+}
+
+/// Re-sign an `.ipa` or `.app` using `zsign` / `rxc sign app` (cross-platform Linux/macOS) or macOS `codesign`.
+/// When using `codesign`, always signs the `.app` bundle BEFORE packing into an `.ipa` and
+/// honors `opts.output_path`. Never echoes `.p12` password in returned error messages.
+pub async fn resign_artifact(opts: &ResignOptions) -> Result<ResignResult> {
+    resign_artifact_with_backend(opts, SignBackend::Auto, None).await
 }
 
 #[cfg(test)]
@@ -1524,5 +1663,78 @@ mod tests {
                 .compatible
         );
         let _ = std::fs::remove_file(&ipa_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rxc_sign_app_backend_builds_args_and_redacts_p12_password() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let opts = ResignOptions {
+            input_path: PathBuf::from("/tmp/in.ipa"),
+            output_path: PathBuf::from("/tmp/out.ipa"),
+            p12_path: Some(PathBuf::from("/tmp/cert.p12")),
+            p12_password: Some("ULTRA_SECRET_P12_PW".into()),
+            mobileprovision_path: Some(PathBuf::from("/tmp/dev.mobileprovision")),
+            bundle_id_override: Some("com.example.resigned".into()),
+            bundle_name_override: Some("ResignedApp".into()),
+            codesign_identity: None,
+            zsign_bin: None,
+        };
+        assert_eq!(
+            build_rxc_sign_args(&opts),
+            vec![
+                "sign",
+                "app",
+                "--p12",
+                "/tmp/cert.p12",
+                "--p12-password",
+                "ULTRA_SECRET_P12_PW",
+                "--provisioning-profile",
+                "/tmp/dev.mobileprovision",
+                "--bundle-id",
+                "com.example.resigned",
+                "--bundle-name",
+                "ResignedApp",
+                "--output",
+                "/tmp/out.ipa",
+                "/tmp/in.ipa",
+            ]
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-rxc-sign-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_rxc = dir.join("rxc");
+        std::fs::write(&fake_rxc, "#!/bin/sh\necho \"signed with $4\"\n").unwrap();
+        std::fs::set_permissions(&fake_rxc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = resign_artifact_with_backend(&opts, SignBackend::Rxc, fake_rxc.to_str())
+            .await
+            .unwrap();
+        assert_eq!(res.output_path, "/tmp/out.ipa");
+        assert!(!res.detail.contains("ULTRA_SECRET_P12_PW"));
+
+        // Verify password is also scrubbed on non-zero failure.
+        let fail_rxc = dir.join("rxc-fail");
+        std::fs::write(
+            &fail_rxc,
+            "#!/bin/sh\necho \"bad password ULTRA_SECRET_P12_PW\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fail_rxc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = resign_artifact_with_backend(&opts, SignBackend::Rxc, fail_rxc.to_str())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("ULTRA_SECRET_P12_PW"));
+        assert!(err.contains("[REDACTED]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

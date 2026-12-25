@@ -32,7 +32,134 @@ use crate::session::{
     self, DEFAULT_SESSION_ID, SessionRegistry, SessionReleaseReport, SessionState,
     sanitize_session_id,
 };
+use crate::tasks::{ASYNC_TASK_TOOLS, TaskRegistry, TaskStatus};
 use crate::validator::{ToolError, classify_runtime_error, validate_tool_arguments};
+
+/// Baseline MCP protocol version preserved as default for full backward compatibility.
+pub const MCP_PROTOCOL_VERSION_2025_11_25: &str = "2025-11-25";
+
+/// MCP `2026-07-28` protocol version supporting zero-handshake `server/discover`, stateless
+/// per-request `_meta` context, `resultType` envelopes, and async task primitives.
+pub const MCP_PROTOCOL_VERSION_2026_07_28: &str = "2026-07-28";
+
+/// Per-request MCP `2026-07-28` `_meta` context extracted from incoming JSON-RPC params.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RequestMetaContext {
+    pub protocol_version: Option<String>,
+    pub client_capabilities: Option<Value>,
+    pub log_level: Option<String>,
+    pub task_requested: bool,
+    pub task_ttl_ms: Option<u64>,
+}
+
+tokio::task_local! {
+    static REQUEST_META_CONTEXT: RequestMetaContext;
+}
+
+/// Inspect the active request's parsed MCP `_meta` context (when inside a JSON-RPC request).
+pub fn current_request_meta_context() -> Option<RequestMetaContext> {
+    REQUEST_META_CONTEXT.try_with(Clone::clone).ok()
+}
+
+fn is_valid_mcp_log_level(level: &str) -> bool {
+    matches!(
+        level,
+        "debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert" | "emergency"
+    )
+}
+
+fn parse_request_meta_context(params: &Value) -> Result<RequestMetaContext, String> {
+    let mut ctx = RequestMetaContext::default();
+    if let Some(meta_val) = params.get("_meta")
+        && !meta_val.is_null()
+    {
+        let Some(meta) = meta_val.as_object() else {
+            return Err("invalid params: `_meta` must be an object".to_string());
+        };
+        if let Some(pv_val) = meta.get("io.modelcontextprotocol/protocolVersion")
+            && !pv_val.is_null()
+        {
+            let Some(pv) = pv_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(
+                    "invalid params: `_meta[\"io.modelcontextprotocol/protocolVersion\"]` must be a non-empty string"
+                        .to_string(),
+                );
+            };
+            ctx.protocol_version = Some(pv.to_string());
+        }
+        if let Some(caps_val) = meta.get("io.modelcontextprotocol/clientCapabilities")
+            && !caps_val.is_null()
+        {
+            if !caps_val.is_object() {
+                return Err(
+                    "invalid params: `_meta[\"io.modelcontextprotocol/clientCapabilities\"]` must be an object"
+                        .to_string(),
+                );
+            }
+            ctx.client_capabilities = Some(caps_val.clone());
+        }
+        if let Some(level_val) = meta.get("io.modelcontextprotocol/logLevel")
+            && !level_val.is_null()
+        {
+            let Some(raw) = level_val.as_str() else {
+                return Err(
+                    "invalid params: `_meta[\"io.modelcontextprotocol/logLevel\"]` must be a string"
+                        .to_string(),
+                );
+            };
+            let norm = raw.trim().to_ascii_lowercase();
+            if !is_valid_mcp_log_level(&norm) {
+                return Err(format!(
+                    "invalid params: unsupported `_meta[\"io.modelcontextprotocol/logLevel\"]` `{raw}` (expected debug|info|notice|warning|error|critical|alert|emergency)"
+                ));
+            }
+            ctx.log_level = Some(norm);
+        }
+        if let Some(task_val) = meta.get("io.modelcontextprotocol/task")
+            && !task_val.is_null()
+        {
+            match task_val {
+                Value::Bool(b) => ctx.task_requested = *b,
+                Value::Object(obj) => {
+                    ctx.task_requested = true;
+                    ctx.task_ttl_ms = obj.get("ttl").and_then(Value::as_u64);
+                }
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    ctx.task_requested =
+                        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("false");
+                }
+                _ => {
+                    return Err(
+                        "invalid params: `_meta[\"io.modelcontextprotocol/task\"]` must be a boolean or object"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(task_param) = params.get("task")
+        && !task_param.is_null()
+    {
+        match task_param {
+            Value::Object(obj) => {
+                ctx.task_requested = true;
+                if ctx.task_ttl_ms.is_none() {
+                    ctx.task_ttl_ms = obj.get("ttl").and_then(Value::as_u64);
+                }
+            }
+            Value::Bool(b) => {
+                ctx.task_requested = ctx.task_requested || *b;
+            }
+            _ => {
+                return Err("invalid params: `params.task` must be an object".to_string());
+            }
+        }
+    }
+
+    Ok(ctx)
+}
 
 /// Structured MCP tool return payload supporting text + inline multimodal image blocks.
 pub(crate) struct ToolOutput {
@@ -405,10 +532,21 @@ pub fn classify_tool_mutation(tool_name: &str, args: &Value) -> ToolMutationKind
                 .and_then(Value::as_str)
                 .unwrap_or("status")
                 .to_ascii_lowercase();
-            if matches!(action.as_str(), "status" | "doctor" | "verify" | "diff") {
-                ToolMutationKind::ReadOnly
-            } else {
-                ToolMutationKind::HostLevel
+            match action.as_str() {
+                "status" | "doctor" | "verify" | "diff" | "equiv" => ToolMutationKind::ReadOnly,
+                "driver" => {
+                    let sub = args
+                        .get("driver_action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if matches!(sub.as_str(), "probe" | "devices") {
+                        ToolMutationKind::ReadOnly
+                    } else {
+                        ToolMutationKind::HostLevel
+                    }
+                }
+                _ => ToolMutationKind::HostLevel,
             }
         }
         "iosmux_xtool" => {
@@ -560,6 +698,7 @@ pub struct McpServer {
     pub router: Arc<TaskRouter>,
     pub phase_manager: HostPhaseManager,
     pub(crate) sessions: SessionRegistry,
+    pub(crate) tasks: TaskRegistry,
     profile: McpProfile,
     pub(crate) auto_lease: bool,
     tool_groups: Option<Vec<String>>,
@@ -581,6 +720,7 @@ impl McpServer {
             router,
             phase_manager,
             sessions: SessionRegistry::new(lease_manager),
+            tasks: TaskRegistry::default(),
             profile: McpProfile::Full,
             auto_lease: true,
             tool_groups: None,
@@ -590,6 +730,110 @@ impl McpServer {
             session_drain_timeout: session::DEFAULT_SESSION_DRAIN_TIMEOUT,
             idle_lease_timeout: idle_lease_timeout_from_env(),
         }
+    }
+
+    /// Access the server's bounded in-memory async MCP [`TaskRegistry`].
+    pub fn task_registry(&self) -> &TaskRegistry {
+        &self.tasks
+    }
+
+    /// Canonical MCP server capabilities advertised in `initialize` and `server/discover`.
+    pub(crate) fn server_capabilities() -> Value {
+        json!({
+            "tools": {},
+            "resources": {},
+            "prompts": {},
+            "tasks": {
+                "list": {},
+                "cancel": {},
+                "requests": {
+                    "tools": {
+                        "call": {}
+                    }
+                }
+            }
+        })
+    }
+
+    /// Build the `server/discover` JSON-RPC result payload without requiring a session.
+    pub(crate) fn discover_result(&self) -> Value {
+        let tool_count = self.filtered_tool_schemas().as_array().map_or(0, Vec::len);
+        let profile = match self.profile {
+            McpProfile::Agent => "agent",
+            McpProfile::Full => "full",
+        };
+        json!({
+            "serverInfo": {
+                "name": "iosmux",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "protocolVersions": [
+                MCP_PROTOCOL_VERSION_2026_07_28,
+                MCP_PROTOCOL_VERSION_2025_11_25
+            ],
+            "capabilities": Self::server_capabilities(),
+            "profile": profile,
+            "toolCount": tool_count,
+            "statelessSupported": true
+        })
+    }
+
+    /// Handle a zero-handshake `server/discover` JSON-RPC request without creating or entering
+    /// any session. Returns `(is_valid_envelope, jsonrpc_response)`.
+    pub(crate) fn handle_discover_request(&self, msg: &Value) -> (bool, Value) {
+        if !msg.is_object() {
+            return (
+                false,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "invalid request: expected JSON-RPC object" }
+                }),
+            );
+        }
+        let raw_id = msg.get("id").cloned().unwrap_or(Value::Null);
+        if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return (
+                false,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": raw_id,
+                    "error": { "code": -32600, "message": "invalid request: jsonrpc must be \"2.0\"" }
+                }),
+            );
+        }
+        let id = match msg.get("id") {
+            Some(v) if v.is_string() || v.is_number() => v.clone(),
+            _ => {
+                return (
+                    false,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32600, "message": "invalid request: missing required non-null `id`" }
+                    }),
+                );
+            }
+        };
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        if let Err(err_msg) = parse_request_meta_context(&params) {
+            return (
+                false,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": err_msg }
+                }),
+            );
+        }
+        (
+            true,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": self.discover_result()
+            }),
+        )
     }
 
     /// Override the automatic idle lease release timeout for long-lived stdio and HTTP sessions.
@@ -1459,6 +1703,10 @@ impl McpServer {
     /// Supports optional named session isolation via `params.arguments._session_id`,
     /// `params._meta.session_id`, or `iosmux_session`'s `session_id` argument.
     pub async fn handle_message(&self, mut msg: Value) -> Option<Value> {
+        if msg.get("method").and_then(Value::as_str) == Some("server/discover") {
+            let (_, resp) = self.handle_discover_request(&msg);
+            return Some(resp);
+        }
         let session_id = extract_stdio_session_id(&mut msg);
         let create_if_missing = !is_session_release_call(&msg);
         let req_guard = match self
@@ -1474,11 +1722,11 @@ impl McpServer {
             session::scope_request_session(
                 session_id.clone(),
                 g.state_arc(),
-                Box::pin(self.handle_jsonrpc_inner(&session_id, msg, false, true)),
+                Box::pin(self.handle_jsonrpc_inner(&session_id, msg, false, true, None)),
             )
             .await
         } else {
-            Box::pin(self.handle_jsonrpc_inner(&session_id, msg, false, false)).await
+            Box::pin(self.handle_jsonrpc_inner(&session_id, msg, false, false, None)).await
         };
         if let Some(g) = req_guard {
             g.finish().await;
@@ -1504,17 +1752,24 @@ impl McpServer {
             session::SessionEnter::Missing => None,
             session::SessionEnter::Closing => return session_closing_jsonrpc_error(&msg),
         };
-        let resp = if let Some(err_resp) = check_and_strip_http_session_override(&sid, &mut msg) {
+        let session_proto = if let Some(ref g) = req_guard {
+            g.state_arc().lock().await.protocol_version.clone()
+        } else {
+            MCP_PROTOCOL_VERSION_2025_11_25.to_string()
+        };
+        let resp = if let Some(err_resp) =
+            check_and_strip_http_session_override(&sid, &mut msg, &session_proto, None)
+        {
             Some(err_resp)
         } else if let Some(ref g) = req_guard {
             session::scope_request_session(
                 sid.clone(),
                 g.state_arc(),
-                Box::pin(self.handle_jsonrpc_inner(&sid, msg, true, true)),
+                Box::pin(self.handle_jsonrpc_inner(&sid, msg, true, true, None)),
             )
             .await
         } else {
-            Box::pin(self.handle_jsonrpc_inner(&sid, msg, true, false)).await
+            Box::pin(self.handle_jsonrpc_inner(&sid, msg, true, false, None)).await
         };
         if let Some(g) = req_guard {
             g.finish().await;
@@ -1527,17 +1782,35 @@ impl McpServer {
     pub(crate) async fn handle_http_jsonrpc_with_guard(
         &self,
         session_id: &str,
-        mut msg: Value,
+        msg: Value,
         req_guard: session::SessionRequestGuard,
     ) -> Option<Value> {
+        self.handle_http_jsonrpc_with_guard_and_protocol(session_id, msg, req_guard, None)
+            .await
+    }
+
+    /// Handle an HTTP `/mcp` JSON-RPC 2.0 message with an optional `Mcp-Protocol-Version` header hint.
+    pub(crate) async fn handle_http_jsonrpc_with_guard_and_protocol(
+        &self,
+        session_id: &str,
+        mut msg: Value,
+        req_guard: session::SessionRequestGuard,
+        header_protocol_version: Option<&str>,
+    ) -> Option<Value> {
         let sid = sanitize_session_id(session_id).unwrap_or_else(|| DEFAULT_SESSION_ID.to_string());
-        let resp = if let Some(err_resp) = check_and_strip_http_session_override(&sid, &mut msg) {
+        let session_proto = req_guard.state_arc().lock().await.protocol_version.clone();
+        let resp = if let Some(err_resp) = check_and_strip_http_session_override(
+            &sid,
+            &mut msg,
+            &session_proto,
+            header_protocol_version,
+        ) {
             Some(err_resp)
         } else {
             session::scope_request_session(
                 sid.clone(),
                 req_guard.state_arc(),
-                Box::pin(self.handle_jsonrpc_inner(&sid, msg, true, true)),
+                Box::pin(self.handle_jsonrpc_inner(&sid, msg, true, true, header_protocol_version)),
             )
             .await
         };
@@ -1551,9 +1824,15 @@ impl McpServer {
         msg: Value,
         strict_http_session: bool,
         has_self_in_flight: bool,
+        header_protocol_version: Option<&str>,
     ) -> Option<Value> {
-        const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
-            ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+        const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
+            MCP_PROTOCOL_VERSION_2026_07_28,
+            MCP_PROTOCOL_VERSION_2025_11_25,
+            "2025-06-18",
+            "2025-03-26",
+            "2024-11-05",
+        ];
 
         if !msg.is_object() {
             return Some(json!({
@@ -1602,11 +1881,46 @@ impl McpServer {
             }
         };
 
-        if let Some(state_arc) = self.sessions.get_bound_session(session_id) {
-            state_arc.lock().await.touch();
-        }
+        let meta_ctx = match parse_request_meta_context(&params) {
+            Ok(ctx) => ctx,
+            Err(err_msg) => {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": err_msg }
+                }));
+            }
+        };
+
+        let (session_protocol_version, is_ephemeral_stateless) =
+            if let Some(state_arc) = self.sessions.get_bound_session(session_id) {
+                let mut st = state_arc.lock().await;
+                st.touch();
+                if let Some(ref caps) = meta_ctx.client_capabilities {
+                    st.client_capabilities = Some(caps.clone());
+                }
+                if let Some(ref lvl) = meta_ctx.log_level {
+                    st.log_level = Some(lvl.clone());
+                }
+                (st.protocol_version.clone(), st.ephemeral_stateless)
+            } else {
+                (MCP_PROTOCOL_VERSION_2025_11_25.to_string(), false)
+            };
+
+        let effective_protocol_version = meta_ctx
+            .protocol_version
+            .as_deref()
+            .or(header_protocol_version)
+            .unwrap_or(&session_protocol_version)
+            .to_string();
+        let is_2026 = effective_protocol_version == MCP_PROTOCOL_VERSION_2026_07_28;
 
         match method {
+            "server/discover" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": self.discover_result()
+            })),
             "initialize" => {
                 let requested = params
                     .get("protocolVersion")
@@ -1616,17 +1930,20 @@ impl McpServer {
                     .iter()
                     .copied()
                     .find(|&v| v == requested)
-                    .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
+                    .unwrap_or(MCP_PROTOCOL_VERSION_2025_11_25);
+                if let Some(state_arc) = self.sessions.get_bound_session(session_id) {
+                    let mut st = state_arc.lock().await;
+                    st.protocol_version = negotiated.to_string();
+                    if let Some(caps) = params.get("capabilities").filter(|v| v.is_object()) {
+                        st.client_capabilities = Some(caps.clone());
+                    }
+                }
                 Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
                         "protocolVersion": negotiated,
-                        "capabilities": {
-                            "tools": {},
-                            "resources": {},
-                            "prompts": {}
-                        },
+                        "capabilities": Self::server_capabilities(),
                         "serverInfo": {
                             "name": "iosmux",
                             "version": env!("CARGO_PKG_VERSION")
@@ -1699,6 +2016,178 @@ impl McpServer {
                 "jsonrpc": "2.0",
                 "result": { "tools": self.filtered_tool_schemas() }
             })),
+            "tasks/get" => {
+                let Some(task_id) = params
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "invalid params: `tasks/get` requires string `params.taskId`" }
+                    }));
+                };
+                match self.tasks.get_task(task_id) {
+                    Ok(summary) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": summary
+                    })),
+                    Err(err) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": err.jsonrpc_code(), "message": err.message() }
+                    })),
+                }
+            }
+            "tasks/list" => {
+                let cursor = params.get("cursor").and_then(Value::as_str);
+                let limit = match params.get("limit") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_u64() {
+                        Some(n) => Some(n as usize),
+                        None => {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "invalid params: `tasks/list` `limit` must be a positive integer" }
+                            }));
+                        }
+                    },
+                };
+                match self.tasks.list_tasks(cursor, limit) {
+                    Ok(res) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": res
+                    })),
+                    Err(err) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": err.jsonrpc_code(), "message": err.message() }
+                    })),
+                }
+            }
+            "tasks/cancel" => {
+                let Some(task_id) = params
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "invalid params: `tasks/cancel` requires string `params.taskId`" }
+                    }));
+                };
+                match self.tasks.cancel_task(task_id) {
+                    Ok((summary, ephemeral_sid)) => {
+                        if let Some(sid) = ephemeral_sid {
+                            let _ = self.release_session(&sid).await;
+                        }
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": summary
+                        }))
+                    }
+                    Err(err) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": err.jsonrpc_code(), "message": err.message() }
+                    })),
+                }
+            }
+            "tasks/update" => {
+                let Some(task_id) = params
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "invalid params: `tasks/update` requires string `params.taskId`" }
+                    }));
+                };
+                let status = match params.get("status") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_str().and_then(TaskStatus::parse) {
+                        Some(st) => Some(st),
+                        None => {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "invalid params: `tasks/update` `status` must be one of working|input_required|completed|failed|cancelled" }
+                            }));
+                        }
+                    },
+                };
+                let status_message = match params.get("statusMessage") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_str() {
+                        Some(s) => Some(s.to_string()),
+                        None => {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "invalid params: `tasks/update` `statusMessage` must be a string" }
+                            }));
+                        }
+                    },
+                };
+                let progress = params.get("progress").filter(|v| !v.is_null()).cloned();
+                match self
+                    .tasks
+                    .update_task(task_id, status, status_message, progress)
+                {
+                    Ok((summary, ephemeral_sid)) => {
+                        if let Some(sid) = ephemeral_sid {
+                            let _ = self.release_session(&sid).await;
+                        }
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": summary
+                        }))
+                    }
+                    Err(err) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": err.jsonrpc_code(), "message": err.message() }
+                    })),
+                }
+            }
+            "tasks/result" => {
+                let Some(task_id) = params
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "invalid params: `tasks/result` requires string `params.taskId`" }
+                    }));
+                };
+                match self.tasks.get_task_result(task_id, is_2026) {
+                    Ok(res) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": res
+                    })),
+                    Err(err) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": err.jsonrpc_code(), "message": err.message() }
+                    })),
+                }
+            }
             "tools/call" => {
                 let Some(name) = params.get("name").and_then(Value::as_str) else {
                     return Some(json!({
@@ -1715,17 +2204,166 @@ impl McpServer {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 let mcp_meta = params.get("_meta").cloned();
+
+                // Async task spawn path for long-running tools when requested via `params.task`
+                // or `params._meta["io.modelcontextprotocol/task"]`.
+                if meta_ctx.task_requested && ASYNC_TASK_TOOLS.contains(&name) {
+                    if let Err(tool_err) = self.validate_tool_call(name, &args) {
+                        let err_msg = tool_err.to_mcp_json_string();
+                        self.record_trajectory_step(
+                            session_id,
+                            name,
+                            &args,
+                            mcp_meta,
+                            0,
+                            &Err(err_msg.clone()),
+                        )
+                        .await;
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": build_tool_call_result(
+                                vec![json!({ "type": "text", "text": err_msg })],
+                                true,
+                                is_2026,
+                            )
+                        }));
+                    }
+
+                    let (task_id, task_summary) = match self.tasks.create_task(
+                        name,
+                        session_id,
+                        is_ephemeral_stateless,
+                        meta_ctx.task_ttl_ms,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": err.jsonrpc_code(), "message": err.message() }
+                            }));
+                        }
+                    };
+
+                    let bg_guard = if let Some(g) =
+                        self.sessions.try_enter_existing_session(session_id).await
+                    {
+                        Some(g)
+                    } else if !strict_http_session {
+                        match self
+                            .sessions
+                            .try_enter_or_create_session(session_id, true)
+                            .await
+                        {
+                            session::SessionEnter::Entered(g) => Some(g),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                    let srv = self.clone();
+                    let sid_owned = session_id.to_string();
+                    let tool_name_owned = name.to_string();
+                    let args_owned = args.clone();
+                    let meta_owned = mcp_meta.clone();
+                    let req_meta_owned = meta_ctx.clone();
+                    let task_id_owned = task_id.clone();
+
+                    let join_handle = tokio::spawn(async move {
+                        let started = Instant::now();
+                        let run_fut = async {
+                            let dispatch_res = Box::pin(srv.dispatch_tool_for_session(
+                                &sid_owned,
+                                &tool_name_owned,
+                                args_owned.clone(),
+                                strict_http_session,
+                                true,
+                            ))
+                            .await
+                            .map_err(|raw| {
+                                classify_runtime_error(&tool_name_owned, &raw).to_mcp_json_string()
+                            });
+                            let duration_ms =
+                                started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                            srv.record_trajectory_step(
+                                &sid_owned,
+                                &tool_name_owned,
+                                &args_owned,
+                                meta_owned,
+                                duration_ms,
+                                &dispatch_res,
+                            )
+                            .await;
+                            match dispatch_res {
+                                Ok(output) => {
+                                    srv.record_tool_call(&sid_owned, &tool_name_owned, &args_owned)
+                                        .await;
+                                    let final_val = json!({
+                                        "content": output.content,
+                                        "isError": false
+                                    });
+                                    srv.tasks.complete_task(&task_id_owned, final_val);
+                                }
+                                Err(err_msg) => {
+                                    srv.tasks.fail_task(&task_id_owned, err_msg);
+                                }
+                            }
+                        };
+
+                        if let Some(ref g) = bg_guard {
+                            session::scope_request_session(
+                                sid_owned.clone(),
+                                g.state_arc(),
+                                REQUEST_META_CONTEXT.scope(req_meta_owned, run_fut),
+                            )
+                            .await;
+                        } else {
+                            REQUEST_META_CONTEXT.scope(req_meta_owned, run_fut).await;
+                        }
+                        if let Some(g) = bg_guard {
+                            g.finish().await;
+                        }
+                        if is_ephemeral_stateless {
+                            let _ = srv.release_session(&sid_owned).await;
+                        }
+                    });
+                    self.tasks
+                        .attach_abort_handle(&task_id, join_handle.abort_handle());
+
+                    let result_val = if is_2026 {
+                        json!({
+                            "resultType": "task",
+                            "task": task_summary
+                        })
+                    } else {
+                        json!({
+                            "task": task_summary
+                        })
+                    };
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result_val
+                    }));
+                }
+
                 let started = Instant::now();
                 let dispatch_res = match self.validate_tool_call(name, &args) {
-                    Ok(()) => Box::pin(self.dispatch_tool_for_session(
-                        session_id,
-                        name,
-                        args.clone(),
-                        strict_http_session,
-                        has_self_in_flight,
-                    ))
-                    .await
-                    .map_err(|raw| classify_runtime_error(name, &raw).to_mcp_json_string()),
+                    Ok(()) => REQUEST_META_CONTEXT
+                        .scope(
+                            meta_ctx,
+                            Box::pin(self.dispatch_tool_for_session(
+                                session_id,
+                                name,
+                                args.clone(),
+                                strict_http_session,
+                                has_self_in_flight,
+                            )),
+                        )
+                        .await
+                        .map_err(|raw| classify_runtime_error(name, &raw).to_mcp_json_string()),
                     Err(tool_err) => Err(tool_err.to_mcp_json_string()),
                 };
                 let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -1744,19 +2382,17 @@ impl McpServer {
                         Some(json!({
                             "jsonrpc": "2.0",
                             "id": id,
-                            "result": {
-                                "content": output.content,
-                                "isError": false
-                            }
+                            "result": build_tool_call_result(output.content, false, is_2026)
                         }))
                     }
                     Err(err_msg) => Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": err_msg }],
-                            "isError": true
-                        }
+                        "result": build_tool_call_result(
+                            vec![json!({ "type": "text", "text": err_msg })],
+                            true,
+                            is_2026,
+                        )
                     })),
                 }
             }
@@ -2279,12 +2915,43 @@ fn extract_stdio_session_id(msg: &mut Value) -> String {
     resolved.unwrap_or_else(|| DEFAULT_SESSION_ID.to_string())
 }
 
-fn check_and_strip_http_session_override(bound_session_id: &str, msg: &mut Value) -> Option<Value> {
+fn build_tool_call_result(content: Vec<Value>, is_error: bool, is_2026: bool) -> Value {
+    if is_2026 {
+        json!({
+            "resultType": "complete",
+            "content": content,
+            "isError": is_error
+        })
+    } else {
+        json!({
+            "content": content,
+            "isError": is_error
+        })
+    }
+}
+
+fn check_and_strip_http_session_override(
+    bound_session_id: &str,
+    msg: &mut Value,
+    session_protocol_version: &str,
+    header_protocol_version: Option<&str>,
+) -> Option<Value> {
     let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
     let is_tools_call = msg.get("method").and_then(Value::as_str) == Some("tools/call");
     if !is_tools_call {
         return None;
     }
+    let meta_proto = msg
+        .get("params")
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_2026 = meta_proto
+        .or(header_protocol_version)
+        .unwrap_or(session_protocol_version)
+        == MCP_PROTOCOL_VERSION_2026_07_28;
     if let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut)
         && let Some(args_obj) = params.get_mut("arguments").and_then(Value::as_object_mut)
         && let Some(raw_val) = args_obj.remove("_session_id")
@@ -2304,10 +2971,11 @@ fn check_and_strip_http_session_override(bound_session_id: &str, msg: &mut Value
             return Some(json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "content": [{ "type": "text", "text": err_text }],
-                    "isError": true
-                }
+                "result": build_tool_call_result(
+                    vec![json!({ "type": "text", "text": err_text })],
+                    true,
+                    is_2026,
+                )
             }));
         }
     }

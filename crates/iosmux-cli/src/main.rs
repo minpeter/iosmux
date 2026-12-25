@@ -314,8 +314,8 @@ mod tests {
 
     use super::*;
     use crate::cli::{
-        ArtifactAction, DeviceAction, LeaseAction, PoolAction, RuntimeAction, SavedAction,
-        X86simAction,
+        ArtifactAction, DeviceAction, FarmAction, LeaseAction, Pmd3Action, PoolAction,
+        PreviewAction, ProxyAction, RuntimeAction, SavedAction, SimboxAction, X86simAction,
     };
 
     #[test]
@@ -514,8 +514,7 @@ mod tests {
             }
         );
 
-        let http_mcp =
-            Cli::try_parse_from(["iosmux", "mcp", "--http", "127.0.0.1:7788"]).unwrap();
+        let http_mcp = Cli::try_parse_from(["iosmux", "mcp", "--http", "127.0.0.1:7788"]).unwrap();
         assert_eq!(
             runtime_profile_for(&http_mcp.command),
             RuntimeProfile {
@@ -547,5 +546,283 @@ mod tests {
         assert_eq!(resolve_worker_threads(2, Some(" 8 "), 24), 8);
         assert_eq!(resolve_worker_threads(2, Some("0"), 24), 2);
         assert_eq!(resolve_worker_threads(2, Some("not-a-num"), 24), 2);
+    }
+
+    #[test]
+    fn parses_v015_preview_simbox_proxy_and_farm_cli_upgrades() {
+        // Preview tapflow defaults to port 4000 (not 8080).
+        match Cli::try_parse_from(["iosmux", "preview", "tapflow"])
+            .unwrap()
+            .command
+        {
+            Commands::Preview {
+                action: PreviewAction::Tapflow { port },
+                ..
+            } => assert_eq!(port, 4000),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Preview xcode-mcp supports --action, --project, --backend.
+        match Cli::try_parse_from([
+            "iosmux",
+            "preview",
+            "xcode-mcp",
+            "--action",
+            "status",
+            "--project",
+            "Demo.xcworkspace",
+            "--backend",
+            "xcode-mcp-kit",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Preview {
+                action:
+                    PreviewAction::XcodeMcp {
+                        action,
+                        project,
+                        backend,
+                        file,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(action, "status");
+                assert_eq!(project.as_deref(), Some("Demo.xcworkspace"));
+                assert_eq!(backend, "xcode-mcp-kit");
+                assert!(file.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Simbox snap/fork no longer accept invalid `--out` and wire v0.5.0 subcommands.
+        assert!(Cli::try_parse_from(["iosmux", "simbox", "snap", "/tmp", "--out", "w"]).is_err());
+        assert!(
+            Cli::try_parse_from(["iosmux", "simbox", "fork", "sha256:abc", "--out", "w"]).is_err()
+        );
+        match Cli::try_parse_from([
+            "iosmux",
+            "simbox",
+            "snap",
+            "/tmp/app",
+            "--epoch-ms",
+            "1700000000000",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Simbox {
+                action: SimboxAction::Snap { dir, epoch_ms },
+                ..
+            } => {
+                assert_eq!(dir, "/tmp/app");
+                assert_eq!(epoch_ms, Some(1_700_000_000_000));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match Cli::try_parse_from([
+            "iosmux",
+            "simbox",
+            "verify",
+            "--spec",
+            "spec.yaml",
+            "--world",
+            "sha256:after",
+            "--before",
+            "sha256:before",
+            "--spec-sha256",
+            "deadbeef",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Simbox {
+                action:
+                    SimboxAction::Verify {
+                        before,
+                        spec_sha256,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(before.as_deref(), Some("sha256:before"));
+                assert_eq!(spec_sha256.as_deref(), Some("deadbeef"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        for sub in [
+            vec!["iosmux", "simbox", "chaos", "sha256:a"],
+            vec![
+                "iosmux", "simbox", "equiv", "sha256:a", "sha256:b", "--spec", "s.yaml",
+            ],
+            vec![
+                "iosmux", "simbox", "shrink", "--spec", "s.yaml", "--world", "sha256:a",
+            ],
+            vec![
+                "iosmux", "simbox", "bisect", "--spec", "s.yaml", "--good", "g", "--bad", "b",
+            ],
+            vec!["iosmux", "simbox", "recover-staging", "--dry-run"],
+            vec![
+                "iosmux",
+                "simbox",
+                "play",
+                "trace.json",
+                "--device",
+                "sim-1",
+            ],
+            vec!["iosmux", "simbox", "driver", "probe"],
+        ] {
+            assert!(
+                Cli::try_parse_from(sub.clone()).is_ok(),
+                "failed to parse {sub:?}"
+            );
+        }
+
+        // Proxy start wires jitter, drop-probability, reset-connection, hardump, http3/no-http3.
+        match Cli::try_parse_from([
+            "iosmux",
+            "proxy",
+            "start",
+            "sim-iphone",
+            "--mock-url",
+            "*/api/*",
+            "--jitter-ms",
+            "150",
+            "--drop-probability",
+            "0.25",
+            "--reset-connection",
+            "--hardump",
+            "/tmp/cap.har",
+            "--no-http3",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Proxy {
+                action:
+                    ProxyAction::Start {
+                        jitter_ms,
+                        drop_probability,
+                        reset_connection,
+                        hardump,
+                        http3,
+                        no_http3,
+                        ..
+                    },
+            } => {
+                assert_eq!(jitter_ms, Some(150));
+                assert_eq!(drop_probability, Some(0.25));
+                assert!(reset_connection);
+                assert_eq!(hardump, Some(PathBuf::from("/tmp/cap.har")));
+                assert!(!http3);
+                assert!(no_http3);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // --http3 and --no-http3 conflict.
+        assert!(
+            Cli::try_parse_from([
+                "iosmux",
+                "proxy",
+                "start",
+                "sim-iphone",
+                "--http3",
+                "--no-http3",
+            ])
+            .is_err()
+        );
+
+        // Farm subcommands: tunneld, ddi, screen-record, thermal-standby, webinspector-cdp, gps, maestro-runner, pmd3.
+        match Cli::try_parse_from([
+            "iosmux",
+            "farm",
+            "tunneld",
+            "--upstream",
+            "10.0.0.2:49151",
+            "--upstream",
+            "10.0.0.3:49151",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Farm {
+                action: FarmAction::Tunneld { upstream, .. },
+            } => assert_eq!(upstream, vec!["10.0.0.2:49151", "10.0.0.3:49151"]),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match Cli::try_parse_from([
+            "iosmux",
+            "farm",
+            "pmd3",
+            "mount-ddi",
+            "--replace",
+            "--udid",
+            "00008130-001",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Farm {
+                action:
+                    FarmAction::Pmd3 {
+                        action: Pmd3Action::MountDdi { udid, replace },
+                        ..
+                    },
+            } => {
+                assert!(replace);
+                assert_eq!(udid.as_deref(), Some("00008130-001"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match Cli::try_parse_from([
+            "iosmux",
+            "farm",
+            "maestro-runner",
+            "login.yaml",
+            "--launch-env",
+            "ENV=staging",
+            "--launch-env",
+            "MOCK=1",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Farm {
+                action: FarmAction::MaestroRunner { launch_env, .. },
+            } => assert_eq!(launch_env, vec!["ENV=staging", "MOCK=1"]),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        for sub in [
+            vec!["iosmux", "farm", "ddi", "--replace"],
+            vec!["iosmux", "farm", "screen-record", "--out", "/tmp/rec.mp4"],
+            vec!["iosmux", "farm", "screen-record", "--cleanup"],
+            vec!["iosmux", "farm", "thermal-standby"],
+            vec!["iosmux", "farm", "webinspector-cdp", "--port", "9222"],
+            vec!["iosmux", "farm", "gps"],
+            vec![
+                "iosmux",
+                "farm",
+                "gps",
+                "--backend",
+                "dvt",
+                "--lat",
+                "37.5665",
+                "--lon",
+                "126.978",
+            ],
+            vec![
+                "iosmux",
+                "farm",
+                "pmd3",
+                "remotepairing-host",
+                "100.64.0.10:50000",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(sub.clone()).is_ok(),
+                "failed to parse {sub:?}"
+            );
+        }
     }
 }

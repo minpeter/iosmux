@@ -21,6 +21,7 @@ pub const DEFAULT_HOST_SHELL_TIMEOUT_SECS: u64 = 90;
 pub const DEFAULT_PREPARE_SHELL_TIMEOUT_SECS: u64 = 240;
 pub const DEFAULT_BUILD_SHELL_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_XCTEST_SHELL_TIMEOUT_SECS: u64 = 900;
+pub const DEFAULT_SIMSLIM_BOOT_TIMEOUT_SECS: u64 = 180;
 pub(crate) const HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
 pub(crate) const HEALTH_CHECK_SHELL_TIMEOUT_SECS: u64 = 12;
 
@@ -87,12 +88,8 @@ pub(crate) async fn run_host_shell_with_ssh_timeout(
                 .ok_or_else(|| IosmuxError::Config("ssh host missing ssh_target".into()))?;
             let target = validate_ssh_host(raw_target)?;
             let control_dir = ensure_ssh_control_dir();
-            let args = build_ssh_multiplex_args(
-                &control_dir,
-                target,
-                script,
-                ssh_connect_timeout_secs,
-            );
+            let args =
+                build_ssh_multiplex_args(&control_dir, target, script, ssh_connect_timeout_secs);
             let res = run_command_with_timeout("ssh", &args, display_cmd, timeout).await;
             if let Err(IosmuxError::CommandFailed { ref stderr, .. }) = res
                 && is_ssh_mux_error_stderr(stderr)
@@ -192,29 +189,163 @@ pub(crate) fn build_ssh_args(control_dir: &Path, target: &str, script: &str) -> 
     )
 }
 
-pub(crate) fn build_simslim_cmd(udid: &str, mode: SimslimMode, except: &[String]) -> String {
-    let u = shell_escape(udid);
+/// Validate a `simslim --profile <profile>` value to prevent shell or CLI-flag injection.
+pub fn validate_simslim_profile(profile: &str) -> Result<&str> {
+    let trimmed = profile.trim();
+    if trimmed.is_empty() {
+        return Err(IosmuxError::Config(
+            "simslim_profile must not be empty".into(),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(IosmuxError::Config(format!(
+            "invalid simslim_profile `{trimmed}`: must not start with `-`"
+        )));
+    }
+    if trimmed.contains("..") {
+        return Err(IosmuxError::Config(format!(
+            "invalid simslim_profile `{trimmed}`: path traversal `..` is not allowed"
+        )));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | '@'))
+    {
+        return Err(IosmuxError::Config(format!(
+            "invalid simslim_profile `{trimmed}`: contains disallowed characters or shell metacharacters"
+        )));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn effective_simslim_boot_timeout_secs(host: &HostConfig) -> u64 {
+    if host.boot_timeout_secs == 0 {
+        DEFAULT_SIMSLIM_BOOT_TIMEOUT_SECS
+    } else {
+        host.boot_timeout_secs.clamp(30, 600)
+    }
+}
+
+pub(crate) fn build_simslim_flags(except: &[String], profile: Option<&str>) -> Result<String> {
+    let mut flags = String::new();
+    if let Some(raw_profile) = profile {
+        let valid = validate_simslim_profile(raw_profile)?;
+        flags.push_str(&format!(" --profile {}", shell_escape(valid)));
+    }
     let except_csv = except
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(",");
-    let except_flag = if except_csv.is_empty() {
-        String::new()
+    if !except_csv.is_empty() {
+        flags.push_str(&format!(" --except {}", shell_escape(&except_csv)));
+    }
+    Ok(flags)
+}
+
+/// Build a `simslim v0.19.0` command for either an already-booted or shutdown simulator.
+///
+/// - Already booted (`already_booted == true`): uses `--no-reboot` (`simslim auto --udid <U> --no-reboot`
+///   or `simslim on --udid <U> --no-reboot`) so it never triggers an expensive reboot.
+/// - Shutdown (`already_booted == false`): uses `simslim on --udid <U> --no-boot` to slim offline
+///   BEFORE `xcrun simctl boot <U>`, preventing double-boots.
+pub(crate) fn build_simslim_cmd(
+    udid: &str,
+    mode: SimslimMode,
+    except: &[String],
+    profile: Option<&str>,
+    boot_timeout_secs: u64,
+    already_booted: bool,
+) -> Result<String> {
+    if mode == SimslimMode::Off {
+        return Ok("true".to_string());
+    }
+    let u = shell_escape(udid);
+    let flags = build_simslim_flags(except, profile)?;
+    let timeout = if boot_timeout_secs == 0 {
+        DEFAULT_SIMSLIM_BOOT_TIMEOUT_SECS
     } else {
-        format!(" --except {}", shell_escape(&except_csv))
+        boot_timeout_secs.clamp(30, 600)
     };
-    match mode {
-        // `simslim auto <udid>` (iOS 18.5+) starts services on demand & supports fast offline
-        // disabled.plist patching; fall back to in-place `simslim on <udid> --no-reboot` on older runtimes.
-        SimslimMode::Auto => format!(
-            "simslim auto {u}{except_flag} 2>/dev/null || simslim on {u} --no-reboot{except_flag} 2>/dev/null || true"
-        ),
-        SimslimMode::Manual => {
-            format!("simslim on {u} --no-reboot{except_flag} 2>/dev/null || true")
+    let env_prefix = format!("SIMSLIM_BOOT_TIMEOUT={timeout}");
+
+    if already_booted {
+        match mode {
+            SimslimMode::Auto => Ok(format!(
+                "{env_prefix} simslim auto --udid {u} --no-reboot{flags} 2>/dev/null || \
+                 {env_prefix} simslim on --udid {u} --no-reboot{flags} 2>/dev/null || true"
+            )),
+            SimslimMode::Manual => Ok(format!(
+                "{env_prefix} simslim on --udid {u} --no-reboot{flags} 2>/dev/null || true"
+            )),
+            SimslimMode::Off => unreachable!(),
         }
-        SimslimMode::Off => "true".to_string(),
+    } else {
+        // Shutdown simulator: slim offline BEFORE `xcrun simctl boot` to prevent double-boot!
+        Ok(format!(
+            "{env_prefix} simslim on --udid {u} --no-boot{flags} 2>/dev/null || true"
+        ))
+    }
+}
+
+/// Build the combined `simslim` + `xcrun simctl boot` + `bootstatus -b` shell fragment for
+/// [`crate::SimDriver::prepare`].
+pub(crate) fn build_prepare_boot_and_slim_script(
+    udid: &str,
+    host: &HostConfig,
+    already_booted: bool,
+) -> Result<String> {
+    let u = shell_escape(udid);
+    if host.simslim_mode == SimslimMode::Off {
+        return Ok(format!(
+            "xcrun simctl boot {u} 2>/dev/null || true; \
+             xcrun simctl bootstatus {u} -b"
+        ));
+    }
+    let timeout = effective_simslim_boot_timeout_secs(host);
+    let profile = host.simslim_profile.as_deref();
+    if already_booted {
+        let simslim_booted = build_simslim_cmd(
+            udid,
+            host.simslim_mode,
+            &host.simslim_except,
+            profile,
+            timeout,
+            true,
+        )?;
+        Ok(format!(
+            "export SIMSLIM_BOOT_TIMEOUT={timeout}; \
+             (command -v simslim >/dev/null 2>&1 && {{ {simslim_booted}; }}) || true; \
+             xcrun simctl boot {u} 2>/dev/null || true; \
+             xcrun simctl bootstatus {u} -b"
+        ))
+    } else {
+        // Shutdown simulator: run `simslim on --udid <udid> --no-boot` BEFORE `xcrun simctl boot`
+        // to prevent double-boot; in `Auto` mode also register `simslim auto --udid <udid> --no-reboot`
+        // once booted.
+        let pre_boot_slim = build_simslim_cmd(
+            udid,
+            host.simslim_mode,
+            &host.simslim_except,
+            profile,
+            timeout,
+            false,
+        )?;
+        let post_boot_auto = if host.simslim_mode == SimslimMode::Auto {
+            let flags = build_simslim_flags(&host.simslim_except, profile)?;
+            format!(
+                "; (command -v simslim >/dev/null 2>&1 && SIMSLIM_BOOT_TIMEOUT={timeout} simslim auto --udid {u} --no-reboot{flags} 2>/dev/null) || true"
+            )
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "export SIMSLIM_BOOT_TIMEOUT={timeout}; \
+             (command -v simslim >/dev/null 2>&1 && {{ {pre_boot_slim}; }}) || true; \
+             xcrun simctl boot {u} 2>/dev/null || true; \
+             xcrun simctl bootstatus {u} -b{post_boot_auto}"
+        ))
     }
 }
 
@@ -919,39 +1050,119 @@ mod tests {
     }
 
     #[test]
-    fn simslim_cmd_interpolates_except_list_in_auto_and_manual() {
+    fn simslim_cmd_v019_handles_booted_shutdown_profile_timeout_and_validation() {
         let udid = "11111111-2222-3333-4444-555555555555";
         let custom = vec![
             "pim".to_string(),
             "search".to_string(),
             "cloudkit".to_string(),
         ];
-        let auto_cmd = build_simslim_cmd(udid, SimslimMode::Auto, &custom);
-        assert!(auto_cmd.starts_with(
-            "simslim auto 11111111-2222-3333-4444-555555555555 --except pim,search,cloudkit 2>/dev/null || "
-        ));
-        assert!(auto_cmd.contains(
-            "simslim on 11111111-2222-3333-4444-555555555555 --no-reboot --except pim,search,cloudkit"
-        ));
-        assert!(!auto_cmd.contains("simslim auto --no-reboot"));
 
-        let auto_empty = build_simslim_cmd(udid, SimslimMode::Auto, &[]);
-        assert!(
-            auto_empty
-                .starts_with("simslim auto 11111111-2222-3333-4444-555555555555 2>/dev/null || ")
-        );
+        // Already booted in Auto mode uses --udid <U> --no-reboot (never forces reboot)
+        let auto_booted = build_simslim_cmd(
+            udid,
+            SimslimMode::Auto,
+            &custom,
+            Some("ci-lean.json"),
+            180,
+            true,
+        )
+        .unwrap();
+        assert!(auto_booted.contains(
+            "SIMSLIM_BOOT_TIMEOUT=180 simslim auto --udid 11111111-2222-3333-4444-555555555555 --no-reboot --profile ci-lean.json --except pim,search,cloudkit"
+        ));
+        assert!(auto_booted.contains(
+            "SIMSLIM_BOOT_TIMEOUT=180 simslim on --udid 11111111-2222-3333-4444-555555555555 --no-reboot --profile ci-lean.json --except pim,search,cloudkit"
+        ));
+
+        // Already booted in Auto mode with empty except & no profile
+        let auto_empty = build_simslim_cmd(udid, SimslimMode::Auto, &[], None, 0, true).unwrap();
         assert!(auto_empty.contains(
-            "simslim on 11111111-2222-3333-4444-555555555555 --no-reboot 2>/dev/null || true"
+            "SIMSLIM_BOOT_TIMEOUT=180 simslim auto --udid 11111111-2222-3333-4444-555555555555 --no-reboot 2>/dev/null || "
         ));
         assert!(!auto_empty.contains("--except"));
+        assert!(!auto_empty.contains("--profile"));
 
-        let manual_cmd = build_simslim_cmd(udid, SimslimMode::Manual, &custom);
+        // Already booted in Manual mode
+        let manual_booted =
+            build_simslim_cmd(udid, SimslimMode::Manual, &custom, None, 240, true).unwrap();
         assert_eq!(
-            manual_cmd,
-            "simslim on 11111111-2222-3333-4444-555555555555 --no-reboot --except pim,search,cloudkit 2>/dev/null || true"
+            manual_booted,
+            "SIMSLIM_BOOT_TIMEOUT=240 simslim on --udid 11111111-2222-3333-4444-555555555555 --no-reboot --except pim,search,cloudkit 2>/dev/null || true"
         );
 
-        assert_eq!(build_simslim_cmd(udid, SimslimMode::Off, &custom), "true");
+        // Shutdown simulator uses `simslim on --udid <U> --no-boot` BEFORE boot
+        let shutdown_cmd = build_simslim_cmd(
+            udid,
+            SimslimMode::Auto,
+            &custom,
+            Some("/Users/mini/.config/simslim/ci.json"),
+            200,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            shutdown_cmd,
+            "SIMSLIM_BOOT_TIMEOUT=200 simslim on --udid 11111111-2222-3333-4444-555555555555 --no-boot --profile /Users/mini/.config/simslim/ci.json --except pim,search,cloudkit 2>/dev/null || true"
+        );
+
+        // Prepare script places `simslim on --udid <U> --no-boot` BEFORE `xcrun simctl boot`
+        let host = HostConfig {
+            simslim_mode: SimslimMode::Auto,
+            simslim_except: custom.clone(),
+            simslim_profile: Some("ci-lean.json".into()),
+            boot_timeout_secs: 210,
+            ..Default::default()
+        };
+        let shutdown_prepare = build_prepare_boot_and_slim_script(udid, &host, false).unwrap();
+        assert!(shutdown_prepare.starts_with("export SIMSLIM_BOOT_TIMEOUT=210;"));
+        let slim_pos = shutdown_prepare
+            .find("simslim on --udid 11111111-2222-3333-4444-555555555555 --no-boot")
+            .expect("shutdown prepare must invoke simslim on --no-boot");
+        let boot_pos = shutdown_prepare
+            .find("xcrun simctl boot 11111111-2222-3333-4444-555555555555")
+            .expect("shutdown prepare must invoke simctl boot");
+        assert!(
+            slim_pos < boot_pos,
+            "simslim on --no-boot must run BEFORE xcrun simctl boot"
+        );
+
+        let booted_prepare = build_prepare_boot_and_slim_script(udid, &host, true).unwrap();
+        assert!(booted_prepare.contains("export SIMSLIM_BOOT_TIMEOUT=210;"));
+        assert!(booted_prepare.contains(
+            "simslim auto --udid 11111111-2222-3333-4444-555555555555 --no-reboot --profile ci-lean.json"
+        ));
+        assert!(!booted_prepare.contains("--no-boot"));
+
+        // Off mode returns "true"
+        assert_eq!(
+            build_simslim_cmd(udid, SimslimMode::Off, &custom, None, 180, true).unwrap(),
+            "true"
+        );
+
+        // Profile validation rejects shell metacharacters, leading dashes, traversal, and empty strings
+        for bad in [
+            "",
+            "   ",
+            "--evil",
+            "-p",
+            "ci;rm -rf /",
+            "ci$(whoami).json",
+            "ci`id`.json",
+            "ci|cat.json",
+            "ci&bg.json",
+            "ci space.json",
+            "../escape.json",
+        ] {
+            assert!(
+                validate_simslim_profile(bad).is_err(),
+                "expected validate_simslim_profile to reject `{bad:?}`"
+            );
+            assert!(
+                build_simslim_cmd(udid, SimslimMode::Auto, &[], Some(bad), 180, true).is_err(),
+                "expected build_simslim_cmd to reject profile `{bad:?}`"
+            );
+        }
     }
 
     #[test]

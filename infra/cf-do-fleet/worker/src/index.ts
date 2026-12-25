@@ -20,7 +20,14 @@ import {
   validateEndpointUrl,
   type ValidateEndpointOptions,
 } from "./auth-ssrf.ts";
-import { BurstSimulatorContainer } from "./burst-container.ts";
+import {
+  BurstSimulatorContainer,
+  CF_CONTAINER_LIMITS,
+  CF_SNAPSHOT_BUILDER_DEFAULT_INSTANCE,
+  checkSnapshotSizeLimit,
+  parseInstanceEnv,
+  validateInstanceSpec,
+} from "./burst-container.ts";
 import {
   FleetCoordinatorDO,
   type DispatchAttemptOutcome,
@@ -45,13 +52,18 @@ import { isSafeIdentifier, slotKey } from "./scheduler.ts";
 // `burst-container.ts`, and all test suites.
 export {
   BurstSimulatorContainer,
+  CF_CONTAINER_LIMITS,
+  CF_SNAPSHOT_BUILDER_DEFAULT_INSTANCE,
   canonicalizeAndAuthorizeProxyPath,
+  checkSnapshotSizeLimit,
   DEFAULT_FLEET_ID,
   FleetCoordinatorDO,
   handleR2GatewayRequest,
+  parseInstanceEnv,
   R2Gateway,
   sanitizeR2ObjectKey,
   validateEndpointUrl,
+  validateInstanceSpec,
   type DispatchAttemptOutcome,
   type DurableObjectNamespace,
   type DurableObjectState,

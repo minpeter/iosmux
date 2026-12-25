@@ -34,6 +34,11 @@ import {
 } from "../node-agent/src/agent.ts";
 import {
   BurstSimulatorContainer,
+  CF_CONTAINER_LIMITS,
+  CF_SNAPSHOT_BUILDER_DEFAULT_INSTANCE,
+  checkSnapshotSizeLimit,
+  parseInstanceEnv,
+  validateInstanceSpec,
   type CloudflareContainerHandle,
   type CloudflareContainerStartOptions,
   type ContainerDurableObjectState,
@@ -1002,6 +1007,253 @@ describe("Cloudflare Containers x86sim Burst — R2Gateway, Snapshots, Admin & H
     } finally {
       await new Promise<void>((res) => server.close(() => res()));
       await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces Cloudflare 2026-12-21 doubled container limits (8 vCPU / 24576 MiB / 40000 MB, ratio-free) and 20 GB snapshot payload ceiling", async () => {
+    // 1. Direct unit coverage on exported platform constants and validators
+    assert.equal(CF_CONTAINER_LIMITS.MAX_VCPU, 8);
+    assert.equal(CF_CONTAINER_LIMITS.MAX_MEMORY_MIB, 24_576);
+    assert.equal(CF_CONTAINER_LIMITS.MAX_DISK_MB, 40_000);
+    assert.equal(CF_CONTAINER_LIMITS.MAX_SNAPSHOT_BYTES, 20_000_000_000);
+    assert.equal(CF_CONTAINER_LIMITS.SNAPSHOT_TTL_DAYS, 30);
+    assert.deepEqual(CF_SNAPSHOT_BUILDER_DEFAULT_INSTANCE, {
+      vcpu: 8,
+      memoryMib: 24_576,
+      diskMb: 40_000,
+    });
+
+    // Valid presets & doubled custom profiles (including disk-heavy ratio-free profiles)
+    assert.equal(validateInstanceSpec("standard-3"), "standard-3");
+    assert.equal(validateInstanceSpec("standard-4"), "standard-4");
+    assert.deepEqual(
+      validateInstanceSpec({ vcpu: 8, memoryMib: 24_576, diskMb: 40_000 }),
+      { vcpu: 8, memoryMib: 24_576, diskMb: 40_000 },
+    );
+    assert.deepEqual(
+      validateInstanceSpec({ vcpu: 2, memoryMib: 8_192, diskMb: 24_000 }),
+      { vcpu: 2, memoryMib: 8_192, diskMb: 24_000 },
+    );
+    assert.deepEqual(
+      validateInstanceSpec({ vcpu: 1, memoryMib: 512, diskMb: 40_000 }),
+      { vcpu: 1, memoryMib: 512, diskMb: 40_000 },
+    );
+
+    // Reject values exceeding 2026-12-21 caps or below minimums
+    for (const invalid of [
+      { vcpu: 0, memoryMib: 8_192, diskMb: 16_000 },
+      { vcpu: 9, memoryMib: 8_192, diskMb: 16_000 },
+      { vcpu: 8, memoryMib: 24_577, diskMb: 40_000 },
+      { vcpu: 2, memoryMib: 128, diskMb: 16_000 },
+      { vcpu: 8, memoryMib: 24_576, diskMb: 40_001 },
+      { vcpu: 2, memoryMib: 8_192, diskMb: 500 },
+      "BAD PRESET!",
+    ]) {
+      assert.equal(
+        validateInstanceSpec(invalid),
+        null,
+        `Expected validateInstanceSpec to reject ${JSON.stringify(invalid)}`,
+      );
+    }
+
+    // parseInstanceEnv supports presets, JSON custom specs, and safe fallback
+    assert.equal(parseInstanceEnv(undefined), "standard-3");
+    assert.equal(parseInstanceEnv("standard-3"), "standard-3");
+    assert.deepEqual(
+      parseInstanceEnv('{"vcpu":2,"memoryMib":8192,"diskMb":24000}'),
+      { vcpu: 2, memoryMib: 8_192, diskMb: 24_000 },
+    );
+    assert.equal(
+      parseInstanceEnv('{"vcpu":16,"memoryMib":32768,"diskMb":60000}'),
+      "standard-3",
+    );
+
+    // checkSnapshotSizeLimit guards 20 GB ceiling and warns >= 85%
+    const okSnap = checkSnapshotSizeLimit(9_600_000_000);
+    assert.equal(okSnap.ok, true);
+    assert.equal(okSnap.warning, null);
+    const warnSnap = checkSnapshotSizeLimit(18_000_000_000);
+    assert.equal(warnSnap.ok, true);
+    assert.ok(warnSnap.warning?.includes("approaching the 20 GB"));
+    const overSnap = checkSnapshotSizeLimit(20_000_000_001);
+    assert.equal(overSnap.ok, false);
+    assert.ok(overSnap.warning?.includes("exceeds Cloudflare max snapshot payload"));
+
+    // 2. End-to-end DO enforcement on /_container/bootstrap, /wake, and /_container/snapshot
+    const sqlite = createSqliteState();
+    const startCalls: CloudflareContainerStartOptions[] = [];
+    const execEnvCalls: Array<Record<string, string> | undefined> = [];
+    let running = false;
+    let nextSnapshotSize = 9_000_000_000;
+
+    const container: CloudflareContainerHandle = {
+      get running() {
+        return running;
+      },
+      images: { base: { tag: "iosmux-burst-base" } },
+      async start(opts) {
+        startCalls.push(opts ?? {});
+        running = true;
+      },
+      async destroy() {
+        running = false;
+      },
+      async exec(_cmd, opts) {
+        execEnvCalls.push(opts?.env);
+        return {
+          async output() {
+            return { exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array() };
+          },
+        };
+      },
+      async snapshotContainer(opts) {
+        return {
+          id: "snap-size-test",
+          name: opts?.name ?? "x86sim-burst",
+          size: nextSnapshotSize,
+        };
+      },
+      getTcpPort() {
+        return {
+          async fetch() {
+            return new Response(JSON.stringify({ ok: true }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          },
+        };
+      },
+    };
+
+    const agentToken = "tok-limits-test";
+    const doState: ContainerDurableObjectState = { ...sqlite.state, container };
+    const burstDo = new BurstSimulatorContainer(doState, {
+      FLEET_AGENT_TOKEN: agentToken,
+      BURST_INSTANCE_TYPE: '{"vcpu":2,"memoryMib":8192,"diskMb":24000}',
+      BURST_READY_INITIAL_DELAY_MS: "1",
+      sleepImpl: async () => {},
+    });
+
+    try {
+      // Bootstrap with omitted instance defaults to doubled 8 vCPU / 24576 MiB / 40000 MB builder
+      const bootDefault = await burstDo.fetch(
+        new Request("https://burst.internal/_container/bootstrap", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({ slotId: "builder-doubled" }),
+        }),
+      );
+      assert.equal(bootDefault.status, 200);
+      assert.deepEqual(startCalls[0]?.instance, {
+        vcpu: 8,
+        memoryMib: 24_576,
+        diskMb: 40_000,
+      });
+
+      // Bootstrap rejects > 8 vCPU / > 24576 MiB / > 40000 MB with 400
+      const bootTooBig = await burstDo.fetch(
+        new Request("https://burst.internal/_container/bootstrap", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({
+            slotId: "builder-oversize",
+            instance: { vcpu: 12, memoryMib: 24_576, diskMb: 40_000 },
+          }),
+        }),
+      );
+      assert.equal(bootTooBig.status, 400);
+
+      // Snapshot rejects invalid maxSnapshotBytes > 20 GB
+      const badMaxSnap = await burstDo.fetch(
+        new Request("https://burst.internal/_container/snapshot", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({
+            name: "snap-bad-cap",
+            maxSnapshotBytes: 25_000_000_000,
+          }),
+        }),
+      );
+      assert.equal(badMaxSnap.status, 400);
+
+      // Snapshot forwards MAX_SNAPSHOT_BYTES to prepare-snapshot.sh and returns snapshotLimits metadata
+      nextSnapshotSize = 9_000_000_000;
+      const okSnapRes = await burstDo.fetch(
+        new Request("https://burst.internal/_container/snapshot", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({ name: "snap-ok" }),
+        }),
+      );
+      assert.equal(okSnapRes.status, 200);
+      const okSnapBody = (await okSnapRes.json()) as {
+        snapshotLimits: { maxBytes: number; ttlDays: number; utilizationPct: number };
+      };
+      assert.equal(okSnapBody.snapshotLimits.maxBytes, 20_000_000_000);
+      assert.equal(okSnapBody.snapshotLimits.ttlDays, 30);
+      assert.equal(okSnapBody.snapshotLimits.utilizationPct, 45);
+      assert.equal(
+        execEnvCalls[execEnvCalls.length - 1]?.MAX_SNAPSHOT_BYTES,
+        "20000000000",
+      );
+
+      // Snapshot exceeding 20 GB cap returns 422 SNAPSHOT_SIZE_LIMIT_EXCEEDED
+      nextSnapshotSize = 21_500_000_000;
+      const overSnapRes = await burstDo.fetch(
+        new Request("https://burst.internal/_container/snapshot", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({ name: "snap-oversize" }),
+        }),
+      );
+      assert.equal(overSnapRes.status, 422);
+      const overSnapBody = (await overSnapRes.json()) as { code: string };
+      assert.equal(overSnapBody.code, "SNAPSHOT_SIZE_LIMIT_EXCEEDED");
+
+      // Custom JSON BURST_INSTANCE_TYPE is honored on normal wake
+      await burstDo.fetch(
+        new Request("https://burst.internal/slots/builder-doubled/sleep", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({ force: true }),
+        }),
+      );
+      const customWake = await burstDo.fetch(
+        new Request("https://burst.internal/slots/burst-custom/wake", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${agentToken}`,
+          },
+          body: JSON.stringify({ leaseId: "lease-custom", fenceToken: 9 }),
+        }),
+      );
+      assert.equal(customWake.status, 200);
+      assert.deepEqual(startCalls[startCalls.length - 1]?.instance, {
+        vcpu: 2,
+        memoryMib: 8_192,
+        diskMb: 24_000,
+      });
+    } finally {
+      sqlite.db.close();
     }
   });
 });

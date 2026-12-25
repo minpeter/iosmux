@@ -8,27 +8,33 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use iosmux_core::lease::{DEFAULT_AUTO_LEASE_TTL_SECS, LeaseHeartbeatGuard};
 use iosmux_core::{
-    AppArtifact, Appearance, DevLoopMode, DevLoopReport, DeviceConfig, HostConfig,
-    HostPhaseManager, HostTransport, IosDriver, IosmuxConfig, IosmuxError, KeyAction, LeaseManager,
-    ProxyMockRule, ProxyStartSpec, RemoteHostLock, ResignOptions, RouteRequest, ScrollDir,
-    ServiceBackend, ServiceStartSpec, ShipDestination, ShipLockPhase, ShipOptions, TapTarget,
-    TaskRouter, classify_dev_target, inspect_artifact_for_lanes, list_managed_services,
+    AppArtifact, Appearance, DevBuildStage, DevLoopMode, DevLoopReport, DevTargetKind,
+    DeviceConfig, HostConfig, HostPhaseManager, HostTransport, IosDriver, IosmuxConfig,
+    IosmuxError, KeyAction, LeaseManager, ProxyMockRule, ProxyStartSpec, RemoteHostLock,
+    ResignOptions, RouteRequest, ScrollDir, ServiceBackend, ServiceStartSpec, ShipDestination,
+    ShipLockPhase, ShipOptions, SignBackend, TapTarget, TaskRouter, build_simless_command,
+    classify_dev_target, find_binary_in_path, inspect_artifact_for_lanes, list_managed_services,
     list_proxy_sidecars, load_mock_rules_file, pack_app_to_ipa, probe_ecosystem_multi_host,
-    probe_managed_service, read_managed_service_logs, resign_artifact,
-    resolve_remote_build_options, run_archive_pipeline, run_dev_build_stage_with_options,
-    run_ship_pipeline, run_xtool, start_managed_service, start_proxy_sidecar, stop_managed_service,
-    stop_proxy_sidecar, unpack_ipa_to_app,
+    probe_managed_service, read_managed_service_logs, resign_artifact_with_backend,
+    resolve_remote_build_options, run_archive_pipeline, run_command_vec,
+    run_dev_build_stage_with_options, run_ship_pipeline, run_xtool, start_managed_service,
+    start_proxy_sidecar, stop_managed_service, stop_proxy_sidecar, unpack_ipa_to_app,
 };
 use iosmux_driver_sim::{
     EphemeralSimPool, run_host_shell_with_timeout_secs, shutdown_all_simulators,
 };
 use iosmux_driver_x86sim::classify_x86sim_device_kind;
 use iosmux_farm::{
-    WdaClient, devicectl_install_app, devicectl_launch_app, devicectl_list_devices, go_ios_launch,
-    go_ios_list, go_ios_set_location, go_ios_tunnel_command, idb_list_targets, idb_tap,
-    maestro_runner_exec_on, netmuxd_command, pmd3_detect_recovery, pmd3_list_devices,
-    pmd3_mount_ddi, pmd3_pull_crashes, reloc_url_scheme, uhubctl_list, uhubctl_power_action,
-    usbip_attach, usbip_bind, usbip_detach, usbip_list_local, usbip_list_remote, usbip_ports,
+    PMD3_RECOMMENDED_MIN_VERSION, RELOC_DEPRECATION_NOTICE, VirtualGpsBackend, WdaClient,
+    devicectl_install_app, devicectl_launch_app, devicectl_list_devices, format_shell_command,
+    geoport_url_scheme, go_ios_launch, go_ios_list, go_ios_set_location, go_ios_tunnel_command,
+    idb_list_targets, idb_tap, maestro_runner_exec_with_env, netmuxd_command,
+    pmd3_cleanup_screen_record_command, pmd3_clear_location_command, pmd3_detect_recovery,
+    pmd3_list_devices, pmd3_mount_ddi_replace, pmd3_mount_ddi_with_options, pmd3_pull_crashes,
+    pmd3_remotepairing_host_args, pmd3_screen_record_command, pmd3_simulate_location_command,
+    pmd3_thermal_standby_commands, pmd3_tunneld_federated_command, pmd3_webinspector_cdp_command,
+    reloc_url_scheme, uhubctl_list, uhubctl_power_action, usbip_attach, usbip_bind, usbip_detach,
+    usbip_list_local, usbip_list_remote, usbip_ports, virtual_gps_backends, virtual_gps_diagnostic,
 };
 use iosmux_host::{HostState, build_host_provider};
 use iosmux_mcp::{HttpMcpOptions, McpProfile, McpServer};
@@ -1257,6 +1263,8 @@ pub async fn cmd_ephemeral(
             kind,
             pid,
             reconcile_orphans,
+            app_affinity,
+            warm_idle_secs,
         } => {
             let hcfg = cfg
                 .hosts
@@ -1274,7 +1282,7 @@ pub async fn cmd_ephemeral(
                 .unwrap_or(iosmux_driver_sim::ephemeral::DEFAULT_MAX_CLONES);
             let resolved_owner = owner.unwrap_or_else(|| LeaseManager::default_owner("iosmux-cli"));
             let parsed_kind = parse_ephemeral_device_kind(&kind)?;
-            let spec = build_cli_ephemeral_checkout_spec(
+            let mut spec = build_cli_ephemeral_checkout_spec(
                 resolved_template,
                 resolved_owner,
                 ttl_secs,
@@ -1284,6 +1292,8 @@ pub async fn cmd_ephemeral(
                 reconcile_orphans,
                 pid,
             );
+            spec.app_affinity = app_affinity;
+            spec.warm_idle_secs = warm_idle_secs;
 
             let (record, device_cfg) = pool.checkout(&host, hcfg, &spec).await?;
             if json_mode {
@@ -1311,6 +1321,8 @@ pub async fn cmd_ephemeral(
             udid,
             owner,
             force,
+            installed_apps,
+            warm_idle_secs,
         } => {
             let host_name = match host {
             Some(h) => h,
@@ -1330,18 +1342,28 @@ pub async fn cmd_ephemeral(
                 .get(&host_name)
                 .with_context(|| format!("unknown host `{host_name}` in [hosts.*]"))?;
             let expected_owner = if force { None } else { owner.as_deref() };
-            let removed = pool.checkin(hcfg, &udid, expected_owner).await?;
+            let checked_in = pool
+                .checkin_with_options(hcfg, &udid, expected_owner, &installed_apps, warm_idle_secs)
+                .await?;
+            let warm_parked = checked_in
+                && pool.list(Some(&host_name)).ok().is_some_and(|recs| {
+                    recs.iter()
+                        .any(|r| r.clone_udid == udid && r.is_warm_idle())
+                });
             if json_mode {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "ok": true,
-                        "removed": removed,
+                        "removed": checked_in,
+                        "warm_parked": warm_parked,
                         "udid": udid,
                         "host": host_name,
                     }))?
                 );
-            } else if removed {
+            } else if warm_parked {
+                println!("[WARM IDLE] {udid} (host={host_name})");
+            } else if checked_in {
                 println!("[CHECKED IN] {udid} (host={host_name})");
             } else {
                 println!("No tracked ephemeral simulator `{udid}` found.");
@@ -1359,16 +1381,27 @@ pub async fn cmd_ephemeral(
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
                 println!(
-                    "{:<38} {:<24} {:<12} {:<18} {:<8} {:<10} TEMPLATE",
-                    "CLONE_UDID", "NAME", "HOST", "OWNER", "PID", "REMAINING"
+                    "{:<38} {:<24} {:<11} {:<12} {:<18} {:<8} {:<10} TEMPLATE",
+                    "CLONE_UDID", "NAME", "STATE", "HOST", "OWNER", "PID", "REMAINING"
                 );
                 for r in &records {
                     let pid_s = r.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
-                    let remaining = (r.expires_at.timestamp() - now_secs).max(0);
+                    let state_s = if r.is_warm_idle() {
+                        "warm_idle"
+                    } else {
+                        "checked_out"
+                    };
+                    let target_ts = if r.is_warm_idle() {
+                        r.warm_until.unwrap_or(r.expires_at).timestamp()
+                    } else {
+                        r.expires_at.timestamp()
+                    };
+                    let remaining = (target_ts - now_secs).max(0);
                     println!(
-                        "{:<38} {:<24} {:<12} {:<18} {:<8} {:<10} {}",
+                        "{:<38} {:<24} {:<11} {:<12} {:<18} {:<8} {:<10} {}",
                         r.clone_udid,
                         r.name,
+                        state_s,
                         r.host_name,
                         r.owner,
                         pid_s,
@@ -1418,6 +1451,31 @@ pub async fn cmd_ephemeral(
                         r.delete_errors.len()
                     );
                 }
+            }
+        }
+        EphemeralAction::EvictWarm { host, max_evict } => {
+            let hcfg = cfg
+                .hosts
+                .get(&host)
+                .with_context(|| format!("unknown host `{host}` in [hosts.*]"))?;
+            let evicted = pool.evict_warm_idle(&host, hcfg, max_evict).await?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "host": host,
+                        "evicted": evicted,
+                    }))?
+                );
+            } else if evicted.is_empty() {
+                println!("No warm idle ephemeral simulators to evict on `{host}`.");
+            } else {
+                println!(
+                    "[EVICTED WARM] host={host} count={} udids={}",
+                    evicted.len(),
+                    evicted.join(",")
+                );
             }
         }
     }
@@ -1898,17 +1956,31 @@ pub async fn cmd_artifact(action: ArtifactAction, json_mode: bool) -> Result<()>
                 println!("[OK] unpacked {}", app.display());
             }
         }
-        ArtifactAction::Resign {
-            input,
-            output,
-            p12,
-            p12_password_env,
-            mobileprovision,
-            bundle_id,
-            bundle_name,
-            codesign_identity,
-            zsign_bin,
-        } => {
+        ArtifactAction::Resign(resign_args) => {
+            let crate::cli::ArtifactResignArgs {
+                input,
+                output,
+                p12,
+                p12_password_env,
+                mobileprovision,
+                bundle_id,
+                bundle_name,
+                codesign_identity,
+                zsign_bin,
+                backend,
+                rxc_bin,
+            } = *resign_args;
+            let sign_backend = match backend.trim().to_ascii_lowercase().as_str() {
+                "" | "auto" => SignBackend::Auto,
+                "codesign" => SignBackend::Codesign,
+                "rxc" => SignBackend::Rxc,
+                "zsign" => SignBackend::Zsign,
+                other => {
+                    bail!(
+                        "unknown --backend `{other}` (expected `auto`, `codesign`, `rxc`, or `zsign`)"
+                    )
+                }
+            };
             let p12_password = match p12_password_env {
                 Some(env_name) => {
                     let val = std::env::var(&env_name).with_context(|| {
@@ -1925,17 +1997,21 @@ pub async fn cmd_artifact(action: ArtifactAction, json_mode: bool) -> Result<()>
                 }
                 None => None,
             };
-            let res = resign_artifact(&ResignOptions {
-                input_path: input,
-                output_path: output,
-                p12_path: p12,
-                p12_password,
-                mobileprovision_path: mobileprovision,
-                bundle_id_override: bundle_id,
-                bundle_name_override: bundle_name,
-                codesign_identity,
-                zsign_bin,
-            })
+            let res = resign_artifact_with_backend(
+                &ResignOptions {
+                    input_path: input,
+                    output_path: output,
+                    p12_path: p12,
+                    p12_password,
+                    mobileprovision_path: mobileprovision,
+                    bundle_id_override: bundle_id,
+                    bundle_name_override: bundle_name,
+                    codesign_identity,
+                    zsign_bin,
+                },
+                sign_backend,
+                rxc_bin.as_deref(),
+            )
             .await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&res)?);
@@ -1945,6 +2021,48 @@ pub async fn cmd_artifact(action: ArtifactAction, json_mode: bool) -> Result<()>
         }
     }
     Ok(())
+}
+
+fn parse_launch_env_pairs(raw: &[String]) -> Result<Vec<(String, String)>> {
+    let mut pairs = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let Some((k, v)) = entry.split_once('=') else {
+            bail!("invalid --launch-env `{entry}` (expected NAME=value)");
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            bail!("invalid --launch-env `{entry}`: variable name cannot be empty");
+        }
+        pairs.push((key.to_string(), v.to_string()));
+    }
+    Ok(pairs)
+}
+
+fn resolve_http3_flag(http3: bool, no_http3: bool) -> Option<bool> {
+    if http3 {
+        Some(true)
+    } else if no_http3 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn is_kitless_swift_package(target_dir: &Path) -> bool {
+    if !target_dir.join("Package.swift").is_file() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(target_dir) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && (name.ends_with(".xcodeproj") || name.ends_with(".xcworkspace"))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub async fn cmd_farm(cfg: &IosmuxConfig, action: FarmAction, json_mode: bool) -> Result<()> {
@@ -2014,18 +2132,385 @@ pub async fn cmd_farm(cfg: &IosmuxConfig, action: FarmAction, json_mode: bool) -
                 println!("{cmd_str}");
             }
         }
-        FarmAction::Pmd3 { bin, action } => {
-            let res = match action {
-                Pmd3Action::List => pmd3_list_devices(bin.as_deref()).await?,
-                Pmd3Action::MountDdi { udid } => {
-                    pmd3_mount_ddi(bin.as_deref(), udid.as_deref()).await?
+        FarmAction::Pmd3 { bin, action } => match action {
+            Pmd3Action::List => print_farm(pmd3_list_devices(bin.as_deref()).await?)?,
+            Pmd3Action::MountDdi { udid, replace } => {
+                print_farm(
+                    pmd3_mount_ddi_replace(bin.as_deref(), udid.as_deref(), replace).await?,
+                )?;
+            }
+            Pmd3Action::RemotepairingHost { host_port } => {
+                let args = pmd3_remotepairing_host_args(&host_port)?;
+                let mut full_cmd = vec![
+                    bin.unwrap_or_else(|| "pymobiledevice3".to_string()),
+                    "remote".to_string(),
+                ];
+                full_cmd.extend(args.clone());
+                let shell = format_shell_command(&full_cmd);
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "args": args,
+                            "example_command": full_cmd,
+                            "shell": shell,
+                            "recommended_min_pmd3": PMD3_RECOMMENDED_MIN_VERSION,
+                        }))?
+                    );
+                } else {
+                    println!("{shell}");
                 }
-                Pmd3Action::Crashes { udid, out_dir } => {
-                    pmd3_pull_crashes(bin.as_deref(), udid.as_deref(), &out_dir).await?
+            }
+            Pmd3Action::Crashes { udid, out_dir } => {
+                print_farm(pmd3_pull_crashes(bin.as_deref(), udid.as_deref(), &out_dir).await?)?;
+            }
+            Pmd3Action::Recovery => print_farm(pmd3_detect_recovery(bin.as_deref()).await?)?,
+        },
+        FarmAction::Tunneld {
+            host,
+            port,
+            upstream,
+            run,
+            bin,
+        } => {
+            let mut cmd = pmd3_tunneld_federated_command(&host, port, &upstream)?;
+            if let Some(b) = bin.as_deref().filter(|s| !s.trim().is_empty())
+                && !cmd.is_empty()
+            {
+                cmd[0] = b.to_string();
+            }
+            let shell = format_shell_command(&cmd);
+            if run {
+                eprintln!("[iosmux farm tunneld] launching: {shell}");
+                let status = Command::new(&cmd[0])
+                    .args(&cmd[1..])
+                    .status()
+                    .await
+                    .with_context(|| format!("failed to start `{}`", cmd[0]))?;
+                if !status.success() {
+                    bail!("tunneld exited with {status}");
                 }
-                Pmd3Action::Recovery => pmd3_detect_recovery(bin.as_deref()).await?,
+            } else if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "command": cmd,
+                        "shell": shell,
+                        "upstreams": upstream,
+                        "recommended_min_pmd3": PMD3_RECOMMENDED_MIN_VERSION,
+                    }))?
+                );
+            } else {
+                println!("{shell}");
+            }
+        }
+        FarmAction::Ddi {
+            udid,
+            replace,
+            print_only,
+            bin,
+        } => {
+            if print_only {
+                let mut cmd = pmd3_mount_ddi_with_options(udid.as_deref(), replace)?;
+                if let Some(b) = bin.as_deref().filter(|s| !s.trim().is_empty())
+                    && !cmd.is_empty()
+                {
+                    cmd[0] = b.to_string();
+                }
+                let shell = format_shell_command(&cmd);
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "command": cmd,
+                            "shell": shell,
+                            "replace": replace,
+                            "recommended_min_pmd3": PMD3_RECOMMENDED_MIN_VERSION,
+                        }))?
+                    );
+                } else {
+                    println!("{shell}");
+                }
+            } else {
+                print_farm(
+                    pmd3_mount_ddi_replace(bin.as_deref(), udid.as_deref(), replace).await?,
+                )?;
+            }
+        }
+        FarmAction::ScreenRecord {
+            out,
+            udid,
+            duration_secs,
+            codec,
+            cleanup,
+            run,
+            bin,
+        } => {
+            let mut cmd = if cleanup {
+                pmd3_cleanup_screen_record_command(udid.as_deref())?
+            } else {
+                let out_path = out
+                    .as_deref()
+                    .context("`--out <path>` is required unless `--cleanup` is set")?;
+                pmd3_screen_record_command(
+                    udid.as_deref(),
+                    out_path,
+                    duration_secs,
+                    codec.as_deref(),
+                )?
             };
-            print_farm(res)?;
+            if let Some(b) = bin.as_deref().filter(|s| !s.trim().is_empty())
+                && !cmd.is_empty()
+            {
+                cmd[0] = b.to_string();
+            }
+            let shell = format_shell_command(&cmd);
+            if run {
+                let timeout_secs = duration_secs.map(|d| d.saturating_add(30)).unwrap_or(180);
+                let res = run_command_vec(&cmd, None, None, timeout_secs).await?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    if !res.stdout.trim().is_empty() {
+                        print!("{}", res.stdout);
+                    }
+                    if !res.stderr.trim().is_empty() {
+                        eprint!("{}", res.stderr);
+                    }
+                }
+                if !res.ok {
+                    bail!("{} exited with code {}", res.command, res.exit_code);
+                }
+            } else if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "cleanup": cleanup,
+                        "command": cmd,
+                        "shell": shell,
+                        "recommended_min_pmd3": PMD3_RECOMMENDED_MIN_VERSION,
+                    }))?
+                );
+            } else {
+                println!("{shell}");
+            }
+        }
+        FarmAction::ThermalStandby { udid, run, bin } => {
+            let mut cmds = pmd3_thermal_standby_commands(udid.as_deref())?;
+            if let Some(b) = bin.as_deref().filter(|s| !s.trim().is_empty()) {
+                for argv in [
+                    &mut cmds.battery_temperature,
+                    &mut cmds.battery_monitor,
+                    &mut cmds.monitor_standby_state,
+                ] {
+                    if !argv.is_empty() {
+                        argv[0] = b.to_string();
+                    }
+                }
+            }
+            if run {
+                let res = run_command_vec(&cmds.battery_temperature, None, None, 30).await?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    if !res.stdout.trim().is_empty() {
+                        print!("{}", res.stdout);
+                    }
+                    if !res.stderr.trim().is_empty() {
+                        eprint!("{}", res.stderr);
+                    }
+                }
+                if !res.ok {
+                    bail!("{} exited with code {}", res.command, res.exit_code);
+                }
+            } else if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "battery_temperature": cmds.battery_temperature,
+                        "battery_temperature_shell": format_shell_command(&cmds.battery_temperature),
+                        "battery_monitor": cmds.battery_monitor,
+                        "battery_monitor_shell": format_shell_command(&cmds.battery_monitor),
+                        "monitor_standby_state": cmds.monitor_standby_state,
+                        "monitor_standby_state_shell": format_shell_command(&cmds.monitor_standby_state),
+                        "recommended_min_pmd3": PMD3_RECOMMENDED_MIN_VERSION,
+                    }))?
+                );
+            } else {
+                println!(
+                    "battery_temperature  : {}",
+                    format_shell_command(&cmds.battery_temperature)
+                );
+                println!(
+                    "battery_monitor      : {}",
+                    format_shell_command(&cmds.battery_monitor)
+                );
+                println!(
+                    "monitor_standby_state: {}",
+                    format_shell_command(&cmds.monitor_standby_state)
+                );
+            }
+        }
+        FarmAction::WebinspectorCdp {
+            udid,
+            host,
+            port,
+            run,
+            bin,
+        } => {
+            let mut cmd = pmd3_webinspector_cdp_command(udid.as_deref(), host.as_deref(), port)?;
+            if let Some(b) = bin.as_deref().filter(|s| !s.trim().is_empty())
+                && !cmd.is_empty()
+            {
+                cmd[0] = b.to_string();
+            }
+            let shell = format_shell_command(&cmd);
+            if run {
+                eprintln!("[iosmux farm webinspector-cdp] launching: {shell}");
+                let status = Command::new(&cmd[0])
+                    .args(&cmd[1..])
+                    .status()
+                    .await
+                    .with_context(|| format!("failed to start `{}`", cmd[0]))?;
+                if !status.success() {
+                    bail!("webinspector cdp exited with {status}");
+                }
+            } else if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "command": cmd,
+                        "shell": shell,
+                        "security_note": format!("Requires pymobiledevice3 >= {PMD3_RECOMMENDED_MIN_VERSION} (GHSA-37x3-57cr-78rg CDP origin/DNS-rebinding hardening)"),
+                    }))?
+                );
+            } else {
+                println!("{shell}");
+            }
+        }
+        FarmAction::Gps {
+            action,
+            lat,
+            lon,
+            udid,
+            backend,
+            device,
+        } => {
+            let backends = virtual_gps_backends();
+            let gps_action = action.as_deref().unwrap_or("set");
+            let selected = backend.as_deref().map(|b| b.trim().to_ascii_lowercase());
+            let parsed_backend = match selected.as_deref() {
+                Some("dvt" | "pmd3" | "pymobiledevice3") => {
+                    Some(VirtualGpsBackend::Pmd3SimulateLocation)
+                }
+                Some("agent-iphone") => Some(VirtualGpsBackend::AgentIphoneEnvSim),
+                Some("go-ios") => Some(VirtualGpsBackend::GoIosSetLocation),
+                Some("geoport") => Some(VirtualGpsBackend::GeoPort),
+                Some("reloc") => Some(VirtualGpsBackend::Reloc),
+                Some(other) => {
+                    bail!(
+                        "unknown virtual GPS backend `{other}` (use dvt|pmd3|geoport|reloc, or omit to list prioritized backends)"
+                    );
+                }
+                None => None,
+            };
+            let diagnostic = parsed_backend.map(virtual_gps_diagnostic);
+            let mut dispatched_device: Option<String> = None;
+            let generated = match parsed_backend {
+                Some(VirtualGpsBackend::Pmd3SimulateLocation) => {
+                    let cmd = if gps_action.eq_ignore_ascii_case("clear")
+                        || gps_action.eq_ignore_ascii_case("stop")
+                    {
+                        pmd3_clear_location_command(udid.as_deref())?
+                    } else {
+                        let (la, lo) = (
+                            lat.context("--lat is required for `gps --backend dvt`")?,
+                            lon.context("--lon is required for `gps --backend dvt`")?,
+                        );
+                        pmd3_simulate_location_command(udid.as_deref(), la, lo)?
+                    };
+                    Some(json!({
+                        "kind": "command",
+                        "command": cmd,
+                        "shell": format_shell_command(&cmd),
+                    }))
+                }
+                Some(VirtualGpsBackend::GeoPort) => {
+                    let url = geoport_url_scheme(gps_action, lat, lon)?;
+                    if let Some(dev_id) = device.as_deref() {
+                        let dev = cfg
+                            .devices
+                            .iter()
+                            .find(|d| d.id == dev_id)
+                            .with_context(|| format!("unknown device `{dev_id}`"))?;
+                        let drv = build_driver(dev, cfg)?;
+                        drv.open_url(&url).await?;
+                        dispatched_device = Some(dev_id.to_string());
+                    }
+                    Some(
+                        json!({ "kind": "url", "url": url, "dispatched_device": dispatched_device }),
+                    )
+                }
+                Some(VirtualGpsBackend::Reloc) => {
+                    let url = reloc_url_scheme(gps_action, lat, lon);
+                    if let Some(dev_id) = device.as_deref() {
+                        let dev = cfg
+                            .devices
+                            .iter()
+                            .find(|d| d.id == dev_id)
+                            .with_context(|| format!("unknown device `{dev_id}`"))?;
+                        let drv = build_driver(dev, cfg)?;
+                        drv.open_url(&url).await?;
+                        dispatched_device = Some(dev_id.to_string());
+                    }
+                    Some(json!({
+                        "kind": "url",
+                        "url": url,
+                        "dispatched_device": dispatched_device,
+                        "deprecation_warning": RELOC_DEPRECATION_NOTICE,
+                    }))
+                }
+                Some(
+                    VirtualGpsBackend::AgentIphoneEnvSim | VirtualGpsBackend::GoIosSetLocation,
+                ) => None,
+                None => None,
+            };
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "backends": backends,
+                        "selected_backend": selected,
+                        "diagnostic": diagnostic,
+                        "generated": generated,
+                        "reloc_deprecation_notice": RELOC_DEPRECATION_NOTICE,
+                    }))?
+                );
+            } else {
+                println!("Virtual GPS Backend Priority (iOS 16–27+):");
+                for b in &backends {
+                    let badge = if b.active { "ACTIVE" } else { "DISCONTINUED" };
+                    println!(
+                        "  #{} [{:<12}] {:<16} · {}",
+                        b.priority, badge, b.ios_support, b.transport
+                    );
+                }
+                println!("Note: {RELOC_DEPRECATION_NOTICE}");
+                if let Some(diag) = diagnostic {
+                    println!("Diagnostic: {diag}");
+                }
+                if let Some(ref g) = generated {
+                    if let Some(shell) = g["shell"].as_str() {
+                        println!("Command: {shell}");
+                    } else if let Some(url) = g["url"].as_str() {
+                        if let Some(ref did) = dispatched_device {
+                            println!("Dispatched {url} -> {did}");
+                        } else {
+                            println!("URL: {url}");
+                        }
+                    }
+                }
+            }
         }
         FarmAction::Devicectl { host, action } => {
             let ssh_target = host
@@ -2117,13 +2602,16 @@ pub async fn cmd_farm(cfg: &IosmuxConfig, action: FarmAction, json_mode: bool) -
             platform,
             bin,
             host,
+            launch_env,
         } => {
-            let res = maestro_runner_exec_on(
+            let env_pairs = parse_launch_env_pairs(&launch_env)?;
+            let res = maestro_runner_exec_with_env(
                 host.as_deref(),
                 bin.as_deref(),
                 &flow,
                 udid.as_deref(),
                 platform.as_deref(),
+                &env_pairs,
             )
             .await?;
             print_farm(res)?;
@@ -2150,9 +2638,11 @@ pub async fn cmd_farm(cfg: &IosmuxConfig, action: FarmAction, json_mode: bool) -
                             "ok": true,
                             "device": dev_id,
                             "url": url,
+                            "deprecation_warning": RELOC_DEPRECATION_NOTICE,
                         }))?
                     );
                 } else {
+                    eprintln!("Warning: {RELOC_DEPRECATION_NOTICE}");
                     println!("dispatched {url} -> {dev_id}");
                 }
             } else if json_mode {
@@ -2160,10 +2650,12 @@ pub async fn cmd_farm(cfg: &IosmuxConfig, action: FarmAction, json_mode: bool) -
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "url": url,
-                        "note": "Reloc is an on-device iOS app; pass --device <id> to dispatch via open_url",
+                        "deprecation_warning": RELOC_DEPRECATION_NOTICE,
+                        "note": "Reloc is deprecated; prefer `iosmux farm gps --backend dvt` or `--backend geoport`. Pass --device <id> to dispatch via open_url.",
                     }))?
                 );
             } else {
+                eprintln!("Warning: {RELOC_DEPRECATION_NOTICE}");
                 println!("{url}");
             }
         }
@@ -2183,8 +2675,19 @@ pub async fn cmd_proxy(action: ProxyAction, json_mode: bool) -> Result<()> {
             mock_status,
             mock_body,
             mock_delay_ms,
+            jitter_ms,
+            drop_probability,
+            reset_connection,
             record,
+            hardump,
+            http3,
+            no_http3,
         } => {
+            if let Some(prob) = drop_probability
+                && (!(0.0..=1.0).contains(&prob) || prob.is_nan())
+            {
+                bail!("--drop-probability must be between 0.0 and 1.0 (got {prob})");
+            }
             let mut rule_list = match rules {
                 Some(p) => load_mock_rules_file(&p)?,
                 None => Vec::new(),
@@ -2197,6 +2700,9 @@ pub async fn cmd_proxy(action: ProxyAction, json_mode: bool) -> Result<()> {
                     headers: Default::default(),
                     body: mock_body,
                     delay_ms: mock_delay_ms,
+                    jitter_ms,
+                    drop_probability,
+                    reset_connection,
                 });
             }
             let sess = start_proxy_sidecar(&ProxyStartSpec {
@@ -2205,6 +2711,8 @@ pub async fn cmd_proxy(action: ProxyAction, json_mode: bool) -> Result<()> {
                 listen_host: Some(listen_host),
                 rules: rule_list,
                 record_flows_path: record,
+                hardump_path: hardump,
+                http3: resolve_http3_flag(http3, no_http3),
                 mitmdump_bin: None,
             })
             .await?;
@@ -2519,14 +3027,69 @@ pub async fn cmd_dev(
                 .filter(|s| !s.is_empty());
         }
     }
-    let (build_stage, artifact_report, built_artifact) = run_dev_build_stage_with_options(
-        &target,
-        &kind,
-        parsed_mode,
-        remote_opts.as_ref(),
-        Some(phase_mgr),
-    )
-    .await?;
+    let mut kitless_preview_notes: Vec<String> = Vec::new();
+    let (build_stage, artifact_report, built_artifact) = if parsed_mode == DevLoopMode::Preview
+        && kind == DevTargetKind::SwiftPackageDir
+        && is_kitless_swift_package(Path::new(&target))
+        && find_binary_in_path("simless").is_some()
+    {
+        let target_path = Path::new(&target);
+        let simless_cfg = target_path.join(".simless.json");
+        let t0 = Instant::now();
+        if simless_cfg.is_file() {
+            kitless_preview_notes.push(
+                "Tier 0 simless v0.8.0 Kitless SwiftPM workspace already initialized (.simless.json present); run `iosmux preview simless --action run` to render.".into(),
+            );
+            (
+                Some(DevBuildStage {
+                    tool: "simless".to_string(),
+                    ok: true,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    produced_artifact: None,
+                    summary: "Tier 0 Kitless SwiftPM ready via simless (.simless.json present)"
+                        .to_string(),
+                }),
+                None,
+                None,
+            )
+        } else {
+            let init_cmd = build_simless_command("init", &[]);
+            let res = run_command_vec(&init_cmd, Some(target_path), None, 60).await?;
+            let summary = if res.ok {
+                kitless_preview_notes.push(
+                    "Tier 0 simless v0.8.0 Kitless auto-init completed (`simless init`); ready for `iosmux preview simless --action run`.".into(),
+                );
+                "simless init succeeded for Kitless SwiftPM package".to_string()
+            } else {
+                let err_tail = if res.stderr.trim().is_empty() {
+                    res.stdout.trim()
+                } else {
+                    res.stderr.trim()
+                };
+                format!("simless init failed (exit {}): {err_tail}", res.exit_code)
+            };
+            (
+                Some(DevBuildStage {
+                    tool: "simless".to_string(),
+                    ok: res.ok,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    produced_artifact: None,
+                    summary,
+                }),
+                None,
+                None,
+            )
+        }
+    } else {
+        run_dev_build_stage_with_options(
+            &target,
+            &kind,
+            parsed_mode,
+            remote_opts.as_ref(),
+            Some(phase_mgr),
+        )
+        .await?
+    };
     let build_ok = build_stage.as_ref().map(|b| b.ok).unwrap_or(true);
 
     let preview_backend = match preview.as_deref() {
@@ -2576,6 +3139,7 @@ pub async fn cmd_dev(
         } else {
             vec![format!("completed in `{parsed_mode:?}` mode")]
         };
+        notes.extend(kitless_preview_notes);
         notes.extend(preview_notes);
         DevLoopReport {
             ok: build_ok,
@@ -3261,4 +3825,56 @@ pub async fn cmd_serve(cfg: &IosmuxConfig, device_id: String) -> Result<()> {
     run_persistent_serve_daemon(&device_id, drv).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_launch_env_pairs_and_rejects_malformed_entries() {
+        let parsed =
+            parse_launch_env_pairs(&["API_ENV=staging".into(), "TOKEN=a=b=c".into()]).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("API_ENV".into(), "staging".into()),
+                ("TOKEN".into(), "a=b=c".into()),
+            ]
+        );
+        assert!(parse_launch_env_pairs(&["NO_EQUALS".into()]).is_err());
+        assert!(parse_launch_env_pairs(&["=empty-key".into()]).is_err());
+    }
+
+    #[test]
+    fn detects_kitless_swift_package_without_xcode_project() {
+        let base = std::env::temp_dir().join(format!("iosmux-kitless-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let kitless = base.join("pkg-only");
+        std::fs::create_dir_all(&kitless).unwrap();
+        std::fs::write(
+            kitless.join("Package.swift"),
+            "// swift-tools-version: 6.0\n",
+        )
+        .unwrap();
+        assert!(is_kitless_swift_package(&kitless));
+
+        let with_xcodeproj = base.join("pkg-with-xcode");
+        std::fs::create_dir_all(with_xcodeproj.join("App.xcodeproj")).unwrap();
+        std::fs::write(
+            with_xcodeproj.join("Package.swift"),
+            "// swift-tools-version: 6.0\n",
+        )
+        .unwrap();
+        assert!(!is_kitless_swift_package(&with_xcodeproj));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_proxy_http3_tri_state() {
+        assert_eq!(resolve_http3_flag(false, false), None);
+        assert_eq!(resolve_http3_flag(true, false), Some(true));
+        assert_eq!(resolve_http3_flag(false, true), Some(false));
+    }
 }

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use iosmux_core::{Appearance, DEFAULT_MIN_FREE_RAM_PCT, ScrollDir};
+use iosmux_core::{Appearance, DEFAULT_MIN_FREE_RAM_PCT, DEFAULT_TAPFLOW_PORT, ScrollDir};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -1222,13 +1222,19 @@ pub enum EphemeralAction {
         /// Also reconcile untracked `iosmux-ephemeral-*` clones before checking capacity
         #[arg(long)]
         reconcile_orphans: bool,
+        /// Prefer reusing a warm idle clone that already has this bundle ID installed
+        #[arg(long)]
+        app_affinity: Option<String>,
+        /// Keep checked-out clone warm for this many seconds after checkin (overrides host `warm_idle_secs`)
+        #[arg(long)]
+        warm_idle_secs: Option<u64>,
     },
-    /// Shut down and delete a checked-out ephemeral simulator clone
+    /// Shut down and delete (or park warm) a checked-out ephemeral simulator clone
     Checkin {
         /// Host name from `[hosts.*]` (inferred from registry record if omitted)
         #[arg(long)]
         host: Option<String>,
-        /// Cloned simulator UDID to shut down and delete
+        /// Cloned simulator UDID to check in
         udid: String,
         /// Expected owner (omit or pass `--force` to bypass owner check)
         #[arg(long)]
@@ -1236,6 +1242,12 @@ pub enum EphemeralAction {
         /// Force check-in regardless of owner
         #[arg(long)]
         force: bool,
+        /// Record installed bundle IDs on this clone for warm-pool `--app-affinity` reuse (repeatable)
+        #[arg(long = "installed-app")]
+        installed_apps: Vec<String>,
+        /// Override warm-idle TTL in seconds (`0` forces immediate shutdown + delete)
+        #[arg(long)]
+        warm_idle_secs: Option<u64>,
     },
     /// List tracked ephemeral simulator clones
     List {
@@ -1252,6 +1264,43 @@ pub enum EphemeralAction {
         #[arg(long)]
         reconcile_orphans: bool,
     },
+    /// Evict `WarmIdle` clones on a host (oldest first) to reclaim RAM or drain the warm pool
+    EvictWarm {
+        /// Host name from `[hosts.*]`
+        #[arg(long)]
+        host: String,
+        /// Maximum number of warm idle clones to evict (omit to drain all)
+        #[arg(long)]
+        max_evict: Option<usize>,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ArtifactResignArgs {
+    pub input: PathBuf,
+    #[arg(short, long)]
+    pub output: PathBuf,
+    #[arg(long)]
+    pub p12: Option<PathBuf>,
+    /// Optional password env var name (preferred) or literal password for `.p12`
+    #[arg(long)]
+    pub p12_password_env: Option<String>,
+    #[arg(long)]
+    pub mobileprovision: Option<PathBuf>,
+    #[arg(long)]
+    pub bundle_id: Option<String>,
+    #[arg(long)]
+    pub bundle_name: Option<String>,
+    #[arg(long)]
+    pub codesign_identity: Option<String>,
+    #[arg(long)]
+    pub zsign_bin: Option<String>,
+    /// Signing backend (`auto`, `codesign`, `rxc`, `zsign`; default: `auto`)
+    #[arg(long, default_value = "auto")]
+    pub backend: String,
+    /// Optional path to `rxc` binary (from `software-mansion-labs/rxctools`)
+    #[arg(long)]
+    pub rxc_bin: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1267,27 +1316,8 @@ pub enum ArtifactAction {
     Pack { app_dir: PathBuf, out_ipa: PathBuf },
     /// Unpack an `.ipa` archive into a directory and print the extracted `.app` path
     Unpack { ipa: PathBuf, out_dir: PathBuf },
-    /// Re-sign an `.ipa` (using `zsign`) or `.app` (using macOS `codesign`)
-    Resign {
-        input: PathBuf,
-        #[arg(short, long)]
-        output: PathBuf,
-        #[arg(long)]
-        p12: Option<PathBuf>,
-        /// Optional password env var name (preferred) or literal password for `.p12`
-        #[arg(long)]
-        p12_password_env: Option<String>,
-        #[arg(long)]
-        mobileprovision: Option<PathBuf>,
-        #[arg(long)]
-        bundle_id: Option<String>,
-        #[arg(long)]
-        bundle_name: Option<String>,
-        #[arg(long)]
-        codesign_identity: Option<String>,
-        #[arg(long)]
-        zsign_bin: Option<String>,
-    },
+    /// Re-sign an `.ipa` or `.app` (`auto`, `codesign`, pure-Rust `rxc`, or `zsign`)
+    Resign(Box<ArtifactResignArgs>),
 }
 
 #[derive(Subcommand, Debug)]
@@ -1313,12 +1343,120 @@ pub enum FarmAction {
         #[arg(long)]
         disable_unix: bool,
     },
-    /// `pymobiledevice3` utilities (`list`, `mount-ddi`, `crashes`, `recovery`)
+    /// `pymobiledevice3` utilities (`list`, `mount-ddi`, `crashes`, `recovery`, `remotepairing-host`)
     Pmd3 {
         #[arg(long)]
         bin: Option<String>,
         #[command(subcommand)]
         action: Pmd3Action,
+    },
+    /// Federated `pymobiledevice3 remote tunneld` (`v11.83.2+` multi-host `--upstream` circuit-breaker)
+    Tunneld {
+        /// Listen host (default `127.0.0.1`)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Listen port (default `49151`)
+        #[arg(long, default_value_t = 49151)]
+        port: u16,
+        /// Repeatable upstream `tunneld` URL(s) (e.g. `http://100.64.0.10:49151`)
+        #[arg(long = "upstream")]
+        upstream: Vec<String>,
+        /// Execute `pymobiledevice3 remote tunneld` instead of printing the command
+        #[arg(long)]
+        run: bool,
+        /// Optional `pymobiledevice3` binary override
+        #[arg(long)]
+        bin: Option<String>,
+    },
+    /// Mount or replace DeveloperDiskImage (`pymobiledevice3 mounter auto-mount [--replace]`)
+    Ddi {
+        /// Optional physical device UDID
+        #[arg(long)]
+        udid: Option<String>,
+        /// Replace an already-mounted DDI (e.g. upgrade to Xcode 27.3 `27C47` / multi-platform DDIs)
+        #[arg(long)]
+        replace: bool,
+        /// Print the command without executing it
+        #[arg(long)]
+        print_only: bool,
+        /// Optional `pymobiledevice3` binary override
+        #[arg(long)]
+        bin: Option<String>,
+    },
+    /// On-device CoreDevice MP4 screen recording (`v11.79.0+`) and `dtscreencaptured` orphan cleanup
+    ScreenRecord {
+        /// Output MP4 path (required unless `--cleanup` is set)
+        #[arg(short, long)]
+        out: Option<String>,
+        /// Optional physical device UDID
+        #[arg(long)]
+        udid: Option<String>,
+        /// Optional recording duration in seconds
+        #[arg(long)]
+        duration_secs: Option<u64>,
+        /// Optional video codec (e.g. `h264`, `hevc`)
+        #[arg(long)]
+        codec: Option<String>,
+        /// Release an orphaned `dtscreencaptured` session (`developer dvt pkill dtscreencaptured`)
+        #[arg(long)]
+        cleanup: bool,
+        /// Execute the command instead of printing it
+        #[arg(long)]
+        run: bool,
+        /// Optional `pymobiledevice3` binary override
+        #[arg(long)]
+        bin: Option<String>,
+    },
+    /// Battery temperature, 1 Hz power monitor, and StandBy state probes (`pymobiledevice3 v11.74.0+`)
+    ThermalStandby {
+        /// Optional physical device UDID
+        #[arg(long)]
+        udid: Option<String>,
+        /// Execute the single-shot battery temperature snapshot now
+        #[arg(long)]
+        run: bool,
+        /// Optional `pymobiledevice3` binary override
+        #[arg(long)]
+        bin: Option<String>,
+    },
+    /// `pymobiledevice3 webinspector cdp` Chrome DevTools Protocol bridge (`v11.77.4+` GHSA-37x3-57cr-78rg hardened)
+    WebinspectorCdp {
+        /// Optional physical device UDID
+        #[arg(long)]
+        udid: Option<String>,
+        /// Bind host IP or `localhost` (avoid foreign Origin / DNS-rebinding hosts)
+        #[arg(long)]
+        host: Option<String>,
+        /// Optional CDP listen port
+        #[arg(long)]
+        port: Option<u16>,
+        /// Execute `pymobiledevice3 webinspector cdp` instead of printing the command
+        #[arg(long)]
+        run: bool,
+        /// Optional `pymobiledevice3` binary override
+        #[arg(long)]
+        bin: Option<String>,
+    },
+    /// Virtual GPS backend matrix & dispatcher (DVT/CoreDevice + `GeoPort` priority; `Reloc` discontinued on iOS 27.4)
+    Gps {
+        /// Optional action (`status`, `set`, `start`, `clear`, `stop`, `route`, `favorite`)
+        #[arg(long)]
+        action: Option<String>,
+        /// Latitude (-90.0..=90.0)
+        #[arg(long, allow_hyphen_values = true)]
+        lat: Option<f64>,
+        /// Longitude (-180.0..=180.0)
+        #[arg(long, allow_hyphen_values = true)]
+        lon: Option<f64>,
+        /// Optional physical device UDID (for DVT/pymobiledevice3 commands)
+        #[arg(long)]
+        udid: Option<String>,
+        /// Optional backend selector (`dvt`, `pmd3`, `geoport`, `reloc`)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Optional configured iosmux device ID to dispatch `geoport://` or `reloc://` via `open_url`
+        #[arg(long)]
+        device: Option<String>,
     },
     /// Apple official `xcrun devicectl` CoreDevice bridge over macOS host (SSH or local)
     Devicectl {
@@ -1349,19 +1487,22 @@ pub enum FarmAction {
         udid: Option<String>,
         #[arg(long)]
         platform: Option<String>,
+        /// Repeatable `NAME=VALUE` launch environment pairs passed via `--launch-env`
+        #[arg(long = "launch-env")]
+        launch_env: Vec<String>,
         #[arg(long)]
         bin: Option<String>,
         /// Optional SSH host (e.g. `macbox`) to execute `maestro-runner` remotely
         #[arg(long)]
         host: Option<String>,
     },
-    /// `Reloc` (`Reukix/Reloc`) on-device iOS virtual GPS URL-scheme dispatcher (`reloc://start|stop|route|favorite`)
+    /// Legacy `Reloc` (`Reukix/Reloc`) URL-scheme dispatcher (DISCONTINUED & broken on iOS 27.4 beta; prefer `iosmux farm gps`)
     Reloc {
         #[arg(long, default_value = "start")]
         action: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         lat: Option<f64>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         lon: Option<f64>,
         /// Optional configured iosmux device ID to dispatch `open_url(reloc://...)` immediately
         #[arg(long)]
@@ -1411,6 +1552,14 @@ pub enum Pmd3Action {
     MountDdi {
         #[arg(long)]
         udid: Option<String>,
+        /// Replace an already-mounted DeveloperDiskImage (`--replace`)
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Print validated rootless `--remotepairing-host <ip[:port]>` flags for VPN/Tailscale CoreDevice access
+    RemotepairingHost {
+        /// Remote pairing `host` or `host:port` (e.g. `100.64.0.22:49151`)
+        host_port: String,
     },
     Crashes {
         #[arg(long)]
@@ -1487,25 +1636,97 @@ pub enum SimboxAction {
     Stop {
         device: String,
     },
+    /// Snapshot a simulator state directory into a content-addressed `simbox` world digest
     Snap {
         dir: String,
+        /// Optional deterministic epoch timestamp in milliseconds (`--epoch-ms`)
         #[arg(long)]
-        out: String,
+        epoch_ms: Option<u64>,
     },
+    /// Fork a `simbox` world digest under an optional human-readable label
     Fork {
-        world: String,
+        digest: String,
+        /// Optional human-readable fork label (`--label`)
         #[arg(long)]
-        out: String,
+        label: Option<String>,
     },
+    /// Verify a `.simspec` contract against a world digest (and optional `--before` baseline / `--spec-sha256`)
     Verify {
         #[arg(long)]
         spec: String,
         #[arg(long)]
         world: String,
+        /// Optional baseline world digest (`--before`)
+        #[arg(long)]
+        before: Option<String>,
+        /// Optional expected SHA-256 hex digest of the spec (`--spec-sha256`)
+        #[arg(long)]
+        spec_sha256: Option<String>,
     },
     Diff {
         world_a: String,
         world_b: String,
+    },
+    /// Run fault/chaos injection against a world (`simbox chaos <world>`)
+    Chaos {
+        world: String,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Check behavioural equivalence between two worlds (`simbox equiv <world_a> <world_b>`)
+    Equiv {
+        world_a: String,
+        world_b: String,
+        #[arg(long)]
+        spec: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Minimize a failing trace/world against a `.simspec` (`simbox shrink`)
+    Shrink {
+        #[arg(long)]
+        spec: String,
+        #[arg(long)]
+        world: String,
+        #[arg(long)]
+        trace: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Bisect regressions between known-good and known-bad worlds (`simbox bisect`)
+    Bisect {
+        #[arg(long)]
+        spec: String,
+        #[arg(long)]
+        good: String,
+        #[arg(long)]
+        bad: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Recover orphaned simbox staging workspaces (`simbox recover-staging`)
+    RecoverStaging {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Replay a `.simtrace` or motion/sensor script (`simbox play`)
+    Play {
+        trace_or_script: String,
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Simbox multi-platform simulator driver management (`probe|devices|capture|restore|reconcile`)
+    Driver {
+        /// Sub-action: `probe`, `devices`, `capture`, `restore`, or `reconcile`
+        action: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Pass-through arbitrary `simbox` subcommand arguments (e.g. `iosmux simbox raw -- sweep ...`)
     Raw {
@@ -1617,9 +1838,15 @@ pub enum PreviewAction {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Tier 1: Pixel-exact Apple Xcode 26.3+/27.2+ headless MCP `#Preview` renderer (`swiftui-preview-cli` or `xcrun mcpbridge`)
+    /// Tier 1: Pixel-exact Apple Xcode 26.3+/27.3+ headless MCP `#Preview` renderer (`mcpbridge` / `swiftui-preview-cli` or `xcode-mcp-kit`)
     XcodeMcp {
-        /// Swift file containing `#Preview` (passed as `--file` to `swiftui-preview-cli`)
+        /// Preview action (`render`, `status`, or `info`; default `render`)
+        #[arg(long, default_value = "render")]
+        action: String,
+        /// Path to `.xcworkspace` or `.xcodeproj` (auto-discovered in `--dir`/CWD when omitted)
+        #[arg(long)]
+        project: Option<String>,
+        /// Swift file containing `#Preview` (required for `render`; optional for `status`/`info`)
         #[arg(long)]
         file: Option<String>,
         /// Target device name (e.g. `iPhone 17 Pro`)
@@ -1631,7 +1858,10 @@ pub enum PreviewAction {
         /// Output PNG path
         #[arg(long)]
         out: Option<String>,
-        /// Wrapper binary (`swiftui-preview-cli` by default, or `mcpbridge` for raw `xcrun mcpbridge`)
+        /// Xcode MCP backend (`mcpbridge` [default] or `xcode-mcp-kit`)
+        #[arg(long, default_value = "mcpbridge")]
+        backend: String,
+        /// Optional wrapper binary override (e.g. `swiftui-preview-cli`, `xcode-mcp-kit`, or raw `mcpbridge`)
         #[arg(long)]
         bin: Option<String>,
         /// Project working directory
@@ -1651,16 +1881,16 @@ pub enum PreviewAction {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// 60fps browser simulator streaming command (`EvanBacon/serve-sim`)
+    /// 60fps browser simulator streaming command (`EvanBacon/serve-sim`, Apple Silicon macOS only)
     ServeSim {
         #[arg(long, default_value_t = 3200)]
         port: u16,
         #[arg(long)]
         udid: Option<String>,
     },
-    /// Self-hosted team simulator streaming command (`jo-duchan/tapflow`)
+    /// Self-hosted team simulator streaming command (`jo-duchan/tapflow`, default port 4000)
     Tapflow {
-        #[arg(long, default_value_t = 8080)]
+        #[arg(long, default_value_t = DEFAULT_TAPFLOW_PORT)]
         port: u16,
     },
     /// Local `x86sim` browser Hub URL & serve command (`http://127.0.0.1:7380`)
@@ -1672,7 +1902,7 @@ pub enum PreviewAction {
 
 #[derive(Subcommand, Debug)]
 pub enum ProxyAction {
-    /// Start a per-lane `mitmdump` sidecar with optional mock rules JSON & flow capture
+    /// Start a per-lane `mitmdump` sidecar with optional mock rules JSON, chaos injection, HTTP/3 control, & HAR/flow capture
     Start {
         lane: String,
         #[arg(long, default_value_t = 8899)]
@@ -1691,9 +1921,27 @@ pub enum ProxyAction {
         mock_body: String,
         #[arg(long, default_value_t = 0)]
         mock_delay_ms: u64,
+        /// Optional random latency jitter in milliseconds (`0..=jitter_ms`) for inline `--mock-url`
+        #[arg(long)]
+        jitter_ms: Option<u64>,
+        /// Optional probability in `[0.0, 1.0]` of dropping/killing matching inline `--mock-url` flows
+        #[arg(long)]
+        drop_probability: Option<f64>,
+        /// Deterministically reset/kill matching inline `--mock-url` connections (`flow.kill()`)
+        #[arg(long)]
+        reset_connection: bool,
         /// Optional path to save mitmproxy flow dump (`-w`)
         #[arg(long)]
         record: Option<PathBuf>,
+        /// Optional HAR output path (`--set hardump=<path>`)
+        #[arg(long)]
+        hardump: Option<PathBuf>,
+        /// Explicitly enable HTTP/3 QUIC in mitmdump (`--set http3=true`)
+        #[arg(long, conflicts_with = "no_http3")]
+        http3: bool,
+        /// Disable HTTP/3 QUIC (`--set http3=false`) & strip `Alt-Svc` so iOS URLSession hits HTTP mocks
+        #[arg(long = "no-http3", conflicts_with = "http3")]
+        no_http3: bool,
     },
     /// Stop a running proxy sidecar for `lane`
     Stop { lane: String },

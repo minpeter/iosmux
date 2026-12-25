@@ -4,7 +4,7 @@
 // Zero-dependency Bare-Metal Linux `x86sim` Node Agent (Node 22+ built-ins only).
 // Invokes `x86sim` strictly out-of-process via `child_process.execFile` (never links GPL code).
 //
-// Production-hardened & aligned with `x86sim v0.18.0`–`v0.19.1` CLI:
+// Production-hardened & aligned with `x86sim v0.18.0`–`v0.20.0` CLI:
 // - Semver-ordered raw launcher resolution (`<dataHome>/x86sim/app/<ver>/tools/launcher/target/release/x86sim`)
 // - Raw launcher env injection (`X86SIM_ROOT`, `X86SIM_APP`, `X86SIM_VERSION`, `X86SIM_SCRATCH`, `<appVer>/bin` in `PATH`)
 // - Real `x86sim` lifecycle commands: `resume <id>`, `pause <id>`, `stop <id>`,
@@ -92,7 +92,9 @@ import {
   extractBundleIdFromInstallOutput,
   extractRawLauncherContext,
   hasPidnsJitCacheTmpFix,
+  hasRemovedSimfbCopyThreads,
   isDirectory,
+  LEGACY_X86SIM_ENV_PRE_0_20,
   mapX86SimDeviceState,
   parseEnvFloat,
   parseEnvInt,
@@ -101,6 +103,8 @@ import {
   resolveRawX86SimBinary,
   round2,
   shouldDisableSharedJitCacheAutosave,
+  shouldInjectLegacySimfbCopyThreads,
+  SIMFB_COPY_THREADS_REMOVED_MIN_VERSION,
   SLOT_ID_RE,
   TUNED_X86SIM_ENV,
   type RawLauncherContext,
@@ -125,7 +129,9 @@ export {
   extractSlotIdFromDarlingCmdline,
   FIDELITY_DEFAULT_SCALE,
   hasPidnsJitCacheTmpFix,
+  hasRemovedSimfbCopyThreads,
   inspectDarlingProcesses,
+  LEGACY_X86SIM_ENV_PRE_0_20,
   locateSimfbRingPath,
   MAX_INSTALL_ARTIFACT_BYTES,
   parseEnvFloat,
@@ -141,6 +147,8 @@ export {
   resolveRawX86SimBinary,
   resolveScreenGeometryFromPixels,
   shouldDisableSharedJitCacheAutosave,
+  shouldInjectLegacySimfbCopyThreads,
+  SIMFB_COPY_THREADS_REMOVED_MIN_VERSION,
   streamRequestToFile,
   TUNED_X86SIM_ENV,
   waitStillSimfbShm,
@@ -529,20 +537,15 @@ export function createNodeAgentServer(
       envBin: config.envX86SimBin,
     });
     let detectedVersion: X86SimVersion | null = null;
-    if (
-      config.disableSharedJitCacheAutosave === undefined &&
-      config.maxActiveSlots > 1
-    ) {
-      if (detectedX86SimVersions.has(binary.path)) {
-        detectedVersion = detectedX86SimVersions.get(binary.path) ?? null;
-      } else {
-        detectedVersion = config.dryRun
-          ? binary.context?.version
-            ? parseX86SimVersion(binary.context.version)
-            : null
-          : await detectX86SimVersion(binary);
-        detectedX86SimVersions.set(binary.path, detectedVersion);
-      }
+    if (detectedX86SimVersions.has(binary.path)) {
+      detectedVersion = detectedX86SimVersions.get(binary.path) ?? null;
+    } else {
+      detectedVersion = config.dryRun
+        ? binary.context?.version
+          ? parseX86SimVersion(binary.context.version)
+          : null
+        : await detectX86SimVersion(binary);
+      detectedX86SimVersions.set(binary.path, detectedVersion);
     }
     const { fullEnv, injected } = await buildX86SimSpawnEnv(binary, {
       homeDir: config.homeDir,

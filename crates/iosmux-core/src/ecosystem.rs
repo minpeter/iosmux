@@ -123,22 +123,33 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             EcosystemCategory::SimulatorRuntime,
             "vphone-cli",
             "https://github.com/Lakr233/vphone-cli",
-            "MIT / GPL-2.0 (QEMU)",
-            &["linux-arm64", "linux-x86_64", "macos-arm64"],
-            "Virtualized ARM64 iOS (vresearch101) with native UI tree, WebRTC/QMP streaming & automation (v3.1.1+)",
-            "Install vphone-cli from https://github.com/Lakr233/vphone-cli",
-            "VphoneDriver",
+            "MIT",
+            &["macos-arm64"],
+            "Apple Silicon Mac virtualized ARM64 iOS (Hypervisor.framework, `vphone.sock` JSON-line / `vphone-launchpad-cli`)",
+            "Install vphone-cli on Apple Silicon Mac from https://github.com/Lakr233/vphone-cli",
+            "VphoneDriver (macOS vphone.sock transport)",
+        ),
+        tool(
+            "vphone-linux",
+            EcosystemCategory::SimulatorRuntime,
+            "vphone",
+            "https://github.com/YahiaAngelo/vphone-linux",
+            "MIT / QEMU GPL-2.0 (process-isolated)",
+            &["linux-x86_64", "linux-arm64"],
+            "Linux QEMU/KVM virtualized ARM64 iOS (`vresearch101`) with QMP snapshot restore & `vphone` CLI",
+            "Install vphone-linux from https://github.com/YahiaAngelo/vphone-linux",
+            "VphoneDriver (Linux vphone-linux / QMP transport)",
         ),
         tool(
             "isim",
             EcosystemCategory::SimulatorRuntime,
             "isim",
             "https://github.com/kolabs-dev/isim",
-            "MIT",
+            "Apache-2.0",
             &["linux-x86_64", "linux-arm64"],
-            "Clean-room MIT Linux iOS Simulator runtime (pure-Rust Mach-O/dyld loader + UIKit/SwiftUI harness)",
-            "Build from https://github.com/kolabs-dev/isim (experimental clean-room MIT lane)",
-            "Tracked clean-room MIT runtime",
+            "Clean-room Apache-2.0 Linux iOS Simulator runtime (pure-Rust Mach-O/dyld loader + UIKit/SwiftUI harness)",
+            "Build from https://github.com/kolabs-dev/isim (experimental clean-room lane)",
+            "Tracked clean-room Apache-2.0 runtime",
         ),
         // 2. Linux Swift / iOS Build & Preview Toolchains
         tool(
@@ -148,20 +159,31 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "https://github.com/xtool-org/xtool",
             "MIT",
             &["linux", "macos", "windows"],
-            "Cross-platform Xcode replacement: build, sign, and deploy SwiftPM iOS apps on Linux",
+            "Cross-platform Xcode replacement: build, sign, and deploy SwiftPM iOS apps on Linux (`v2.0+` includes AssetKit `actool` + `xcstringstool`)",
             "Install from https://github.com/xtool-org/xtool/releases",
             "iosmux xtool / iosmux_xtool",
         ),
         tool(
-            "rxctools",
+            "assetkit",
             EcosystemCategory::LinuxSwiftBuild,
-            "rxctools",
-            "https://github.com/kmagiera/rxctools",
+            "actool",
+            "https://github.com/xtool-org/AssetKit",
             "MIT",
             &["linux", "macos"],
-            "Pure-Rust open-source `actool` / `ibtool` / `momc` / `mapc` asset & CoreData compiler replacement for Linux",
-            "cargo install rxctools (or https://github.com/kmagiera/rxctools)",
-            "Linux Swift/iOS asset compilation reference",
+            "Linux-native `.xcassets` -> `Assets.car` (`actool`) compiler bundled with `xtool >= 2.0` (requires `rsvg-convert` / `librsvg2-tools`)",
+            "Bundled with xtool >= 2.0 (https://github.com/xtool-org/AssetKit); install `librsvg2-tools` for `rsvg-convert`",
+            "Linux Swift/iOS asset compilation (`xtool >= 2.0`)",
+        ),
+        tool(
+            "rxctools",
+            EcosystemCategory::LinuxSwiftBuild,
+            "rxc",
+            "https://github.com/software-mansion-labs/rxctools",
+            "MIT",
+            &["linux", "macos"],
+            "Pure-Rust Xcode iPhone CLI without Xcode (`rxc devicectl`, `rxc sign app`, `rxc xcodebuild test-without-building`, `rxc tunnel`)",
+            "Download v0.5.1 release tarball from https://github.com/software-mansion-labs/rxctools/releases (or `iosmux doctor --fix --tools rxctools --apply`)",
+            "iosmux artifact resign (`rxc sign app`) / iosmux ship USB install (`rxc devicectl`)",
         ),
         tool(
             "isideload",
@@ -170,9 +192,20 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "https://github.com/nab138/isideload",
             "MIT",
             &["linux", "macos", "windows"],
-            "Pure-Rust cross-platform iOS app signer & sideloader (free & paid Apple ID provisioning, Anisette-ready)",
-            "cargo install isideload (or https://github.com/nab138/isideload)",
-            "Linux signing/sideloading reference alongside zsign",
+            "Pure-Rust iOS signing & sideloading library crate (`0.6.4`, library-only — `isidecli` pending; not a standalone CLI)",
+            "Library-only Rust crate (`isidecli` pending); use `iloader`, `rxc sign app`, or `zsign` for CLI signing/sideloading",
+            "Rust library reference (not CLI-installable)",
+        ),
+        tool(
+            "iloader",
+            EcosystemCategory::LinuxSwiftBuild,
+            "iloader",
+            "https://github.com/nab138/iloader",
+            "MIT",
+            &["linux", "macos", "windows"],
+            "Cross-platform iOS sideloader replacing archived Impactor (free & paid Apple ID provisioning)",
+            "Install from https://github.com/nab138/iloader/releases",
+            "Cross-platform sideloading companion",
         ),
         tool(
             "peek",
@@ -192,7 +225,7 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "https://github.com/abacusai/simless",
             "Apache-2.0",
             &["macos-arm64"],
-            "Tier 0 simulator-free headless SwiftUI accessibility tree & PNG renderer + ~2s hot-reload & XCUITest runner (~30 MB/host on Apple Silicon Mac)",
+            "Tier 0 simulator-free headless SwiftUI AX tree & PNG renderer (`v0.8.0` Kitless mode: 0-line app edits via `.simless.json`, ~30 MB/host on Apple Silicon Mac)",
             "git clone https://github.com/abacusai/simless && cd simless && swift build -c release && ln -s \"$PWD/.build/release/simless\" ~/.local/bin/simless",
             "iosmux preview simless --run / iosmux_preview (backend=simless)",
         ),
@@ -203,9 +236,20 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "https://github.com/appcoda/swiftui-preview-cli",
             "MIT",
             &["macos"],
-            "Tier 1 code-signed CLI wrapper around Apple Xcode 26.3+/27.2+ headless MCP (`xcrun mcpbridge` `RenderPreview`) for pixel-exact `#Preview` PNG snapshots",
-            "Build from https://github.com/appcoda/swiftui-preview-cli (or use `xcrun mcpbridge` on Xcode 26.3+/27.2+)",
+            "Tier 1 code-signed CLI wrapper around Apple Xcode 26.3+/27.3 headless MCP (`xcrun mcpbridge` `RenderPreview`) for pixel-exact `#Preview` PNG snapshots",
+            "Build from https://github.com/appcoda/swiftui-preview-cli (or use `xcrun mcpbridge` on Xcode 26.3+/27.3)",
             "iosmux preview xcode-mcp / iosmux_preview (backend=xcode-mcp)",
+        ),
+        tool(
+            "xcode-mcp-kit",
+            EcosystemCategory::LivePreviewStreaming,
+            "xcode-mcp-kit",
+            "https://github.com/lynns-lab/XcodeMCPKit",
+            "MIT",
+            &["macos"],
+            "Tier 1 Xcode 27.3 MCP bridge kit (`workspaceIdentifier` + array `previewVariantOverrides` `RenderPreview` support)",
+            "Install from https://github.com/lynns-lab/XcodeMCPKit",
+            "Xcode 27.3 MCP RenderPreview companion",
         ),
         tool(
             "prefire",
@@ -236,8 +280,8 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "https://github.com/zhlynn/zsign",
             "MIT",
             &["linux", "macos"],
-            "Cross-platform Mach-O & .ipa code signing with p12 + mobileprovision",
-            "Official release tarball from https://github.com/zhlynn/zsign/releases (or `iosmux doctor --fix --tools zsign --apply`)",
+            "Cross-platform Mach-O & .ipa code signing with p12 + mobileprovision (Intel Mac: use `codesign` or build from source)",
+            "Official release tarball from https://github.com/zhlynn/zsign/releases (Linux/macOS arm64; Intel Mac uses `codesign` or source build)",
             "iosmux artifact resign / iosmux ship",
         ),
         // 3. Live Preview, Streaming & WebKit CDP
@@ -246,10 +290,10 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             EcosystemCategory::LivePreviewStreaming,
             "serve-sim",
             "https://github.com/EvanBacon/serve-sim",
-            "MIT",
-            &["macos"],
-            "60fps browser streaming (MJPEG + WebSocket) for iOS, iPad, Watch & Duo Simulators (universal x86_64+arm64)",
-            "npm i -g serve-sim (on macOS/macbox)",
+            "Apache-2.0",
+            &["macos-arm64"],
+            "60fps browser streaming (MJPEG + WebSocket) for iOS, iPad, Watch & Duo Simulators (Apple Silicon `arm64` only)",
+            "npm i -g serve-sim (Apple Silicon macOS only)",
             "iosmux preview --ssh macbox --background serve-sim / iosmux_preview",
         ),
         tool(
@@ -259,7 +303,7 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "https://github.com/jo-duchan/tapflow",
             "MIT",
             &["macos"],
-            "Self-hosted team-wide H.264 iOS & Android simulator live streaming (`@tapflowio/ios-agent` requires macOS)",
+            "Self-hosted team-wide H.264 iOS & Android simulator live streaming (`tapflow start` binds port 4000; custom ports use `tapflow relay start --port`)",
             "npm i -g tapflow (on macOS/macbox)",
             "iosmux preview tapflow --ssh macbox --run / iosmux_preview",
         ),
@@ -270,8 +314,8 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "https://github.com/google/ios-webkit-debug-proxy",
             "BSD-3-Clause",
             &["linux", "macos"],
-            "Chrome DevTools Protocol (CDP) bridge for Safari & WKWebView debugging on iOS devices",
-            "Build from https://github.com/google/ios-webkit-debug-proxy or brew install ios-webkit-debug-proxy",
+            "Chrome DevTools Protocol (CDP) bridge for Safari & WKWebView debugging on iOS devices (`>= 1.9.3` fixes #442/#444)",
+            "Build >= 1.9.3 from https://github.com/google/ios-webkit-debug-proxy or brew install ios-webkit-debug-proxy",
             "iosmux webkit --run / iosmux_preview",
         ),
         // 4. Verification, Chaos, Replay & Network Mocking
@@ -282,9 +326,20 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "https://github.com/anshpay/simbox",
             "MIT",
             &["linux-x86_64", "macos"],
-            "World snap/fork, HTTP fault injection, SQLite/plist diff, .simspec verify/shrink/bisect, .simtrace replay & multi-OS orchestration",
-            "uv tool install simbox==0.2.2",
+            "World snap/fork, HTTP fault injection, SQLite/plist diff, .simspec verify/shrink/bisect, .simtrace/motion play, recover-staging & driver orchestration (`v0.5.0`)",
+            "uv tool install simbox==0.5.0",
             "iosmux simbox / iosmux_simbox",
+        ),
+        tool(
+            "tear",
+            EcosystemCategory::VerificationChaos,
+            "tear",
+            "https://github.com/anomalyco/tear",
+            "MIT",
+            &["linux", "macos"],
+            "Deterministic simulation testing (DST) & model-based shrinking engine (`tpbt1_`/`tpbt2_` replay tokens for Swift Testing, XCTest, Rust & TS)",
+            "Install from https://github.com/anomalyco/tear",
+            "Deterministic QA / shrinking companion alongside `iosmux qa`",
         ),
         tool(
             "mitmdump",
@@ -293,8 +348,8 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "https://github.com/mitmproxy/mitmproxy",
             "MIT",
             &["linux", "macos"],
-            "Deterministic per-lane HTTP API mocking, latency/status injection, and HAR/flow capture",
-            "apt install mitmproxy / uv tool install mitmproxy",
+            "Deterministic per-lane HTTP API mocking, jitter/drop/reset chaos, HTTP/3 QUIC control, and HAR/flow capture (`>= 12.3.1` required for CVE-2026-111497)",
+            "uv tool install \"mitmproxy>=12.3.2\" (avoid old OS apt mitmproxy 8.x)",
             "iosmux proxy / iosmux_proxy",
         ),
         // 5. Automation & AI Agent Runners
@@ -303,9 +358,9 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             EcosystemCategory::AutomationRunner,
             "agent-iphone",
             "https://github.com/minpeter/agent-iphone",
-            "MIT",
+            "AGPL-3.0 (process-isolated)",
             &["linux", "macos", "windows"],
-            "Pure-Rust zero-WDA CoreDevice RSD iOS 17–27+ physical device daemon (USB-C, Wi-Fi LAN, Tailscale WAN, clipboard, alerts, ax-action, control-lock)",
+            "Pure-Rust zero-WDA CoreDevice RSD iOS 17–27+ physical device daemon (USB-C, Wi-Fi LAN, Tailscale WAN, strict control-lock)",
             "cargo install agent-iphone (or GitHub Releases: https://github.com/minpeter/agent-iphone/releases)",
             "UsbDriver",
         ),
@@ -335,11 +390,11 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "agent-device",
             EcosystemCategory::AutomationRunner,
             "agent-device",
-            "local/agent-device",
+            "https://github.com/callstack/agent-device",
             "MIT",
             &["macos"],
-            "macOS CoreSimulator accessibility & gesture driver",
-            "Install on macOS/macbox host",
+            "macOS CoreSimulator accessibility & gesture driver (`callstack/agent-device`)",
+            "Install on macOS/macbox host (https://github.com/callstack/agent-device)",
             "SimDriver (sim_backend = agent-device)",
         ),
         tool(
@@ -369,9 +424,9 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             EcosystemCategory::AutomationRunner,
             "axe",
             "https://github.com/cameroncooke/AXe",
-            "MIT",
+            "GPL-3.0 (process-isolated)",
             &["macos"],
-            "Fast persistent-pipe macOS Simulator accessibility & gesture CLI (`axe serve`)",
+            "Fast persistent-pipe macOS Simulator & real-device accessibility/gesture CLI (`axe serve`)",
             "brew install cameroncooke/axe/axe",
             "SimDriver (sim_backend = axe)",
         ),
@@ -405,9 +460,20 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "https://github.com/doronz88/pymobiledevice3",
             "GPL-3.0 (process-isolated)",
             &["linux", "macos"],
-            "Pure-Python iOS lockdown, DDI mount, DVT Instruments, crash logs, and RSD tunnels",
-            "uv tool install pymobiledevice3",
+            "Pure-Python iOS lockdown, DDI mount, DVT Instruments, crash logs, and RSD tunnels (`>= 11.83.2` fixes GHSA-37x3-57cr-78rg)",
+            "uv tool install \"pymobiledevice3>=11.83.2\"",
             "iosmux farm pmd3-* / iosmux_farm",
+        ),
+        tool(
+            "netmuxd",
+            EcosystemCategory::PhysicalFarm,
+            "netmuxd",
+            "https://github.com/jkcoxson/netmuxd",
+            "LGPL-2.1 (process-isolated)",
+            &["linux", "macos"],
+            "Network usbmuxd multiplex daemon for Wi-Fi / remote physical iOS device discovery",
+            "Install from https://github.com/jkcoxson/netmuxd",
+            "Remote physical farm usbmuxd companion",
         ),
         tool(
             "go-ios",
@@ -421,15 +487,37 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "iosmux farm go-ios / iosmux_farm",
         ),
         tool(
+            "geoport",
+            EcosystemCategory::PhysicalFarm,
+            "geoport",
+            "https://github.com/GeoPortApp/geoport-desktop",
+            "GPL-3.0 (process-isolated)",
+            &["linux", "macos", "windows"],
+            "Active cross-platform iOS physical device GPS/location simulator replacing discontinued Reloc",
+            "Install from https://github.com/GeoPortApp/geoport-desktop/releases",
+            "Physical iOS location simulation companion",
+        ),
+        tool(
+            "ireloc",
+            EcosystemCategory::PhysicalFarm,
+            "ireloc",
+            "https://github.com/copymuse/iReloc",
+            "AGPL-3.0 (process-isolated)",
+            &["macos", "linux"],
+            "AGPL-3.0 iOS GPS/location spoofing helper (process-isolated)",
+            "Install from https://github.com/copymuse/iReloc",
+            "Physical iOS location companion (process-isolated)",
+        ),
+        tool(
             "reloc",
             EcosystemCategory::PhysicalFarm,
             "reloc",
             "https://github.com/Reukix/Reloc",
             "AGPL-3.0 (on-device iOS app, discontinued)",
             &["ios"],
-            "On-device iOS/iPadOS virtual accessory GPS app (iAP2 / MFi-v3 / NMEA), driven via `reloc://` URL scheme",
-            "Sideload Reloc iOS app and drive via `iosmux farm reloc --device <id>` (`reloc://start?...`)",
-            "iosmux farm reloc --device <id>",
+            "Discontinued on-device iOS virtual accessory GPS app (broken on iOS 27.4 beta — prefer GeoPort)",
+            "Discontinued & broken on iOS 27.4 beta; prefer GeoPort (https://github.com/GeoPortApp/geoport-desktop)",
+            "iosmux farm reloc --device <id> (legacy)",
         ),
         tool(
             "usbip",
@@ -458,22 +546,22 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             "tart",
             EcosystemCategory::HostHypervisor,
             "tart",
-            "https://github.com/cirruslabs/tart",
+            "https://github.com/openai/tart",
             "Fair Source / BSL",
             &["macos-arm64"],
-            "Apple Silicon macOS Virtualization.framework VM CLI",
-            "brew install cirruslabs/cli/tart",
+            "Apple Silicon macOS Virtualization.framework VM CLI (`openai/tart` with `--vsock-socket`)",
+            "brew install cirruslabs/cli/tart (upstream: https://github.com/openai/tart)",
             "HostProviderKind::Tart",
         ),
         tool(
             "lume",
             EcosystemCategory::HostHypervisor,
             "lume",
-            "https://github.com/trycua/lume",
+            "https://github.com/trycua/cua",
             "MIT",
             &["macos-arm64"],
-            "Lightweight Apple Silicon macOS/Linux VM manager with OCI images & API",
-            "brew install trycua/lume/lume",
+            "Lightweight Apple Silicon macOS/Linux VM manager with OCI images, `--unattended tahoe` & `lume shutdown` (`trycua/cua`)",
+            "brew install trycua/lume/lume (upstream: https://github.com/trycua/cua)",
             "HostProviderKind::Lume",
         ),
         tool(
@@ -481,11 +569,33 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
             EcosystemCategory::HostHypervisor,
             "agent-sim",
             "https://github.com/Developing-Gamer/agent-sim",
-            "MIT",
+            "Apache-2.0",
             &["linux-x86_64"],
-            "Headless macOS & iOS simulators on GPU-less Linux VMs for AI agents",
+            "VM-less Linux AI agent layer built on `x86sim` (`v0.4.1`, Apache-2.0)",
             "https://github.com/Developing-Gamer/agent-sim",
             "HostProviderKind::AgentSim",
+        ),
+        tool(
+            "macbox",
+            EcosystemCategory::HostHypervisor,
+            "macbox",
+            "https://github.com/0xdaniell/macbox",
+            "PolyForm Noncommercial 1.0.0",
+            &["linux-x86_64"],
+            "Docker + KVM macOS build VM container (PolyForm Noncommercial 1.0.0 — noncommercial use only)",
+            "https://github.com/0xdaniell/macbox (noncommercial license)",
+            "HostProviderKind::Macbox",
+        ),
+        tool(
+            "project-malum",
+            EcosystemCategory::HostHypervisor,
+            "malum",
+            "https://github.com/Cam396/ProjectMalum",
+            "MIT",
+            &["linux-arm64"],
+            "Raspberry Pi 5 bare-metal macOS 27 boot & bring-up host project",
+            "https://github.com/Cam396/ProjectMalum (Raspberry Pi 5 bare-metal macOS 27)",
+            "Bare-metal ARM64 macOS 27 host reference",
         ),
     ]
 }
@@ -1147,9 +1257,68 @@ pub fn preview_tier_info(backend: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// Build the CLI command for Tier 1 Apple Xcode 26.3+/27.2+ headless MCP `#Preview` rendering
-/// via `swiftui-preview-cli` (default) or raw `xcrun mcpbridge` (`cli_bin = Some("mcpbridge" | "xcrun")`).
-pub fn build_xcode_mcp_preview_command(
+/// Minimum safe `mitmproxy` / `mitmdump` version fixing Brotli CVE-2026-111497 and adding HTTP/3 QUIC support.
+pub const MIN_SAFE_MITMPROXY_VERSION: (u64, u64, u64) = (12, 3, 1);
+
+/// Default port bound by `tapflow start --platform ios`.
+pub const DEFAULT_TAPFLOW_PORT: u16 = 4000;
+
+/// Parse a `mitmdump --version` / `mitmproxy --version` output string into `(major, minor, patch)`.
+pub fn parse_mitmproxy_version(raw: &str) -> Option<(u64, u64, u64)> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let candidate_line = if lower.starts_with("mitmproxy:")
+            || lower.starts_with("mitmdump")
+            || raw.lines().count() == 1
+        {
+            trimmed
+        } else {
+            continue;
+        };
+        for tok in candidate_line.split_whitespace() {
+            let clean = tok
+                .trim_start_matches(['v', 'V'])
+                .trim_end_matches([',', ';', ')']);
+            let core = clean.split(['-', '+']).next().unwrap_or(clean);
+            let mut parts = core.split('.');
+            let (Some(maj), Some(min), Some(pat)) = (
+                parts.next().and_then(|s| s.parse::<u64>().ok()),
+                parts.next().and_then(|s| s.parse::<u64>().ok()),
+                parts.next().and_then(|s| s.parse::<u64>().ok()),
+            ) else {
+                continue;
+            };
+            if parts.next().is_none() {
+                return Some((maj, min, pat));
+            }
+        }
+    }
+    None
+}
+
+/// Return a security & HTTP/3 warning if the installed `mitmproxy` / `mitmdump` version is `< 12.3.1`.
+pub fn mitmproxy_version_warning(raw: &str) -> Option<String> {
+    let ver = parse_mitmproxy_version(raw)?;
+    if ver < MIN_SAFE_MITMPROXY_VERSION {
+        Some(format!(
+            "mitmproxy {}.{}.{} is below 12.3.1 (vulnerable to Brotli CVE-2026-111497 and lacks HTTP/3 QUIC control); upgrade via `uv tool install \"mitmproxy>=12.3.2\"`",
+            ver.0, ver.1, ver.2
+        ))
+    } else {
+        None
+    }
+}
+
+/// Build the CLI command for Tier 1 Apple Xcode 26.3+/27.3 headless MCP `#Preview` rendering
+/// via `swiftui-preview-cli render ...` (default) or raw `xcrun mcpbridge` (`cli_bin = Some("mcpbridge" | "xcrun")`),
+/// supporting `--project <path>`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_xcode_mcp_preview_command_v2(
+    project: Option<&str>,
     file: Option<&str>,
     device: Option<&str>,
     variant: Option<&str>,
@@ -1166,7 +1335,11 @@ pub fn build_xcode_mcp_preview_command(
         cmd.extend(extra_args.iter().cloned());
         return cmd;
     }
-    let mut cmd = vec![bin.to_string()];
+    let mut cmd = vec![bin.to_string(), "render".to_string()];
+    if let Some(p) = project.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.push("--project".to_string());
+        cmd.push(p.to_string());
+    }
     if let Some(f) = file.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.push("--file".to_string());
         cmd.push(f.to_string());
@@ -1185,6 +1358,18 @@ pub fn build_xcode_mcp_preview_command(
     }
     cmd.extend(extra_args.iter().cloned());
     cmd
+}
+
+/// Backward-compatible wrapper around [`build_xcode_mcp_preview_command_v2`] without `--project`.
+pub fn build_xcode_mcp_preview_command(
+    file: Option<&str>,
+    device: Option<&str>,
+    variant: Option<&str>,
+    out: Option<&str>,
+    cli_bin: Option<&str>,
+    extra_args: &[String],
+) -> Vec<String> {
+    build_xcode_mcp_preview_command_v2(None, file, device, variant, out, cli_bin, extra_args)
 }
 
 /// Build the CLI command for Tier 1 `prefire` (`BarredEwe/Prefire` `#Preview` MCP server & snapshot generator).
@@ -1214,13 +1399,27 @@ pub fn build_serve_sim_command(port: u16, udid: Option<&str>) -> Vec<String> {
 }
 
 /// Build the launch command for `tapflow` (`jo-duchan/tapflow` self-hosted simulator streaming).
-pub fn build_tapflow_command(_port: u16) -> Vec<String> {
-    vec![
-        "tapflow".to_string(),
-        "start".to_string(),
-        "--platform".to_string(),
-        "ios".to_string(),
-    ]
+///
+/// `tapflow start --platform ios` always binds default port `4000` (and ignores `--port`);
+/// when a custom non-default port (`port != 0 && port != 4000`) is requested, emits
+/// `tapflow relay start --port <port>`.
+pub fn build_tapflow_command(port: u16) -> Vec<String> {
+    if port == 0 || port == DEFAULT_TAPFLOW_PORT {
+        vec![
+            "tapflow".to_string(),
+            "start".to_string(),
+            "--platform".to_string(),
+            "ios".to_string(),
+        ]
+    } else {
+        vec![
+            "tapflow".to_string(),
+            "relay".to_string(),
+            "start".to_string(),
+            "--port".to_string(),
+            port.to_string(),
+        ]
+    }
 }
 
 /// Build the launch command for `ios_webkit_debug_proxy` (Safari & WKWebView CDP debugging).
@@ -1309,12 +1508,54 @@ pub fn plan_ecosystem_installs(
         };
 
         let cmd = match (probe.spec.id.as_str(), is_linux, is_macos, target_host.as_str()) {
-            ("simbox", _, _, "local") => Some("uv tool install simbox==0.2.2".to_string()),
-            ("pymobiledevice3", _, _, "local") => Some("uv tool install pymobiledevice3".to_string()),
-            ("mitmdump", _, _, "local") => Some("uv tool install mitmproxy".to_string()),
+            ("simbox", _, _, "local") => Some("uv tool install simbox==0.5.0".to_string()),
+            ("pymobiledevice3", _, _, "local") => {
+                Some("uv tool install \"pymobiledevice3>=11.83.2\"".to_string())
+            }
+            ("mitmdump", _, _, "local") => {
+                Some("uv tool install \"mitmproxy>=12.3.2\"".to_string())
+            }
             ("agent-iphone", _, _, "local") => Some("cargo install agent-iphone".to_string()),
-            ("isideload", _, _, "local") => Some("cargo install isideload".to_string()),
-            ("rxctools", _, _, "local") => Some("cargo install rxctools".to_string()),
+            ("rxctools", true, _, "local") => Some(
+                "set -eu; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
+ver=\"v0.5.1\"; \
+case \"$(uname -m)\" in \
+  x86_64) asset=\"rxc-x86_64-unknown-linux-musl.tar.gz\";; \
+  aarch64|arm64) asset=\"rxc-aarch64-unknown-linux-musl.tar.gz\";; \
+  *) echo \"unsupported arch: $(uname -m)\" >&2; exit 1;; \
+esac; \
+base=\"https://github.com/software-mansion-labs/rxctools/releases/download/$ver\"; \
+curl -fsSL \"$base/$asset\" -o \"$tmp/$asset\"; \
+curl -fsSL \"$base/$asset.sha256\" -o \"$tmp/$asset.sha256\"; \
+expected=$(awk '{print $1}' \"$tmp/$asset.sha256\"); \
+test -n \"$expected\"; \
+printf '%s  %s\\n' \"$expected\" \"$asset\" | (cd \"$tmp\" && sha256sum -c -); \
+tar -xzf \"$tmp/$asset\" -C \"$tmp\"; \
+bin=$(find \"$tmp\" -maxdepth 3 -type f -name 'rxc' | head -n1); \
+test -n \"$bin\"; \
+mkdir -p \"$HOME/.local/bin\"; \
+install -m 0755 \"$bin\" \"$HOME/.local/bin/rxc\"".to_string(),
+            ),
+            ("rxctools", _, true, "local") => Some(
+                "set -eu; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
+ver=\"v0.5.1\"; \
+case \"$(uname -m)\" in \
+  arm64|aarch64) asset=\"rxc-aarch64-apple-darwin.tar.gz\";; \
+  x86_64) asset=\"rxc-x86_64-apple-darwin.tar.gz\";; \
+  *) echo \"unsupported arch: $(uname -m)\" >&2; exit 1;; \
+esac; \
+base=\"https://github.com/software-mansion-labs/rxctools/releases/download/$ver\"; \
+curl -fsSL \"$base/$asset\" -o \"$tmp/$asset\"; \
+curl -fsSL \"$base/$asset.sha256\" -o \"$tmp/$asset.sha256\"; \
+expected=$(awk '{print $1}' \"$tmp/$asset.sha256\"); \
+test -n \"$expected\"; \
+printf '%s  %s\\n' \"$expected\" \"$asset\" | (cd \"$tmp\" && shasum -a 256 -c -); \
+tar -xzf \"$tmp/$asset\" -C \"$tmp\"; \
+bin=$(find \"$tmp\" -maxdepth 3 -type f -name 'rxc' | head -n1); \
+test -n \"$bin\"; \
+mkdir -p \"$HOME/.local/bin\"; \
+install -m 0755 \"$bin\" \"$HOME/.local/bin/rxc\"".to_string(),
+            ),
             ("go-ios", _, _, "local") => Some("npm i -g go-ios".to_string()),
             ("argent", _, _, "local") => Some("npm i -g @swmansion/argent".to_string()),
             ("peek", true, _, "local") => Some(
@@ -1341,7 +1582,11 @@ install -m 0755 \"$bin\" \"$HOME/.local/bin/zsign\"".to_string(),
                 "set -eu; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
 ver=$(curl -fsSL https://api.github.com/repos/zhlynn/zsign/releases/latest | sed -n 's/.*\"tag_name\": *\"\\([^\"]*\\)\".*/\\1/p' | head -n1); \
 test -n \"$ver\"; \
-case \"$(uname -m)\" in arm64|aarch64) asset=\"zsign-macos-arm64.tar.gz\";; x86_64) asset=\"zsign-macos-x86_64.tar.gz\";; *) echo \"unsupported arch: $(uname -m)\" >&2; exit 1;; esac; \
+case \"$(uname -m)\" in \
+  arm64|aarch64) asset=\"zsign-macos-arm64.tar.gz\";; \
+  x86_64) echo \"zsign publishes no prebuilt Intel macOS (x86_64) tarball; use native Apple codesign (`iosmux artifact resign --codesign-identity ...`) or build zsign from source (https://github.com/zhlynn/zsign)\" >&2; exit 1;; \
+  *) echo \"unsupported arch: $(uname -m)\" >&2; exit 1;; \
+esac; \
 base=\"https://github.com/zhlynn/zsign/releases/download/$ver\"; \
 curl -fsSL \"$base/$asset\" -o \"$tmp/$asset\"; \
 curl -fsSL \"$base/SHA256SUMS.txt\" -o \"$tmp/SHA256SUMS.txt\"; \
@@ -1520,12 +1765,36 @@ mod tests {
             ),
             vec![
                 "swiftui-preview-cli",
+                "render",
                 "--file",
                 "Sources/HomeView.swift",
                 "--device",
                 "iPhone 17 Pro",
                 "--variant",
                 "Color Scheme=Dark Appearance",
+                "--out",
+                "/tmp/home.png",
+            ]
+        );
+        assert_eq!(
+            build_xcode_mcp_preview_command_v2(
+                Some("App.xcodeproj"),
+                Some("Sources/HomeView.swift"),
+                Some("iPhone 17 Pro"),
+                None,
+                Some("/tmp/home.png"),
+                None,
+                &[],
+            ),
+            vec![
+                "swiftui-preview-cli",
+                "render",
+                "--project",
+                "App.xcodeproj",
+                "--file",
+                "Sources/HomeView.swift",
+                "--device",
+                "iPhone 17 Pro",
                 "--out",
                 "/tmp/home.png",
             ]
@@ -1550,6 +1819,10 @@ mod tests {
         assert_eq!(
             build_tapflow_command(4000),
             vec!["tapflow", "start", "--platform", "ios"]
+        );
+        assert_eq!(
+            build_tapflow_command(8080),
+            vec!["tapflow", "relay", "start", "--port", "8080"]
         );
         assert_eq!(
             build_webkit_proxy_command(9221, 9222, 9322, None),
@@ -1616,20 +1889,107 @@ mod tests {
         let zsign_macos = plan_ecosystem_installs(&report, "macos", &["zsign".into()]);
         assert_eq!(zsign_macos.len(), 1);
         assert!(zsign_macos[0].auto_installable);
+        let zsign_macos_cmd = zsign_macos[0].command.as_deref().unwrap();
+        assert!(zsign_macos_cmd.contains("zsign-macos-arm64.tar.gz"));
+        assert!(!zsign_macos_cmd.contains("zsign-macos-x86_64.tar.gz"));
+        assert!(zsign_macos_cmd.contains("codesign"));
+
+        // simbox pin bumped to 0.5.0
+        assert_eq!(sb.command.as_deref(), Some("uv tool install simbox==0.5.0"));
+
+        // rxctools uses SHA-256 verified v0.5.1 release tarball (not `cargo install rxctools`)
+        let rxc_linux = plan_ecosystem_installs(&report, "linux", &["rxctools".into()]);
+        assert_eq!(rxc_linux.len(), 1);
+        assert_eq!(rxc_linux[0].binary, "rxc");
+        let rxc_cmd = rxc_linux[0].command.as_deref().unwrap();
+        assert!(rxc_cmd.contains("software-mansion-labs/rxctools"));
+        assert!(rxc_cmd.contains("v0.5.1"));
+        assert!(rxc_cmd.contains("sha256sum"));
+        assert!(!rxc_cmd.contains("cargo install"));
+
+        // isideload is library-only (never auto-installs via broken `cargo install isideload`)
+        let isi = plan_ecosystem_installs(&report, "linux", &["isideload".into()]);
+        assert_eq!(isi.len(), 1);
+        assert!(!isi[0].auto_installable);
+        assert!(isi[0].command.is_none());
+
+        // mitmdump uses uv tool install >= 12.3.2
+        let mitm = plan_ecosystem_installs(&report, "linux", &["mitmdump".into()]);
+        assert_eq!(mitm.len(), 1);
+        assert_eq!(
+            mitm[0].command.as_deref(),
+            Some("uv tool install \"mitmproxy>=12.3.2\"")
+        );
+    }
+
+    #[test]
+    fn v015_catalog_licenses_new_tools_and_mitmproxy_version_guard() {
+        let cat = ecosystem_catalog();
+        let by_id = |id: &str| {
+            cat.iter()
+                .find(|t| t.id == id)
+                .unwrap_or_else(|| panic!("missing catalog tool `{id}`"))
+        };
+
+        assert_eq!(by_id("rxctools").binary, "rxc");
         assert!(
-            zsign_macos[0]
-                .command
-                .as_deref()
-                .unwrap()
-                .contains("zsign-macos-arm64.tar.gz")
+            by_id("rxctools")
+                .upstream
+                .contains("software-mansion-labs/rxctools")
+        );
+        assert_eq!(by_id("serve-sim").license, "Apache-2.0");
+        assert_eq!(by_id("serve-sim").platforms, vec!["macos-arm64"]);
+        assert!(by_id("axe").license.contains("GPL-3.0"));
+        assert!(by_id("agent-iphone").license.contains("AGPL-3.0"));
+        assert!(by_id("netmuxd").license.contains("LGPL-2.1"));
+        assert!(by_id("ireloc").license.contains("AGPL-3.0"));
+        assert_eq!(by_id("isim").license, "Apache-2.0");
+        assert!(by_id("argent").license.contains("Apache-2.0"));
+        assert!(
+            by_id("macbox")
+                .license
+                .contains("PolyForm Noncommercial 1.0.0")
+        );
+        assert_eq!(by_id("vphone-cli").license, "MIT");
+        assert_eq!(by_id("vphone-cli").platforms, vec!["macos-arm64"]);
+        assert!(by_id("project-malum").summary.contains("Raspberry Pi 5"));
+        assert!(by_id("reloc").summary.contains("27.4"));
+        assert!(by_id("iloader").upstream.contains("nab138/iloader"));
+        assert!(by_id("assetkit").upstream.contains("xtool-org/AssetKit"));
+        assert!(
+            by_id("vphone-linux")
+                .upstream
+                .contains("YahiaAngelo/vphone-linux")
+        );
+        assert!(by_id("tear").upstream.contains("anomalyco/tear"));
+        assert!(
+            by_id("geoport")
+                .upstream
+                .contains("GeoPortApp/geoport-desktop")
         );
         assert!(
-            zsign_macos[0]
-                .command
-                .as_deref()
-                .unwrap()
-                .contains("zsign-macos-x86_64.tar.gz")
+            by_id("xcode-mcp-kit")
+                .upstream
+                .contains("lynns-lab/XcodeMCPKit")
         );
+        assert!(by_id("simless").summary.contains("Kitless"));
+
+        assert_eq!(
+            parse_mitmproxy_version("Mitmproxy: 8.1.1\nPython: 3.12"),
+            Some((8, 1, 1))
+        );
+        assert_eq!(
+            parse_mitmproxy_version("Mitmproxy: 12.3.2"),
+            Some((12, 3, 2))
+        );
+        assert!(
+            mitmproxy_version_warning("Mitmproxy: 8.1.1")
+                .unwrap()
+                .contains("CVE-2026-111497")
+        );
+        assert!(mitmproxy_version_warning("Mitmproxy: 12.3.0").is_some());
+        assert!(mitmproxy_version_warning("Mitmproxy: 12.3.1").is_none());
+        assert!(mitmproxy_version_warning("Mitmproxy: 12.3.2").is_none());
     }
 
     #[cfg(unix)]

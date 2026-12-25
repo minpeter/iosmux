@@ -2,7 +2,10 @@
 //
 // First-class Cloudflare Containers Durable Object (`BurstSimulatorContainer`)
 // for Priority-2 overflow slots (`standard-3`: 2 vCPU / 8 GiB / 16 GB, ~$0.15/sim-hr active,
-// $0.00/hr sleeping; `standard-4`: 4 vCPU / 12 GiB / 20 GB for EPYC snapshot/AOT builds).
+// $0.00/hr sleeping, or custom specs up to Cloudflare's 2026-12-21 doubled caps:
+// 8 vCPU / 24576 MiB RAM / 40000 MB disk with disk-to-RAM ratio cap removed;
+// `{ vcpu: 8, memoryMib: 24576, diskMb: 40000 }` default for EPYC snapshot/AOT builds;
+// 20 GB max snapshot payload ceiling and 30-day inactivity TTL).
 //
 // Production-hardened features:
 // - Fail-closed bearer auth (`FLEET_AGENT_TOKEN`, unless `ALLOW_INSECURE_NO_AUTH="true"`)
@@ -156,7 +159,48 @@ const SAFE_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[
 const SAFE_SNAPSHOT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SAFE_INSTANCE_PRESET_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
-function validateInstanceSpec(raw: unknown): ContainerInstanceSpec | null {
+/**
+ * Cloudflare Containers single-instance resource limits (updated 2026-12-21, 2x previous caps).
+ * Note: Cloudflare removed the disk-to-RAM ratio cap on 2026-12-21, so disk-heavy custom profiles
+ * such as `{ vcpu: 2, memoryMib: 8192, diskMb: 24000 }` are valid without inflating RAM.
+ */
+export const CF_CONTAINER_LIMITS = Object.freeze({
+  MAX_VCPU: 8,
+  MIN_MEMORY_MIB: 256,
+  MAX_MEMORY_MIB: 24_576, // 24 GiB
+  MIN_DISK_MB: 1_000,
+  MAX_DISK_MB: 40_000, // 40 GB
+  /** Cloudflare Containers max snapshot payload size (20 GB, 2026-12-21). */
+  MAX_SNAPSHOT_BYTES: 20_000_000_000,
+  /** Cloudflare Containers snapshot inactivity TTL in days (resets on restore). */
+  SNAPSHOT_TTL_DAYS: 30,
+});
+
+/** Recommended doubled custom builder profile for Stage-1 / Stage-2 EPYC snapshot builds. */
+export const CF_SNAPSHOT_BUILDER_DEFAULT_INSTANCE: Readonly<{
+  vcpu: number;
+  memoryMib: number;
+  diskMb: number;
+}> = Object.freeze({
+  vcpu: CF_CONTAINER_LIMITS.MAX_VCPU,
+  memoryMib: CF_CONTAINER_LIMITS.MAX_MEMORY_MIB,
+  diskMb: CF_CONTAINER_LIMITS.MAX_DISK_MB,
+});
+
+export interface SnapshotSizeCheckResult {
+  ok: boolean;
+  sizeBytes: number | null;
+  maxBytes: number;
+  utilizationPct: number | null;
+  warning: string | null;
+}
+
+/**
+ * Validate a container instance preset (`"standard-3"`, `"standard-4"`, etc.) or custom
+ * `{ vcpu, memoryMib, diskMb }` object against Cloudflare's 2026-12-21 doubled platform caps
+ * (`<= 8` vCPU, `256..24576` MiB RAM, `1000..40000` MB disk; no disk-to-RAM ratio restriction).
+ */
+export function validateInstanceSpec(raw: unknown): ContainerInstanceSpec | null {
   if (typeof raw === "string") {
     const trimmed = raw.trim();
     return SAFE_INSTANCE_PRESET_RE.test(trimmed) ? trimmed : null;
@@ -170,15 +214,15 @@ function validateInstanceSpec(raw: unknown): ContainerInstanceSpec | null {
       typeof vcpu === "number" &&
       Number.isFinite(vcpu) &&
       vcpu > 0 &&
-      vcpu <= 64 &&
+      vcpu <= CF_CONTAINER_LIMITS.MAX_VCPU &&
       typeof memoryMib === "number" &&
       Number.isFinite(memoryMib) &&
-      memoryMib >= 256 &&
-      memoryMib <= 131_072 &&
+      memoryMib >= CF_CONTAINER_LIMITS.MIN_MEMORY_MIB &&
+      memoryMib <= CF_CONTAINER_LIMITS.MAX_MEMORY_MIB &&
       typeof diskMb === "number" &&
       Number.isFinite(diskMb) &&
-      diskMb >= 1_000 &&
-      diskMb <= 200_000
+      diskMb >= CF_CONTAINER_LIMITS.MIN_DISK_MB &&
+      diskMb <= CF_CONTAINER_LIMITS.MAX_DISK_MB
     ) {
       return {
         vcpu,
@@ -188,6 +232,68 @@ function validateInstanceSpec(raw: unknown): ContainerInstanceSpec | null {
     }
   }
   return null;
+}
+
+/**
+ * Parse `BURST_INSTANCE_TYPE` from env (supports preset strings like `"standard-3"` and JSON
+ * custom specs like `'{"vcpu":2,"memoryMib":8192,"diskMb":24000}'`), falling back safely.
+ */
+export function parseInstanceEnv(
+  raw: string | undefined,
+  fallback: ContainerInstanceSpec = "standard-3",
+): ContainerInstanceSpec {
+  const trimmed = raw?.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      return validateInstanceSpec(parsed) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  return validateInstanceSpec(trimmed) ?? fallback;
+}
+
+/** Check a snapshot payload size against Cloudflare's 20 GB max snapshot payload ceiling. */
+export function checkSnapshotSizeLimit(
+  sizeBytes: number | null | undefined,
+  maxBytes: number = CF_CONTAINER_LIMITS.MAX_SNAPSHOT_BYTES,
+): SnapshotSizeCheckResult {
+  const effectiveMax = Math.min(
+    CF_CONTAINER_LIMITS.MAX_SNAPSHOT_BYTES,
+    Math.max(1, Math.floor(maxBytes)),
+  );
+  if (typeof sizeBytes !== "number" || !Number.isFinite(sizeBytes) || sizeBytes < 0) {
+    return {
+      ok: true,
+      sizeBytes: null,
+      maxBytes: effectiveMax,
+      utilizationPct: null,
+      warning: null,
+    };
+  }
+  const utilizationPct = Math.round((sizeBytes / effectiveMax) * 10000) / 100;
+  if (sizeBytes > effectiveMax) {
+    return {
+      ok: false,
+      sizeBytes,
+      maxBytes: effectiveMax,
+      utilizationPct,
+      warning: `Snapshot size (${sizeBytes} bytes) exceeds Cloudflare max snapshot payload (${effectiveMax} bytes)`,
+    };
+  }
+  const warning =
+    utilizationPct >= 85
+      ? `Snapshot size (${sizeBytes} bytes, ${utilizationPct}% of ${effectiveMax} byte cap) is approaching the 20 GB Cloudflare Containers ceiling`
+      : null;
+  return {
+    ok: true,
+    sizeBytes,
+    maxBytes: effectiveMax,
+    utilizationPct,
+    warning,
+  };
 }
 
 function validateSnapshotId(raw: unknown): string | null {
@@ -424,7 +530,7 @@ export class BurstSimulatorContainer {
   private readonly readyTimeoutMs: number;
   private readonly bootTimeoutMs: number;
   private readonly readyInitialDelayMs: number;
-  private readonly instanceType: string;
+  private readonly instanceType: ContainerInstanceSpec;
   private readonly configuredSnapshotId: string | null;
   private readonly r2InterceptHost: string;
 
@@ -477,7 +583,7 @@ export class BurstSimulatorContainer {
       env.BURST_READY_INITIAL_DELAY_MS,
       100,
     );
-    this.instanceType = env.BURST_INSTANCE_TYPE?.trim() || "standard-3";
+    this.instanceType = parseInstanceEnv(env.BURST_INSTANCE_TYPE, "standard-3");
   }
 
   private computeInactivityTimeoutMs(
@@ -1470,6 +1576,7 @@ export class BurstSimulatorContainer {
         wakeCount: this.wakeCount,
         lastActivityAtMs: this.lastActivityAtMs,
         lastSnapshot: this.lastSnapshot,
+        platformLimits: CF_CONTAINER_LIMITS,
         uptimeMs:
           running && this.startedAtMs !== null
             ? Math.max(0, this.now() - this.startedAtMs)
@@ -1541,7 +1648,7 @@ export class BurstSimulatorContainer {
           fenceToken: this.fenceToken + 1,
           leaseExpiresAtMs: t0 + Math.max(this.baseInactivityTimeoutMs, 600_000),
           snapshotId,
-          instance: instance ?? "standard-4",
+          instance: instance ?? { ...CF_SNAPSHOT_BUILDER_DEFAULT_INSTANCE },
         });
         const port = this.ctx.container.getTcpPort(this.defaultPort);
         const bootstrapReadyTimeoutMs =
@@ -1621,8 +1728,31 @@ export class BurstSimulatorContainer {
         typeof rawAotBudget === "number" &&
         Number.isFinite(rawAotBudget) &&
         rawAotBudget > 0
-          ? Math.min(4096, Math.floor(rawAotBudget))
+          ? Math.min(8192, Math.floor(rawAotBudget))
           : 0;
+      let maxSnapshotBytes: number = CF_CONTAINER_LIMITS.MAX_SNAPSHOT_BYTES;
+      if (
+        payloadObj.maxSnapshotBytes !== undefined &&
+        payloadObj.maxSnapshotBytes !== null
+      ) {
+        const rawMax = payloadObj.maxSnapshotBytes;
+        if (
+          typeof rawMax !== "number" ||
+          !Number.isFinite(rawMax) ||
+          rawMax <= 0 ||
+          rawMax > CF_CONTAINER_LIMITS.MAX_SNAPSHOT_BYTES
+        ) {
+          return jsonResp(
+            {
+              ok: false,
+              code: "INVALID_REQUEST",
+              message: `maxSnapshotBytes must be a positive number <= ${CF_CONTAINER_LIMITS.MAX_SNAPSHOT_BYTES} (20 GB Cloudflare Containers snapshot ceiling)`,
+            },
+            400,
+          );
+        }
+        maxSnapshotBytes = Math.floor(rawMax);
+      }
 
       return this.withLifecycleLock(async () => {
         const container = this.ctx.container;
@@ -1672,6 +1802,8 @@ export class BurstSimulatorContainer {
                 STOP_SIMULATORS: stopSimulators ? "1" : "0",
                 UNMOUNT_RUNTIME: unmountRuntime ? "1" : "0",
                 PRUNE_FOREIGN_AOT: pruneForeignAot ? "1" : "0",
+                MAX_SNAPSHOT_BYTES: String(maxSnapshotBytes),
+                ENFORCE_SNAPSHOT_SIZE_CAP: "1",
                 ...(foreignAotHash ? { FOREIGN_AOT_HASH: foreignAotHash } : {}),
                 ...(aotBudgetMb > 0
                   ? { AOT_UPDATE_BUDGET_MB: String(aotBudgetMb) }
@@ -1701,6 +1833,7 @@ export class BurstSimulatorContainer {
 
         const snapshot = await container.snapshotContainer({ name: snapName });
         const finishedAtMs = this.now();
+        const sizeCheck = checkSnapshotSizeLimit(snapshot.size, maxSnapshotBytes);
         this.lastSnapshot = {
           id: snapshot.id,
           name: snapshot.name ?? snapName,
@@ -1718,12 +1851,35 @@ export class BurstSimulatorContainer {
           await remountProc.output();
         }
 
+        if (!sizeCheck.ok) {
+          return jsonResp(
+            {
+              ok: false,
+              code: "SNAPSHOT_SIZE_LIMIT_EXCEEDED",
+              message:
+                sizeCheck.warning ??
+                `Snapshot payload exceeded ${maxSnapshotBytes} byte ceiling`,
+              durationMs: Math.max(0, finishedAtMs - t0),
+              snapshot,
+              sizeCheck,
+              ...(prepOutput ? { prepOutput } : {}),
+            },
+            422,
+          );
+        }
+
         return jsonResp(
           {
             ok: true,
             action: "snapshot",
             durationMs: Math.max(0, finishedAtMs - t0),
             snapshot,
+            snapshotLimits: {
+              maxBytes: sizeCheck.maxBytes,
+              ttlDays: CF_CONTAINER_LIMITS.SNAPSHOT_TTL_DAYS,
+              utilizationPct: sizeCheck.utilizationPct,
+              ...(sizeCheck.warning ? { warning: sizeCheck.warning } : {}),
+            },
             ...(prepOutput ? { prepOutput } : {}),
           },
           200,

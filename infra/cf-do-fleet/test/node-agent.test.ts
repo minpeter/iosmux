@@ -36,16 +36,20 @@ import {
   detectX86SimVersion,
   FIDELITY_DEFAULT_SCALE,
   hasPidnsJitCacheTmpFix,
+  hasRemovedSimfbCopyThreads,
   inspectDarlingProcesses,
+  LEGACY_X86SIM_ENV_PRE_0_20,
   parseEnvFloat,
   parseEnvInt,
   parseX86SimVersion,
   resolveFidelityScale,
   shouldDisableSharedJitCacheAutosave,
+  shouldInjectLegacySimfbCopyThreads,
   parseProcMeminfo,
   pruneStaleJetsamMarks,
   resolveRawX86SimBinary,
   streamRequestToFile,
+  TUNED_X86SIM_ENV,
 } from "../node-agent/src/agent.ts";
 
 describe("Bare-Metal Linux Node Agent — CLI alignment, resilience, symlink safety & screen geometry", () => {
@@ -2006,6 +2010,104 @@ printf '{"autosave":"%s","aot_live":"%s"}\\n' "\${X86SIM_A64_JITCACHE_AUTOSAVE:-
       } finally {
         await agent.close();
       }
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("treats SIMFB_COPY_THREADS as legacy (<0.20.0 only) and omits it on x86sim >= 0.20.0 (#896)", async () => {
+    assert.equal(TUNED_X86SIM_ENV.SIMFB_COPY_THREADS, undefined);
+    assert.equal(LEGACY_X86SIM_ENV_PRE_0_20.SIMFB_COPY_THREADS, "4");
+
+    const v191 = parseX86SimVersion("x86Sim 0.19.1 (Darling abc, userns mode)");
+    const v200Rc = parseX86SimVersion("x86Sim 0.20.0-rc1 (Darling abc, userns mode)");
+    const v200 = parseX86SimVersion("x86Sim 0.20.0 (Darling abc, userns mode)");
+    const v200Dirty = parseX86SimVersion("x86Sim 0.20.0-dirty (checkout)");
+    const v201 = parseX86SimVersion("v0.20.1");
+
+    assert.equal(hasRemovedSimfbCopyThreads(v191), false);
+    assert.equal(hasRemovedSimfbCopyThreads(v200Rc), false);
+    assert.equal(hasRemovedSimfbCopyThreads(v200), true);
+    assert.equal(hasRemovedSimfbCopyThreads(v200Dirty), true);
+    assert.equal(hasRemovedSimfbCopyThreads(v201), true);
+    assert.equal(hasRemovedSimfbCopyThreads(null), false);
+
+    assert.equal(shouldInjectLegacySimfbCopyThreads(v191), true);
+    assert.equal(shouldInjectLegacySimfbCopyThreads(v200Rc), true);
+    assert.equal(shouldInjectLegacySimfbCopyThreads(v200), false);
+    assert.equal(shouldInjectLegacySimfbCopyThreads(v200Dirty), false);
+    assert.equal(shouldInjectLegacySimfbCopyThreads(v201), false);
+    assert.equal(shouldInjectLegacySimfbCopyThreads(null), false);
+
+    const fakeBinary = {
+      path: "/usr/local/bin/x86sim",
+      appImageBypassed: false,
+      estimatedOverheadSavedMs: 0,
+      source: "path-fallback" as const,
+      context: null,
+    };
+
+    const envLegacy = await buildX86SimSpawnEnv(fakeBinary, {
+      baseEnv: {},
+      homeDir: "/tmp",
+      detectedVersion: v191,
+    });
+    assert.equal(envLegacy.injected.SIMFB_COPY_THREADS, "4");
+    assert.equal(envLegacy.fullEnv.SIMFB_COPY_THREADS, "4");
+
+    const envV200 = await buildX86SimSpawnEnv(fakeBinary, {
+      baseEnv: {},
+      homeDir: "/tmp",
+      detectedVersion: v200,
+    });
+    assert.equal(envV200.injected.SIMFB_COPY_THREADS, undefined);
+    assert.equal(envV200.fullEnv.SIMFB_COPY_THREADS, undefined);
+
+    // End-to-end live `--version` probe on single-slot burst agent (`maxActiveSlots: 1`)
+    const tmpRoot = await mkdtemp(join(tmpdir(), "iosmux-simfb-copy-"));
+    try {
+      const makeFakeBin = async (name: string, banner: string) => {
+        const p = join(tmpRoot, name);
+        await writeFile(
+          p,
+          `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "${banner}"
+  exit 0
+fi
+printf '{"simfb_copy_threads":"%s"}\\n' "\${SIMFB_COPY_THREADS:-unset}"
+`,
+        );
+        await chmod(p, 0o755);
+        return p;
+      };
+      const bin0191 = await makeFakeBin("x86sim-0191", "x86Sim 0.19.1 (Darling abc)");
+      const bin0200 = await makeFakeBin("x86sim-0200", "x86Sim 0.20.0 (Darling def)");
+
+      const probe = async (binPath: string) => {
+        const agent = createNodeAgentServer({
+          nodeId: "bm-simfb-probe",
+          host: "127.0.0.1",
+          port: 0,
+          authToken: "tok",
+          dryRun: false,
+          maxActiveSlots: 1,
+          envX86SimBin: binPath,
+        });
+        await new Promise<void>((r) => agent.server.listen(0, "127.0.0.1", r));
+        try {
+          const resp = await fetch(`${agent.getAddressUrl()}/x86sim/limits`, {
+            headers: { authorization: "Bearer tok" },
+          });
+          assert.equal(resp.status, 200);
+          return ((await resp.json()) as { limits: { simfb_copy_threads: string } }).limits;
+        } finally {
+          await agent.close();
+        }
+      };
+
+      assert.deepEqual(await probe(bin0191), { simfb_copy_threads: "4" });
+      assert.deepEqual(await probe(bin0200), { simfb_copy_threads: "unset" });
     } finally {
       await rm(tmpRoot, { recursive: true, force: true });
     }

@@ -154,6 +154,12 @@ pub struct HostConfig {
     /// Timeout in seconds for `xcodebuild test` / XCTest invocations on this host (default 900s).
     #[serde(default)]
     pub xctest_timeout_secs: Option<u64>,
+    /// Optional `simslim --profile <file.json>` path for custom daemon slimming profiles.
+    #[serde(default)]
+    pub simslim_profile: Option<String>,
+    /// Optional idle TTL in seconds for warm ephemeral simulator clone pool retention.
+    #[serde(default)]
+    pub warm_idle_secs: Option<u64>,
     /// Optional simulator template UDID used to clone ephemeral per-agent simulators (`xcrun simctl clone`).
     #[serde(default)]
     pub ephemeral_template_udid: Option<String>,
@@ -231,6 +237,8 @@ impl Default for HostConfig {
             remote_lock: None,
             build_timeout_secs: None,
             xctest_timeout_secs: None,
+            simslim_profile: None,
+            warm_idle_secs: None,
             ephemeral_template_udid: None,
             max_ephemeral_clones: None,
         }
@@ -361,6 +369,13 @@ pub struct DeviceConfig {
     pub qmp_socket: Option<String>,
     #[serde(default)]
     pub vphone_cli: Option<String>,
+    /// Optional `VphoneDriver` transport selector (e.g. `"vphone-sock"`/`"macos"` for macOS `vphone.sock`
+    /// vs `"vphone-linux"`/`"qmp"` for Linux `vphone-linux`).
+    #[serde(default)]
+    pub vphone_transport: Option<String>,
+    /// Explicit macOS `vphone.sock` Unix domain socket path for `VphoneDriver`.
+    #[serde(default)]
+    pub vphone_socket: Option<String>,
     #[serde(default = "default_true")]
     pub pregrant_tcc: bool,
     #[serde(default = "default_true")]
@@ -376,10 +391,16 @@ pub struct DeviceConfig {
     /// `"/run/user/1000/agent-iphone-ipad"`). Propagated as `AGENT_IPHONE_RUNTIME_DIR`.
     #[serde(default)]
     pub agent_iphone_runtime_dir: Option<String>,
-    /// When `true`, `prepare()` acquires and `park()` releases the `agent-iphone` daemon
-    /// `control_lock` (preserving `keep_awake`) to coordinate with standalone `agent-iphone` clients.
+    /// Controls whether `UsbDriver` acquires/renews/releases the `agent-iphone` daemon
+    /// `control_lock` (preserving `keep_awake`) and attaches `session_key` / `AGENT_IPHONE_SESSION`.
+    ///
+    /// - `None` (default): enabled (`true`) automatically for USB/CoreDevice physical devices so
+    ///   `agent-iphone >= 0.4.33` (`lock_policy = "strict"` by default) works out of the box,
+    ///   and `false` for non-USB drivers.
+    /// - `Some(true)`: always bridge control locks.
+    /// - `Some(false)`: explicitly opt out of bridging control locks.
     #[serde(default)]
-    pub bridge_control_lock: bool,
+    pub bridge_control_lock: Option<bool>,
     /// Direct IP address for a Wi-Fi LAN (`--wifi-host`) or Tailscale WAN (`--tailnet-ip`) iOS device.
     #[serde(default)]
     pub device_ip: Option<String>,
@@ -451,6 +472,8 @@ impl std::fmt::Debug for DeviceConfig {
             )
             .field("qmp_socket", &self.qmp_socket)
             .field("vphone_cli", &self.vphone_cli)
+            .field("vphone_transport", &self.vphone_transport)
+            .field("vphone_socket", &self.vphone_socket)
             .field("pregrant_tcc", &self.pregrant_tcc)
             .field("park_with_qmp_stop", &self.park_with_qmp_stop)
             .field("agent_iphone_cmd", &self.agent_iphone_cmd)
@@ -472,6 +495,27 @@ impl std::fmt::Debug for DeviceConfig {
             .field("fleet_prefer_tier", &self.fleet_prefer_tier)
             .field("fleet_allow_insecure_http", &self.fleet_allow_insecure_http)
             .finish()
+    }
+}
+
+impl DeviceConfig {
+    /// Whether `agent-iphone` daemon `control_lock` bridging is active for this device.
+    ///
+    /// Defaults to `true` for USB / CoreDevice physical iOS devices (`driver == "usb"` or
+    /// `PhysicalIphone` / `PhysicalIpad`) when `bridge_control_lock` is omitted (`None`),
+    /// matching `agent-iphone >= 0.4.33`'s `lock_policy = "strict"` default. Explicit
+    /// `Some(false)` still opts out cleanly.
+    pub fn effective_bridge_control_lock(&self) -> bool {
+        match self.bridge_control_lock {
+            Some(v) => v,
+            None => {
+                self.driver.eq_ignore_ascii_case("usb")
+                    || matches!(
+                        self.kind,
+                        DeviceKind::PhysicalIphone | DeviceKind::PhysicalIpad
+                    )
+            }
+        }
     }
 }
 
@@ -1253,5 +1297,71 @@ transport = "local"
             let cfg: IosmuxConfig = toml::from_str(bad).unwrap();
             assert!(cfg.validate().is_err(), "expected invalid config: {bad}");
         }
+    }
+
+    #[test]
+    fn v015_bridge_control_lock_simslim_profile_warm_idle_and_vphone_fields() {
+        let raw = r#"
+[hosts.macbox]
+transport = "ssh"
+ssh_target = "macbox"
+simslim_profile = "/etc/iosmux/simslim-ci.json"
+warm_idle_secs = 600
+
+[[devices]]
+id = "usb-default"
+driver = "usb"
+kind = "physical_iphone"
+
+[[devices]]
+id = "usb-opt-out"
+driver = "usb"
+kind = "physical_ipad"
+bridge_control_lock = false
+
+[[devices]]
+id = "sim-default"
+driver = "sim"
+kind = "iphone_sim"
+host = "macbox"
+
+[[devices]]
+id = "vphone-mac"
+driver = "vphone"
+kind = "vphone"
+vphone_transport = "vphone-sock"
+vphone_socket = "/tmp/vphone.sock"
+"#;
+        let cfg: IosmuxConfig = toml::from_str(raw).unwrap();
+        cfg.validate().unwrap();
+
+        let macbox = &cfg.hosts["macbox"];
+        assert_eq!(
+            macbox.simslim_profile.as_deref(),
+            Some("/etc/iosmux/simslim-ci.json")
+        );
+        assert_eq!(macbox.warm_idle_secs, Some(600));
+
+        // USB device without bridge_control_lock defaults to true for agent-iphone >= 0.4.33 strict mode.
+        assert_eq!(cfg.devices[0].bridge_control_lock, None);
+        assert!(cfg.devices[0].effective_bridge_control_lock());
+
+        // Explicit bridge_control_lock = false still opts out cleanly.
+        assert_eq!(cfg.devices[1].bridge_control_lock, Some(false));
+        assert!(!cfg.devices[1].effective_bridge_control_lock());
+
+        // Non-USB simulator defaults to false.
+        assert_eq!(cfg.devices[2].bridge_control_lock, None);
+        assert!(!cfg.devices[2].effective_bridge_control_lock());
+
+        // Vphone transport + socket fields deserialize cleanly.
+        assert_eq!(
+            cfg.devices[3].vphone_transport.as_deref(),
+            Some("vphone-sock")
+        );
+        assert_eq!(
+            cfg.devices[3].vphone_socket.as_deref(),
+            Some("/tmp/vphone.sock")
+        );
     }
 }

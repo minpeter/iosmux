@@ -13,13 +13,15 @@ use iosmux_core::lease::{DEFAULT_AUTO_LEASE_TTL_SECS, LeaseHeartbeatGuard};
 use iosmux_core::{
     A11ySettings, AppArtifact, Appearance, BiometricAction, BiometricKind, DeviceConfig,
     DeviceOrientation, DynamicTypeSize, HardwareAction, HealthStatus, HostConfig, HostPhaseManager,
-    IosDriver, IosmuxConfig, KeyAction, LeaseManager, LocationSpec, PreflightSeverity,
-    PreflightStatus, PrivacyAction, RouteRequest, ScrollDir, StatusBarSpec, TapTarget, TaskRouter,
-    apply_ecosystem_installs, build_peek_command, build_prefire_command, build_serve_sim_command,
-    build_simless_command, build_tapflow_command, build_webkit_proxy_command,
-    build_xcode_mcp_preview_command, downscale_rgb, evaluate_memory_gate, plan_ecosystem_installs,
-    preview_tier_info, probe_ecosystem_multi_host, probe_host_preflight, probe_http_get_text,
-    read_local_linux_memory, render_som_overlay, run_command_vec, spawn_background_command,
+    HostTransport, IosDriver, IosmuxConfig, KeyAction, LeaseManager, LocationSpec,
+    PreflightSeverity, PreflightStatus, PrivacyAction, RouteRequest, ScrollDir, StatusBarSpec,
+    TapTarget, TaskRouter, apply_ecosystem_installs, build_peek_command, build_prefire_command,
+    build_serve_sim_command, build_simless_command, build_simslim_auto_report_command,
+    build_tapflow_command, build_webkit_proxy_command, build_xcode_mcp_preview_command_v2,
+    collect_local_preflight_probe, downscale_rgb, evaluate_host_preflight, evaluate_memory_gate,
+    parse_simslim_auto_report, plan_ecosystem_installs, preview_tier_info,
+    probe_ecosystem_multi_host, probe_http_get_text, read_local_linux_memory, render_som_overlay,
+    run_command_vec, spawn_background_command,
 };
 use iosmux_driver_sim::SimDriver;
 use iosmux_driver_x86sim::X86SimDriver;
@@ -951,6 +953,134 @@ pub async fn cmd_devices(
     Ok(())
 }
 
+async fn probe_local_tool_version(binary_path: &str) -> Option<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        Command::new(binary_path).arg("--version").output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    let trimmed = combined.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn stat_macos_coresimulator() -> Option<(u32, String, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata("/Library/Developer/CoreSimulator").ok()?;
+    let uid = meta.uid();
+    let gid = meta.gid();
+    let group_name = if gid == 0 {
+        "wheel".to_string()
+    } else {
+        gid.to_string()
+    };
+    let mode = meta.mode() & 0o7777;
+    Some((uid, group_name, mode))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stat_macos_coresimulator() -> Option<(u32, String, u32)> {
+    None
+}
+
+async fn collect_and_evaluate_preflight(
+    cfg: &IosmuxConfig,
+    all: bool,
+) -> Result<iosmux_core::HostPreflightReport> {
+    let cfg_for_probe = cfg.clone();
+    let mut probe =
+        tokio::task::spawn_blocking(move || collect_local_preflight_probe(&cfg_for_probe, all))
+            .await
+            .context("host preflight probe task failed")?;
+
+    let mitmdump_bin = probe
+        .binaries
+        .get("mitmdump")
+        .and_then(|v| v.as_deref())
+        .map(ToOwned::to_owned);
+    let xtool_bin = probe
+        .binaries
+        .get("xtool")
+        .and_then(|v| v.as_deref())
+        .map(ToOwned::to_owned);
+
+    let (mitmdump_ver, xtool_ver) = tokio::join!(
+        async {
+            match mitmdump_bin.as_deref() {
+                Some(path) => probe_local_tool_version(path).await,
+                None => None,
+            }
+        },
+        async {
+            match xtool_bin.as_deref() {
+                Some(path) => probe_local_tool_version(path).await,
+                None => None,
+            }
+        }
+    );
+
+    if probe.mitmdump_version_output.is_none() {
+        probe.mitmdump_version_output = mitmdump_ver;
+    }
+    if probe.xtool_version.is_none() {
+        probe.xtool_version = xtool_ver;
+    }
+    if probe.macos_coresimulator_stat.is_none() {
+        probe.macos_coresimulator_stat = stat_macos_coresimulator();
+    }
+
+    Ok(evaluate_host_preflight(cfg, all, &probe))
+}
+
+async fn collect_simslim_auto_reports(
+    cfg: &IosmuxConfig,
+    reports: &[iosmux_core::HealthReport],
+    all: bool,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for dev in &cfg.devices {
+        if dev.driver != "sim" || (!all && !dev.enabled) {
+            continue;
+        }
+        let is_ready = reports
+            .iter()
+            .any(|r| r.device_id == dev.id && r.status == HealthStatus::Ready);
+        if !is_ready {
+            continue;
+        }
+        let Some(udid) = dev.udid.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let ssh_target = dev
+            .host
+            .as_deref()
+            .and_then(|h| cfg.hosts.get(h))
+            .filter(|hc| hc.transport == HostTransport::Ssh)
+            .and_then(|hc| hc.ssh_target.as_deref());
+        let cmd = build_simslim_auto_report_command(udid, 120);
+        if let Ok(res) = run_command_vec(&cmd, None, ssh_target, 5).await
+            && res.ok
+            && let Ok(parsed) = parse_simslim_auto_report(&res.stdout)
+        {
+            out.push(json!({
+                "device_id": dev.id,
+                "udid": udid,
+                "report": parsed,
+            }));
+        }
+    }
+    out
+}
+
 pub async fn cmd_doctor(
     cfg: &IosmuxConfig,
     cfg_path: Option<&Path>,
@@ -969,14 +1099,15 @@ pub async fn cmd_doctor(
     } = *args;
     let cfg_for_preflight = cfg.clone();
     let preflight_task =
-        tokio::task::spawn_blocking(move || probe_host_preflight(&cfg_for_preflight, all));
+        tokio::spawn(async move { collect_and_evaluate_preflight(&cfg_for_preflight, all).await });
     let local_memory = read_local_linux_memory();
 
-    let (reports, host_locks, daemon_diagnoses) = if preflight_only {
-        (Vec::new(), Vec::new(), None)
+    let (reports, host_locks, daemon_diagnoses, simslim_reports) = if preflight_only {
+        (Vec::new(), Vec::new(), None, Vec::new())
     } else {
         let drivers = build_drivers(cfg, all)?;
         let reports = run_doctor_reports(&drivers).await?;
+        let simslim_reports = collect_simslim_auto_reports(cfg, &reports, all).await;
         let mut host_names: Vec<&String> = cfg.hosts.keys().collect();
         host_names.sort();
         let host_locks: Vec<_> = host_names
@@ -1046,10 +1177,12 @@ pub async fn cmd_doctor(
             None
         };
 
-        (reports, host_locks, daemon_diagnoses)
+        (reports, host_locks, daemon_diagnoses, simslim_reports)
     };
 
-    let preflight_report = preflight_task.await.context("host preflight task failed")?;
+    let preflight_report = preflight_task
+        .await
+        .context("host preflight task failed")??;
 
     let (fix_plan, host_fix_plan, fix_results) = if fix {
         let eco = probe_ecosystem_multi_host(&cfg.hosts).await;
@@ -1078,6 +1211,7 @@ pub async fn cmd_doctor(
                 "preflight": preflight_report,
                 "host_locks": host_locks,
                 "reports": reports,
+                "simslim_reports": simslim_reports,
                 "daemon_diagnoses": daemon_diagnoses,
                 "fix_plan": fix_plan,
                 "host_fix_plan": host_fix_plan,
@@ -1176,6 +1310,27 @@ pub async fn cmd_doctor(
                     hl["cold_boot_lock"].as_str().unwrap_or("-"),
                     hl["remote_lock"].as_bool().unwrap_or(false),
                 );
+            }
+        }
+        if !simslim_reports.is_empty() {
+            println!("\nsimslim Auto Wakeup Reports (last 120s):");
+            for entry in &simslim_reports {
+                let did = entry["device_id"].as_str().unwrap_or("-");
+                let total = entry["report"]["total_wakeups"].as_u64().unwrap_or(0);
+                let rec = entry["report"]["recommended_simslim_except"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                if rec.is_empty() {
+                    println!("  - {did}: {total} wakeup(s)");
+                } else {
+                    println!("  - {did}: {total} wakeup(s) · recommended simslim_except=[{rec}]");
+                }
             }
         }
         if let Some(ref diags) = daemon_diagnoses {
@@ -1657,6 +1812,108 @@ pub async fn cmd_x86sim(cfg: &IosmuxConfig, action: X86simAction, json_mode: boo
     Ok(())
 }
 
+const XCODE_MCP_EXIT3_HINT: &str = "Xcode MCP bridge returned exit code 3 (authorization required or denied). Open Xcode with the target project loaded, enable Xcode Tools MCP access, and approve the `xcrun mcpbridge` authorization dialog before re-running.";
+
+fn discover_xcode_project_in_dir(dir: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut workspaces = Vec::new();
+    let mut projects = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.ends_with(".xcworkspace") {
+            workspaces.push(entry.path());
+        } else if name_str.ends_with(".xcodeproj") {
+            projects.push(entry.path());
+        }
+    }
+    workspaces.sort();
+    projects.sort();
+    workspaces
+        .into_iter()
+        .next()
+        .or_else(|| projects.into_iter().next())
+        .map(|p| p.display().to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_xcode_mcp_preview_cli_command(
+    action: &str,
+    project: Option<&str>,
+    file: Option<&str>,
+    device: Option<&str>,
+    variant: Option<&str>,
+    out: Option<&str>,
+    backend: &str,
+    bin: Option<&str>,
+    dir: Option<&Path>,
+    extra_args: &[String],
+) -> Result<Vec<String>> {
+    let norm_action = action.trim().to_ascii_lowercase();
+    if !matches!(norm_action.as_str(), "render" | "status" | "info") {
+        bail!(
+            "invalid --action `{action}` for `iosmux preview xcode-mcp` (use render|status|info)"
+        );
+    }
+    let norm_backend = backend.trim().to_ascii_lowercase();
+    if !matches!(norm_backend.as_str(), "mcpbridge" | "xcode-mcp-kit") {
+        bail!(
+            "invalid --backend `{backend}` for `iosmux preview xcode-mcp` (use mcpbridge|xcode-mcp-kit)"
+        );
+    }
+
+    let resolved_project = project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let search_root = dir
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok())?;
+            discover_xcode_project_in_dir(&search_root)
+        });
+
+    let effective_bin: Option<&str> = bin.map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
+        if norm_backend == "xcode-mcp-kit" {
+            Some("xcode-mcp-kit")
+        } else {
+            None
+        }
+    });
+
+    let raw_mcpbridge = effective_bin
+        .is_some_and(|b| matches!(b, "mcpbridge" | "xcrun") || b.ends_with("/mcpbridge"));
+    if norm_action == "render" && file.is_none() && !raw_mcpbridge {
+        bail!(
+            "`iosmux preview xcode-mcp --action render` requires `--file <path/to/View.swift>` (use `--action status` or `--action info` without `--file`)"
+        );
+    }
+
+    let mut cmd = build_xcode_mcp_preview_command_v2(
+        resolved_project.as_deref(),
+        file,
+        device,
+        variant,
+        out,
+        effective_bin,
+        extra_args,
+    );
+    if !raw_mcpbridge && norm_action != "render" && cmd.len() >= 2 && cmd[1] == "render" {
+        cmd[1] = norm_action;
+    }
+    Ok(cmd)
+}
+
+fn preview_failure_hint(backend: &str, exit_code: i32) -> Option<&'static str> {
+    if backend == "xcode-mcp" && exit_code == 3 {
+        Some(XCODE_MCP_EXIT3_HINT)
+    } else {
+        None
+    }
+}
+
 pub async fn cmd_preview(
     run: bool,
     background: bool,
@@ -1680,26 +1937,32 @@ pub async fn cmd_preview(
             dir.map(PathBuf::from),
         ),
         PreviewAction::XcodeMcp {
+            action,
+            project,
             file,
             device,
             variant,
             out,
+            backend: mcp_backend,
             bin,
             dir,
             args,
-        } => (
-            "xcode-mcp",
-            build_xcode_mcp_preview_command(
+        } => {
+            let cwd_path = dir.map(PathBuf::from);
+            let cmd = build_xcode_mcp_preview_cli_command(
+                &action,
+                project.as_deref(),
                 file.as_deref(),
                 device.as_deref(),
                 variant.as_deref(),
                 out.as_deref(),
+                &mcp_backend,
                 bin.as_deref(),
+                cwd_path.as_deref(),
                 &args,
-            ),
-            None,
-            dir.map(PathBuf::from),
-        ),
+            )?;
+            ("xcode-mcp", cmd, None, cwd_path)
+        }
         PreviewAction::Prefire { action, dir, args } => (
             "prefire",
             build_prefire_command(&action, &args),
@@ -1752,14 +2015,26 @@ pub async fn cmd_preview(
         }
     } else if run {
         let res = run_command_vec(&cmd, cwd.as_deref(), ssh.as_deref(), timeout).await?;
+        let hint = if res.ok {
+            None
+        } else {
+            preview_failure_hint(backend, res.exit_code)
+        };
         if json_mode {
-            println!("{}", serde_json::to_string_pretty(&res)?);
+            let mut val = serde_json::to_value(&res)?;
+            if let (Some(obj), Some(h)) = (val.as_object_mut(), hint) {
+                obj.insert("hint".into(), json!(h));
+            }
+            println!("{}", serde_json::to_string_pretty(&val)?);
         } else {
             if !res.stdout.is_empty() {
                 print!("{}", res.stdout);
             }
             if !res.stderr.is_empty() {
                 eprint!("{}", res.stderr);
+            }
+            if let Some(h) = hint {
+                eprintln!("Hint: {h}");
             }
         }
         if !res.ok {
@@ -2297,6 +2572,79 @@ mod tests {
         assert!(lease.fencing_token > holder.fencing_token);
 
         let _ = mgr.release("sim-test", Some("cli-waiter"), false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xcode_mcp_cli_command_supports_actions_backends_and_project_autodiscovery() {
+        let dir = std::env::temp_dir().join(format!("iosmux-cli-xcode-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Demo.xcodeproj")).unwrap();
+        std::fs::create_dir_all(dir.join("Demo.xcworkspace")).unwrap();
+
+        // Auto-discovers .xcworkspace ahead of .xcodeproj.
+        let discovered = discover_xcode_project_in_dir(&dir).unwrap();
+        assert!(discovered.ends_with("Demo.xcworkspace"));
+
+        // `render` requires `--file`.
+        let err = build_xcode_mcp_preview_cli_command(
+            "render",
+            None,
+            None,
+            None,
+            None,
+            None,
+            "mcpbridge",
+            None,
+            Some(&dir),
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--file"));
+
+        // `render` with `--file` includes auto-discovered `--project`.
+        let render_cmd = build_xcode_mcp_preview_cli_command(
+            "render",
+            None,
+            Some("Sources/HomeView.swift"),
+            Some("iPhone 16 Pro"),
+            Some("dark"),
+            Some("/tmp/out.png"),
+            "mcpbridge",
+            None,
+            Some(&dir),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(render_cmd[0], "swiftui-preview-cli");
+        assert_eq!(render_cmd[1], "render");
+        assert!(render_cmd.iter().any(|a| a == "--project"));
+        assert!(render_cmd.iter().any(|a| a.ends_with("Demo.xcworkspace")));
+        assert!(render_cmd.iter().any(|a| a == "Sources/HomeView.swift"));
+
+        // `status` works without `--file` and respects `--backend xcode-mcp-kit`.
+        let status_cmd = build_xcode_mcp_preview_cli_command(
+            "status",
+            Some("/tmp/App.xcodeproj"),
+            None,
+            None,
+            None,
+            None,
+            "xcode-mcp-kit",
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(status_cmd[0], "xcode-mcp-kit");
+        assert_eq!(status_cmd[1], "status");
+        assert!(status_cmd.iter().any(|a| a == "/tmp/App.xcodeproj"));
+
+        // Exit code 3 yields an actionable Xcode MCP authorization hint.
+        assert!(preview_failure_hint("xcode-mcp", 3).is_some());
+        assert!(preview_failure_hint("xcode-mcp", 1).is_none());
+        assert!(preview_failure_hint("peek", 3).is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

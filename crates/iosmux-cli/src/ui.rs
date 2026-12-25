@@ -3,8 +3,9 @@
 //! Serves a self-contained light/dark SPA and JSON/JPEG control API over `tokio::net::TcpListener`:
 //! - `GET  /`                         -> Interactive Mission Control HTML dashboard
 //! - `GET  /api/overview`             -> Devices, live health, host 2-phase locks, TTL leases, services & ecosystem
-//! - `GET  /api/devices/:id/screen`   -> Live JPEG/PNG device frame (click-to-tap enabled in UI)
-//! - `GET  /api/devices/:id/ax`       -> Live compact Accessibility tree
+//! - `GET  /api/devices/:id/screen`       -> Live JPEG/PNG device frame (click-to-tap enabled in UI)
+//! - `GET  /api/devices/:id/stream.mjpeg` -> Native multipart/x-mixed-replace MJPEG live stream
+//! - `GET  /api/devices/:id/ax`           -> Live compact Accessibility tree
 //! - `POST /api/devices/:id/tap`      -> Interactive remote tap `{ "x": ..., "y": ... }`
 //! - `POST /api/leases/release`       -> Force-release a device TTL lease
 //! - `POST /api/services/start`       -> Start a managed background service + auto SSH `-L` tunnel
@@ -24,9 +25,10 @@ use iosmux_core::http_util::{
     normalize_allowed_hosts, percent_decode,
 };
 use iosmux_core::{
-    DeviceKind, EcosystemReport, HealthReport, HostConfig, HostPhaseManager, HostTransport,
-    IosDriver, IosmuxConfig, LeaseManager, ServiceBackend, ServiceStartSpec, downscale_rgb,
-    list_managed_services, probe_ecosystem_multi_host, start_managed_service, stop_managed_service,
+    DeviceConfig, DeviceKind, EcosystemReport, HealthReport, HostConfig, HostPhaseManager,
+    HostProviderKind, HostTransport, IosDriver, IosmuxConfig, LeaseManager, ServiceBackend,
+    ServiceStartSpec, downscale_rgb, list_managed_services, probe_ecosystem_multi_host,
+    start_managed_service, stop_managed_service,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -37,6 +39,11 @@ const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_CONCURRENT_CONNS: usize = 256;
+pub const MAX_CONCURRENT_MJPEG_STREAMS: usize = 8;
+const MJPEG_DEFAULT_FPS: u8 = 6;
+const MJPEG_DEFAULT_QUALITY: u8 = 72;
+const MJPEG_DEFAULT_MAX_WIDTH: u32 = 720;
+const MJPEG_MAX_CONSECUTIVE_ERRORS: usize = 5;
 const REQUEST_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_CACHE_FRESH_TTL: Duration = Duration::from_secs(12);
 const HEALTH_CACHE_STALE_TTL: Duration = Duration::from_secs(60);
@@ -63,6 +70,79 @@ pub struct UiServerState {
     pub health_cache: Mutex<Option<(Instant, Vec<HealthReport>)>>,
     pub health_refresh_lock: Mutex<()>,
     pub point_dims_cache: Mutex<HashMap<String, (f32, f32)>>,
+    pub mjpeg_stream_slots: Arc<Semaphore>,
+}
+
+/// Clamped query parameters for `GET /api/devices/:id/stream.mjpeg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MjpegStreamParams {
+    pub fps: u8,
+    pub quality: u8,
+    pub max_width: u32,
+}
+
+/// Parse and clamp `fps` (`1..=15`, default `6`), `quality` (`30..=90`, default `72`),
+/// and `max_width` (`240..=1440`, default `720`) from MJPEG query parameters.
+pub fn parse_mjpeg_stream_params(query: &HashMap<String, String>) -> MjpegStreamParams {
+    let fps = query
+        .get("fps")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|n| n.clamp(1, 15) as u8)
+        .unwrap_or(MJPEG_DEFAULT_FPS);
+    let quality = query
+        .get("quality")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|n| n.clamp(30, 90) as u8)
+        .unwrap_or(MJPEG_DEFAULT_QUALITY);
+    let max_width = query
+        .get("max_width")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|n| n.clamp(240, 1440) as u32)
+        .unwrap_or(MJPEG_DEFAULT_MAX_WIDTH);
+    MjpegStreamParams {
+        fps,
+        quality,
+        max_width,
+    }
+}
+
+fn percent_encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Returns `true` only when `EvanBacon/serve-sim` (Apple Silicon `arm64` macOS-only) can safely
+/// target `dev`. Blocks blind launch on Linux, `x86sim`, `usb`, `vphone`, and x86_64 `macbox`.
+pub fn is_serve_sim_supported(dev: &DeviceConfig, cfg: &IosmuxConfig) -> bool {
+    if dev.driver != "sim" {
+        return false;
+    }
+    match dev.host.as_deref().and_then(|h| cfg.hosts.get(h)) {
+        Some(hc) => match hc.transport {
+            HostTransport::Local => cfg!(all(target_os = "macos", target_arch = "aarch64")),
+            HostTransport::Ssh => {
+                !matches!(
+                    hc.provider,
+                    HostProviderKind::Macbox
+                        | HostProviderKind::Proxmox
+                        | HostProviderKind::AgentSim
+                        | HostProviderKind::Qemu
+                ) && !dev
+                    .host
+                    .as_deref()
+                    .is_some_and(|h| h.to_ascii_lowercase().contains("macbox"))
+            }
+        },
+        None => cfg!(all(target_os = "macos", target_arch = "aarch64")),
+    }
 }
 
 /// Build detailed JSON lock snapshots (Phase A, Phase B crawl slots, Upload, ColdBoot, holder info)
@@ -580,6 +660,10 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                         .get(&d.id)
                         .copied()
                         .unwrap_or_else(|| default_point_size_for_kind(d.kind));
+                    let mjpeg_url = format!(
+                        "/api/devices/{}/stream.mjpeg",
+                        percent_encode_path_segment(&d.id)
+                    );
                     json!({
                         "id": d.id,
                         "driver": d.driver,
@@ -590,6 +674,8 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                         "sim_backend": d.sim_backend,
                         "point_width": pw,
                         "point_height": ph,
+                        "mjpeg_url": mjpeg_url,
+                        "serve_sim_supported": is_serve_sim_supported(d, &state.config),
                         "status": h.map(|r| format!("{:?}", r.status)).unwrap_or_else(|| "Unknown".into()),
                         "summary": h.map(|r| r.summary.clone()).unwrap_or_default(),
                         "details": h.map(|r| r.details.clone()).unwrap_or_default(),
@@ -683,6 +769,17 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
             } else {
                 None
             };
+            if backend == ServiceBackend::ServeSim
+                && dcfg.is_some_and(|d| !is_serve_sim_supported(d, &state.config))
+            {
+                return json_response(
+                    400,
+                    "Bad Request",
+                    &json!({
+                        "error": "serve-sim requires Apple Silicon (arm64) macOS and is unsupported on x86_64 macbox or Linux; use native Live MJPEG (/api/devices/:id/stream.mjpeg) instead"
+                    }),
+                );
+            }
             let port = match body.get("port") {
                 Some(v) if !v.is_null() => match v.as_u64().and_then(|p| u16::try_from(p).ok()) {
                     Some(p) if p > 0 => Some(p),
@@ -909,6 +1006,206 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
     }
 }
 
+/// Capture one frame from `drv`, downscale to `max_width`, and encode as JPEG.
+async fn capture_jpeg_frame(
+    drv: &Arc<dyn IosDriver>,
+    max_width: u32,
+    quality: u8,
+) -> std::result::Result<Vec<u8>, String> {
+    match drv.screenshot_rgb().await {
+        Ok(Some(frame)) => {
+            let encoded = tokio::task::spawn_blocking(move || {
+                let (dw, dh, scaled) =
+                    downscale_rgb(frame.width, frame.height, &frame.rgb, max_width);
+                let mut buf = Cursor::new(Vec::new());
+                JpegEncoder::new_with_quality(&mut buf, quality)
+                    .write_image(&scaled, dw, dh, ExtendedColorType::Rgb8)
+                    .map(|()| buf.into_inner())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(encoded)
+        }
+        Ok(None) => {
+            let tmp_png = std::env::temp_dir().join(format!(
+                "iosmux-ui-mjpeg-{}-{}.png",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            drv.screenshot(&tmp_png).await.map_err(|e| e.to_string())?;
+            let p = tmp_png.clone();
+            tokio::task::spawn_blocking(move || {
+                let raw = std::fs::read(&p).map_err(|e| e.to_string());
+                let _ = std::fs::remove_file(&p);
+                let img = image::load_from_memory(&raw?)
+                    .map_err(|e| e.to_string())?
+                    .to_rgb8();
+                let (w, h) = img.dimensions();
+                let (dw, dh, scaled) = downscale_rgb(w, h, img.as_raw(), max_width);
+                let mut buf = Cursor::new(Vec::new());
+                JpegEncoder::new_with_quality(&mut buf, quality)
+                    .write_image(&scaled, dw, dh, ExtendedColorType::Rgb8)
+                    .map(|()| buf.into_inner())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Extract `<device_id>` when `req` targets `GET /api/devices/:id/stream.mjpeg`.
+fn match_mjpeg_stream_route(req: &ParsedHttpRequest) -> Option<String> {
+    if req.method != "GET" {
+        return None;
+    }
+    let rest = req.path.strip_prefix("/api/devices/")?;
+    let (raw_dev_id, action) = rest.split_once('/')?;
+    if action == "stream.mjpeg" && !raw_dev_id.is_empty() {
+        Some(percent_decode(raw_dev_id))
+    } else {
+        None
+    }
+}
+
+/// Stream `multipart/x-mixed-replace; boundary=iosmuxframe` JPEG frames until client disconnect
+/// or `MJPEG_MAX_CONSECUTIVE_ERRORS` consecutive capture failures.
+async fn handle_mjpeg_stream(
+    state: Arc<UiServerState>,
+    req: &ParsedHttpRequest,
+    dev_id: &str,
+    stream: &mut TcpStream,
+) -> u16 {
+    if let Some(err_resp) = check_request_security(&state, req) {
+        let status = extract_http_status(&err_resp);
+        let _ = stream.write_all(&err_resp).await;
+        return status;
+    }
+    let Some(drv) = state.drivers.iter().find(|d| d.id() == dev_id).cloned() else {
+        let resp = json_response(
+            404,
+            "Not Found",
+            &json!({"error": format!("device `{dev_id}` not found")}),
+        );
+        let _ = stream.write_all(&resp).await;
+        return 404;
+    };
+    let Ok(_stream_permit) = Arc::clone(&state.mjpeg_stream_slots).try_acquire_owned() else {
+        let resp = json_response(
+            503,
+            "Service Unavailable",
+            &json!({"error": format!("too many concurrent MJPEG streams (limit {MAX_CONCURRENT_MJPEG_STREAMS})")}),
+        );
+        let _ = stream.write_all(&resp).await;
+        return 503;
+    };
+
+    let params = parse_mjpeg_stream_params(&req.query);
+    let headers = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: multipart/x-mixed-replace; boundary=iosmuxframe\r\n",
+        "Cache-Control: no-store, no-cache, must-revalidate\r\n",
+        "Pragma: no-cache\r\n",
+        "X-Content-Type-Options: nosniff\r\n",
+        "Connection: close\r\n",
+        "\r\n"
+    );
+    if stream.write_all(headers.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+        return 200;
+    }
+
+    let frame_interval = Duration::from_millis(1000 / u64::from(params.fps));
+    let mut consecutive_errors = 0usize;
+    let mut drain_buf = [0u8; 64];
+
+    loop {
+        let tick_start = Instant::now();
+        match capture_jpeg_frame(&drv, params.max_width, params.quality).await {
+            Ok(jpeg) => {
+                consecutive_errors = 0;
+                let part_head = format!(
+                    "--iosmuxframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                    jpeg.len()
+                );
+                if stream.write_all(part_head.as_bytes()).await.is_err()
+                    || stream.write_all(&jpeg).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                    || stream.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+            Err(_) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= MJPEG_MAX_CONSECUTIVE_ERRORS {
+                    break;
+                }
+            }
+        }
+
+        let remaining = frame_interval.saturating_sub(tick_start.elapsed());
+        if !remaining.is_zero() {
+            tokio::select! {
+                biased;
+                read_res = stream.read(&mut drain_buf) => {
+                    match read_res {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                _ = tokio::time::sleep(remaining) => {}
+            }
+        }
+    }
+
+    200
+}
+
+async fn serve_connection(state: Arc<UiServerState>, mut stream: TcpStream) {
+    let started = Instant::now();
+    match read_full_http_request(&mut stream).await {
+        Ok(req) => {
+            let method = req.method.clone();
+            let path = req.path.clone();
+            if let Some(dev_id) = match_mjpeg_stream_route(&req) {
+                let status = handle_mjpeg_stream(state, &req, &dev_id, &mut stream).await;
+                if status >= 500 {
+                    eprintln!(
+                        "[iosmux-ui] {method} {path} -> {status} ({}ms)",
+                        started.elapsed().as_millis()
+                    );
+                }
+            } else {
+                let resp = handle_request(state, req).await;
+                let status = extract_http_status(&resp);
+                let elapsed = started.elapsed();
+                if status >= 500 || elapsed >= SLOW_REQUEST_LOG_THRESHOLD {
+                    eprintln!(
+                        "[iosmux-ui] {method} {path} -> {status} ({}ms)",
+                        elapsed.as_millis()
+                    );
+                }
+                let _ = stream.write_all(&resp).await;
+            }
+        }
+        Err(Some((status, reason, msg))) => {
+            eprintln!(
+                "[iosmux-ui] request error -> {status} ({msg}, {}ms)",
+                started.elapsed().as_millis()
+            );
+            let resp = json_response(status, reason, &json!({"error": msg}));
+            let _ = stream.write_all(&resp).await;
+        }
+        Err(None) => {}
+    }
+    let _ = stream.shutdown().await;
+}
+
 /// Start the embedded HTTP/1.1 Mission Control server until Ctrl-C.
 pub async fn serve_mission_control_ui(
     bind: &str,
@@ -938,6 +1235,7 @@ pub async fn serve_mission_control_ui(
         health_cache: Mutex::new(None),
         health_refresh_lock: Mutex::new(()),
         point_dims_cache: Mutex::new(HashMap::new()),
+        mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
     });
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
@@ -986,33 +1284,7 @@ pub async fn serve_mission_control_ui(
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let started = Instant::now();
-                    match read_full_http_request(&mut stream).await {
-                        Ok(req) => {
-                            let method = req.method.clone();
-                            let path = req.path.clone();
-                            let resp = handle_request(st, req).await;
-                            let status = extract_http_status(&resp);
-                            let elapsed = started.elapsed();
-                            if status >= 500 || elapsed >= SLOW_REQUEST_LOG_THRESHOLD {
-                                eprintln!(
-                                    "[iosmux-ui] {method} {path} -> {status} ({}ms)",
-                                    elapsed.as_millis()
-                                );
-                            }
-                            let _ = stream.write_all(&resp).await;
-                        }
-                        Err(Some((status, reason, msg))) => {
-                            eprintln!(
-                                "[iosmux-ui] request error -> {status} ({msg}, {}ms)",
-                                started.elapsed().as_millis()
-                            );
-                            let resp = json_response(status, reason, &json!({"error": msg}));
-                            let _ = stream.write_all(&resp).await;
-                        }
-                        Err(None) => {}
-                    }
-                    let _ = stream.shutdown().await;
+                    serve_connection(st, stream).await;
                 });
             }
         }
@@ -1074,8 +1346,8 @@ const INDEX_HTML: &str = r##"<!doctype html>
   }
   h1, h2, h3, h4, p, ul, dl, dd { margin: 0; padding: 0; }
   ul { list-style: none; }
-  button, input { font: inherit; color: inherit; }
-  button { cursor: pointer; }
+  button, input, select { font: inherit; color: inherit; }
+  button, select { cursor: pointer; }
   a { color: inherit; text-underline-offset: 3px; text-decoration-color: var(--edge); }
   a:hover { text-decoration-color: currentColor; }
   [hidden] { display: none !important; }
@@ -1104,6 +1376,25 @@ const INDEX_HTML: &str = r##"<!doctype html>
   .btn.armed { background: var(--bad); border-color: var(--bad); color: var(--panel); }
   .btn[aria-disabled="true"] { opacity: .6; cursor: default; }
   .btn kbd { font: 500 11px/1 var(--mono); opacity: .75; }
+  .btn.live[aria-pressed="true"] {
+    background: light-dark(#e6f5ec, #173324);
+    border-color: var(--ok);
+    color: var(--ok);
+  }
+  .btn.live[aria-pressed="true"]:hover {
+    background: light-dark(#d8efe1, #1e422e);
+  }
+  .live-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex: none;
+    background: var(--ink-3);
+  }
+  .btn.live[aria-pressed="true"] .live-dot {
+    background: currentColor;
+    box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 28%, transparent);
+    animation: live-pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes live-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+  select.fps { padding: 0 8px; font-variant-numeric: tabular-nums; }
   .spin { animation: spin .8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
 
@@ -1160,11 +1451,11 @@ const INDEX_HTML: &str = r##"<!doctype html>
 
   /* ---- stage: neutral grey viewing booth */
   .stage { grid-area: stage; position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--booth); }
-  .stage-bar { display: flex; align-items: center; gap: 10px 16px; padding: 10px 16px 6px 20px; min-height: 54px; }
+  .stage-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; padding: 10px 16px 6px 20px; min-height: 54px; }
   .ident { flex: 1; min-width: 0; }
   .ident h2 { font-size: 17px; line-height: 1.25; font-weight: 650; letter-spacing: -.012em; }
   .ident p { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .acts { display: flex; gap: 8px; }
+  .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .canvas { flex: 1; min-height: 0; position: relative; margin: 6px 16px 4px; }
   .device { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); filter: drop-shadow(0 14px 18px light-dark(rgb(0 0 0 / .24), rgb(0 0 0 / .42))); }
   .device > svg { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -1330,6 +1621,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
     .ident p { white-space: normal; }
     .acts { flex-wrap: wrap; width: 100%; }
     .acts .btn { flex: 1 0 auto; }
+    .acts select.fps { flex: 0 0 auto; }
     .acts .primary { flex-basis: 100%; order: -1; }
     .btn kbd { display: none; }
     .tabs button { flex: 1; padding: 0 4px; }
@@ -1486,10 +1778,14 @@ const INDEX_HTML: &str = r##"<!doctype html>
   /* ---------------------------------------------------------------- state */
   const recall = (store, k) => { try { return window[store].getItem('iosmux.' + k); } catch (_) { return null; } };
   const keep = (store, k, v) => { try { window[store].setItem('iosmux.' + k, v); } catch (_) { /* storage blocked */ } };
+  const FPS_CHOICES = [3, 6, 10, 15];
+  const savedFps = Number(recall('sessionStorage', 'fps'));
   const S = {
     data: null, syncedAt: null, syncErr: null, polling: false, again: null, refreshing: false,
     sel: recall('sessionStorage', 'sel'), tab: 'device', theme: 'auto',
     dims: {}, frame: null, shotErr: null, capturing: false, captureSeq: 0, abort: null, retake: 0,
+    live: false, liveConnecting: false, liveSeq: 0, liveImg: null, livePaused: false,
+    mjpegFps: FPS_CHOICES.includes(savedFps) ? savedFps : 6,
     cursor: null, ax: {}, axFind: '', toolFind: '', toolSet: 'all',
     busy: new Set(), armed: null, armTimer: 0, toastTimer: 0, noteTimer: 0
   };
@@ -1726,11 +2022,15 @@ const INDEX_HTML: &str = r##"<!doctype html>
       paint($('st-sub'), h`<span class="tone is-${toneOf(d)}">${statusOf(d)}</span> on ${d.host || 'this machine'}${d.summary ? h`. ${tidySummary(d.summary)}` : ''}${lease ? h`. Leased by ${lease.owner}` : ''}`);
     } else paint($('st-sub'), '');
     document.title = d ? `${d.id} · iosmux` : 'iosmux';
-    const stream = d && STREAMS[d.driver];
-    paint($('acts'), d ? h`${S.frame || S.capturing ? key(S.frame ? 'Clear' : 'Cancel', 'clear', { title: 'Clear the frame (Esc)' }) : ''}
+    const stream = d && (d.driver === 'sim' ? (d.serve_sim_supported === true ? STREAMS.sim : null) : STREAMS[d.driver]);
+    paint($('acts'), d ? h`${!S.live && (S.frame || S.capturing) ? key(S.frame ? 'Clear' : 'Cancel', 'clear', { title: 'Clear the frame (Esc)' }) : ''}
       ${key('Read elements', 'read-ax', { title: 'Read the accessibility tree (E)', dev: d.id, doing: 'Reading…' })}
       ${stream ? key(stream[1], 'start', { backend: stream[0], dev: d.id, doing: 'Starting…', title: `Start ${stream[0]} for ${d.id}` }) : ''}
-      <button type="button" class="btn primary" data-k="capture" data-act="capture" title="Capture a frame (R)" aria-disabled="${String(S.capturing)}">${S.capturing ? h`${icon('sync', 'spin')}Capturing…` : S.frame ? 'Recapture' : 'Capture frame'}<kbd aria-hidden="true">R</kbd></button>` : '');
+      <button type="button" class="btn live" data-k="live" data-act="toggle-live" aria-pressed="${String(S.live)}" title="${S.live ? 'Stop live MJPEG stream (L)' : 'Start live MJPEG stream (L)'}"><i class="live-dot" aria-hidden="true"></i>Live<kbd aria-hidden="true">L</kbd></button>
+      ${S.live ? h`<select class="btn fps" id="mjpeg-fps" data-k="mjpeg-fps" aria-label="Live stream frame rate" title="Live stream frame rate">${FPS_CHOICES.map((f) => h`<option value="${f}" data-k="fps:${f}">${f} fps</option>`)}</select>` : ''}
+      <button type="button" class="btn primary" data-k="capture" data-act="capture" title="Capture a frame (R)" aria-disabled="${String(S.capturing)}">${S.capturing ? h`${icon('sync', 'spin')}Capturing…` : S.frame && !S.live ? 'Recapture' : 'Capture frame'}<kbd aria-hidden="true">R</kbd></button>` : '');
+    const fpsSel = $('mjpeg-fps');
+    if (fpsSel && document.activeElement !== fpsSel) fpsSel.value = String(S.mjpegFps);
     renderReadout();
   }
   function renderScreen() {
@@ -1738,19 +2038,25 @@ const INDEX_HTML: &str = r##"<!doctype html>
     if (!d) return;
     el.dataset.live = f ? '1' : '0';
     el.setAttribute('role', f ? 'application' : 'button');
-    el.setAttribute('aria-label', f ? `Live frame of ${d.id}. Click to tap. Arrow keys move the crosshair, Enter taps.` : `Capture a frame from ${d.id}`);
-    $('scan').hidden = !S.capturing;
+    el.setAttribute('aria-label', f ? (S.live ? `Live MJPEG stream of ${d.id} at ${S.mjpegFps} fps. Click to tap. Arrow keys move the crosshair, Enter taps.` : `Live frame of ${d.id}. Click to tap. Arrow keys move the crosshair, Enter taps.`) : `Capture a frame from ${d.id}`);
+    $('scan').hidden = !(S.capturing || S.liveConnecting);
     $('off').hidden = Boolean(f);
     if (!f) {
       paint($('off'), h`${S.island ? h`<i class="island" style="left:34.5%;top:1.6%;width:31%;height:4.2%"></i>` : ''}${icon('frame')}${
-        S.capturing ? h`<b>Capturing…</b>` : S.shotErr ? h`<b>Capture failed</b><span>${S.shotErr}</span><span>Click to try again</span>` : h`<b>Click to capture</b><span>${sizeOf(d).map(num).join(' × ')} pt</span>`}`);
+        S.liveConnecting ? h`<b>Connecting live stream…</b><span>${S.mjpegFps} fps MJPEG</span>` : S.capturing ? h`<b>Capturing…</b>` : S.shotErr ? h`<b>Capture failed</b><span>${S.shotErr}</span><span>Click to try again</span>` : h`<b>Click to capture</b><span>${sizeOf(d).map(num).join(' × ')} pt</span>`}`);
     }
   }
   function renderReadout() {
     const out = $('readout'), f = S.frame;
     out.className = S.cursor && !S.note ? 'on' : '';
     out.textContent = S.note || (S.cursor ? `x ${num(S.cursor.x)}  y ${num(S.cursor.y)} pt` : f ? 'Click the frame to tap that point' : '');
-    $('frame-info').textContent = f ? `Captured ${clock(f.at)}, ${num(f.pw)} × ${num(f.ph)} pt, ${f.nw} × ${f.nh} px` : '';
+    $('frame-info').textContent = S.live
+      ? (S.liveConnecting
+          ? `Connecting live MJPEG (${S.mjpegFps} fps)…`
+          : f
+            ? `Live MJPEG · ${S.mjpegFps} fps · ${num(f.pw)} × ${num(f.ph)} pt · ${f.nw} × ${f.nh} px`
+            : `Live MJPEG · ${S.mjpegFps} fps`)
+      : (f ? `Captured ${clock(f.at)}, ${num(f.pw)} × ${num(f.ph)} pt, ${f.nw} × ${f.nh} px` : '');
   }
   function note(msg) {
     clearTimeout(S.noteTimer);
@@ -1995,13 +2301,99 @@ const INDEX_HTML: &str = r##"<!doctype html>
   }
 
   /* ---------------------------------------------------------------- frames and taps */
+  const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
+  function teardownImg(img) {
+    if (!img) return;
+    img.onload = null;
+    img.onerror = null;
+    img.src = BLANK_GIF;
+    img.remove();
+  }
   function dropFrame() {
     if (!S.frame) return;
-    S.frame.img.remove();
-    URL.revokeObjectURL(S.frame.url);
+    if (S.frame.live) {
+      if (S.liveImg === S.frame.img) S.liveImg = null;
+      teardownImg(S.frame.img);
+    } else {
+      S.frame.img.remove();
+      if (S.frame.url) URL.revokeObjectURL(S.frame.url);
+    }
     S.frame = null;
   }
+  function stopLive(keepState) {
+    S.liveSeq += 1;
+    if (!keepState) { S.live = false; S.livePaused = false; }
+    S.liveConnecting = false;
+    if (S.liveImg) {
+      const img = S.liveImg;
+      S.liveImg = null;
+      if (S.frame && S.frame.img === img) S.frame = null;
+      teardownImg(img);
+    } else if (S.frame && S.frame.live) {
+      dropFrame();
+    }
+    if (!S.frame) {
+      $('spot').hidden = true;
+      setCursor(null);
+    }
+  }
+  function startLive() {
+    const d = device();
+    if (!d) return;
+    S.captureSeq += 1;
+    clearTimeout(S.retake);
+    if (S.abort) S.abort.abort();
+    S.abort = null; S.capturing = false; S.shotErr = null;
+    stopLive(false);
+    const id = d.id, seq = ++S.liveSeq;
+    S.live = true; S.liveConnecting = true; S.livePaused = false;
+    const base = d.mjpeg_url || `/api/devices/${encodeURIComponent(id)}/stream.mjpeg`;
+    const sep = base.includes('?') ? '&' : '?';
+    const src = `${base}${sep}fps=${S.mjpegFps}&quality=72&max_width=720&t=${Date.now()}`;
+    const img = new Image();
+    img.alt = ''; img.draggable = false;
+    img.style.visibility = 'hidden';
+    S.liveImg = img;
+    let mounted = false;
+    img.onload = () => {
+      if (S.liveSeq !== seq || !S.live || S.sel !== id) { teardownImg(img); return; }
+      const curDev = device();
+      const [pw, ph] = sizeOf(curDev);
+      if (!mounted) {
+        mounted = true;
+        dropFrame();
+        img.style.visibility = '';
+        S.liveConnecting = false;
+        S.frame = { img, url: null, live: true, pw, ph, nw: img.naturalWidth, nh: img.naturalHeight, at: new Date() };
+        renderStage(); layoutDevice(); renderScreen(); renderReadout();
+        if (S.cursor) setCursor(S.cursor);
+      } else if (S.frame && S.frame.img === img && (S.frame.nw !== img.naturalWidth || S.frame.nh !== img.naturalHeight)) {
+        S.frame.nw = img.naturalWidth; S.frame.nh = img.naturalHeight;
+        layoutDevice(); renderReadout();
+        if (S.cursor) setCursor(S.cursor);
+      }
+    };
+    img.onerror = () => {
+      if (S.liveSeq !== seq) return;
+      stopLive(false);
+      S.shotErr = 'Live MJPEG stream disconnected or unavailable';
+      toast(`Live stream stopped on ${id}`, { bad: true });
+      renderStage(); layoutDevice(); renderScreen(); renderReadout();
+    };
+    $('screen').prepend(img);
+    img.src = src;
+    renderStage(); renderScreen(); renderReadout();
+  }
+  function toggleLive() {
+    if (S.live) {
+      stopLive(false);
+      renderStage(); layoutDevice(); renderScreen(); renderReadout();
+    } else {
+      startLive();
+    }
+  }
   function clearFrame() {
+    stopLive(false);
     S.captureSeq += 1;
     clearTimeout(S.retake);
     if (S.abort) S.abort.abort();
@@ -2013,6 +2405,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   async function capture(replace) {
     const d = device();
     if (!d || (S.capturing && !replace)) return;
+    if (S.live) stopLive(false);
     const id = d.id, seq = ++S.captureSeq, ctl = new AbortController();
     const current = () => S.captureSeq === seq && S.sel === id;
     clearTimeout(S.retake);
@@ -2063,6 +2456,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
       if (S.ax[id]) { S.ax[id].stale = true; renderElements(); }
       if (S.sel !== id) return;
       note(`Tapped ${num(p.x)}, ${num(p.y)}`);
+      if (S.live) return; /* live MJPEG already streams updates; skip single-frame retake */
       if (S.captureSeq !== seq && !S.frame && !S.capturing) return; /* frame was cleared meanwhile */
       clearTimeout(S.retake);
       S.retake = setTimeout(() => { if (S.sel === id) capture(true); }, RETAKE_MS);
@@ -2150,6 +2544,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
     theme: () => { setTheme({ auto: 'light', light: 'dark', dark: 'auto' }[S.theme]); keep('localStorage', 'theme', S.theme); },
     tab: (b) => showTab(b.tab),
     capture: () => capture(),
+    'toggle-live': () => toggleLive(),
     clear: () => { clearFrame(); renderStage(); layoutDevice(); },
     dismiss: () => toast(null),
     'read-ax': () => readAx(),
@@ -2171,6 +2566,16 @@ const INDEX_HTML: &str = r##"<!doctype html>
     const b = ev.target.closest('[data-act]');
     if (b && b.getAttribute('aria-disabled') !== 'true' && ACTIONS[b.dataset.act]) ACTIONS[b.dataset.act](b.dataset);
   });
+  document.addEventListener('change', (ev) => {
+    if (ev.target && ev.target.id === 'mjpeg-fps') {
+      const next = Number(ev.target.value);
+      if (FPS_CHOICES.includes(next) && next !== S.mjpegFps) {
+        S.mjpegFps = next;
+        keep('sessionStorage', 'fps', String(next));
+        if (S.live) startLive();
+      }
+    }
+  });
 
   const screen = $('screen');
   /* click events carry whole pixels; the pointerup before them keeps the fraction the crosshair used */
@@ -2179,7 +2584,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   screen.addEventListener('click', (ev) => {
     const at = up && Math.abs(up.clientX - ev.clientX) <= 1 && Math.abs(up.clientY - ev.clientY) <= 1 ? up : ev;
     up = null;
-    if (!S.frame) { capture(); return; }
+    if (!S.frame) { if (!S.liveConnecting) capture(); return; }
     const p = pointAt(at.clientX, at.clientY);
     if (p) tapAt(p);
   });
@@ -2191,7 +2596,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
     const go = ev.key === 'Enter' || ev.key === ' ', step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[ev.key];
     if (!go && !(step && S.frame)) return;
     ev.preventDefault();
-    if (!S.frame) { capture(); return; }
+    if (!S.frame) { if (!S.liveConnecting) capture(); return; }
     const [pw, ph] = pointSize(), at = S.cursor || { x: Math.round(pw / 2), y: Math.round(ph / 2) }, by = ev.shiftKey ? 1 : 10;
     if (go) { if (S.cursor) tapAt(at); else setCursor(at); return; }
     setCursor(S.cursor ? { x: Math.min(pw, Math.max(0, at.x + step[0] * by)), y: Math.min(ph, Math.max(0, at.y + step[1] * by)) } : at);
@@ -2222,12 +2627,13 @@ const INDEX_HTML: &str = r##"<!doctype html>
     const inField = /^(INPUT|TEXTAREA|SELECT)$/.test(ev.target.nodeName) || ev.target.isContentEditable;
     if (ev.key === 'Escape') {
       if (inField) { if (ev.target.value) { ev.preventDefault(); ev.target.value = ''; ev.target.dispatchEvent(new Event('input')); } else ev.target.blur(); return; }
-      if ($('toasts').firstElementChild) toast(null); else if (S.frame || S.capturing) ACTIONS.clear();
+      if ($('toasts').firstElementChild) toast(null); else if (S.frame || S.capturing || S.live) ACTIONS.clear();
       return;
     }
     if (inField) return;
     const k = ev.key.toLowerCase();
     if (k === 'r') capture();
+    else if (k === 'l') toggleLive();
     else if (k === 'e') readAx();
     else if (k === '/') { const f = $({ elements: 'ax-find', tools: 'tool-find' }[S.tab]); if (f && f.offsetParent) { ev.preventDefault(); f.focus(); f.select(); } }
     else if (/^[1-9]$/.test(k)) { const c = document.querySelector(`.cell[data-n="${k}"]`); if (c) select(c.dataset.id); }
@@ -2235,8 +2641,16 @@ const INDEX_HTML: &str = r##"<!doctype html>
 
   /* ---------------------------------------------------------------- start */
   new ResizeObserver(() => { layoutDevice(); if (S.cursor) setCursor(null); }).observe($('canvas'));
-  window.addEventListener('pagehide', (ev) => { if (!ev.persisted) dropFrame(); });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && (!S.syncedAt || Date.now() - S.syncedAt > POLL_MS)) sync(false); });
+  window.addEventListener('beforeunload', () => stopLive(false));
+  window.addEventListener('pagehide', (ev) => { stopLive(false); if (!ev.persisted) dropFrame(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (S.live && S.liveImg) { stopLive(true); S.livePaused = true; renderStage(); renderScreen(); renderReadout(); }
+    } else {
+      if (S.live && S.livePaused) startLive();
+      if (!S.syncedAt || Date.now() - S.syncedAt > POLL_MS) sync(false);
+    }
+  });
   setInterval(() => { if (!document.hidden) sync(false); }, POLL_MS);
   setTheme(recall('localStorage', 'theme'));
   showTab(recall('sessionStorage', 'tab') || 'device');
@@ -2348,6 +2762,7 @@ mod tests {
             health_cache: Mutex::new(None),
             health_refresh_lock: Mutex::new(()),
             point_dims_cache: Mutex::new(HashMap::new()),
+            mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         };
 
         let evil_origin = parse_http_request(
@@ -2397,6 +2812,7 @@ mod tests {
             health_cache: Mutex::new(None),
             health_refresh_lock: Mutex::new(()),
             point_dims_cache: Mutex::new(HashMap::new()),
+            mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         });
 
         let proxied_get =
@@ -2498,8 +2914,11 @@ mod tests {
                 Box::pin(async move {
                     let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
                     tokio::time::sleep(Duration::from_millis(60)).await;
-                    let mut rep =
-                        HealthReport::unavailable("mock-1", DeviceKind::X86Sim, format!("probe #{n}"));
+                    let mut rep = HealthReport::unavailable(
+                        "mock-1",
+                        DeviceKind::X86Sim,
+                        format!("probe #{n}"),
+                    );
                     rep.status = HealthStatus::Ready;
                     Ok(rep)
                 })
@@ -2613,9 +3032,7 @@ mod tests {
             {
                 Box::pin(async { Ok(()) })
             }
-            fn park<'life0, 'async_trait>(
-                &'life0 self,
-            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            fn park<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, CoreResult<()>>
             where
                 'life0: 'async_trait,
                 Self: 'async_trait,
@@ -2640,6 +3057,7 @@ mod tests {
             health_cache: Mutex::new(None),
             health_refresh_lock: Mutex::new(()),
             point_dims_cache: Mutex::new(HashMap::new()),
+            mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         });
 
         // 1. Concurrent cold requests must coalesce into a single probe.
@@ -2677,5 +3095,420 @@ mod tests {
         let forced = get_health_reports(&state, true).await;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(forced[0].summary, "probe #3");
+    }
+
+    #[test]
+    fn parses_and_clamps_mjpeg_stream_params() {
+        let defaults = parse_mjpeg_stream_params(&HashMap::new());
+        assert_eq!(defaults.fps, 6);
+        assert_eq!(defaults.quality, 72);
+        assert_eq!(defaults.max_width, 720);
+
+        let low = HashMap::from([
+            ("fps".into(), "0".into()),
+            ("quality".into(), "5".into()),
+            ("max_width".into(), "80".into()),
+        ]);
+        let clamped_low = parse_mjpeg_stream_params(&low);
+        assert_eq!(clamped_low.fps, 1);
+        assert_eq!(clamped_low.quality, 30);
+        assert_eq!(clamped_low.max_width, 240);
+
+        let high = HashMap::from([
+            ("fps".into(), "120".into()),
+            ("quality".into(), "100".into()),
+            ("max_width".into(), "4096".into()),
+        ]);
+        let clamped_high = parse_mjpeg_stream_params(&high);
+        assert_eq!(clamped_high.fps, 15);
+        assert_eq!(clamped_high.quality, 90);
+        assert_eq!(clamped_high.max_width, 1440);
+    }
+
+    #[test]
+    fn serve_sim_guard_blocks_macbox_x86_and_non_sim_drivers() {
+        let mut cfg = IosmuxConfig::default();
+        cfg.hosts.insert(
+            "macbox".into(),
+            HostConfig {
+                transport: HostTransport::Ssh,
+                ssh_target: Some("macbox".into()),
+                provider: iosmux_core::HostProviderKind::Macbox,
+                ..Default::default()
+            },
+        );
+        cfg.hosts.insert(
+            "m4mini".into(),
+            HostConfig {
+                transport: HostTransport::Ssh,
+                ssh_target: Some("m4mini".into()),
+                provider: iosmux_core::HostProviderKind::Tart,
+                ..Default::default()
+            },
+        );
+
+        let macbox_sim: iosmux_core::DeviceConfig = serde_json::from_value(json!({
+            "id": "sim-macbox",
+            "driver": "sim",
+            "kind": "iphone_sim",
+            "host": "macbox",
+        }))
+        .unwrap();
+        assert!(!is_serve_sim_supported(&macbox_sim, &cfg));
+
+        let arm64_sim: iosmux_core::DeviceConfig = serde_json::from_value(json!({
+            "id": "sim-m4",
+            "driver": "sim",
+            "kind": "iphone_sim",
+            "host": "m4mini",
+        }))
+        .unwrap();
+        assert!(is_serve_sim_supported(&arm64_sim, &cfg));
+
+        let x86_dev: iosmux_core::DeviceConfig = serde_json::from_value(json!({
+            "id": "x86sim-1",
+            "driver": "x86sim",
+            "kind": "x86sim",
+        }))
+        .unwrap();
+        assert!(!is_serve_sim_supported(&x86_dev, &cfg));
+    }
+
+    #[tokio::test]
+    async fn mjpeg_stream_endpoint_streams_valid_jpegs_enforces_security_and_caps_concurrency() {
+        use std::future::Future;
+        use std::path::Path;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use iosmux_core::{
+            AppArtifact, Appearance, AxSnapshot, DriverCapabilities, FrameMeta, HealthStatus,
+            IosmuxError, Result as CoreResult, RgbFrame, ScrollDir,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+        struct MockRgbDriver {
+            id: String,
+            frames_captured: Arc<AtomicUsize>,
+        }
+
+        impl IosDriver for MockRgbDriver {
+            fn id(&self) -> &str {
+                &self.id
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::X86Sim
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities::default()
+            }
+            fn health_check<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<HealthReport>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    let mut rep = HealthReport::unavailable(&self.id, DeviceKind::X86Sim, "ready");
+                    rep.status = HealthStatus::Ready;
+                    Ok(rep)
+                })
+            }
+            fn prepare<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn install<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 AppArtifact,
+            ) -> BoxFuture<'async_trait, CoreResult<String>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Err(IosmuxError::Unsupported {
+                        driver: self.id.clone(),
+                        op: "install".into(),
+                    })
+                })
+            }
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn terminate<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn snapshot_ax<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<AxSnapshot>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Err(IosmuxError::Unsupported {
+                        driver: self.id.clone(),
+                        op: "snapshot_ax".into(),
+                    })
+                })
+            }
+            fn screenshot<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 Path,
+            ) -> BoxFuture<'async_trait, CoreResult<FrameMeta>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Err(IosmuxError::Unsupported {
+                        driver: self.id.clone(),
+                        op: "screenshot".into(),
+                    })
+                })
+            }
+            fn screenshot_rgb<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<Option<RgbFrame>>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let n = self.frames_captured.fetch_add(1, Ordering::SeqCst) as u8;
+                    let w = 16u32;
+                    let h = 16u32;
+                    let mut rgb = vec![0u8; (w * h * 3) as usize];
+                    for chunk in rgb.as_chunks_mut::<3>().0 {
+                        chunk[0] = n.wrapping_mul(37);
+                        chunk[1] = 120;
+                        chunk[2] = 200;
+                    }
+                    Ok(Some(RgbFrame {
+                        width: w,
+                        height: h,
+                        rgb,
+                    }))
+                })
+            }
+            fn tap<'life0, 'async_trait>(
+                &'life0 self,
+                _: f32,
+                _: f32,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn scroll<'life0, 'async_trait>(
+                &'life0 self,
+                _: ScrollDir,
+                _: f32,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn set_appearance<'life0, 'async_trait>(
+                &'life0 self,
+                _: Appearance,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn park<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let frames_captured = Arc::new(AtomicUsize::new(0));
+        let cfg = IosmuxConfig::default();
+        let state = Arc::new(UiServerState {
+            phase_manager: HostPhaseManager::from_config(&cfg),
+            config: cfg,
+            drivers: vec![Arc::new(MockRgbDriver {
+                id: "mock-stream".into(),
+                frames_captured: Arc::clone(&frames_captured),
+            })],
+            loopback_bind: true,
+            bearer_token: None,
+            allowed_hosts: vec![],
+            ecosystem_cache: Mutex::new(None),
+            ecosystem_refresh_lock: Mutex::new(()),
+            health_cache: Mutex::new(None),
+            health_refresh_lock: Mutex::new(()),
+            point_dims_cache: Mutex::new(HashMap::new()),
+            mjpeg_stream_slots: Arc::new(Semaphore::new(1)),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let st = Arc::clone(&accept_state);
+                    tokio::spawn(async move {
+                        serve_connection(st, stream).await;
+                    });
+                }
+            }
+        });
+
+        // 1. Rejects DNS-rebinding Host header on MJPEG stream endpoint.
+        {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(
+                    b"GET /api/devices/mock-stream/stream.mjpeg HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 403 Forbidden"),
+                "expected 403, got: {text}"
+            );
+        }
+
+        // 2. Streams valid multipart MJPEG frames (SOI 0xFF 0xD8 .. EOI 0xFF 0xD9)
+        //    and returns 503 when semaphore concurrency cap is saturated.
+        {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /api/devices/mock-stream/stream.mjpeg?fps=15&quality=65&max_width=320 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                addr.port()
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut found_valid_jpeg = false;
+            while Instant::now() < deadline {
+                let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut tmp))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(n > 0, "stream closed unexpectedly before first frame");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..hdr_end]);
+                    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+                    assert!(headers.contains(
+                        "Content-Type: multipart/x-mixed-replace; boundary=iosmuxframe\r\n"
+                    ));
+                    assert!(headers.contains("Cache-Control: no-store, no-cache"));
+                    let body = &buf[hdr_end + 4..];
+                    if let Some(cl_pos) = body
+                        .windows(b"Content-Length: ".len())
+                        .position(|w| w == b"Content-Length: ")
+                    {
+                        let after_cl = &body[cl_pos + b"Content-Length: ".len()..];
+                        if let Some(part_hdr_end) =
+                            after_cl.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let len_str = String::from_utf8_lossy(&after_cl[..part_hdr_end]);
+                            let jpeg_len: usize = len_str.trim().parse().unwrap();
+                            let jpeg_start = &after_cl[part_hdr_end + 4..];
+                            if jpeg_start.len() >= jpeg_len {
+                                let jpeg = &jpeg_start[..jpeg_len];
+                                assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "missing JPEG SOI marker");
+                                assert_eq!(
+                                    &jpeg[jpeg.len() - 2..],
+                                    &[0xFF, 0xD9],
+                                    "missing JPEG EOI marker"
+                                );
+                                found_valid_jpeg = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(found_valid_jpeg, "did not receive a complete JPEG frame");
+
+            // While client #1 holds the single stream slot, client #2 must receive 503.
+            let mut client2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req2 = format!(
+                "GET /api/devices/mock-stream/stream.mjpeg HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                addr.port()
+            );
+            client2.write_all(req2.as_bytes()).await.unwrap();
+            let mut resp2 = Vec::new();
+            client2.read_to_end(&mut resp2).await.unwrap();
+            let text2 = String::from_utf8_lossy(&resp2);
+            assert!(
+                text2.starts_with("HTTP/1.1 503 Service Unavailable"),
+                "expected 503 when saturated, got: {text2}"
+            );
+
+            // Drop client #1 and ensure the server terminates the stream cleanly and releases the semaphore slot.
+            drop(client);
+            let release_deadline = Instant::now() + Duration::from_secs(2);
+            while state.mjpeg_stream_slots.available_permits() == 0
+                && Instant::now() < release_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                state.mjpeg_stream_slots.available_permits(),
+                1,
+                "MJPEG stream semaphore slot was not released on client disconnect"
+            );
+        }
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[test]
+    fn embedded_ui_wires_live_mjpeg_and_serve_sim_guard() {
+        assert!(INDEX_HTML.contains("stream.mjpeg"));
+        assert!(INDEX_HTML.contains("d.mjpeg_url"));
+        assert!(INDEX_HTML.contains("toggle-live"));
+        assert!(INDEX_HTML.contains("mjpeg-fps"));
+        assert!(INDEX_HTML.contains("d.serve_sim_supported === true"));
+        assert!(INDEX_HTML.contains("visibilitychange"));
+        assert!(INDEX_HTML.contains("beforeunload"));
     }
 }

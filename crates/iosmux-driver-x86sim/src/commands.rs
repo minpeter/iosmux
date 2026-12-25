@@ -5,7 +5,68 @@ use std::path::{Path, PathBuf};
 use iosmux_core::{DeviceKind, InstalledApp, IosmuxError, Result, SavedStateInfo, SettleResult};
 use serde_json::{Value, json};
 
-/// Infer the specific `DeviceKind` for an `x86sim` device from its OS/model strings.
+/// Runtime mode reported via the optional `"kind"` field of `x86sim device list --json`
+/// (`"kind": "retail"` introduced in `x86sim v0.20.0` `#866` for source-built retail iOS/macOS images).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum X86SimDeviceMode {
+    /// Standard simulator image with full `simctl`/AX IPC support.
+    Simulator,
+    /// Source-built retail iOS/macOS firmware (`x86sim v0.20.0` `#866`); lacks `simctl`/AX IPC.
+    Retail,
+    /// Unrecognized future `"kind"` value preserved verbatim.
+    Other(String),
+}
+
+/// Typed entry parsed from `x86sim device list --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X86SimListedDevice {
+    pub name: String,
+    pub kind: Option<String>,
+    pub mode: X86SimDeviceMode,
+    pub os: Option<String>,
+    pub model: Option<String>,
+    pub state: Option<String>,
+    /// Mapped `iosmux` simulator [`DeviceKind`], or `None` when the device is a retail image
+    /// lacking `simctl`/AX simulator support.
+    pub device_kind: Option<DeviceKind>,
+    pub supports_simctl_and_ax: bool,
+}
+
+/// Typed result parsed from `x86sim record` / `x86sim io recordVideo` output, safely accepting
+/// optional VFR `frames` / `lost_frames` counters added in `x86sim v0.20.1+` (`#911`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct X86SimRecordResult {
+    pub ok: bool,
+    pub path: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub frames: Option<u64>,
+    pub lost_frames: Option<u64>,
+    pub raw: Value,
+}
+
+/// Parse the optional `"kind"` field from `x86sim device list --json`.
+pub fn parse_x86sim_device_mode(kind: Option<&str>) -> X86SimDeviceMode {
+    match kind.map(str::trim).filter(|s| !s.is_empty()) {
+        None => X86SimDeviceMode::Simulator,
+        Some(k) if k.eq_ignore_ascii_case("simulator") || k.eq_ignore_ascii_case("sim") => {
+            X86SimDeviceMode::Simulator
+        }
+        Some(k) if k.eq_ignore_ascii_case("retail") => X86SimDeviceMode::Retail,
+        Some(other) => X86SimDeviceMode::Other(other.to_string()),
+    }
+}
+
+/// Returns `true` when an optional `x86sim` `"kind"` field denotes a retail iOS/macOS device (`#866`).
+pub fn is_x86sim_retail_kind(kind: Option<&str>) -> bool {
+    matches!(parse_x86sim_device_mode(kind), X86SimDeviceMode::Retail)
+}
+
+/// Returns `true` when a JSON device/phone entry from `x86sim` reports `"kind": "retail"`.
+pub fn is_x86sim_retail_entry(entry: &Value) -> bool {
+    is_x86sim_retail_kind(entry.get("kind").and_then(Value::as_str))
+}
+
+/// Infer the specific `DeviceKind` for an `x86sim` simulator from its OS/model strings.
 pub fn classify_x86sim_device_kind(os_or_platform: &str, model: &str) -> DeviceKind {
     let os_l = os_or_platform.to_ascii_lowercase();
     let model_l = model.to_ascii_lowercase();
@@ -20,6 +81,190 @@ pub fn classify_x86sim_device_kind(os_or_platform: &str, model: &str) -> DeviceK
     } else {
         DeviceKind::X86Sim
     }
+}
+
+/// Classify a device entry from `x86sim device list --json`, returning `None` for retail
+/// iOS/macOS devices (`"kind": "retail"` in `x86sim v0.20.0` `#866`) so they are never
+/// silently misclassified as full-AX simulators lacking `simctl`/AX IPC.
+pub fn classify_x86sim_device_entry(
+    kind: Option<&str>,
+    os_or_platform: &str,
+    model: &str,
+) -> Option<DeviceKind> {
+    if is_x86sim_retail_kind(kind) {
+        return None;
+    }
+    let os_l = os_or_platform.to_ascii_lowercase();
+    let model_l = model.to_ascii_lowercase();
+    if os_l.contains("retail") || model_l.contains("retail") || os_l.contains("ikernel") {
+        return None;
+    }
+    Some(classify_x86sim_device_kind(os_or_platform, model))
+}
+
+/// Parse `x86sim device list --json` output into typed [`X86SimListedDevice`] entries,
+/// recognizing optional `"kind": "retail"` devices from `x86sim v0.20.0` (`#866`).
+pub fn parse_x86sim_device_list(val: &Value) -> Vec<X86SimListedDevice> {
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("devices").and_then(Value::as_array))
+        .or_else(|| val.get("phones").and_then(Value::as_array));
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item
+                .get("name")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)?
+                .to_string();
+            let kind = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let mode = parse_x86sim_device_mode(kind.as_deref());
+            let os = item
+                .get("os")
+                .or_else(|| item.get("runtime"))
+                .or_else(|| item.get("platform"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let model = item
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let state = item
+                .get("state")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let device_kind = classify_x86sim_device_entry(
+                kind.as_deref(),
+                os.as_deref().unwrap_or(""),
+                model.as_deref().unwrap_or(""),
+            );
+            let supports_simctl_and_ax = mode != X86SimDeviceMode::Retail && device_kind.is_some();
+            Some(X86SimListedDevice {
+                name,
+                kind,
+                mode,
+                os,
+                model,
+                state,
+                device_kind,
+                supports_simctl_and_ax,
+            })
+        })
+        .collect()
+}
+
+fn annotate_device_item(item: &mut Value) {
+    let Some(obj) = item.as_object_mut() else {
+        return;
+    };
+    let kind_str = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let os_str = obj
+        .get("os")
+        .or_else(|| obj.get("runtime"))
+        .or_else(|| obj.get("platform"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let model_str = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let is_retail = is_x86sim_retail_kind(kind_str.as_deref());
+    let classified = classify_x86sim_device_entry(kind_str.as_deref(), &os_str, &model_str);
+    let supports_sim = !is_retail && classified.is_some();
+
+    obj.insert("is_retail".into(), Value::Bool(is_retail));
+    obj.insert("supports_simctl".into(), Value::Bool(supports_sim));
+    obj.insert("supports_ax".into(), Value::Bool(supports_sim));
+    obj.insert(
+        "iosmux_kind".into(),
+        classified
+            .and_then(|k| serde_json::to_value(k).ok())
+            .unwrap_or(Value::Null),
+    );
+}
+
+/// Non-destructively tag entries in `x86sim device list --json` so retail devices (`#866`)
+/// are explicitly marked (`is_retail: true`, `supports_simctl: false`, `supports_ax: false`,
+/// `iosmux_kind: null`) rather than silently treated as full-AX simulators.
+pub fn annotate_x86sim_device_list(mut val: Value) -> Value {
+    if let Some(arr) = val.as_array_mut() {
+        for item in arr {
+            annotate_device_item(item);
+        }
+    } else if let Some(obj) = val.as_object_mut() {
+        for key in ["devices", "phones"] {
+            if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
+                for item in arr {
+                    annotate_device_item(item);
+                }
+            }
+        }
+    }
+    val
+}
+
+/// Parse `x86sim record` / `x86sim io recordVideo` output into [`X86SimRecordResult`],
+/// safely accepting optional `frames` and `lost_frames` fields introduced in `x86sim v0.20.1+` (`#911`).
+pub fn parse_x86sim_record_output(raw: &str) -> X86SimRecordResult {
+    match parse_json_tolerant(raw, "x86sim record") {
+        Ok(val) => {
+            let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            let path = val
+                .get("path")
+                .or_else(|| val.get("output"))
+                .or_else(|| val.get("file"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let duration_ms = val.get("duration_ms").and_then(Value::as_u64).or_else(|| {
+                val.get("duration_secs")
+                    .or_else(|| val.get("duration"))
+                    .and_then(Value::as_f64)
+                    .filter(|d| d.is_finite() && *d >= 0.0)
+                    .map(|d| (d * 1000.0).round() as u64)
+            });
+            let frames = val.get("frames").and_then(Value::as_u64);
+            let lost_frames = val.get("lost_frames").and_then(Value::as_u64);
+            X86SimRecordResult {
+                ok,
+                path,
+                duration_ms,
+                frames,
+                lost_frames,
+                raw: val,
+            }
+        }
+        Err(_) => {
+            let fallback = json!({ "ok": true, "raw": raw.trim() });
+            X86SimRecordResult {
+                ok: true,
+                path: None,
+                duration_ms: None,
+                frames: None,
+                lost_frames: None,
+                raw: fallback,
+            }
+        }
+    }
+}
+
+/// Parse `x86sim record` / `x86sim io recordVideo` output as a JSON [`Value`], preserving
+/// optional `frames` / `lost_frames` (`v0.20.1+` `#911`) when emitted by `x86sim`.
+pub fn parse_x86sim_record_json(raw: &str) -> Value {
+    parse_x86sim_record_output(raw).raw
 }
 
 pub(crate) fn is_sensitive_or_ref_form_key(key: &str) -> bool {
@@ -758,5 +1003,125 @@ mod tests {
         assert_eq!(X86SimDriver::new(cfg.clone()).effective_pixel_scale(), 2.0);
         cfg.fidelity = X86SimFidelity::High;
         assert_eq!(X86SimDriver::new(cfg).effective_pixel_scale(), 3.0);
+    }
+
+    #[test]
+    fn parses_and_guards_v020_retail_devices_in_device_list() {
+        let raw = json!({
+            "devices": [
+                {
+                    "name": "sim-main",
+                    "model": "iPhone 17 Pro",
+                    "os": "iOS 27.3",
+                    "state": "booted"
+                },
+                {
+                    "name": "retail-ios27",
+                    "kind": "retail",
+                    "model": "iPhone 17 Pro",
+                    "os": "iOS 27.2.1",
+                    "state": "off"
+                },
+                {
+                    "name": "watch-sim",
+                    "kind": "simulator",
+                    "model": "Apple Watch Ultra 4",
+                    "os": "watchOS 27.2",
+                    "state": "off"
+                }
+            ]
+        });
+
+        let listed = parse_x86sim_device_list(&raw);
+        assert_eq!(listed.len(), 3);
+
+        // Standard simulator without explicit kind -> full-AX X86Sim
+        assert_eq!(listed[0].name, "sim-main");
+        assert_eq!(listed[0].mode, X86SimDeviceMode::Simulator);
+        assert_eq!(listed[0].device_kind, Some(DeviceKind::X86Sim));
+        assert!(listed[0].supports_simctl_and_ax);
+
+        // v0.20.0 `#866` `"kind": "retail"` -> explicitly recognized & guarded (NOT DeviceKind::X86Sim!)
+        assert_eq!(listed[1].name, "retail-ios27");
+        assert_eq!(listed[1].kind.as_deref(), Some("retail"));
+        assert_eq!(listed[1].mode, X86SimDeviceMode::Retail);
+        assert_eq!(listed[1].device_kind, None);
+        assert!(!listed[1].supports_simctl_and_ax);
+
+        // Explicit `"kind": "simulator"` watch -> X86SimWatch
+        assert_eq!(listed[2].name, "watch-sim");
+        assert_eq!(listed[2].mode, X86SimDeviceMode::Simulator);
+        assert_eq!(listed[2].device_kind, Some(DeviceKind::X86SimWatch));
+        assert!(listed[2].supports_simctl_and_ax);
+
+        // Direct guard helper checks
+        assert!(is_x86sim_retail_kind(Some("retail")));
+        assert!(is_x86sim_retail_kind(Some(" RETAIL ")));
+        assert!(!is_x86sim_retail_kind(Some("simulator")));
+        assert!(!is_x86sim_retail_kind(None));
+        assert_eq!(
+            classify_x86sim_device_entry(Some("retail"), "iOS 27.2.1", "iPhone 17 Pro"),
+            None
+        );
+        assert_eq!(
+            classify_x86sim_device_entry(None, "ikernel-ios-27.2", "iPhone"),
+            None
+        );
+        assert_eq!(
+            classify_x86sim_device_entry(None, "ios-27.3", "iPhone Duo"),
+            Some(DeviceKind::X86SimDuo)
+        );
+
+        // Annotated JSON preserves fields and explicitly tags retail vs simulator entries
+        let annotated = annotate_x86sim_device_list(raw);
+        let devs = annotated["devices"].as_array().unwrap();
+        assert_eq!(devs[0]["is_retail"], false);
+        assert_eq!(devs[0]["supports_simctl"], true);
+        assert_eq!(devs[0]["supports_ax"], true);
+        assert_eq!(devs[0]["iosmux_kind"], "x86sim");
+
+        assert_eq!(devs[1]["kind"], "retail");
+        assert_eq!(devs[1]["is_retail"], true);
+        assert_eq!(devs[1]["supports_simctl"], false);
+        assert_eq!(devs[1]["supports_ax"], false);
+        assert!(devs[1]["iosmux_kind"].is_null());
+
+        assert_eq!(devs[2]["is_retail"], false);
+        assert_eq!(devs[2]["iosmux_kind"], "x86sim_watch");
+    }
+
+    #[test]
+    fn record_video_parser_accepts_v0201_vfr_frames_and_lost_frames_optionally() {
+        // x86sim v0.20.1+ (`#911`) VFR recording payload with `frames` and `lost_frames`
+        let v0201 = parse_x86sim_record_output(
+            r#"{"ok":true,"path":"/tmp/clip.mp4","duration_secs":4.5,"frames":214,"lost_frames":2}"#,
+        );
+        assert!(v0201.ok);
+        assert_eq!(v0201.path.as_deref(), Some("/tmp/clip.mp4"));
+        assert_eq!(v0201.duration_ms, Some(4500));
+        assert_eq!(v0201.frames, Some(214));
+        assert_eq!(v0201.lost_frames, Some(2));
+        assert_eq!(v0201.raw["frames"], 214);
+        assert_eq!(v0201.raw["lost_frames"], 2);
+
+        // Pre-v0.20.1 payload omitting `frames` / `lost_frames`
+        let legacy = parse_x86sim_record_output(r#"{"ok":true,"path":"/tmp/old.mp4"}"#);
+        assert!(legacy.ok);
+        assert_eq!(legacy.path.as_deref(), Some("/tmp/old.mp4"));
+        assert_eq!(legacy.frames, None);
+        assert_eq!(legacy.lost_frames, None);
+
+        // Explicit null fields remain safe
+        let null_fields =
+            parse_x86sim_record_output(r#"{"ok":true,"frames":null,"lost_frames":null}"#);
+        assert!(null_fields.ok);
+        assert_eq!(null_fields.frames, None);
+        assert_eq!(null_fields.lost_frames, None);
+
+        // Plain-text fallback
+        let plain = parse_x86sim_record_output("recording stopped: /tmp/out.mp4\n");
+        assert!(plain.ok);
+        assert_eq!(plain.raw["raw"], "recording stopped: /tmp/out.mp4");
+        assert_eq!(plain.frames, None);
     }
 }

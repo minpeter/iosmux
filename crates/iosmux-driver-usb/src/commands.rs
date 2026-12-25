@@ -780,6 +780,64 @@ pub fn parse_apps_json(raw: &str) -> Result<Vec<InstalledApp>> {
     Ok(apps)
 }
 
+/// Enrich `agent-iphone` control-lock errors (`CONTROL_LOCKED`, `CONTROL_BUSY`,
+/// `CONTROL_LOCK_NOT_HELD`) with actionable lock-holder & strict-policy guidance.
+///
+/// Starting in `agent-iphone v0.4.33`, `lock_policy = "strict"` is the default, so interactive
+/// commands fail with `CONTROL_LOCK_NOT_HELD` unless `iosmux` bridges the lock (`bridge_control_lock`
+/// enabled, now the USB default) and a lease / `prepare()` has acquired control.
+pub(crate) fn enrich_control_lock_error(
+    device_id: &str,
+    err: IosmuxError,
+    bridge_enabled: bool,
+) -> IosmuxError {
+    let raw_detail = match &err {
+        IosmuxError::PhaseViolation { detail, .. } => detail.as_str(),
+        IosmuxError::CommandFailed { stderr, .. } => stderr.as_str(),
+        _ => return err,
+    };
+    let upper = raw_detail.to_ascii_uppercase();
+    let is_not_held = upper.contains("CONTROL_LOCK_NOT_HELD")
+        || upper.contains("CONTROL LOCK IS NOT HELD")
+        || upper.contains("NO CONTROL LOCK HELD");
+    let is_locked = upper.contains("CONTROL_LOCKED")
+        || upper.contains("CONTROL_BUSY")
+        || raw_detail.contains("Control is held by");
+
+    if is_not_held {
+        let guidance = if !bridge_enabled {
+            format!(
+                "action: `agent-iphone >= 0.4.33` defaults to `lock_policy = \"strict\"`, but `bridge_control_lock = false` is set for `{device_id}`; remove `bridge_control_lock = false` (or set `true`) and run `iosmux lease acquire {device_id}` / `iosmux prepare {device_id}`, or inspect via `agent-iphone lock status`"
+            )
+        } else {
+            format!(
+                "action: `agent-iphone >= 0.4.33` enforces `lock_policy = \"strict\"`; run `iosmux lease acquire {device_id}` or `iosmux prepare {device_id}` before interactive commands, or inspect current lock state via `agent-iphone lock status`"
+            )
+        };
+        return IosmuxError::PhaseViolation {
+            host: device_id.to_string(),
+            detail: format!("agent-iphone CONTROL_LOCK_NOT_HELD: {raw_detail} ({guidance})"),
+        };
+    }
+
+    if is_locked {
+        let guidance = format!(
+            "action: inspect active holder with `agent-iphone lock status` and `iosmux lease list`; wait for the holder to finish, or release an orphaned lock with `agent-iphone lock release` / `iosmux lease release {device_id} --force`"
+        );
+        let detail = if raw_detail.contains("agent-iphone lock status") {
+            raw_detail.to_string()
+        } else {
+            format!("{raw_detail} ({guidance})")
+        };
+        return IosmuxError::PhaseViolation {
+            host: device_id.to_string(),
+            detail,
+        };
+    }
+
+    err
+}
+
 pub(crate) fn build_crashes_subcmd(process_or_bundle: Option<&str>, limit: usize) -> Vec<String> {
     let mut args = vec!["crashes".to_string()];
     if let Some(proc_name) = process_or_bundle.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1735,5 +1793,52 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn enriches_control_lock_not_held_and_control_locked_errors_with_guidance() {
+        let raw_not_held = IosmuxError::CommandFailed {
+            cmd: "agent-iphone tap".into(),
+            stderr: r#"{"ok":false,"error":"CONTROL_LOCK_NOT_HELD","message":"Control lock required under strict policy"}"#.into(),
+        };
+        let upgraded = enrich_control_lock_error("usb-iphone", raw_not_held, false);
+        match upgraded {
+            IosmuxError::PhaseViolation { host, detail } => {
+                assert_eq!(host, "usb-iphone");
+                assert!(detail.contains("CONTROL_LOCK_NOT_HELD"));
+                assert!(detail.contains("bridge_control_lock = false"));
+                assert!(detail.contains("agent-iphone lock status"));
+            }
+            other => panic!("expected PhaseViolation, got {other:?}"),
+        }
+
+        let raw_not_held_bridged = IosmuxError::CommandFailed {
+            cmd: "agent-iphone tap".into(),
+            stderr: "[CONTROL_LOCK_NOT_HELD] strict lock policy active".into(),
+        };
+        let upgraded_bridged = enrich_control_lock_error("usb-iphone", raw_not_held_bridged, true);
+        match upgraded_bridged {
+            IosmuxError::PhaseViolation { host, detail } => {
+                assert_eq!(host, "usb-iphone");
+                assert!(detail.contains("iosmux lease acquire usb-iphone"));
+                assert!(!detail.contains("bridge_control_lock = false"));
+            }
+            other => panic!("expected PhaseViolation, got {other:?}"),
+        }
+
+        let raw_locked = IosmuxError::PhaseViolation {
+            host: "usb-iphone".into(),
+            detail: "agent-iphone CONTROL_LOCKED (external control_lock lease conflict): Control is held by claude-agent".into(),
+        };
+        let enriched = enrich_control_lock_error("usb-iphone", raw_locked, true);
+        match enriched {
+            IosmuxError::PhaseViolation { host, detail } => {
+                assert_eq!(host, "usb-iphone");
+                assert!(detail.contains("Control is held by claude-agent"));
+                assert!(detail.contains("agent-iphone lock status"));
+                assert!(detail.contains("iosmux lease list"));
+            }
+            other => panic!("expected PhaseViolation, got {other:?}"),
+        }
     }
 }

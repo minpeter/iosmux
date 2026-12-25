@@ -12,11 +12,11 @@ use iosmux_core::{
     A11ySettings, AppArtifact, Appearance, AxSnapshot, AxSource, BiometricAction, BiometricKind,
     DaemonLogDiagnosis, DeviceConfig, DeviceKind, DriverCapabilities, DynamicTypeSize, FrameMeta,
     HealthReport, HealthStatus, HostConfig, HostPhaseManager, HostTransport, InstalledApp,
-    IosDriver, IosmuxError, KeyAction, LaunchOptions, LocationSpec, MACOS_DYLD_CACHE_PROBE_SHELL,
-    MACOS_MEMORY_PROBE_SHELL, PrivacyAction, RecoverResult, Result, RgbFrame, ScrollDir,
-    SettleResult, SimBackend, SimslimMode, StatusBarSpec, TapTarget, diagnose_disabled_daemon_logs,
-    evaluate_memory_gate, is_ssh_mux_error_stderr, parse_macos_memory_probe,
-    reset_ssh_control_master, scrub_secret_in_error, validate_ssh_host,
+    IosDriver, IosmuxError, KeyAction, LaunchOptions, LocationSpec, MACOS_MEMORY_PROBE_SHELL,
+    PrivacyAction, RecoverResult, Result, RgbFrame, ScrollDir, SettleResult, SimBackend,
+    SimslimMode, StatusBarSpec, TapTarget, build_macos_dyld_cache_probe_shell,
+    diagnose_disabled_daemon_logs, evaluate_memory_gate, is_ssh_mux_error_stderr,
+    parse_macos_memory_probe, reset_ssh_control_master, scrub_secret_in_error, validate_ssh_host,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -28,17 +28,24 @@ mod backend;
 mod commands;
 pub mod ephemeral;
 
+pub use backend::{
+    BAGUETTE_DEFAULT_VIEWPORT_H, BAGUETTE_DEFAULT_VIEWPORT_W, BaguetteInputCommand,
+    build_baguette_input_pipe_args, format_baguette_ndjson_batch, format_baguette_ndjson_command,
+    parse_baguette_ndjson_response, parse_baguette_result,
+};
 #[cfg(test)]
 pub(crate) use commands::clamp_host_shell_timeout_secs;
 pub(crate) use commands::unique_nanos;
 pub use commands::{
     DEFAULT_BUILD_SHELL_TIMEOUT_SECS, DEFAULT_HOST_SHELL_TIMEOUT_SECS,
-    DEFAULT_PREPARE_SHELL_TIMEOUT_SECS, DEFAULT_XCTEST_SHELL_TIMEOUT_SECS, parse_sim_json_tolerant,
-    run_host_shell_with, run_host_shell_with_timeout_secs, shutdown_all_simulators,
+    DEFAULT_PREPARE_SHELL_TIMEOUT_SECS, DEFAULT_SIMSLIM_BOOT_TIMEOUT_SECS,
+    DEFAULT_XCTEST_SHELL_TIMEOUT_SECS, parse_sim_json_tolerant, run_host_shell_with,
+    run_host_shell_with_timeout_secs, shutdown_all_simulators, validate_simslim_profile,
 };
 pub use ephemeral::{
     EphemeralCheckoutSpec, EphemeralGcReport, EphemeralSimPool, EphemeralSimRecord,
-    EphemeralSimRegistry, HostSimctlRunner, SimctlRunner,
+    EphemeralSimRegistry, EphemeralSlotState, HOST_MEMORY_PROBE_SHELL, HostSimctlRunner,
+    SimctlRunner, build_ephemeral_clone_cmd, parse_host_memory_probe,
 };
 
 use ax::{
@@ -46,15 +53,15 @@ use ax::{
 };
 use backend::{
     AxeServeChild, UiOp, build_axe_serve_line, build_backend_command, clamp_scroll_ratio,
-    is_missing_backend_error, is_prebound_wrapper, is_synthesized_ref, parse_auto_backend_probe,
-    parse_axe_serve_envelope,
+    enrich_baguette_command_error, is_missing_backend_error, is_prebound_wrapper,
+    is_synthesized_ref, parse_auto_backend_probe, parse_axe_serve_envelope,
 };
 use commands::{
     HEALTH_CHECK_SHELL_TIMEOUT_SECS, HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS,
     append_daemon_diagnosis_to_error, build_a11y_settings_cmd, build_biometric_cmd,
     build_crashes_cmd, build_defaults_delete_cmd, build_defaults_read_cmd,
     build_defaults_write_cmd, build_launch_cmd, build_location_cmd, build_logs_script,
-    build_privacy_cmd, build_simslim_cmd, build_ssh_args, build_status_bar_cmd,
+    build_prepare_boot_and_slim_script, build_privacy_cmd, build_ssh_args, build_status_bar_cmd,
     ensure_ssh_control_dir, parse_launchctl_app_state, parse_listapps_json, parse_sim_health_probe,
     run_command_with_stdin_timeout, run_command_with_timeout, run_host_shell_with_ssh_timeout,
     run_host_shell_with_timeout,
@@ -760,9 +767,12 @@ impl SimDriver {
     ) -> Result<String> {
         let viewport = self.default_point_size();
 
-        // AXe and sim-use do not understand iosmux's synthesized `@eN` refs; resolve `@eN` to
-        // point coordinates (or real AXLabel if frameless) via AX snapshot before dispatch.
-        if matches!(backend, SimBackend::Axe | SimBackend::SimUse) {
+        // AXe, sim-use, and baguette do not understand iosmux's synthesized `@eN` refs; resolve
+        // `@eN` to point coordinates (or real AXLabel if frameless) via AX snapshot before dispatch.
+        if matches!(
+            backend,
+            SimBackend::Axe | SimBackend::SimUse | SimBackend::Baguette
+        ) {
             match op {
                 UiOp::PressRef(ref_id) if is_synthesized_ref(ref_id) => {
                     let snap = Box::pin(self.snapshot_ax()).await?;
@@ -869,26 +879,36 @@ impl SimDriver {
         let run_local = self.host.transport == HostTransport::Local
             || (backend == SimBackend::AgentDevice && Path::new(&bin).exists());
 
-        if run_local {
-            let res = run_command_with_timeout(&bin, &args, &display_cmd, self.cmd_timeout()).await;
-            return match secret {
-                Some(sec) if !sec.is_empty() => res.map_err(|err| scrub_secret_in_error(err, sec)),
-                _ => res,
-            };
-        }
-
-        let escaped_args = args
-            .iter()
-            .map(|a| shell_escape(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let script = if escaped_args.is_empty() {
-            format!("{REMOTE_PATH_PREFIX}{}", shell_escape(&bin))
+        let raw_res = if run_local {
+            run_command_with_timeout(&bin, &args, &display_cmd, self.cmd_timeout()).await
         } else {
-            format!("{REMOTE_PATH_PREFIX}{} {escaped_args}", shell_escape(&bin))
+            let escaped_args = args
+                .iter()
+                .map(|a| shell_escape(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let script = if escaped_args.is_empty() {
+                format!("{REMOTE_PATH_PREFIX}{}", shell_escape(&bin))
+            } else {
+                format!("{REMOTE_PATH_PREFIX}{} {escaped_args}", shell_escape(&bin))
+            };
+            self.run_host_shell_redacted(&script, &display_cmd, secret)
+                .await
         };
-        self.run_host_shell_redacted(&script, &display_cmd, secret)
-            .await
+
+        let res = if backend == SimBackend::Baguette {
+            match raw_res {
+                Ok(out) => parse_baguette_result(&out, &display_cmd),
+                Err(err) => Err(enrich_baguette_command_error(err, &display_cmd)),
+            }
+        } else {
+            raw_res
+        };
+
+        match secret {
+            Some(sec) if !sec.is_empty() => res.map_err(|err| scrub_secret_in_error(err, sec)),
+            _ => res,
+        }
     }
 
     async fn install_local_app_over_ssh(&self, udid: &str, local_path: &Path) -> Result<String> {
@@ -1176,6 +1196,7 @@ impl IosDriver for SimDriver {
             }
         };
 
+        let dyld_probe = build_macos_dyld_cache_probe_shell(Some(udid));
         let probe = format!(
             "{REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; \
              (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; \
@@ -1183,7 +1204,7 @@ impl IosDriver for SimDriver {
              {mem_probe}; echo '---IOSMUX_SEP---'; \
              {dyld_probe}",
             mem_probe = MACOS_MEMORY_PROBE_SHELL,
-            dyld_probe = MACOS_DYLD_CACHE_PROBE_SHELL,
+            dyld_probe = dyld_probe,
         );
         let health_timeout = self
             .cmd_timeout()
@@ -1267,54 +1288,7 @@ impl IosDriver for SimDriver {
                 }
             }
 
-            let simslim_cmd =
-                build_simslim_cmd(udid, self.host.simslim_mode, &self.host.simslim_except);
-            let boot_and_slim = match self.host.simslim_mode {
-                // In `auto` mode, invoke `simslim auto <udid>` before `simctl boot` so shutdown
-                // simulators get fast offline `disabled.plist` slimming without a double reboot.
-                // If `simslim` is absent or the runtime lacks persistent overrides, boot normally
-                // and fall back to in-place `--no-reboot` slimming.
-                SimslimMode::Auto => {
-                    let except_flag = {
-                        let csv = self
-                            .host
-                            .simslim_except
-                            .iter()
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        if csv.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" --except {}", shell_escape(&csv))
-                        }
-                    };
-                    if already_booted {
-                        // If the simulator is already booted in `simslim auto` mode, avoid forcing
-                        // an expensive ~60-90s shutdown + cold reboot on every `prepare()` call.
-                        format!(
-                            "(command -v simslim >/dev/null 2>&1 && simslim status --json {u} 2>/dev/null | grep -q '\"auto\"[[:space:]]*:[[:space:]]*true') || \
-                             (command -v simslim >/dev/null 2>&1 && simslim auto {u}{except_flag} 2>/dev/null) || \
-                             {{ xcrun simctl boot {u} 2>/dev/null || true; xcrun simctl bootstatus {u} -b; {simslim_cmd}; }}; \
-                             xcrun simctl boot {u} 2>/dev/null || true; \
-                             xcrun simctl bootstatus {u} -b"
-                        )
-                    } else {
-                        format!(
-                            "(command -v simslim >/dev/null 2>&1 && simslim auto {u}{except_flag} 2>/dev/null) || \
-                             {{ xcrun simctl boot {u} 2>/dev/null || true; xcrun simctl bootstatus {u} -b; {simslim_cmd}; }}; \
-                             xcrun simctl boot {u} 2>/dev/null || true; \
-                             xcrun simctl bootstatus {u} -b"
-                        )
-                    }
-                }
-                SimslimMode::Manual | SimslimMode::Off => format!(
-                    "xcrun simctl boot {u} 2>/dev/null || true; \
-                     xcrun simctl bootstatus {u} -b; \
-                     {simslim_cmd}"
-                ),
-            };
+            let boot_and_slim = build_prepare_boot_and_slim_script(udid, &self.host, already_booted)?;
             let script = format!(
                 "{REMOTE_PATH_PREFIX}{boot_and_slim}; \
                  defaults write com.apple.iphonesimulator UIAnimationDragCoefficient -float {drag}; \
@@ -1599,7 +1573,7 @@ impl IosDriver for SimDriver {
                     self.tap(x, y).await
                 } else if matches!(
                     self.resolve_backend().await,
-                    SimBackend::Axe | SimBackend::SimUse
+                    SimBackend::Axe | SimBackend::SimUse | SimBackend::Baguette
                 ) {
                     if !node.label.is_empty() && !is_synthesized_ref(&node.label) {
                         self.run_ui_op(UiOp::PressRef(&node.label), None).await?;
@@ -1814,7 +1788,7 @@ impl IosDriver for SimDriver {
         let backend = self.resolve_backend().await;
         if !matches!(
             backend,
-            SimBackend::AgentDevice | SimBackend::Axe | SimBackend::SimUse
+            SimBackend::AgentDevice | SimBackend::Axe | SimBackend::SimUse | SimBackend::Baguette
         ) {
             return Err(IosmuxError::Unsupported {
                 driver: self.cfg.id.clone(),
@@ -1863,7 +1837,10 @@ impl IosDriver for SimDriver {
                         None,
                     )
                     .await?;
-                } else if matches!(backend, SimBackend::Axe | SimBackend::SimUse) {
+                } else if matches!(
+                    backend,
+                    SimBackend::Axe | SimBackend::SimUse | SimBackend::Baguette
+                ) {
                     if !node.label.is_empty() && !is_synthesized_ref(&node.label) {
                         self.run_ui_op(
                             UiOp::LongPressRef {
@@ -2294,7 +2271,16 @@ mod tests {
             &UiOp::Open("com.apple.Preferences"),
         );
         assert_eq!(bin, "agent-device");
-        assert_eq!(args, vec!["--udid", udid, "open", "com.apple.Preferences"]);
+        assert_eq!(
+            args,
+            vec![
+                "--udid",
+                udid,
+                "open",
+                "com.apple.Preferences",
+                "--no-snapshot"
+            ]
+        );
 
         #[cfg(unix)]
         {
@@ -2333,7 +2319,16 @@ mod tests {
             drv.open("com.apple.Preferences").await.unwrap();
             let recorded = std::fs::read_to_string(&log_path).unwrap();
             let argv: Vec<&str> = recorded.lines().collect();
-            assert_eq!(argv, vec!["--udid", udid, "open", "com.apple.Preferences"]);
+            assert_eq!(
+                argv,
+                vec![
+                    "--udid",
+                    udid,
+                    "open",
+                    "com.apple.Preferences",
+                    "--no-snapshot"
+                ]
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -2485,14 +2480,15 @@ DYLD_CACHE_FILES=present
         let err_slot: SimHostHealthCacheEntry = Arc::new(Mutex::new(None));
         let err_calls = Arc::new(AtomicUsize::new(0));
         let ec1 = Arc::clone(&err_calls);
-        let first = run_sim_host_health_probe_coalesced(&err_slot, Duration::from_secs(3), || async move {
-            ec1.fetch_add(1, Ordering::SeqCst);
-            Err(IosmuxError::Timeout {
-                cmd: "simctl health probe".into(),
-                timeout_secs: 12,
+        let first =
+            run_sim_host_health_probe_coalesced(&err_slot, Duration::from_secs(3), || async move {
+                ec1.fetch_add(1, Ordering::SeqCst);
+                Err(IosmuxError::Timeout {
+                    cmd: "simctl health probe".into(),
+                    timeout_secs: 12,
+                })
             })
-        })
-        .await;
+            .await;
         assert!(first.is_err());
 
         let ec2 = Arc::clone(&err_calls);

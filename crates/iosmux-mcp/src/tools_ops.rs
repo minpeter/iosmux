@@ -995,6 +995,11 @@ impl McpServer {
                     .get("record_flows_path")
                     .and_then(Value::as_str)
                     .map(PathBuf::from);
+                let hardump_path = args
+                    .get("hardump_path")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from);
+                let http3 = args.get("http3").and_then(Value::as_bool);
                 let sess = iosmux_core::start_proxy_sidecar(&iosmux_core::ProxyStartSpec {
                     lane: lane.to_string(),
                     port,
@@ -1005,6 +1010,8 @@ impl McpServer {
                     rules,
                     record_flows_path: record,
                     mitmdump_bin: None,
+                    hardump_path,
+                    http3,
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1840,12 +1847,14 @@ impl McpServer {
             disable_shared_jitcache_autosave: None,
             qmp_socket: None,
             vphone_cli: None,
+            vphone_transport: None,
+            vphone_socket: None,
             pregrant_tcc: true,
             park_with_qmp_stop: true,
             agent_iphone_cmd: None,
             agent_iphone_socket: None,
             agent_iphone_runtime_dir: None,
-            bridge_control_lock: false,
+            bridge_control_lock: Some(false),
             device_ip: None,
             prefer_zero_wda_ios27: true,
             fleet_url: None,
@@ -1984,6 +1993,13 @@ impl McpServer {
                     .get("reconcile_orphans")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                spec.app_affinity = args
+                    .get("app_affinity")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                spec.warm_idle_secs = args.get("warm_idle_secs").and_then(Value::as_u64);
                 let (record, device_config) = self
                     .ephemeral_pool
                     .checkout(host, hcfg, &spec)
@@ -2065,9 +2081,28 @@ impl McpServer {
                 if !force && effective_owner == Some(default_owner.as_str()) {
                     self.sessions.require_active_session(session_id).await?;
                 }
+                let installed_apps: Vec<String> = args
+                    .get("installed_apps")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let warm_idle_secs = args.get("warm_idle_secs").and_then(Value::as_u64);
                 let removed = self
                     .ephemeral_pool
-                    .checkin(hcfg, clone_udid, effective_owner)
+                    .checkin_with_options(
+                        hcfg,
+                        clone_udid,
+                        effective_owner,
+                        &installed_apps,
+                        warm_idle_secs,
+                    )
                     .await
                     .map_err(|e| match e {
                         IosmuxError::PhaseViolation { .. } => {
@@ -2088,6 +2123,31 @@ impl McpServer {
                     "host": host,
                     "clone_udid": clone_udid,
                     "removed": removed,
+                })));
+            }
+            "ephemeral_evict_warm" => {
+                let host = args
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "`ephemeral_evict_warm` requires `host`".to_string())?;
+                let hcfg = self
+                    .config
+                    .hosts
+                    .get(host)
+                    .ok_or_else(|| format!("unknown host `{host}`"))?;
+                let max_evict = args
+                    .get("max_evict")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                let evicted = self
+                    .ephemeral_pool
+                    .evict_warm_idle(host, hcfg, max_evict)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(ToolOutput::json_val(&json!({
+                    "ok": true,
+                    "host": host,
+                    "evicted": evicted,
                 })));
             }
             "ephemeral_gc" => {

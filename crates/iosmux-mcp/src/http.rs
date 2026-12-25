@@ -30,6 +30,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::McpServer;
+use crate::server::MCP_PROTOCOL_VERSION_2026_07_28;
 use crate::session::MAX_SESSIONS;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -439,6 +440,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ReadHt
                 | "authorization"
                 | "transfer-encoding"
                 | "mcp-session-id"
+                | "mcp-protocol-version"
                 | "content-length"
         ) && headers.contains_key(&key)
         {
@@ -636,6 +638,20 @@ async fn handle_mcp_post(server: &McpServer, req: HttpRequest) -> Vec<u8> {
 
     let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
     let req_id = payload.get("id").cloned().unwrap_or(Value::Null);
+    let header_proto = req
+        .headers
+        .get("mcp-protocol-version")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    if method == "server/discover" {
+        let (ok, resp) = server.handle_discover_request(&payload);
+        return if ok {
+            json_http_response(200, "OK", &[], &resp)
+        } else {
+            json_http_response(400, "Bad Request", &[], &resp)
+        };
+    }
 
     if method == "initialize" {
         if payload.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
@@ -727,6 +743,83 @@ async fn handle_mcp_post(server: &McpServer, req: HttpRequest) -> Vec<u8> {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     else {
+        // MCP 2026-07-28 stateless per-request execution without Mcp-Session-Id:
+        // permitted ONLY when `_meta["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"`
+        // OR header `Mcp-Protocol-Version: 2026-07-28` is set (and not overridden downward by `_meta`).
+        let meta_proto = payload
+            .get("params")
+            .and_then(|p| p.get("_meta"))
+            .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effective_hint = meta_proto.or(header_proto);
+        if effective_hint == Some(MCP_PROTOCOL_VERSION_2026_07_28) {
+            let Some((ephemeral_sid, state_arc)) =
+                server.sessions.try_create_http_session(MAX_SESSIONS)
+            else {
+                return json_http_response(
+                    503,
+                    "Service Unavailable",
+                    &[],
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32000, "message": format!("maximum active MCP sessions ({MAX_SESSIONS}) reached") }
+                    }),
+                );
+            };
+            {
+                let mut st = state_arc.lock().await;
+                st.protocol_version = MCP_PROTOCOL_VERSION_2026_07_28.to_string();
+                st.ephemeral_stateless = true;
+            }
+            let Some(req_guard) = server
+                .sessions
+                .try_enter_existing_session(&ephemeral_sid)
+                .await
+            else {
+                let _ = server.release_session(&ephemeral_sid).await;
+                return json_http_response(
+                    500,
+                    "Internal Server Error",
+                    &[],
+                    &json!({ "error": "failed to initialize ephemeral stateless session" }),
+                );
+            };
+            let resp = server
+                .handle_http_jsonrpc_with_guard_and_protocol(
+                    &ephemeral_sid,
+                    payload,
+                    req_guard,
+                    Some(MCP_PROTOCOL_VERSION_2026_07_28),
+                )
+                .await;
+            let spawned_async_task = resp
+                .as_ref()
+                .and_then(|r| r.get("result"))
+                .and_then(|res| res.get("task"))
+                .is_some();
+            if !spawned_async_task {
+                let _ = server.release_session(&ephemeral_sid).await;
+            }
+            return match resp {
+                Some(r) => json_http_response(
+                    200,
+                    "OK",
+                    &[("Mcp-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28)],
+                    &r,
+                ),
+                None => build_http_response(
+                    202,
+                    "Accepted",
+                    None,
+                    &[("Mcp-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28)],
+                    b"",
+                ),
+            };
+        }
+
         return json_http_response(
             400,
             "Bad Request",
@@ -753,7 +846,7 @@ async fn handle_mcp_post(server: &McpServer, req: HttpRequest) -> Vec<u8> {
     };
 
     match server
-        .handle_http_jsonrpc_with_guard(session_id, payload, req_guard)
+        .handle_http_jsonrpc_with_guard_and_protocol(session_id, payload, req_guard, header_proto)
         .await
     {
         Some(resp) => json_http_response(200, "OK", &[("Mcp-Session-Id", session_id)], &resp),

@@ -30,8 +30,8 @@ use commands::{
     build_location_subcmd, build_long_press_act_json, build_network_ctl_subcmd,
     build_open_url_subcmd, build_orientation_subcmd, build_pinch_act_json, build_press_key_subcmd,
     build_record_subcmd, build_scroll_subcmd, build_syslog_subcmd, build_tap_target_subcmd,
-    build_type_text_subcmd, build_uninstall_subcmd, clamp_scroll_ratio, format_syslog_output,
-    is_tailnet_ip, map_condition_to_dvt_profile, parse_clipboard_get_value,
+    build_type_text_subcmd, build_uninstall_subcmd, clamp_scroll_ratio, enrich_control_lock_error,
+    format_syslog_output, is_tailnet_ip, map_condition_to_dvt_profile, parse_clipboard_get_value,
     parse_go_ios_device_list, parse_json_or_raw, scroll_duration_secs, select_device_from_list,
     unique_capture_filename, unique_screenshot_filename, zero_wda_diagnostic,
 };
@@ -262,6 +262,7 @@ impl UsbDriver {
             return None;
         }
         let sock = self.resolved_socket()?;
+        let bridge_enabled = self.cfg.effective_bridge_control_lock();
         if let Some(obj) = params.as_object_mut() {
             if !obj.contains_key("udid")
                 && let Some(udid) = self
@@ -273,7 +274,7 @@ impl UsbDriver {
             {
                 obj.insert("udid".into(), Value::String(udid.to_string()));
             }
-            if self.cfg.bridge_control_lock
+            if bridge_enabled
                 && Self::rpc_accepts_session_key(method)
                 && !obj.contains_key("session_key")
             {
@@ -283,13 +284,21 @@ impl UsbDriver {
         }
         match call_daemon_rpc(&sock, method, params, timeout).await {
             DaemonCallOutcome::Unreachable => None,
-            DaemonCallOutcome::Response(Err(IosmuxError::PhaseViolation { detail, .. })) => {
-                Some(Err(IosmuxError::PhaseViolation {
-                    host: self.cfg.id.clone(),
-                    detail,
-                }))
+            DaemonCallOutcome::Response(Ok(val)) => Some(Ok(val)),
+            DaemonCallOutcome::Response(Err(err)) => {
+                let err = match err {
+                    IosmuxError::PhaseViolation { detail, .. } => IosmuxError::PhaseViolation {
+                        host: self.cfg.id.clone(),
+                        detail,
+                    },
+                    other => other,
+                };
+                Some(Err(enrich_control_lock_error(
+                    &self.cfg.id,
+                    err,
+                    bridge_enabled,
+                )))
             }
-            DaemonCallOutcome::Response(res) => Some(res),
         }
     }
 
@@ -401,7 +410,7 @@ impl UsbDriver {
     ) -> Result<String> {
         let session_override = self
             .cfg
-            .bridge_control_lock
+            .effective_bridge_control_lock()
             .then(|| self.current_lock_identity().1);
         self.run_cli_with_options_and_session(
             args,
@@ -479,12 +488,17 @@ impl UsbDriver {
             } else {
                 (stdout, stderr.into_owned())
             };
-            return Err(classify_cli_error(
+            let classified = classify_cli_error(
                 &self.cfg.id,
                 &cmd_label,
                 out.status,
                 &safe_stdout,
                 &safe_stderr,
+            );
+            return Err(enrich_control_lock_error(
+                &self.cfg.id,
+                classified,
+                self.cfg.effective_bridge_control_lock(),
             ));
         }
         Ok(stdout)
@@ -884,7 +898,7 @@ impl IosDriver for UsbDriver {
     }
 
     async fn on_lease_acquired(&self, owner: &str, ttl_secs: u64, reason: &str) -> Result<()> {
-        if !self.cfg.bridge_control_lock {
+        if !self.cfg.effective_bridge_control_lock() {
             return Ok(());
         }
         let (safe_owner, key) = self.lock_identity_for_owner(owner);
@@ -895,7 +909,7 @@ impl IosDriver for UsbDriver {
     }
 
     async fn on_lease_renewed(&self, owner: &str, ttl_secs: u64) -> Result<()> {
-        if !self.cfg.bridge_control_lock {
+        if !self.cfg.effective_bridge_control_lock() {
             return Ok(());
         }
         let (safe_owner, key) = self.lock_identity_for_owner(owner);
@@ -906,7 +920,7 @@ impl IosDriver for UsbDriver {
     }
 
     async fn on_lease_released(&self, owner: &str) -> Result<()> {
-        if !self.cfg.bridge_control_lock {
+        if !self.cfg.effective_bridge_control_lock() {
             return Ok(());
         }
         let (safe_owner, key) = self.lock_identity_for_owner(owner);
@@ -922,7 +936,7 @@ impl IosDriver for UsbDriver {
     }
 
     async fn prepare(&self) -> Result<()> {
-        if self.cfg.bridge_control_lock {
+        if self.cfg.effective_bridge_control_lock() {
             let (owner, key) = self.current_lock_identity();
             self.bridge_acquire_control_lock(&owner, &key, 600, "iosmux prepare")
                 .await?;
@@ -1830,7 +1844,7 @@ impl IosDriver for UsbDriver {
     }
 
     async fn park(&self) -> Result<()> {
-        if self.cfg.bridge_control_lock {
+        if self.cfg.effective_bridge_control_lock() {
             let (owner, key) = self.current_lock_identity();
             let _ = self.bridge_release_control_lock(&owner, &key).await;
             *self.active_lock.write().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2901,6 +2915,121 @@ echo '{"ok":true}'
         assert_eq!(recorded[1].1["action"], "scroll");
         assert_eq!(recorded[1].1["direction"], "down");
         assert!((recorded[1].1["distance_ratio"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_omitted_bridge_control_lock_bridges_usb_and_surfaces_strict_not_held_guidance()
+    {
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-usb-default-lock-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let seen_srv = std::sync::Arc::clone(&seen);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_conn = std::sync::Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let params = req.get("params").cloned().unwrap_or(Value::Null);
+                    seen_conn
+                        .lock()
+                        .await
+                        .push((method.clone(), params.clone()));
+                    let resp = if method == "act" && params.get("session_key").is_none() {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32000,
+                                "message": "CONTROL_LOCK_NOT_HELD: strict lock policy active"
+                            }
+                        })
+                    } else {
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}})
+                    };
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    let _ = w.write_all(out.as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        // 1. Omitted `bridge_control_lock` defaults to true on USB devices -> attaches `session_key`.
+        let default_cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-auto-lock",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "udid": "00008140-AUTO",
+            "agent_iphone_runtime_dir": dir.to_string_lossy()
+        }))
+        .unwrap();
+        assert!(default_cfg.effective_bridge_control_lock());
+        let drv = UsbDriver::new(default_cfg);
+        drv.prepare().await.unwrap();
+        drv.tap(10.0, 20.0).await.unwrap();
+
+        // 2. Explicit `bridge_control_lock = false` omits `session_key` and surfaces strict guidance.
+        let opt_out_cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-optout-lock",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "udid": "00008140-OPT",
+            "bridge_control_lock": false,
+            "agent_iphone_runtime_dir": dir.to_string_lossy()
+        }))
+        .unwrap();
+        assert!(!opt_out_cfg.effective_bridge_control_lock());
+        let opt_drv = UsbDriver::new(opt_out_cfg);
+        let err = opt_drv.tap(10.0, 20.0).await.unwrap_err();
+        match err {
+            IosmuxError::PhaseViolation { host, detail } => {
+                assert_eq!(host, "usb-optout-lock");
+                assert!(detail.contains("CONTROL_LOCK_NOT_HELD"));
+                assert!(detail.contains("bridge_control_lock = false"));
+            }
+            other => panic!("expected PhaseViolation for CONTROL_LOCK_NOT_HELD, got {other:?}"),
+        }
+
+        let recorded = seen.lock().await;
+        assert_eq!(recorded[0].0, "control_lock");
+        assert_eq!(
+            recorded[0].1.get("operation").and_then(Value::as_str),
+            Some("acquire")
+        );
+        assert_eq!(recorded[1].0, "act");
+        assert!(recorded[1].1.get("session_key").is_some());
+        assert_eq!(recorded[2].0, "act");
+        assert!(recorded[2].1.get("session_key").is_none());
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

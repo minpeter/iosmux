@@ -979,17 +979,139 @@ impl HostProvider for MacboxHostProvider {
 }
 
 // ============================================================================
-// 4. TartHostProvider (Apple Silicon Virtualization.framework via Cirrus `tart`)
+// 4. TartHostProvider (Apple Silicon Virtualization.framework via `openai/tart` 2.43.0+)
 // ============================================================================
+
+/// Environment variable configuring `openai/tart 2.43.0` `--vsock-socket <spec>` for zero-DHCP
+/// Unix socket host↔guest communication (paired with `openai/tart-guest-agent v0.16.0`).
+pub const TART_VSOCK_SOCKET_ENV: &str = "IOSMUX_TART_VSOCK_SOCKET";
+/// Secondary fallback environment variable for `--vsock-socket <spec>`.
+pub const TART_VSOCK_SOCKET_FALLBACK_ENV: &str = "TART_VSOCK_SOCKET";
+
+/// Validate an `openai/tart 2.43.0` `--vsock-socket <spec>` value.
+///
+/// In `openai/tart 2.43.0`, `--vsock-socket <port>` exposes guest virtio-vsock `<port>` as
+/// `vsock-<port>.sock` (mode `0600`) inside the VM directory (requires macOS 14+). Port `0`,
+/// `u32::MAX`, and `8080` (reserved by `openai/tart-guest-agent v0.16.0`'s control socket) are
+/// rejected. Custom `<port>:<path>` or Unix socket specs with safe path characters are also
+/// validated against shell/flag injection.
+pub fn validate_tart_vsock_spec(spec: &str) -> Result<&str> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.starts_with('-') {
+        return Err(IosmuxError::Config(format!(
+            "invalid tart --vsock-socket spec `{spec}`"
+        )));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b == 0 || b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err(IosmuxError::Config(format!(
+            "tart --vsock-socket spec must not contain whitespace or control chars: `{spec}`"
+        )));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':'))
+    {
+        return Err(IosmuxError::Config(format!(
+            "tart --vsock-socket spec contains unsafe characters: `{spec}`"
+        )));
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let port: u32 = trimmed.parse().map_err(|_| {
+            IosmuxError::Config(format!("tart --vsock-socket port out of range: `{spec}`"))
+        })?;
+        if port == 0 || port == u32::MAX {
+            return Err(IosmuxError::Config(format!(
+                "tart --vsock-socket port `{port}` is not usable"
+            )));
+        }
+        if port == 8080 {
+            return Err(IosmuxError::Config(
+                "tart --vsock-socket port 8080 is reserved for tart-guest-agent's control socket"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(trimmed)
+}
+
+/// Build `tart run --no-graphics [--vsock-socket <spec>] <vm_name>` argv tokens.
+pub fn tart_run_args(vm_name: &str, vsock_socket: Option<&str>) -> Result<Vec<String>> {
+    validate_safe_identifier("vm_name", vm_name)?;
+    let mut args = vec![
+        "tart".to_string(),
+        "run".to_string(),
+        "--no-graphics".to_string(),
+    ];
+    if let Some(spec) = vsock_socket.filter(|s| !s.trim().is_empty()) {
+        let valid = validate_tart_vsock_spec(spec)?;
+        args.push("--vsock-socket".to_string());
+        args.push(valid.to_string());
+    }
+    args.push(vm_name.trim().to_string());
+    Ok(args)
+}
+
+/// Build the detached shell launch command for `openai/tart` (`tart run --no-graphics ...`).
+pub fn tart_run_command(vm_name: &str, vsock_socket: Option<&str>) -> Result<String> {
+    let args = tart_run_args(vm_name, vsock_socket)?;
+    let quoted_cmd = args
+        .iter()
+        .map(|a| shell_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let vm = vm_name.trim();
+    Ok(format!(
+        "nohup {quoted_cmd} </dev/null >/tmp/iosmux-tart-{vm}.log 2>&1 &"
+    ))
+}
+
+fn resolve_tart_vsock_socket_from<F>(lookup: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(TART_VSOCK_SOCKET_ENV)
+        .or_else(|| lookup(TART_VSOCK_SOCKET_FALLBACK_ENV))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
 
 pub struct TartHostProvider {
     id: String,
     cfg: HostConfig,
+    /// Optional `openai/tart 2.43.0` `--vsock-socket <spec>` for zero-DHCP Unix socket comms
+    /// (`openai/tart-guest-agent v0.16.0`). Populated from `IOSMUX_TART_VSOCK_SOCKET` /
+    /// `TART_VSOCK_SOCKET` or configured via [`TartHostProvider::with_vsock_socket`].
+    vsock_socket: Option<String>,
 }
 
 impl TartHostProvider {
     pub fn new(id: impl Into<String>, cfg: HostConfig) -> Self {
-        Self { id: id.into(), cfg }
+        let vsock_socket = resolve_tart_vsock_socket_from(|k| std::env::var(k).ok());
+        Self {
+            id: id.into(),
+            cfg,
+            vsock_socket,
+        }
+    }
+
+    /// Configure an explicit `--vsock-socket <spec>` for `openai/tart 2.43.0` (`tart run`).
+    pub fn with_vsock_socket(mut self, spec: impl Into<String>) -> Self {
+        let s = spec.into();
+        let trimmed = s.trim();
+        self.vsock_socket = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self
+    }
+
+    /// Return the configured `--vsock-socket` spec, if any.
+    pub fn vsock_socket(&self) -> Option<&str> {
+        self.vsock_socket.as_deref()
     }
 
     fn vm_name(&self) -> Result<&str> {
@@ -1000,6 +1122,12 @@ impl TartHostProvider {
             .ok_or_else(|| {
                 IosmuxError::Config(format!("tart host `{}` requires `vm_name`", self.id))
             })
+    }
+
+    /// Render the shell command used by `up()` to launch this Tart VM.
+    pub fn build_run_command(&self) -> Result<String> {
+        let vm = self.vm_name()?;
+        tart_run_command(vm, self.vsock_socket.as_deref())
     }
 
     async fn run_tart(&self, tart_args: &str) -> Result<Output> {
@@ -1084,18 +1212,17 @@ impl HostProvider for TartHostProvider {
         let mut detail = if st.state == HostState::Running {
             format!("tart vm `{vm}` already running")
         } else {
-            let cmd = format!(
-                "nohup tart run --no-graphics {} </dev/null >/tmp/iosmux-tart-{}.log 2>&1 &",
-                shell_quote(vm),
-                vm
-            );
+            let cmd = tart_run_command(vm, self.vsock_socket.as_deref())?;
             let out =
                 run_provider_shell(self.cfg.provider_ssh_target.as_deref(), &cmd, CMD_TIMEOUT)
                     .await?;
             if !out.status.success() {
                 return Err(cmd_failed(cmd, &out));
             }
-            format!("launched tart vm `{vm}`")
+            match self.vsock_socket.as_deref() {
+                Some(spec) => format!("launched tart vm `{vm}` (vsock-socket={spec})"),
+                None => format!("launched tart vm `{vm}`"),
+            }
         };
         if wait_ssh && self.cfg.transport == HostTransport::Ssh {
             wait_for_ssh(&self.cfg).await?;
@@ -1627,8 +1754,87 @@ fn first_line(s: &str) -> &str {
 }
 
 // ============================================================================
-// 7. LumeHostProvider (`trycua/lume` Apple Silicon macOS/Linux VM manager)
+// 7. LumeHostProvider (`trycua/cua` `libs/lume` `lume-v0.11.5+` Apple Silicon VM manager)
 // ============================================================================
+
+/// Environment prefix injected into every automated `lume` invocation (`lume-v0.11.5+`) so CI
+/// and headless hosts do not emit telemetry.
+pub const LUME_TELEMETRY_DISABLED_ENV: &str = "LUME_TELEMETRY_ENABLED=0";
+
+/// Default unattended macOS preset for `lume create --unattended tahoe` (`lume-v0.11.5+`).
+pub const LUME_DEFAULT_UNATTENDED_PRESET: &str = "tahoe";
+
+/// Wrap a `lume <args>` invocation with `LUME_TELEMETRY_ENABLED=0`.
+pub fn lume_shell_command(args: &str) -> String {
+    format!("{LUME_TELEMETRY_DISABLED_ENV} lume {args}")
+}
+
+/// Build the detached headless `lume run` launch command with `LUME_TELEMETRY_ENABLED=0`.
+pub fn lume_run_command(vm_name: &str) -> Result<String> {
+    validate_safe_identifier("vm_name", vm_name)?;
+    Ok(format!(
+        "{LUME_TELEMETRY_DISABLED_ENV} nohup lume run {} --no-display </dev/null >/dev/null 2>&1 &",
+        shell_quote(vm_name.trim())
+    ))
+}
+
+/// Build the `lume` stop/shutdown shell command (`LUME_TELEMETRY_ENABLED=0` injected):
+/// - `force == false`: graceful `lume shutdown <vm>` (added in `lume-v0.11.5` `GuestPower.swift`)
+/// - `force == true`: hard `lume stop <vm>`
+pub fn lume_stop_command(vm_name: &str, force: bool) -> Result<String> {
+    validate_safe_identifier("vm_name", vm_name)?;
+    let sub = if force { "stop" } else { "shutdown" };
+    Ok(lume_shell_command(&format!(
+        "{sub} {}",
+        shell_quote(vm_name.trim())
+    )))
+}
+
+/// Detect whether a failed `lume shutdown` output indicates an older `lume` CLI that does not
+/// support the `shutdown` subcommand (added in `lume-v0.11.5`), triggering a fallback to `lume stop`.
+pub fn is_lume_shutdown_unsupported(output: &str) -> bool {
+    let low = output.to_ascii_lowercase();
+    low.contains("unexpected argument 'shutdown'")
+        || low.contains("unexpected argument \"shutdown\"")
+        || low.contains("unexpected argument shutdown")
+        || low.contains("unknown command")
+        || low.contains("unknown subcommand")
+        || low.contains("unrecognized command")
+        || low.contains("unrecognized subcommand")
+        || low.contains("invalid command")
+        || low.contains("invalid subcommand")
+        || low.contains("no such subcommand")
+        || (low.contains("shutdown") && low.contains("usage: lume"))
+}
+
+/// Build an unattended macOS VM creation command (`trycua/cua` `libs/lume` `lume-v0.11.5+`), e.g.
+/// `LUME_TELEMETRY_ENABLED=0 lume create 'macos-ci' --unattended 'tahoe'`.
+///
+/// Built-in presets in `lume-v0.11.5` (`Create.swift`): `tahoe`, `sequoia`, or a path to a custom
+/// unattended YAML file. Passing an empty `preset` defaults to `"tahoe"`.
+pub fn lume_create_unattended_command(name: &str, preset: &str) -> Result<String> {
+    validate_safe_identifier("vm_name", name)?;
+    let effective_preset = if preset.trim().is_empty() {
+        LUME_DEFAULT_UNATTENDED_PRESET
+    } else {
+        preset.trim()
+    };
+    if effective_preset.len() > 256
+        || effective_preset.starts_with('-')
+        || !effective_preset
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    {
+        return Err(IosmuxError::Config(format!(
+            "invalid lume --unattended preset or YAML path `{preset}`"
+        )));
+    }
+    Ok(lume_shell_command(&format!(
+        "create {} --unattended {}",
+        shell_quote(name.trim()),
+        shell_quote(effective_preset)
+    )))
+}
 
 pub struct LumeHostProvider {
     id: String,
@@ -1651,7 +1857,7 @@ impl LumeHostProvider {
     }
 
     async fn run_lume(&self, args: &str) -> Result<Output> {
-        let cmdline = format!("lume {args}");
+        let cmdline = lume_shell_command(args);
         run_provider_shell(
             self.cfg.provider_ssh_target.as_deref(),
             &cmdline,
@@ -1727,10 +1933,7 @@ impl HostProvider for LumeHostProvider {
         let mut detail = if st.state == HostState::Running {
             format!("lume vm `{vm}` already running")
         } else {
-            let cmd = format!(
-                "nohup lume run {} --no-display </dev/null >/dev/null 2>&1 &",
-                shell_quote(vm)
-            );
+            let cmd = lume_run_command(vm)?;
             let out =
                 run_provider_shell(self.cfg.provider_ssh_target.as_deref(), &cmd, CMD_TIMEOUT)
                     .await?;
@@ -1757,22 +1960,55 @@ impl HostProvider for LumeHostProvider {
         self.stop(false).await
     }
 
-    async fn stop(&self, _force: bool) -> Result<HostActionResult> {
+    async fn stop(&self, force: bool) -> Result<HostActionResult> {
         let started = Instant::now();
         let vm = self.vm_name()?;
         validate_safe_identifier("vm_name", vm)?;
-        let out = self.run_lume(&format!("stop {}", shell_quote(vm))).await?;
-        if !out.status.success() {
-            return Err(cmd_failed(format!("lume stop {vm}"), &out));
+        let vm_q = shell_quote(vm);
+        if force {
+            let out = self.run_lume(&format!("stop {vm_q}")).await?;
+            if !out.status.success() {
+                return Err(cmd_failed(format!("lume stop {vm}"), &out));
+            }
+            return Ok(HostActionResult {
+                host_id: self.id.clone(),
+                provider: HostProviderKind::Lume,
+                action: "stop".into(),
+                ok: true,
+                detail: output_summary(&out),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
         }
-        Ok(HostActionResult {
-            host_id: self.id.clone(),
-            provider: HostProviderKind::Lume,
-            action: "stop".into(),
-            ok: true,
-            detail: output_summary(&out),
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        })
+
+        // Prefer graceful ACPI shutdown (`lume shutdown`, added in `lume-v0.11.5` `GuestPower.swift`),
+        // falling back to `lume stop` only if an older `lume` binary lacks `shutdown`.
+        let out = self.run_lume(&format!("shutdown {vm_q}")).await?;
+        if out.status.success() {
+            return Ok(HostActionResult {
+                host_id: self.id.clone(),
+                provider: HostProviderKind::Lume,
+                action: "stop".into(),
+                ok: true,
+                detail: output_summary(&out),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+        let summary = output_summary(&out);
+        if is_lume_shutdown_unsupported(&summary) {
+            let fallback = self.run_lume(&format!("stop {vm_q}")).await?;
+            if !fallback.status.success() {
+                return Err(cmd_failed(format!("lume stop {vm}"), &fallback));
+            }
+            return Ok(HostActionResult {
+                host_id: self.id.clone(),
+                provider: HostProviderKind::Lume,
+                action: "stop".into(),
+                ok: true,
+                detail: format!("fallback to lume stop ({})", output_summary(&fallback)),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+        Err(cmd_failed(format!("lume shutdown {vm}"), &out))
     }
 
     async fn snapshot(&self, name: &str) -> Result<HostActionResult> {
@@ -1857,7 +2093,8 @@ impl HostProvider for LumeHostProvider {
 }
 
 // ============================================================================
-// 8. AgentSimHostProvider (`Developing-Gamer/agent-sim` GPU-less Linux VM)
+// 8. AgentSimHostProvider (`Developing-Gamer/agent-sim` v0.4.1, Apache-2.0 —
+//    `x86sim`-based VM-less Linux AI agent layer, NOT a macOS VM)
 // ============================================================================
 
 pub struct AgentSimHostProvider {
@@ -2037,16 +2274,177 @@ impl HostProvider for AgentSimHostProvider {
     }
 }
 
-/// Parse tab-separated `agent-sim status` output (`<name>\t<state>\t<model>`).
+fn strip_ansi_csi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ('@'..='~').contains(&ch) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn classify_agent_sim_state_text(raw_state: &str) -> HostState {
+    let st = raw_state.trim().to_ascii_lowercase();
+    if st.is_empty() {
+        return HostState::Stopped;
+    }
+    // Check paused/frozen BEFORE `running`: in `agent-sim v0.4.x`, paused phones print
+    // `"running (paused while nobody uses it; the next command wakes it)"`.
+    if st.contains("paused") || st.contains("frozen") || st.contains("suspended") {
+        return HostState::Paused;
+    }
+    // Check transitional/degraded states BEFORE `ready`/`running`: in `agent-sim v0.4.x`,
+    // booting phones print `"starting (ready within half a minute or so; ...)"`.
+    if st.starts_with("starting")
+        || st.starts_with("booting")
+        || st.starts_with("recovering")
+        || st.starts_with("hung")
+        || st.starts_with("touch input down")
+    {
+        return HostState::Unknown;
+    }
+    // Check explicit stopped/non-running states before positive matches so phrases like
+    // `"not running"` or `"saved (snapshot-phone)"` never misclassify as `Running`.
+    if st.contains("not running")
+        || st.contains("not ready")
+        || st.contains("no running")
+        || st.contains("no phones")
+        || st.starts_with("stopped")
+        || st.starts_with("saved")
+        || st.starts_with("crashed")
+        || st == "off"
+        || st == "down"
+    {
+        return HostState::Stopped;
+    }
+    if st == "running"
+        || st.starts_with("running ")
+        || st == "booted"
+        || st.starts_with("booted ")
+        || st == "ready"
+        || st.starts_with("ready ")
+        || st == "on"
+    {
+        return HostState::Running;
+    }
+    HostState::Unknown
+}
+
+fn parse_agent_sim_json_status(val: &Value, filter: Option<&str>) -> Option<HostState> {
+    let items: Vec<&Value> = match val {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(map) => {
+            if let Some(arr) = map
+                .get("devices")
+                .or_else(|| map.get("phones"))
+                .and_then(Value::as_array)
+            {
+                arr.iter().collect()
+            } else {
+                vec![val]
+            }
+        }
+        _ => return None,
+    };
+
+    let mut saw_running = false;
+    let mut saw_paused = false;
+    let mut saw_unknown = false;
+    for item in items {
+        let name = item
+            .get("name")
+            .or_else(|| item.get("device"))
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str);
+        if let Some(target) = filter
+            && name != Some(target)
+        {
+            continue;
+        }
+        let state = if let Some(s) = item
+            .get("state")
+            .or_else(|| item.get("status"))
+            .and_then(Value::as_str)
+        {
+            classify_agent_sim_state_text(s)
+        } else if let Some(b) = item.get("running").and_then(Value::as_bool) {
+            if b {
+                HostState::Running
+            } else {
+                HostState::Stopped
+            }
+        } else {
+            HostState::Unknown
+        };
+        match state {
+            HostState::Running => saw_running = true,
+            HostState::Paused => saw_paused = true,
+            HostState::Unknown => saw_unknown = true,
+            HostState::Stopped => {}
+        }
+    }
+    if saw_running {
+        Some(HostState::Running)
+    } else if saw_paused {
+        Some(HostState::Paused)
+    } else if saw_unknown {
+        Some(HostState::Unknown)
+    } else {
+        Some(HostState::Stopped)
+    }
+}
+
+/// Parse `agent-sim status` output (`Developing-Gamer/agent-sim v0.4.x`).
+///
+/// Handles:
+/// - Tab-separated rows (`<name>\t<state>\t<model>`), including v0.4.x compound states such as
+///   `"running (paused while nobody uses it; ...)"` (-> `Paused`),
+///   `"starting (ready within half a minute or so; ...)"` (-> `Unknown`),
+///   `"recovering (...)"` / `"hung (...)"` / `"touch input down (...)"` (-> `Unknown`),
+///   `"saved (snapshot-phone)"` / `"crashed (...)"` / `"stopped"` (-> `Stopped`)
+/// - Optional ANSI escape codes, header lines (`NAME\tSTATE\tMODEL`), and JSON payloads
+/// - Strict `device_filter` isolation so unmatched filters never leak another phone's state
 pub fn parse_agent_sim_status(output: &str, device_filter: Option<&str>) -> HostState {
+    let cleaned = strip_ansi_csi(output);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return HostState::Stopped;
+    }
     let filter = device_filter.map(str::trim).filter(|s| !s.is_empty());
+
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(st) = parse_agent_sim_json_status(&val, filter)
+    {
+        return st;
+    }
+
     let mut saw_any = false;
     let mut saw_tabular = false;
     let mut saw_running = false;
     let mut saw_paused = false;
-    for line in output.lines() {
+    let mut saw_unknown = false;
+    for line in trimmed.lines() {
         let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
         if cols.len() < 2 {
+            continue;
+        }
+        // Skip optional TSV header row (`NAME\tSTATE\tMODEL` / `DEVICE\tSTATUS\t...`).
+        let c0_low = cols[0].to_ascii_lowercase();
+        let c1_low = cols[1].to_ascii_lowercase();
+        if matches!(c0_low.as_str(), "name" | "device" | "id")
+            && matches!(c1_low.as_str(), "state" | "status")
+        {
+            saw_tabular = true;
             continue;
         }
         saw_tabular = true;
@@ -2056,17 +2454,19 @@ pub fn parse_agent_sim_status(output: &str, device_filter: Option<&str>) -> Host
             continue;
         }
         saw_any = true;
-        let st = cols[1].to_ascii_lowercase();
-        if st.contains("running") || st.contains("booted") || st.contains("ready") || st == "on" {
-            saw_running = true;
-        } else if st.contains("paused") || st.contains("frozen") {
-            saw_paused = true;
+        match classify_agent_sim_state_text(cols[1]) {
+            HostState::Running => saw_running = true,
+            HostState::Paused => saw_paused = true,
+            HostState::Unknown => saw_unknown = true,
+            HostState::Stopped => {}
         }
     }
     if saw_running {
         HostState::Running
     } else if saw_paused {
         HostState::Paused
+    } else if saw_unknown {
+        HostState::Unknown
     } else if saw_any {
         HostState::Stopped
     } else if filter.is_some() || saw_tabular {
@@ -2074,14 +2474,7 @@ pub fn parse_agent_sim_status(output: &str, device_filter: Option<&str>) -> Host
         // (or tabular output was already parsed), so another device's state cannot leak.
         HostState::Stopped
     } else {
-        let low = output.to_ascii_lowercase();
-        if low.contains("running") || low.contains("ready") {
-            HostState::Running
-        } else if low.contains("paused") {
-            HostState::Paused
-        } else {
-            HostState::Stopped
-        }
+        classify_agent_sim_state_text(trimmed)
     }
 }
 
@@ -2163,6 +2556,193 @@ mod tests {
             Some(HostState::Stopped)
         );
         assert_eq!(parse_lume_ls_state(lume_sample, "missing"), None);
+    }
+
+    #[test]
+    fn tart_provider_vsock_socket_builder_env_and_validation() {
+        assert_eq!(
+            tart_run_args("tahoe-ci", None).unwrap(),
+            vec!["tart", "run", "--no-graphics", "tahoe-ci"]
+        );
+        assert_eq!(
+            tart_run_args("tahoe-ci", Some("4000")).unwrap(),
+            vec![
+                "tart",
+                "run",
+                "--no-graphics",
+                "--vsock-socket",
+                "4000",
+                "tahoe-ci"
+            ]
+        );
+        let cmd = tart_run_command("tahoe-ci", Some("4000")).unwrap();
+        assert!(cmd.contains("nohup tart run --no-graphics --vsock-socket 4000 tahoe-ci"));
+        assert!(cmd.contains(">/tmp/iosmux-tart-tahoe-ci.log 2>&1 &"));
+
+        // Builder method sets vsock_socket and threads it into `build_run_command`
+        let cfg = HostConfig {
+            provider: HostProviderKind::Tart,
+            vm_name: Some("macos-27".to_string()),
+            ..Default::default()
+        };
+        let prov = TartHostProvider::new("mac-tart", cfg).with_vsock_socket("4242");
+        assert_eq!(prov.vsock_socket(), Some("4242"));
+        let built = prov.build_run_command().unwrap();
+        assert!(built.contains("--vsock-socket 4242"));
+
+        // Env lookup precedence: IOSMUX_TART_VSOCK_SOCKET > TART_VSOCK_SOCKET
+        let from_primary = resolve_tart_vsock_socket_from(|k| match k {
+            TART_VSOCK_SOCKET_ENV => Some("5001".to_string()),
+            TART_VSOCK_SOCKET_FALLBACK_ENV => Some("5002".to_string()),
+            _ => None,
+        });
+        assert_eq!(from_primary.as_deref(), Some("5001"));
+        let from_fallback = resolve_tart_vsock_socket_from(|k| match k {
+            TART_VSOCK_SOCKET_FALLBACK_ENV => Some("5002".to_string()),
+            _ => None,
+        });
+        assert_eq!(from_fallback.as_deref(), Some("5002"));
+
+        // Reject unusable/reserved/unsafe vsock specs
+        assert!(validate_tart_vsock_spec("").is_err());
+        assert!(validate_tart_vsock_spec("0").is_err());
+        assert!(validate_tart_vsock_spec("8080").is_err());
+        assert!(validate_tart_vsock_spec("4294967295").is_err());
+        assert!(validate_tart_vsock_spec("--evil").is_err());
+        assert!(validate_tart_vsock_spec("4000; rm -rf /").is_err());
+        assert!(validate_tart_vsock_spec("4000:/tmp/tart.sock").is_ok());
+    }
+
+    #[test]
+    fn lume_provider_telemetry_suppression_shutdown_fallback_and_unattended() {
+        assert_eq!(
+            lume_shell_command("ls --format json"),
+            "LUME_TELEMETRY_ENABLED=0 lume ls --format json"
+        );
+        let run_cmd = lume_run_command("macos-tahoe").unwrap();
+        assert!(
+            run_cmd.starts_with("LUME_TELEMETRY_ENABLED=0 nohup lume run macos-tahoe --no-display")
+        );
+
+        // Graceful shutdown vs force stop
+        assert_eq!(
+            lume_stop_command("macos-tahoe", false).unwrap(),
+            "LUME_TELEMETRY_ENABLED=0 lume shutdown macos-tahoe"
+        );
+        assert_eq!(
+            lume_stop_command("macos-tahoe", true).unwrap(),
+            "LUME_TELEMETRY_ENABLED=0 lume stop macos-tahoe"
+        );
+
+        // Older `lume` unsupported-shutdown detection
+        assert!(is_lume_shutdown_unsupported(
+            "Error: Unexpected argument 'shutdown'\nUsage: lume <subcommand>"
+        ));
+        assert!(is_lume_shutdown_unsupported(
+            "Error: unknown subcommand 'shutdown'"
+        ));
+        assert!(!is_lume_shutdown_unsupported(
+            "Error: VM 'macos-tahoe' not found"
+        ));
+        assert!(!is_lume_shutdown_unsupported(
+            "Error: guest did not respond to ACPI"
+        ));
+
+        // Unattended Tahoe creation helper
+        assert_eq!(
+            lume_create_unattended_command("ci-tahoe", "tahoe").unwrap(),
+            "LUME_TELEMETRY_ENABLED=0 lume create ci-tahoe --unattended tahoe"
+        );
+        assert_eq!(
+            lume_create_unattended_command("ci-tahoe", "").unwrap(),
+            "LUME_TELEMETRY_ENABLED=0 lume create ci-tahoe --unattended tahoe"
+        );
+        assert_eq!(
+            lume_create_unattended_command("ci-custom", "./presets/tahoe.yml").unwrap(),
+            "LUME_TELEMETRY_ENABLED=0 lume create ci-custom --unattended ./presets/tahoe.yml"
+        );
+        assert!(lume_create_unattended_command("ci;bad", "tahoe").is_err());
+        assert!(lume_create_unattended_command("ci-tahoe", "--evil").is_err());
+        assert!(lume_create_unattended_command("ci-tahoe", "tahoe; id").is_err());
+    }
+
+    #[test]
+    fn parses_agent_sim_v0_4_status_variants_resiliently() {
+        // v0.4.x exact PAUSED string starts with "running (paused ...)" — must classify as Paused
+        assert_eq!(
+            parse_agent_sim_status(
+                "default\trunning (paused while nobody uses it; the next command wakes it)\tiPhone18,1\n",
+                Some("default")
+            ),
+            HostState::Paused
+        );
+        // v0.4.x exact STARTING string mentions "ready within half a minute" — must NOT classify as Running
+        assert_eq!(
+            parse_agent_sim_status(
+                "default\tstarting (ready within half a minute or so; `agent-sim up` would start it over)\tiPhone18,1\n",
+                Some("default")
+            ),
+            HostState::Unknown
+        );
+        // Degraded / recovering / hung / crashed / saved-snapshot states
+        assert_eq!(
+            parse_agent_sim_status(
+                "default\thung (SpringBoard does not answer; `agent-sim up` restarts it)\tiPhone18,1\n",
+                Some("default")
+            ),
+            HostState::Unknown
+        );
+        assert_eq!(
+            parse_agent_sim_status(
+                "default\trecovering (its touch input stopped; the watchdog is bringing it back)\tiPhone18,1\n",
+                Some("default")
+            ),
+            HostState::Unknown
+        );
+        assert_eq!(
+            parse_agent_sim_status(
+                "default\tcrashed (Darling's server exited; `agent-sim up` restarts it)\tiPhone18,1\n",
+                Some("default")
+            ),
+            HostState::Stopped
+        );
+        assert_eq!(
+            parse_agent_sim_status("snap-clean\tsaved (snapshot-phone)\tiPhone18,1\n", None),
+            HostState::Stopped
+        );
+        // Empty / no phones yet / negative text must NOT match Running
+        assert_eq!(
+            parse_agent_sim_status("no phones yet: run scripts/setup-vm.sh\n", None),
+            HostState::Stopped
+        );
+        assert_eq!(
+            parse_agent_sim_status("simulator is not running\n", None),
+            HostState::Stopped
+        );
+        assert_eq!(parse_agent_sim_status("", None), HostState::Stopped);
+        // ANSI colored output + TSV header row
+        assert_eq!(
+            parse_agent_sim_status(
+                "NAME\tSTATE\tMODEL\nsim-1\t\x1b[32mrunning\x1b[0m\tiPhone18,1\n",
+                Some("sim-1")
+            ),
+            HostState::Running
+        );
+        // JSON payload with filter isolation
+        let json_out =
+            r#"{"devices":[{"name":"a","state":"running"},{"name":"b","state":"stopped"}]}"#;
+        assert_eq!(
+            parse_agent_sim_status(json_out, Some("a")),
+            HostState::Running
+        );
+        assert_eq!(
+            parse_agent_sim_status(json_out, Some("b")),
+            HostState::Stopped
+        );
+        assert_eq!(
+            parse_agent_sim_status(json_out, Some("missing")),
+            HostState::Stopped
+        );
     }
 
     #[test]

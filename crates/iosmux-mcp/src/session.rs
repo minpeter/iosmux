@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use iosmux_core::lease::LeaseHeartbeatGuard;
 use iosmux_core::{AxSnapshot, LeaseManager, TrajectoryCollector, TrajectoryConfig};
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 
 /// Canonical default session ID used by un-scoped stdio MCP calls.
@@ -173,6 +174,16 @@ pub struct SessionState {
     /// trajectory, and leases — rejecting any late recording from orphaned requests during
     /// asynchronous cleanup before the session entry is removed from the registry.
     pub finalized: bool,
+    /// Negotiated MCP protocol version for this session (`"2025-11-25"` by default, or
+    /// `"2026-07-28"` when negotiated via `initialize` or stateless 2026-07-28 requests).
+    pub protocol_version: String,
+    /// Client capabilities declared during `initialize` or via `_meta`.
+    pub client_capabilities: Option<Value>,
+    /// Requested MCP log level (RFC 5424 severity), when set.
+    pub log_level: Option<String>,
+    /// Whether this session is an ephemeral per-request stateless HTTP session that tears down
+    /// immediately once its request (or spawned task) finishes.
+    pub ephemeral_stateless: bool,
     /// Signaled whenever `in_flight_requests` drops so `release_session` drains cleanly.
     pub drain_notify: Arc<Notify>,
 }
@@ -211,6 +222,10 @@ impl SessionState {
             in_flight_requests: 0,
             closing: false,
             finalized: false,
+            protocol_version: crate::server::MCP_PROTOCOL_VERSION_2025_11_25.to_string(),
+            client_capabilities: None,
+            log_level: None,
+            ephemeral_stateless: false,
             drain_notify: Arc::new(Notify::new()),
         }
     }

@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 /// closing `x86sim/x86sim#843`).
 pub const PIDNS_JITCACHE_FIX_MIN_VERSION: (u64, u64, u64) = (0, 19, 1);
 
+/// Recommended minimum `x86sim` release (`v0.20.0`) shipping LLVM-23 bundled lavapipe (`#910`),
+/// `darlingserver#17` OOM fix, iOS 27.3 (`#909`) full-speed support, `-27%` boot CPU, and basic
+/// jetsam mark pruning (`#859`).
+pub const RECOMMENDED_MIN_VERSION: (u64, u64, u64) = (0, 20, 0);
+
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Parsed semantic version of an installed `x86sim` binary.
@@ -40,7 +45,34 @@ impl X86SimVersion {
     /// because they may predate `#844`/`#851`. A `-dirty` tag on `0.19.1` (as emitted by
     /// extracted AppImage raw launchers when `X86SIM_VERSION` is unset) is treated as `true`.
     pub fn has_pidns_jitcache_tmp_fix(&self) -> bool {
-        match (self.major, self.minor, self.patch).cmp(&PIDNS_JITCACHE_FIX_MIN_VERSION) {
+        self.meets_floor(PIDNS_JITCACHE_FIX_MIN_VERSION)
+    }
+
+    /// Returns `true` when this `x86sim` version meets [`RECOMMENDED_MIN_VERSION`] (`>= 0.20.0`),
+    /// which ships LLVM-23 lavapipe (`#910`), `darlingserver#17` OOM fix, iOS 27.3 (`#909`),
+    /// `-27%` boot CPU, and basic jetsam pruning (`#859`).
+    pub fn meets_recommended_min(&self) -> bool {
+        self.meets_floor(RECOMMENDED_MIN_VERSION)
+    }
+
+    /// Returns `true` when basic jetsam mark pruning (`x86sim#859`, landed in `v0.20.0`) is present.
+    pub fn has_basic_jetsam_pruning(&self) -> bool {
+        self.meets_recommended_min()
+    }
+
+    /// Returns a gentle upgrade advisory when `0.19.1 <= self < 0.20.0`.
+    pub fn upgrade_advisory(&self) -> Option<String> {
+        if self.has_pidns_jitcache_tmp_fix() && !self.meets_recommended_min() {
+            Some(format!(
+                "x86sim {self} meets the 0.19.1 safety floor, but upgrading to >= 0.20.0 adds LLVM-23 lavapipe SwiftUI rendering fix (#910), darlingserver#17 OOM fix, iOS 27.3 support (#909), basic jetsam pruning (#859), and -27% boot CPU"
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn meets_floor(&self, floor: (u64, u64, u64)) -> bool {
+        match (self.major, self.minor, self.patch).cmp(&floor) {
             Ordering::Greater => true,
             Ordering::Less => false,
             Ordering::Equal => match self.prerelease.as_deref() {
@@ -356,6 +388,32 @@ mod tests {
         ));
         assert!(!should_disable_shared_jitcache_autosave(None, Some(&v19_1)));
         assert!(!should_disable_shared_jitcache_autosave(None, Some(&v20)));
+    }
+
+    #[test]
+    fn recommended_min_version_and_upgrade_advisory_cover_020_features() {
+        let v19_0 = parse_x86sim_version("0.19.0").unwrap();
+        let v19_1 = parse_x86sim_version("0.19.1").unwrap();
+        let v20_rc = parse_x86sim_version("0.20.0-rc1").unwrap();
+        let v20 = parse_x86sim_version("0.20.0").unwrap();
+        let v20_dirty = parse_x86sim_version("0.20.0-dirty").unwrap();
+
+        assert!(!v19_0.meets_recommended_min());
+        assert!(v19_0.upgrade_advisory().is_none());
+
+        assert!(!v19_1.meets_recommended_min());
+        assert!(!v19_1.has_basic_jetsam_pruning());
+        let adv = v19_1.upgrade_advisory().expect("advisory for 0.19.1");
+        assert!(adv.contains("#910"));
+        assert!(adv.contains("darlingserver#17"));
+        assert!(adv.contains("#909"));
+        assert!(adv.contains("-27%"));
+
+        assert!(!v20_rc.meets_recommended_min());
+        assert!(v20.meets_recommended_min());
+        assert!(v20.has_basic_jetsam_pruning());
+        assert!(v20.upgrade_advisory().is_none());
+        assert!(v20_dirty.meets_recommended_min());
     }
 
     #[cfg(unix)]

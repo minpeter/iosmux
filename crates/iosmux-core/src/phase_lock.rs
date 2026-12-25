@@ -2083,8 +2083,11 @@ max_concurrent_sims = 1
 
         // 2. Local HostConfig acquires & releases cleanly.
         let host_local = format!("test-coldboot-cfg-{}", std::process::id());
-        let _cleanup =
-            LockFileCleanup(lock_path_in_dir(&default_lock_dir(), &host_local, "coldboot"));
+        let _cleanup = LockFileCleanup(lock_path_in_dir(
+            &default_lock_dir(),
+            &host_local,
+            "coldboot",
+        ));
         let local_cfg = HostConfig {
             lock_timeout_secs: Some(5),
             ..Default::default()

@@ -2,6 +2,24 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.14.0] — 2026-12-25
+
+### Highlights — Bidirectional `agent-iphone` Control Lock Bridge, CLI `--wait-lease`, MCP Idle Lease Reaper & Reverse-Proxy UI
+
+- **Bidirectional `agent-iphone` `control_lock` Bridge (`iosmux-core`, `iosmux-driver-usb`)**:
+  - Wired `IosDriver` lease lifecycle hooks (`on_lease_acquired`, `on_lease_renewed`, `on_lease_released`) directly through `ResilientDriver` (bypassing circuit-breaker gating so external locks never leak) into `UsbDriver`'s `agent-iphone` `control_lock` with `session_key` propagation on both daemon IPC (including `read`/`phone_read`/`clipboard_get`/`alert_status`) and CLI fallback (honoring `IOSMUX_LEASE_OWNER` on same-owner read-only commands).
+  - Mapped `CONTROL_LOCKED`, `CONTROL_BUSY`, and `DEVICE_ESTOPPED` cleanly to `IosmuxError::PhaseViolation` (and MCP `Conflict` / `PreconditionFailed`) with automatic `iosmux` lease rollback on external lock conflicts.
+- **Fair CLI Lease Queuing & MCP Idle Lease Reaper (`iosmux-cli`, `iosmux-mcp`)**:
+  - Added global `--wait-lease <SECS>` to `iosmux exec` so CLI callers wait in the fair FIFO lease queue instead of failing immediately on contention.
+  - Added idle auto-lease release reaping (`IOSMUX_MCP_IDLE_LEASE_SECS`, default `180s`) for stdio and Streamable HTTP MCP sessions so idle agent threads release held device leases (and bridged USB `control_lock`s) while preserving session defaults and transparently re-acquiring on the next call.
+- **Remote Simulator, SSH Multiplexing & `simslim` Hardening (`iosmux-driver-sim`, `iosmux-core`, `iosmux-host`, `iosmux-farm`)**:
+  - Resolved `axe` simulator `front_bundle_id` from root `AXApplication` labels (system apps, SpringBoard, and lazily cached `simctl listapps`) with bounded transient retry for empty/1-node post-open AX trees.
+  - Split `SimBackend::SimUse` from `Baguette` using native `--device` flags and `/data/entries` / `appPackage` JSON parsing, piped `axe serve` stderr into a bounded tail, and stopped classifying device-state or SSH transport errors as missing backends.
+  - Unified SSH `ControlMaster=auto` multiplexing (`ConnectTimeout=15s`, `ControlPersist=120s`, keepalives) across remote lock, sim driver, host, farm, sessions, devloop, ship, and ops, with bounded transient SSH retry + stale ControlMaster socket reset.
+  - Added `$HOME/go/bin` to remote simulator `PATH` for non-login `simslim` discovery, skipped destructive `simslim` reboots on already-slimmed booted sims, and raised `prepare` timeout to `240s`.
+- **Reverse-Proxy UI Support (`iosmux-cli`, `iosmux-core`)**:
+  - Added `--allowed-host` reverse-proxy Host/Origin allowlisting and an unauthenticated `/healthz` liveness endpoint to `iosmux ui`.
+
 ## [0.13.0] — 2026-12-24
 
 ### Highlights — Security/Locking Hardening, Slimmer MCP/CLI Surfaces & Full-Stack Modularization (#7)

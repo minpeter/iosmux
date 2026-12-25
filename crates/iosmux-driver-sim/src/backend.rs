@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
 
 use iosmux_core::{
     HostTransport, IosmuxError, KeyAction, Result, SimBackend, is_transient_ssh_stderr,
@@ -43,6 +44,9 @@ pub(crate) struct AxeServeChild {
     pub(crate) stdin: ChildStdin,
     pub(crate) stdout: BufReader<ChildStdout>,
     pub(crate) stderr_tail: Arc<StdMutex<String>>,
+    pub(crate) generation: u64,
+    pub(crate) last_used: Instant,
+    pub(crate) _reaper_cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 pub(crate) fn is_prebound_wrapper(cmd: &str, transport: HostTransport) -> bool {

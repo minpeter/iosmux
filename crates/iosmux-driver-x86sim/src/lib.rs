@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -27,6 +27,7 @@ use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
 
 const X86SIM_CHECK_CACHE_TTL: Duration = Duration::from_secs(2);
+const X86SIM_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct X86SimCheckCacheKey {
@@ -37,9 +38,7 @@ struct X86SimCheckCacheKey {
 
 type X86SimCheckCacheEntry = Arc<AsyncMutex<Option<(Instant, Value)>>>;
 
-fn x86sim_check_cache_slot(binary: &str) -> X86SimCheckCacheEntry {
-    static CACHE: OnceLock<StdMutex<HashMap<X86SimCheckCacheKey, X86SimCheckCacheEntry>>> =
-        OnceLock::new();
+fn x86sim_binary_cache_key(binary: &str) -> X86SimCheckCacheKey {
     let (file_len, mtime_nanos) = std::fs::metadata(binary)
         .map(|m| {
             let nanos = m
@@ -51,11 +50,17 @@ fn x86sim_check_cache_slot(binary: &str) -> X86SimCheckCacheEntry {
             (m.len(), nanos)
         })
         .unwrap_or((0, 0));
-    let key = X86SimCheckCacheKey {
+    X86SimCheckCacheKey {
         binary: binary.to_string(),
         file_len,
         mtime_nanos,
-    };
+    }
+}
+
+fn x86sim_check_cache_slot(binary: &str) -> X86SimCheckCacheEntry {
+    static CACHE: OnceLock<StdMutex<HashMap<X86SimCheckCacheKey, X86SimCheckCacheEntry>>> =
+        OnceLock::new();
+    let key = x86sim_binary_cache_key(binary);
     let map = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     Arc::clone(
@@ -63,6 +68,49 @@ fn x86sim_check_cache_slot(binary: &str) -> X86SimCheckCacheEntry {
             .entry(key)
             .or_insert_with(|| Arc::new(AsyncMutex::new(None))),
     )
+}
+
+fn detect_x86sim_version_cached(bin: &str) -> Option<X86SimVersion> {
+    static VERSION_CACHE: OnceLock<StdMutex<HashMap<X86SimCheckCacheKey, Option<X86SimVersion>>>> =
+        OnceLock::new();
+    let key = x86sim_binary_cache_key(bin);
+    let map = VERSION_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    if let Some(cached) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cached.clone();
+    }
+
+    let mut extra_env: Vec<(&str, std::ffi::OsString)> = Vec::new();
+    if let Some(ctx) = raw_launcher_context(Path::new(bin)) {
+        if std::env::var_os("X86SIM_ROOT").is_none() {
+            extra_env.push(("X86SIM_ROOT", ctx.x86sim_root.into_os_string()));
+        }
+        if std::env::var_os("X86SIM_APP").is_none() {
+            extra_env.push(("X86SIM_APP", ctx.app_version_dir.into_os_string()));
+        }
+        if std::env::var_os("X86SIM_VERSION").is_none() {
+            extra_env.push(("X86SIM_VERSION", ctx.version.into()));
+        }
+    }
+    let env_refs: Vec<(&str, &std::ffi::OsStr)> =
+        extra_env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+    let detected = detect_x86sim_version_with_env(bin, &env_refs);
+    map.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, detected.clone());
+    detected
+}
+
+fn dir_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedBinCache {
+    bin: String,
+    /// `<data_home>/x86sim/app` directory + last-observed mtime when resolved from
+    /// raw-launcher discovery (or bare `"x86sim"` / AppImage), so an in-place upgrade
+    /// (e.g. `0.19.1` -> `0.20.0`) automatically invalidates the cached binary path.
+    app_dir: Option<(PathBuf, Option<SystemTime>)>,
 }
 
 pub use ax::parse_x86sim_snapshot;
@@ -86,8 +134,9 @@ use commands::{
 };
 use pool::{
     PhoneRuntimeInfo, default_x86sim_scratch_dir, extract_phone_runtime_info, find_matched_phone,
-    format_binary_detail, inspect_mtlvk_state_files, prepend_dir_to_path, raw_launcher_context,
-    read_linux_inotify_max_user_instances, resolve_x86sim_scratch_dir,
+    format_binary_detail, inspect_mtlvk_state_files, is_appimage_path, is_executable_file,
+    prepend_dir_to_path, raw_launcher_context, read_linux_inotify_max_user_instances,
+    resolve_preferred_x86sim_binary_with_data_home, resolve_x86sim_scratch_dir, xdg_data_home,
 };
 
 /// Process-isolated adapter for Linux x86_64 VM-less `x86sim` iOS 27.x Simulators
@@ -98,22 +147,88 @@ use pool::{
 /// Upstream `x86sim`: https://github.com/x86sim/x86sim
 pub struct X86SimDriver {
     cfg: DeviceConfig,
-    resolved_bin: OnceLock<String>,
-    detected_version: OnceLock<Option<X86SimVersion>>,
+    #[cfg(test)]
+    data_home_override: Option<PathBuf>,
+    resolved_bin: StdMutex<Option<ResolvedBinCache>>,
 }
 
 impl X86SimDriver {
     pub fn new(cfg: DeviceConfig) -> Self {
         Self {
             cfg,
-            resolved_bin: OnceLock::new(),
-            detected_version: OnceLock::new(),
+            #[cfg(test)]
+            data_home_override: None,
+            resolved_bin: StdMutex::new(None),
         }
     }
 
-    fn bin(&self) -> &str {
-        self.resolved_bin
-            .get_or_init(|| resolve_preferred_x86sim_binary(self.cfg.binary.as_deref()))
+    #[cfg(test)]
+    fn with_data_home_override(mut self, data_home: PathBuf) -> Self {
+        self.data_home_override = Some(data_home);
+        self
+    }
+
+    fn effective_data_home(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(ref custom) = self.data_home_override {
+            return Some(custom.clone());
+        }
+        xdg_data_home()
+    }
+
+    fn invalidate_resolved_bin(&self) {
+        *self.resolved_bin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn bin(&self) -> String {
+        let mut guard = self.resolved_bin.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cached) = *guard {
+            let path = Path::new(&cached.bin);
+            let path_still_ok = if raw_launcher_context(path).is_some()
+                || path.components().count() > 1
+            {
+                is_executable_file(path)
+            } else {
+                true
+            };
+            let app_dir_unchanged = cached
+                .app_dir
+                .as_ref()
+                .is_none_or(|(dir, saved_mtime)| dir_mtime(dir) == *saved_mtime);
+            if path_still_ok && app_dir_unchanged {
+                return cached.bin.clone();
+            }
+        }
+
+        let data_home = self.effective_data_home();
+        let resolved = resolve_preferred_x86sim_binary_with_data_home(
+            self.cfg.binary.as_deref(),
+            data_home.as_deref(),
+        );
+        let configured_raw = self
+            .cfg
+            .binary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("x86sim");
+        let tracks_app_dir = raw_launcher_context(Path::new(&resolved)).is_some()
+            || configured_raw == "x86sim"
+            || is_appimage_path(Path::new(configured_raw));
+        let app_dir = if tracks_app_dir {
+            data_home.map(|dh| {
+                let p = dh.join("x86sim").join("app");
+                let mt = dir_mtime(&p);
+                (p, mt)
+            })
+        } else {
+            None
+        };
+        *guard = Some(ResolvedBinCache {
+            bin: resolved.clone(),
+            app_dir,
+        });
+        resolved
     }
 
     fn effective_pixel_scale(&self) -> f32 {
@@ -123,28 +238,11 @@ impl X86SimDriver {
         }
     }
 
-    /// Detect the installed `x86sim` version via `<bin> --version` (cached once per driver).
-    pub fn detected_version(&self) -> Option<&X86SimVersion> {
-        self.detected_version
-            .get_or_init(|| {
-                let bin = self.bin();
-                let mut extra_env: Vec<(&str, std::ffi::OsString)> = Vec::new();
-                if let Some(ctx) = raw_launcher_context(Path::new(bin)) {
-                    if std::env::var_os("X86SIM_ROOT").is_none() {
-                        extra_env.push(("X86SIM_ROOT", ctx.x86sim_root.into_os_string()));
-                    }
-                    if std::env::var_os("X86SIM_APP").is_none() {
-                        extra_env.push(("X86SIM_APP", ctx.app_version_dir.into_os_string()));
-                    }
-                    if std::env::var_os("X86SIM_VERSION").is_none() {
-                        extra_env.push(("X86SIM_VERSION", ctx.version.into()));
-                    }
-                }
-                let env_refs: Vec<(&str, &std::ffi::OsStr)> =
-                    extra_env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
-                detect_x86sim_version_with_env(bin, &env_refs)
-            })
-            .as_ref()
+    /// Detect the installed `x86sim` version via `<bin> --version` (cached globally per
+    /// binary path + size + mtime so sibling drivers share one probe and upgrades refresh).
+    pub fn detected_version(&self) -> Option<X86SimVersion> {
+        let bin = self.bin();
+        detect_x86sim_version_cached(&bin)
     }
 
     fn phone_name(&self) -> Option<&str> {
@@ -217,22 +315,15 @@ impl X86SimDriver {
         } else {
             self.detected_version()
         };
-        self.tuned_env_pairs_for_version(version)
+        self.tuned_env_pairs_for_version(version.as_ref())
     }
 
-    async fn run_cli_raw(
-        &self,
-        args: &[&str],
-        timeout: Duration,
-        stdin_bytes: Option<&[u8]>,
-        cmd_desc: &str,
-    ) -> Result<Output> {
-        let bin = self.bin();
+    fn build_cli_command(&self, bin: &str, args: &[&str], has_stdin: bool) -> Command {
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdin(if stdin_bytes.is_some() {
+            .stdin(if has_stdin {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -270,10 +361,37 @@ impl X86SimDriver {
             }
             cmd.env(k, v);
         }
+        cmd
+    }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| IosmuxError::spawn_failed(self.bin(), e))?;
+    async fn run_cli_raw(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        stdin_bytes: Option<&[u8]>,
+        cmd_desc: &str,
+    ) -> Result<Output> {
+        let mut bin = self.bin();
+        let mut cmd = self.build_cli_command(&bin, args, stdin_bytes.is_some());
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Re-resolve once in case an in-place `x86sim` upgrade unlinked the previous
+                // raw launcher between cache validation and `spawn()`.
+                self.invalidate_resolved_bin();
+                let retry_bin = self.bin();
+                if retry_bin != bin {
+                    bin = retry_bin;
+                    let mut retry_cmd = self.build_cli_command(&bin, args, stdin_bytes.is_some());
+                    retry_cmd
+                        .spawn()
+                        .map_err(|retry_err| IosmuxError::spawn_failed(&bin, retry_err))?
+                } else {
+                    return Err(IosmuxError::spawn_failed(&bin, e));
+                }
+            }
+            Err(e) => return Err(IosmuxError::spawn_failed(&bin, e)),
+        };
 
         let fut = async {
             if let Some(bytes) = stdin_bytes
@@ -361,10 +479,17 @@ impl X86SimDriver {
     /// (for example `x86sim check --json --no-aot` exits 1 when a host check fails while
     /// still emitting full structured JSON including device states).
     pub async fn run_cli_json_tolerant(&self, args: &[&str]) -> Result<Value> {
+        self.run_cli_json_tolerant_with_timeout(args, self.command_timeout())
+            .await
+    }
+
+    async fn run_cli_json_tolerant_with_timeout(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Value> {
         let cmd_desc = format!("{} {}", self.bin(), args.join(" "));
-        let out = self
-            .run_cli_raw(args, self.command_timeout(), None, &cmd_desc)
-            .await?;
+        let out = self.run_cli_raw(args, timeout, None, &cmd_desc).await?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         match parse_json_tolerant(&stdout, &cmd_desc) {
             Ok(val) => Ok(val),
@@ -657,15 +782,17 @@ impl X86SimDriver {
     }
 
     async fn run_check_json_coalesced(&self) -> Result<Value> {
-        let slot = x86sim_check_cache_slot(self.bin());
+        let bin = self.bin();
+        let slot = x86sim_check_cache_slot(&bin);
         let mut guard = slot.lock().await;
         if let Some((ts, ref cached)) = *guard
             && ts.elapsed() < X86SIM_CHECK_CACHE_TTL
         {
             return Ok(cached.clone());
         }
+        let health_timeout = self.command_timeout().min(X86SIM_HEALTH_CHECK_TIMEOUT);
         let parsed = self
-            .run_cli_json_tolerant(&["check", "--json", "--no-aot"])
+            .run_cli_json_tolerant_with_timeout(&["check", "--json", "--no-aot"], health_timeout)
             .await?;
         *guard = Some((Instant::now(), parsed.clone()));
         Ok(parsed)
@@ -697,7 +824,8 @@ impl IosDriver for X86SimDriver {
     }
 
     async fn health_check(&self) -> Result<HealthReport> {
-        let binary_detail = format_binary_detail(self.bin());
+        let bin = self.bin();
+        let binary_detail = format_binary_detail(&bin);
         let parsed = match self.run_check_json_coalesced().await {
             Ok(v) => v,
             Err(err) => {
@@ -710,7 +838,7 @@ impl IosDriver for X86SimDriver {
                         self.bin()
                     ),
                     details: vec![
-                        binary_detail,
+                        format_binary_detail(&self.bin()),
                         err.to_string(),
                         "install: https://github.com/x86sim/x86sim".into(),
                     ],
@@ -733,9 +861,9 @@ impl IosDriver for X86SimDriver {
         let detected_ver = self.detected_version();
         let jitcache_guard_on = should_disable_shared_jitcache_autosave(
             self.cfg.disable_shared_jitcache_autosave,
-            detected_ver,
+            detected_ver.as_ref(),
         );
-        let jitcache_guard_label = match (self.cfg.disable_shared_jitcache_autosave, detected_ver) {
+        let jitcache_guard_label = match (self.cfg.disable_shared_jitcache_autosave, &detected_ver) {
             (Some(true), _) => "on (explicit)".to_string(),
             (Some(false), _) => "off (explicit)".to_string(),
             (None, Some(v)) if !jitcache_guard_on => format!("off (auto, x86sim {v} >= 0.19.1)"),
@@ -749,6 +877,7 @@ impl IosDriver for X86SimDriver {
             format!(
                 "x86sim_version={}, jitcache_autosave_guard={jitcache_guard_label}",
                 detected_ver
+                    .as_ref()
                     .map(ToString::to_string)
                     .unwrap_or_else(|| "unknown".into()),
             ),
@@ -1406,7 +1535,7 @@ impl IosDriver for X86SimDriver {
     fn stream_command(&self, port: Option<u16>) -> Result<Vec<String>> {
         let p = port.or(self.cfg.stream_port).unwrap_or(7380);
         Ok(vec![
-            self.bin().to_string(),
+            self.bin(),
             "serve".into(),
             "--listen".into(),
             format!("127.0.0.1:{p}"),
@@ -2354,7 +2483,7 @@ max_uptime_secs = 82800
         assert!(envs.contains(&("X86SIM_IO_BOOT_MAX", "400M".into())));
         assert!(envs.contains(&("X86SIM_IO_TEST_MAX", "400M".into())));
 
-        let resolved_bin = drv.bin().to_string();
+        let resolved_bin = drv.bin();
         assert_eq!(
             drv.stream_command(None).unwrap(),
             vec![
@@ -2743,6 +2872,79 @@ exit 0
         assert!(
             !limits_marker.exists(),
             "x86sim limits --json should not be spawned when check embeds limits"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn raw_launcher_upgrade_auto_refreshes_cached_binary_and_version() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-x86sim-upgrade-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_home = dir.join("share");
+        let v1_dir = data_home.join("x86sim/app/0.19.1/tools/launcher/target/release");
+        std::fs::create_dir_all(&v1_dir).unwrap();
+        let v1_bin = v1_dir.join("x86sim");
+        let write_launcher = |path: &Path, ver: &str| {
+            std::fs::write(
+                path,
+                format!(
+                    r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "x86sim {ver}"
+  exit 0
+fi
+if [ "$1" = "check" ]; then
+  printf '{{"ready":true,"phones":[{{"name":"upgrade-phone","model":"iPhone 17 Pro","os":"iOS 27.2","state":"booted"}}],"limits":{{"can_boot":true,"usage":{{"devices":1,"mem_available_mb":32000}}}}}}\n'
+  exit 0
+fi
+exit 0
+"#
+                ),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        };
+        write_launcher(&v1_bin, "0.19.1");
+
+        let mut cfg = test_device_config("x86sim");
+        cfg.udid = Some("upgrade-phone".into());
+        let drv = X86SimDriver::new(cfg).with_data_home_override(data_home.clone());
+
+        assert_eq!(drv.bin(), v1_bin.to_string_lossy());
+        assert_eq!(
+            drv.detected_version().map(|v| v.to_string()).as_deref(),
+            Some("0.19.1")
+        );
+        let rep1 = drv.health_check().await.expect("v1 health_check");
+        assert_eq!(rep1.status, HealthStatus::Ready);
+
+        // Simulate in-place `x86sim` auto-upgrade: old 0.19.1 raw launcher removed, 0.20.0 installed.
+        std::fs::remove_dir_all(data_home.join("x86sim/app/0.19.1")).unwrap();
+        let v2_dir = data_home.join("x86sim/app/0.20.0/tools/launcher/target/release");
+        std::fs::create_dir_all(&v2_dir).unwrap();
+        let v2_bin = v2_dir.join("x86sim");
+        write_launcher(&v2_bin, "0.20.0");
+
+        assert_eq!(drv.bin(), v2_bin.to_string_lossy());
+        assert_eq!(
+            drv.detected_version().map(|v| v.to_string()).as_deref(),
+            Some("0.20.0")
+        );
+        let rep2 = drv.health_check().await.expect("v2 health_check");
+        assert_eq!(rep2.status, HealthStatus::Ready);
+        assert!(
+            rep2.details.iter().any(|d| d.contains("0.20.0")),
+            "expected upgraded 0.20.0 details in {:?}",
+            rep2.details
         );
 
         let _ = std::fs::remove_dir_all(&dir);

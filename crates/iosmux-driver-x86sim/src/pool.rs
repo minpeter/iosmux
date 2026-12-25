@@ -77,6 +77,13 @@ pub(crate) fn extract_phone_runtime_info(
 /// Explicit non-AppImage custom paths (e.g. `/custom/path/x86sim` or test mock scripts)
 /// are returned unchanged.
 pub fn resolve_preferred_x86sim_binary(configured: Option<&str>) -> String {
+    resolve_preferred_x86sim_binary_with_data_home(configured, xdg_data_home().as_deref())
+}
+
+pub(crate) fn resolve_preferred_x86sim_binary_with_data_home(
+    configured: Option<&str>,
+    data_home: Option<&Path>,
+) -> String {
     let raw = configured
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -89,8 +96,8 @@ pub fn resolve_preferred_x86sim_binary(configured: Option<&str>) -> String {
         raw_path.to_path_buf()
     };
 
-    if let Some(data_home) = xdg_data_home()
-        && let Some(launcher) = resolve_raw_launcher_from_paths(&lookup_path, &data_home)
+    if let Some(data_home) = data_home
+        && let Some(launcher) = resolve_raw_launcher_from_paths(&lookup_path, data_home)
     {
         return launcher.to_string_lossy().into_owned();
     }
@@ -234,7 +241,7 @@ pub(crate) fn format_binary_detail(bin: &str) -> String {
     }
 }
 
-fn xdg_data_home() -> Option<PathBuf> {
+pub(crate) fn xdg_data_home() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
         && !xdg.is_empty()
     {
@@ -277,7 +284,7 @@ fn find_executable_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -295,7 +302,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn is_appimage_path(path: &Path) -> bool {
+pub(crate) fn is_appimage_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
         .is_some_and(|name| name.to_ascii_lowercase().ends_with(".appimage"))

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,10 @@ const REMOTE_PATH_PREFIX: &str =
     "export PATH=\"$HOME/.local/bin:$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; ";
 const MAX_AXE_SERVE_STDERR_BYTES: usize = 4096;
 const SIM_HOST_HEALTH_CACHE_TTL: Duration = Duration::from_secs(3);
+/// Idle TTL for persistent `axe serve` pipes (aligned with SSH `ControlPersist=120s`),
+/// preventing idle local `ssh` and remote `axe serve` daemons on `macbox` from leaking.
+const DEFAULT_AXE_SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const AXE_SERVE_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SimHostHealthCacheKey {
@@ -172,10 +177,25 @@ fn read_stderr_tail(buf: &StdMutex<String>) -> String {
         .to_string()
 }
 
+async fn shutdown_axe_serve_child(mut child: AxeServeChild) {
+    let _ = child._reaper_cancel.take();
+    let _ = child.stdin.shutdown().await;
+    drop(child.stdin);
+    if tokio::time::timeout(AXE_SERVE_SHUTDOWN_GRACE, child._child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child._child.start_kill();
+        let _ = tokio::time::timeout(AXE_SERVE_SHUTDOWN_GRACE, child._child.wait()).await;
+    }
+}
+
 pub struct SimDriver {
     cfg: DeviceConfig,
     host: HostConfig,
     axe_serve: Arc<Mutex<Option<AxeServeChild>>>,
+    axe_serve_gen: Arc<AtomicU64>,
+    axe_serve_idle_timeout: Duration,
     resolved_backend: Arc<Mutex<Option<SimBackend>>>,
     app_label_cache: Arc<Mutex<AppLabelCache>>,
     last_opened_bundle: Arc<StdMutex<Option<String>>>,
@@ -187,10 +207,18 @@ impl SimDriver {
             cfg,
             host,
             axe_serve: Arc::new(Mutex::new(None)),
+            axe_serve_gen: Arc::new(AtomicU64::new(0)),
+            axe_serve_idle_timeout: DEFAULT_AXE_SERVE_IDLE_TIMEOUT,
             resolved_backend: Arc::new(Mutex::new(None)),
             app_label_cache: Arc::new(Mutex::new(AppLabelCache::default())),
             last_opened_bundle: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    fn with_axe_serve_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.axe_serve_idle_timeout = timeout;
+        self
     }
 
     fn record_opened_bundle(&self, bundle_id: &str) {
@@ -290,11 +318,58 @@ impl SimDriver {
     }
 
     async fn close_axe_serve(&self) {
-        let mut guard = self.axe_serve.lock().await;
-        if let Some(mut child) = guard.take() {
-            let _ = child.stdin.shutdown().await;
-            let _ = child._child.start_kill();
+        let child = {
+            let mut guard = self.axe_serve.lock().await;
+            guard.take()
+        };
+        if let Some(child) = child {
+            shutdown_axe_serve_child(child).await;
         }
+    }
+
+    fn spawn_axe_serve_idle_reaper(
+        &self,
+        generation: u64,
+        mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let idle_timeout = self.axe_serve_idle_timeout;
+        if idle_timeout.is_zero() {
+            return;
+        }
+        let slot_weak = Arc::downgrade(&self.axe_serve);
+        tokio::spawn(async move {
+            let mut sleep_for = idle_timeout;
+            loop {
+                tokio::select! {
+                    _ = &mut cancel_rx => break,
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+                let Some(slot) = slot_weak.upgrade() else {
+                    break;
+                };
+                let expired_child = {
+                    let mut guard = slot.lock().await;
+                    match guard.as_ref() {
+                        Some(proc) if proc.generation == generation => {
+                            let elapsed = proc.last_used.elapsed();
+                            if elapsed >= idle_timeout {
+                                guard.take()
+                            } else {
+                                sleep_for = idle_timeout
+                                    .saturating_sub(elapsed)
+                                    .max(Duration::from_millis(10));
+                                None
+                            }
+                        }
+                        _ => break,
+                    }
+                };
+                if let Some(child) = expired_child {
+                    shutdown_axe_serve_child(child).await;
+                    break;
+                }
+            }
+        });
     }
 
     async fn spawn_axe_serve(&self, udid: &str) -> Result<AxeServeChild> {
@@ -402,11 +477,17 @@ impl SimDriver {
             });
         }
         let _ = parse_axe_serve_envelope(&ready_line, "axe serve (ready)")?;
+        let generation = self.axe_serve_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        self.spawn_axe_serve_idle_reaper(generation, cancel_rx);
         Ok(AxeServeChild {
             _child: child,
             stdin,
             stdout: reader,
             stderr_tail,
+            generation,
+            last_used: Instant::now(),
+            _reaper_cancel: Some(cancel_tx),
         })
     }
 
@@ -421,6 +502,7 @@ impl SimDriver {
             let Some(proc) = guard.as_mut() else {
                 continue;
             };
+            proc.last_used = Instant::now();
             let write_res = tokio::time::timeout(timeout, async {
                 proc.stdin.write_all(cmd_line.as_bytes()).await?;
                 proc.stdin.write_all(b"\n").await?;
@@ -437,6 +519,7 @@ impl SimDriver {
 
             match read_res {
                 Ok(Ok(n)) if n > 0 => {
+                    proc.last_used = Instant::now();
                     return parse_axe_serve_envelope(&line, display_cmd);
                 }
                 Ok(Ok(_)) => {
@@ -445,7 +528,9 @@ impl SimDriver {
                         .as_ref()
                         .map(|p| read_stderr_tail(&p.stderr_tail))
                         .unwrap_or_default();
-                    *guard = None;
+                    if let Some(mut stale) = guard.take() {
+                        let _ = stale._child.start_kill();
+                    }
                     if let Some(target) = self.host.ssh_target.as_deref()
                         && is_ssh_mux_error_stderr(&captured)
                     {
@@ -464,13 +549,17 @@ impl SimDriver {
                     }
                 }
                 Ok(Err(e)) => {
-                    *guard = None;
+                    if let Some(mut stale) = guard.take() {
+                        let _ = stale._child.start_kill();
+                    }
                     if attempt == 1 {
                         return Err(IosmuxError::Io(e));
                     }
                 }
                 Err(_) => {
-                    *guard = None;
+                    if let Some(mut stale) = guard.take() {
+                        let _ = stale._child.start_kill();
+                    }
                     return Err(IosmuxError::Timeout {
                         cmd: display_cmd.to_string(),
                         timeout_secs: timeout.as_secs(),
@@ -1687,6 +1776,11 @@ impl IosDriver for SimDriver {
         Ok(())
     }
 
+    async fn on_lease_released(&self, _owner: &str) -> Result<()> {
+        self.close_axe_serve().await;
+        Ok(())
+    }
+
     async fn park(&self) -> Result<()> {
         self.close_axe_serve().await;
         let udid = self.udid()?;
@@ -2410,5 +2504,102 @@ DYLD_CACHE_FILES=present
             .await;
         assert!(second.is_ok());
         assert_eq!(err_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    async fn spawn_mock_axe_pipe(drv: &SimDriver) -> u32 {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "while IFS= read -r _line; do :; done"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn mock pipe");
+        let pid = child.id().expect("child pid");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let generation = drv.axe_serve_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        drv.spawn_axe_serve_idle_reaper(generation, cancel_rx);
+        let mut guard = drv.axe_serve.lock().await;
+        *guard = Some(AxeServeChild {
+            _child: child,
+            stdin,
+            stdout,
+            stderr_tail: Arc::new(StdMutex::new(String::new())),
+            generation,
+            last_used: Instant::now(),
+            _reaper_cancel: Some(cancel_tx),
+        });
+        pid
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn on_lease_released_closes_and_reaps_axe_serve_child() {
+        let dcfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "sim-lease-close",
+            "driver": "sim",
+            "kind": "iphone_sim",
+            "udid": "UDID-LEASE-CLOSE"
+        }))
+        .unwrap();
+        let drv = SimDriver::new(dcfg, HostConfig::default())
+            .with_axe_serve_idle_timeout(Duration::from_secs(60));
+        let pid = spawn_mock_axe_pipe(&drv).await;
+        assert!(drv.axe_serve.lock().await.is_some());
+
+        drv.on_lease_released("iosmux-mcp:123:default")
+            .await
+            .expect("on_lease_released should succeed");
+        assert!(
+            drv.axe_serve.lock().await.is_none(),
+            "axe_serve child must be closed immediately on lease release"
+        );
+        // Verify child process was reaped and is no longer alive.
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "mock axe_serve child pid {pid} should be exited and reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_reaper_closes_axe_serve_after_timeout_and_respects_activity() {
+        let dcfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "sim-idle-reap",
+            "driver": "sim",
+            "kind": "iphone_sim",
+            "udid": "UDID-IDLE-REAP"
+        }))
+        .unwrap();
+        let drv = SimDriver::new(dcfg, HostConfig::default())
+            .with_axe_serve_idle_timeout(Duration::from_millis(120));
+        let pid = spawn_mock_axe_pipe(&drv).await;
+
+        // Touch `last_used` before timeout to confirm active pipes stay alive.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        {
+            let mut guard = drv.axe_serve.lock().await;
+            let proc = guard.as_mut().expect("pipe should still be alive");
+            proc.last_used = Instant::now();
+        }
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(
+            drv.axe_serve.lock().await.is_some(),
+            "recently used axe_serve pipe must not be reaped early"
+        );
+
+        // Now let it sit idle past the 120ms timeout.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            drv.axe_serve.lock().await.is_none(),
+            "idle axe_serve pipe must be reaped automatically after idle timeout"
+        );
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "reaped axe_serve child pid {pid} should no longer exist"
+        );
     }
 }

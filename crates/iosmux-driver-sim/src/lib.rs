@@ -77,6 +77,10 @@ const REMOTE_PATH_PREFIX: &str =
     "export PATH=\"$HOME/.local/bin:$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; ";
 const MAX_AXE_SERVE_STDERR_BYTES: usize = 4096;
 const SIM_HOST_HEALTH_CACHE_TTL: Duration = Duration::from_secs(3);
+/// Short negative cache TTL for failed/timed-out host health probes so sibling
+/// simulators on the same host share a failure immediately instead of cascading
+/// `N * 12s` SSH timeouts, while still auto-recovering cleanly after 2 seconds.
+const SIM_HOST_HEALTH_ERR_CACHE_TTL: Duration = Duration::from_secs(2);
 /// Idle TTL for persistent `axe serve` pipes (aligned with SSH `ControlPersist=120s`),
 /// preventing idle local `ssh` and remote `axe serve` daemons on `macbox` from leaking.
 const DEFAULT_AXE_SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -88,7 +92,48 @@ struct SimHostHealthCacheKey {
     target: String,
 }
 
-type SimHostHealthCacheEntry = Arc<Mutex<Option<(Instant, String)>>>;
+#[derive(Debug, Clone)]
+enum CachedSimHostProbeError {
+    Timeout { cmd: String, timeout_secs: u64 },
+    CommandFailed { cmd: String, stderr: String },
+    Other(String),
+}
+
+impl CachedSimHostProbeError {
+    fn from_error(err: &IosmuxError) -> Self {
+        match err {
+            IosmuxError::Timeout { cmd, timeout_secs } => Self::Timeout {
+                cmd: cmd.clone(),
+                timeout_secs: *timeout_secs,
+            },
+            IosmuxError::CommandFailed { cmd, stderr } => Self::CommandFailed {
+                cmd: cmd.clone(),
+                stderr: stderr.clone(),
+            },
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    fn to_error(&self) -> IosmuxError {
+        match self {
+            Self::Timeout { cmd, timeout_secs } => IosmuxError::Timeout {
+                cmd: cmd.clone(),
+                timeout_secs: *timeout_secs,
+            },
+            Self::CommandFailed { cmd, stderr } => IosmuxError::CommandFailed {
+                cmd: cmd.clone(),
+                stderr: stderr.clone(),
+            },
+            Self::Other(msg) => IosmuxError::CommandFailed {
+                cmd: "simctl health probe".into(),
+                stderr: msg.clone(),
+            },
+        }
+    }
+}
+
+type SimHostHealthCacheEntry =
+    Arc<Mutex<Option<(Instant, std::result::Result<String, CachedSimHostProbeError>)>>>;
 
 fn sim_host_health_cache_key(host: &HostConfig) -> SimHostHealthCacheKey {
     match host.transport {
@@ -124,6 +169,7 @@ async fn invalidate_sim_host_health_cache(host: &HostConfig) {
 async fn run_sim_host_health_probe_coalesced<F, Fut>(
     slot: &SimHostHealthCacheEntry,
     ttl: Duration,
+    err_ttl: Duration,
     probe_fn: F,
 ) -> Result<String>
 where
@@ -131,14 +177,28 @@ where
     Fut: std::future::Future<Output = Result<String>>,
 {
     let mut guard = slot.lock().await;
-    if let Some((ts, ref cached)) = *guard
-        && ts.elapsed() < ttl
-    {
-        return Ok(cached.clone());
+    if let Some((ts, ref cached)) = *guard {
+        let elapsed = ts.elapsed();
+        match cached {
+            Ok(val) if elapsed < ttl => return Ok(val.clone()),
+            Err(err) if !err_ttl.is_zero() && elapsed < err_ttl => return Err(err.to_error()),
+            _ => {}
+        }
     }
-    let out = probe_fn().await?;
-    *guard = Some((Instant::now(), out.clone()));
-    Ok(out)
+    match probe_fn().await {
+        Ok(out) => {
+            *guard = Some((Instant::now(), Ok(out.clone())));
+            Ok(out)
+        }
+        Err(err) => {
+            if !err_ttl.is_zero() {
+                *guard = Some((Instant::now(), Err(CachedSimHostProbeError::from_error(&err))));
+            } else {
+                *guard = None;
+            }
+            Err(err)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1210,15 +1270,20 @@ impl IosDriver for SimDriver {
             .cmd_timeout()
             .min(Duration::from_secs(HEALTH_CHECK_SHELL_TIMEOUT_SECS));
         let slot = sim_host_health_cache_slot(sim_host_health_cache_key(&self.host));
-        match run_sim_host_health_probe_coalesced(&slot, SIM_HOST_HEALTH_CACHE_TTL, || {
-            run_host_shell_with_ssh_timeout(
-                &self.host,
-                &probe,
-                health_timeout,
-                HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS,
-                Some("simctl health probe"),
-            )
-        })
+        match run_sim_host_health_probe_coalesced(
+            &slot,
+            SIM_HOST_HEALTH_CACHE_TTL,
+            SIM_HOST_HEALTH_ERR_CACHE_TTL,
+            || {
+                run_host_shell_with_ssh_timeout(
+                    &self.host,
+                    &probe,
+                    health_timeout,
+                    HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS,
+                    Some("simctl health probe"),
+                )
+            },
+        )
         .await
         {
             Ok(out) => {
@@ -2435,16 +2500,26 @@ DYLD_CACHE_FILES=present
         let c2 = Arc::clone(&invocations);
 
         let (r1, r2) = tokio::join!(
-            run_sim_host_health_probe_coalesced(&s1, Duration::from_secs(3), || async move {
-                c1.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                Ok(sample_raw.to_string())
-            }),
-            run_sim_host_health_probe_coalesced(&s2, Duration::from_secs(3), || async move {
-                c2.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                Ok(sample_raw.to_string())
-            })
+            run_sim_host_health_probe_coalesced(
+                &s1,
+                Duration::from_secs(3),
+                Duration::from_secs(2),
+                || async move {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    Ok(sample_raw.to_string())
+                }
+            ),
+            run_sim_host_health_probe_coalesced(
+                &s2,
+                Duration::from_secs(3),
+                Duration::from_secs(2),
+                || async move {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    Ok(sample_raw.to_string())
+                }
+            )
         );
 
         let raw1 = r1.unwrap();
@@ -2476,29 +2551,55 @@ DYLD_CACHE_FILES=present
         assert_eq!(st_iphone, HealthStatus::Ready);
         assert_eq!(st_ipad, HealthStatus::Parked);
 
-        // Errors must not poison the cache.
+        // Concurrent failing probes coalesce via short negative cache (no N * 12s cascade)
+        // and preserve the original error variant/message.
         let err_slot: SimHostHealthCacheEntry = Arc::new(Mutex::new(None));
         let err_calls = Arc::new(AtomicUsize::new(0));
+        let es1 = Arc::clone(&err_slot);
+        let es2 = Arc::clone(&err_slot);
         let ec1 = Arc::clone(&err_calls);
-        let first =
-            run_sim_host_health_probe_coalesced(&err_slot, Duration::from_secs(3), || async move {
+        let ec2 = Arc::clone(&err_calls);
+        let neg_ttl = Duration::from_millis(80);
+        let (e1, e2) = tokio::join!(
+            run_sim_host_health_probe_coalesced(&es1, Duration::from_secs(3), neg_ttl, || async move {
                 ec1.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Err(IosmuxError::Timeout {
+                    cmd: "simctl health probe".into(),
+                    timeout_secs: 12,
+                })
+            }),
+            run_sim_host_health_probe_coalesced(&es2, Duration::from_secs(3), neg_ttl, || async move {
+                ec2.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
                 Err(IosmuxError::Timeout {
                     cmd: "simctl health probe".into(),
                     timeout_secs: 12,
                 })
             })
-            .await;
-        assert!(first.is_err());
+        );
+        assert_eq!(
+            err_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent failing probes must share short negative cache instead of cascading timeouts"
+        );
+        assert!(matches!(e1, Err(IosmuxError::Timeout { timeout_secs: 12, .. })));
+        assert!(matches!(e2, Err(IosmuxError::Timeout { timeout_secs: 12, .. })));
 
-        let ec2 = Arc::clone(&err_calls);
-        let second =
-            run_sim_host_health_probe_coalesced(&err_slot, Duration::from_secs(3), || async move {
-                ec2.fetch_add(1, Ordering::SeqCst);
+        // Once the short negative TTL expires, the next probe retries cleanly (no permanent poisoning).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ec3 = Arc::clone(&err_calls);
+        let recovered = run_sim_host_health_probe_coalesced(
+            &err_slot,
+            Duration::from_secs(3),
+            neg_ttl,
+            || async move {
+                ec3.fetch_add(1, Ordering::SeqCst);
                 Ok(sample_raw.to_string())
-            })
-            .await;
-        assert!(second.is_ok());
+            },
+        )
+        .await;
+        assert!(recovered.is_ok());
         assert_eq!(err_calls.load(Ordering::SeqCst), 2);
     }
 

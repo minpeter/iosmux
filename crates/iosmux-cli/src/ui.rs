@@ -47,8 +47,8 @@ const MJPEG_MAX_CONSECUTIVE_ERRORS: usize = 5;
 const REQUEST_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_CACHE_FRESH_TTL: Duration = Duration::from_secs(12);
 const HEALTH_CACHE_STALE_TTL: Duration = Duration::from_secs(60);
-const ECOSYSTEM_CACHE_FRESH_TTL: Duration = Duration::from_secs(60);
-const ECOSYSTEM_CACHE_STALE_TTL: Duration = Duration::from_secs(300);
+const ECOSYSTEM_CACHE_FRESH_TTL: Duration = Duration::from_secs(300);
+const ECOSYSTEM_CACHE_STALE_TTL: Duration = Duration::from_secs(3600);
 const SLOW_REQUEST_LOG_THRESHOLD: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Default)]
@@ -582,38 +582,75 @@ async fn refresh_ecosystem_report_locked(state: &UiServerState, force: bool) -> 
     rep
 }
 
-async fn get_ecosystem_report(state: &Arc<UiServerState>, force: bool) -> EcosystemReport {
-    if !force {
-        let cached = {
-            let guard = state.ecosystem_cache.lock().await;
-            guard.as_ref().map(|(ts, rep)| (ts.elapsed(), rep.clone()))
-        };
-        if let Some((age, rep)) = cached {
-            if age < ECOSYSTEM_CACHE_FRESH_TTL {
-                return rep;
-            }
-            if age < ECOSYSTEM_CACHE_STALE_TTL {
-                let st = Arc::clone(state);
-                tokio::spawn(async move {
-                    if let Ok(_guard) = st.ecosystem_refresh_lock.try_lock() {
-                        let still_stale = {
-                            let cache = st.ecosystem_cache.lock().await;
-                            cache
-                                .as_ref()
-                                .is_none_or(|(ts, _)| ts.elapsed() >= ECOSYSTEM_CACHE_FRESH_TTL)
-                        };
-                        if still_stale {
-                            let fresh = probe_ecosystem_multi_host(&st.config.hosts).await;
-                            let mut cache = st.ecosystem_cache.lock().await;
-                            *cache = Some((Instant::now(), fresh));
-                        }
-                    }
-                });
-                return rep;
+enum CachedEcosystem {
+    Fresh(EcosystemReport),
+    Stale(EcosystemReport),
+    Miss,
+}
+
+async fn peek_ecosystem_cache(state: &UiServerState, force: bool) -> CachedEcosystem {
+    if force {
+        return CachedEcosystem::Miss;
+    }
+    let guard = state.ecosystem_cache.lock().await;
+    let Some((ts, ref rep)) = *guard else {
+        return CachedEcosystem::Miss;
+    };
+    let age = ts.elapsed();
+    if age < ECOSYSTEM_CACHE_FRESH_TTL {
+        CachedEcosystem::Fresh(rep.clone())
+    } else if age < ECOSYSTEM_CACHE_STALE_TTL {
+        CachedEcosystem::Stale(rep.clone())
+    } else {
+        CachedEcosystem::Miss
+    }
+}
+
+fn spawn_ecosystem_background_refresh(state: &Arc<UiServerState>) {
+    let st = Arc::clone(state);
+    tokio::spawn(async move {
+        if let Ok(_guard) = st.ecosystem_refresh_lock.try_lock() {
+            let still_stale = {
+                let cache = st.ecosystem_cache.lock().await;
+                cache
+                    .as_ref()
+                    .is_none_or(|(ts, _)| ts.elapsed() >= ECOSYSTEM_CACHE_FRESH_TTL)
+            };
+            if still_stale {
+                let fresh = probe_ecosystem_multi_host(&st.config.hosts).await;
+                let mut cache = st.ecosystem_cache.lock().await;
+                *cache = Some((Instant::now(), fresh));
             }
         }
+    });
+}
+
+async fn get_overview_health_and_ecosystem(
+    state: &Arc<UiServerState>,
+    force: bool,
+    with_eco: bool,
+) -> (Vec<HealthReport>, Option<EcosystemReport>) {
+    if !with_eco {
+        return (get_health_reports(state, force).await, None);
     }
-    refresh_ecosystem_report_locked(state, force).await
+
+    // Avoid firing SSH health probes and SSH ecosystem probes simultaneously against the
+    // same remote host (e.g. cold ControlMaster after idle timeout). Serve warm/SWR
+    // ecosystem snapshots immediately and run any ecosystem refresh *after* health_check
+    // finishes so it reuses the warm ControlMaster without causing 12s health timeouts.
+    match peek_ecosystem_cache(state, force).await {
+        CachedEcosystem::Fresh(rep) => (get_health_reports(state, force).await, Some(rep)),
+        CachedEcosystem::Stale(rep) => {
+            let health = get_health_reports(state, force).await;
+            spawn_ecosystem_background_refresh(state);
+            (health, Some(rep))
+        }
+        CachedEcosystem::Miss => {
+            let health = get_health_reports(state, force).await;
+            let eco = refresh_ecosystem_report_locked(state, force).await;
+            (health, Some(eco))
+        }
+    }
 }
 
 async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Vec<u8> {
@@ -637,15 +674,8 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
             let force = req.query.get("refresh").map(|v| v == "1").unwrap_or(false);
             let with_eco = req.query.get("ecosystem").map(|v| v == "1").unwrap_or(true);
 
-            let (health, ecosystem) = if with_eco {
-                let (h, e) = tokio::join!(
-                    get_health_reports(&state, force),
-                    get_ecosystem_report(&state, force)
-                );
-                (h, Some(e))
-            } else {
-                (get_health_reports(&state, force).await, None)
-            };
+            let (health, ecosystem) =
+                get_overview_health_and_ecosystem(&state, force, with_eco).await;
             let health_map: HashMap<String, &HealthReport> =
                 health.iter().map(|h| (h.device_id.clone(), h)).collect();
             let cached_dims = state.point_dims_cache.lock().await.clone();
@@ -1245,10 +1275,7 @@ pub async fn serve_mission_control_ui(
         let warmup = Arc::clone(&state);
         tokio::spawn(async move {
             let started = Instant::now();
-            let _ = tokio::join!(
-                get_health_reports(&warmup, false),
-                get_ecosystem_report(&warmup, false)
-            );
+            let _ = get_overview_health_and_ecosystem(&warmup, false, true).await;
             eprintln!(
                 "[iosmux-ui] initial cache warmup complete ({}ms)",
                 started.elapsed().as_millis()
@@ -3161,6 +3188,55 @@ mod tests {
         let forced = get_health_reports(&state, true).await;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(forced[0].summary, "probe #3");
+
+        // 4. Ecosystem cache uses long SWR window (300s fresh / 3600s stale) so a 15-minute
+        //    idle gap serves the stale snapshot immediately and refreshes in the background
+        //    after health probes complete rather than contending synchronously.
+        let seeded_eco = EcosystemReport {
+            total: 1,
+            installed_count: 1,
+            available_anywhere_count: 1,
+            probed_hosts: vec!["local".into(), "seeded".into()],
+            tools: vec![],
+        };
+        {
+            let mut eco_guard = state.ecosystem_cache.lock().await;
+            *eco_guard = Some((Instant::now() - Duration::from_secs(900), seeded_eco));
+        }
+        let swr_eco_started = Instant::now();
+        let (_, eco_opt) = get_overview_health_and_ecosystem(&state, false, true).await;
+        assert!(
+            swr_eco_started.elapsed() < Duration::from_millis(200),
+            "15-minute stale ecosystem snapshot must be served via SWR without blocking overview"
+        );
+        let eco = eco_opt.expect("ecosystem report should be included");
+        assert!(
+            eco.probed_hosts.iter().any(|h| h == "seeded"),
+            "expected seeded stale ecosystem snapshot immediately, got: {:?}",
+            eco.probed_hosts
+        );
+        let eco_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let refreshed_hosts = {
+                let guard = state.ecosystem_cache.lock().await;
+                guard.as_ref().map(|(_, r)| r.probed_hosts.clone())
+            };
+            if refreshed_hosts
+                .as_ref()
+                .is_some_and(|hosts| !hosts.iter().any(|h| h == "seeded"))
+                || Instant::now() >= eco_deadline
+            {
+                assert!(
+                    refreshed_hosts
+                        .as_ref()
+                        .is_some_and(|hosts| hosts.iter().any(|h| h == "local")
+                            && !hosts.iter().any(|h| h == "seeded")),
+                    "background SWR refresh should replace seeded ecosystem cache, got: {refreshed_hosts:?}"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[test]

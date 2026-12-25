@@ -709,19 +709,20 @@ pub async fn probe_ecosystem_multi_host(hosts: &HashMap<String, HostConfig>) -> 
             let control_dir = crate::shell::ensure_ssh_control_dir();
             let ssh_args =
                 crate::shell::build_ssh_multiplex_args(&control_dir, &valid_target, &script, 5);
-            let out = tokio::time::timeout(
+            let display_cmd = format!("ssh {valid_target} ecosystem probe");
+            let out = run_process_capture_with_timeout(
+                "ssh",
+                &ssh_args,
+                None,
+                None,
+                &display_cmd,
                 Duration::from_secs(8),
-                Command::new("ssh")
-                    .args(&ssh_args)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .stdin(Stdio::null())
-                    .output(),
+                8,
             )
             .await;
             let mut found: HashMap<String, String> = HashMap::new();
             let reachable = match out {
-                Ok(Ok(o)) if o.status.success() => {
+                Ok(o) if o.status.success() => {
                     for line in String::from_utf8_lossy(&o.stdout).lines() {
                         if let Some((bin, path)) = line.split_once('\t') {
                             let b = bin.trim();

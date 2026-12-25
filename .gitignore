@@ -12,3 +12,4 @@ node_modules/
 __pycache__/
 **/__pycache__/
 *.pyc
+.gestalt/

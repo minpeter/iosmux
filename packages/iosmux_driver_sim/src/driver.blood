@@ -158,6 +158,24 @@ pub fn store_sim_host_health_cache(
     }
 }
 
+/// Per-host single-flight mutex coalescing + short positive/negative TTL cache for
+/// simulator host health probes (matches Rust `run_sim_host_health_probe_coalesced`).
+pub fn run_sim_host_health_probe_coalesced(
+    cache_key: str,
+    ttl_ns: i64,
+    err_ttl_ns: i64,
+    probe_fn: () -> Result<str, iosmux.core.IosmuxError> from { probe_fn },
+) -> Result<str, iosmux.core.IosmuxError> needs { iosmux.sys.Native } {
+    let lock_slot = iosmux.sys.key_lock(cache_key)
+    defer iosmux.sys.key_unlock(lock_slot)
+    if lookup_sim_host_health_cache(cache_key, ttl_ns, err_ttl_ns) is .Some(cached) {
+        return cached
+    }
+    let fresh = probe_fn()
+    store_sim_host_health_cache(cache_key, err_ttl_ns, fresh)
+    fresh
+}
+
 pub struct AppLabelCache {
     pub fetched_at_ns: Option<i64>,
     pub by_label_lower: Map<str, str>,
@@ -1258,6 +1276,13 @@ pub fn SimDriver.health_check(
     let probe = "${REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; df -h / | tail -n 1; echo '---IOSMUX_SEP---'; $mem_probe; echo '---IOSMUX_SEP---'; $dyld_probe"
 
     let cache_key = sim_host_health_cache_key(d.host)
+    let base_to = d.cmd_timeout_secs()
+    let health_to = if base_to < iosmux.driver.sim.commands.HEALTH_CHECK_SHELL_TIMEOUT_SECS {
+        base_to
+    } else {
+        iosmux.driver.sim.commands.HEALTH_CHECK_SHELL_TIMEOUT_SECS
+    }
+    let lock_slot = iosmux.sys.key_lock(cache_key)
     let run_res: Result<str, iosmux.core.IosmuxError> = match lookup_sim_host_health_cache(
         cache_key,
         SIM_HOST_HEALTH_CACHE_TTL_NS,
@@ -1265,12 +1290,6 @@ pub fn SimDriver.health_check(
     ) {
         .Some(cached) => cached,
         .None => {
-            let base_to = d.cmd_timeout_secs()
-            let health_to = if base_to < iosmux.driver.sim.commands.HEALTH_CHECK_SHELL_TIMEOUT_SECS {
-                base_to
-            } else {
-                iosmux.driver.sim.commands.HEALTH_CHECK_SHELL_TIMEOUT_SECS
-            }
             let fresh: Result<str, iosmux.core.IosmuxError> = try {
                 .Ok(iosmux.driver.sim.commands.run_host_shell_with_ssh_timeout(
                     d.host,
@@ -1286,6 +1305,7 @@ pub fn SimDriver.health_check(
             fresh
         }
     }
+    iosmux.sys.key_unlock(lock_slot)
     match run_res {
         .Ok(out) => {
             let (status, summary, details) = iosmux.driver.sim.commands.parse_sim_health_probe(out, udid, d.cfg, d.host)

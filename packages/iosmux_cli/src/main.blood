@@ -21,7 +21,7 @@ priv fn write_err_quiet(s: str) needs { std.sys.Stdio } {
 
 priv fn dispatch_cli(
     cli: iosmux.cli.args.Cli,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } fails { iosmux.core.IosmuxError } {
     let json_mode = cli.json
 
     // Fast-path commands that never require loading an `iosmux.toml` config.
@@ -290,8 +290,8 @@ priv fn dispatch_cli(
     }
 }
 
-pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio } {
-    provide { iosmux.sys.Native } {
+pub fn main() needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio } {
+    provide { std.sys.Env.Snapshot, std.tasks.PoolTasks, iosmux.sys.Native } {
         std.sys.Process.ignore_sigpipe()
 
         let argv = std.os.args()

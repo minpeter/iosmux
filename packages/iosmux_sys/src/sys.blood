@@ -1,7 +1,7 @@
 namespace iosmux.sys
 
 /// Low-level audited C FFI bindings to POSIX, OpenSSL libcrypto, and libcurl.
-pub extern service Native {
+pub shareable extern service Native {
     fn getpid() -> i32 = "iosmux_getpid";
     fn getuid() -> u32 = "iosmux_getuid";
     fn geteuid() -> u32 = "iosmux_geteuid";
@@ -73,6 +73,9 @@ pub extern service Native {
     fn cache_get_copy(key: std.ffi.CStr, ttl_ns: i64, mut dst: [u8]) -> i64 = "iosmux_cache_get_copy";
     fn cache_put(key: std.ffi.CStr, val: [u8]) -> i32 = "iosmux_cache_put";
     fn cache_del(key: std.ffi.CStr) = "iosmux_cache_del";
+    fn key_lock(key: std.ffi.CStr) -> i32 = "iosmux_key_lock";
+    fn key_unlock(slot: i32) = "iosmux_key_unlock";
+    fn fd_poll_disconnect(fd: i32, timeout_ms: i32) -> i32 = "iosmux_fd_poll_disconnect";
 
     fn png_probe_rgb(data: [u8], mut out_dims: [u8]) -> i32 = "iosmux_png_probe_rgb";
     fn png_decode_rgb_into(data: [u8], mut out_rgb: [u8]) -> i32 = "iosmux_png_decode_rgb_into";
@@ -644,4 +647,28 @@ pub fn compare_rgb_inplace_native(
     )
     if rc != 0i32 { return .None }
     .Some(decode_compare_stats(stats_buf.view_of()))
+}
+
+/// Acquire a process-wide per-key single-flight mutex. Must be paired with `key_unlock(slot)`.
+pub fn key_lock(key: str) -> i32 needs { Native } {
+    provide { std.mem.Arena } {
+        try {
+            let cs = std.ffi.CStr.from_str(key)?
+            Native.key_lock(cs)
+        } catch {
+            std.Malformed { .. } => -1i32
+        }
+    }
+}
+
+/// Release a process-wide per-key single-flight mutex previously acquired via `key_lock`.
+pub fn key_unlock(slot: i32) needs { Native } {
+    if slot >= 0i32 {
+        Native.key_unlock(slot)
+    }
+}
+
+/// Poll raw socket `fd` for up to `timeout_ms`; returns `true` if the peer disconnected.
+pub fn fd_poll_disconnect(fd: i32, timeout_ms: i32) -> bool needs { Native } {
+    Native.fd_poll_disconnect(fd, timeout_ms) != 0i32
 }

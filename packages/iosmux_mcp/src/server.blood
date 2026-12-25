@@ -564,7 +564,7 @@ priv fn McpServer.invalidate_tool_cache(mut srv: McpServer) {
     srv.cached_tools_list_result_json = .None
 }
 
-priv fn McpServer.ensure_all_tool_defs_cached(mut srv: McpServer) {
+pub fn McpServer.ensure_all_tool_defs_cached(mut srv: McpServer) {
     if srv.cached_all_tool_defs.is_some() {
         return
     }
@@ -808,6 +808,55 @@ pub fn McpServer.notify_driver_lease_released(
     srv.drivers[idx] = move drv
 }
 
+/// Clone a lightweight per-worker `McpServer` seeded with a single `SessionState` snapshot
+/// (omitting heavy cached JSON tool schemas) so concurrent HTTP workers can execute tool calls
+/// and resource reads completely unlocked.
+pub fn McpServer.clone_for_worker(
+    srv: McpServer,
+    session_id: str,
+    st_opt: Option<iosmux.mcp.session.SessionState>,
+) -> McpServer {
+    let worker_sessions = iosmux.mcp.session.SessionRegistry.new()
+    worker_sessions.default_trajectory_root = srv.sessions.default_trajectory_root.clone()
+    if st_opt is .Some(st) {
+        worker_sessions.put_session(session_id, st.clone())
+    }
+    McpServer {
+        cfg: srv.cfg.clone(),
+        drivers: srv.drivers.clone(),
+        phase_mgr: srv.phase_mgr.clone(),
+        lease_mgr: srv.lease_mgr.clone(),
+        sessions: move worker_sessions,
+        tasks: iosmux.mcp.tasks.TaskRegistry.default(),
+        current_request_meta: .None,
+        profile: srv.profile,
+        enabled_groups: srv.enabled_groups.clone(),
+        record_path: srv.record_path.clone(),
+        trajectory_dir: srv.trajectory_dir.clone(),
+        default_device_id: srv.default_device_id.clone(),
+        cached_all_tool_defs: .None,
+        cached_all_tool_names: .None,
+        cached_all_tool_input_schemas: .None,
+        cached_tools_list_result_json: .None,
+    }
+}
+
+/// Release OS leases and notify drivers for a previously removed session report
+/// (safe to call outside the shared MCP state mutex).
+pub fn McpServer.finalize_session_release_io(
+    mut srv: McpServer,
+    rep: iosmux.mcp.session.SessionReleaseReport,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    for dev in rep.released_devices {
+        let _ = try {
+            let _ = srv.lease_mgr.release(dev, .Some(rep.owner.clone()), false)?
+        } catch {
+            _ => ()
+        }
+        srv.notify_driver_lease_released(dev, rep.owner)
+    }
+}
+
 pub fn McpServer.release_session(
     mut srv: McpServer,
     session_id: str,
@@ -888,18 +937,18 @@ priv fn json_i64_val(n: i64) -> std.json.Value {
     std.json.Value.Number { value: std.json.Number { text: s } }
 }
 
-priv fn is_valid_jsonrpc_id(v: std.json.Value) -> bool {
+pub fn is_valid_jsonrpc_id(v: std.json.Value) -> bool {
     match v {
         .Str { .. } | .Number { .. } => true,
         _ => false,
     }
 }
 
-priv fn is_notification_method(method: str) -> bool {
+pub fn is_notification_method(method: str) -> bool {
     method.starts_with("notifications/") || method == "initialized"
 }
 
-priv fn jsonrpc_ok_response(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+pub fn jsonrpc_ok_response(id: std.json.Value, result: std.json.Value) -> std.json.Value {
     let b = std.json.object()
     b.push("jsonrpc", iosmux.core.json_str("2.0"))
     b.push("id", id.clone())
@@ -957,14 +1006,14 @@ pub fn build_tool_call_result(
     res.finish()
 }
 
-priv fn tool_error_result_envelope(err_json_text: str, is_2026: bool) -> std.json.Value {
+pub fn tool_error_result_envelope(err_json_text: str, is_2026: bool) -> std.json.Value {
     let block = std.json.object()
     block.push("type", iosmux.core.json_str("text"))
     block.push("text", iosmux.core.json_str(err_json_text))
     build_tool_call_result([block.finish()], true, is_2026)
 }
 
-priv fn tool_ok_result_envelope(out: ToolOutput, is_2026: bool) -> std.json.Value {
+pub fn tool_ok_result_envelope(out: ToolOutput, is_2026: bool) -> std.json.Value {
     build_tool_call_result(out.content, false, is_2026)
 }
 
@@ -989,7 +1038,7 @@ priv fn append_jsonl_safe(path: str, line: str) needs { std.sys.Fs, iosmux.sys.N
     let _ = iosmux.sys.close_raw(fd)
 }
 
-priv fn McpServer.record_tool_invocation(
+pub fn McpServer.record_tool_invocation(
     srv: McpServer,
     session_id: str,
     tool_name: str,
@@ -1084,7 +1133,7 @@ pub fn McpServer.validate_tool_call(
     }
 }
 
-priv fn McpServer.execute_validated_tool_call(
+pub fn McpServer.execute_validated_tool_call(
     mut srv: McpServer,
     session_id: str,
     name: str,

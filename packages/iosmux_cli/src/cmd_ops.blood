@@ -3354,7 +3354,7 @@ pub fn cmd_ui(
     bearer_token_env: Option<str>,
     allow_insecure_remote: bool,
     allowed_hosts: Vec<str>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } fails { iosmux.core.IosmuxError } {
     let merged_hosts = allowed_hosts.clone()
     if std.sys.Env.var("IOSMUX_UI_ALLOWED_HOSTS") is .Some(env_hosts) {
         for part in env_hosts.split(",") {
@@ -3383,7 +3383,7 @@ pub fn cmd_ui(
 pub fn cmd_mcp(
     cfg: iosmux.core.IosmuxConfig,
     args: iosmux.cli.args.McpArgs,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } fails { iosmux.core.IosmuxError } {
     let parsed_profile = iosmux.mcp.McpProfile.parse(args.profile)?
     let drivers = iosmux.cli.drivers.build_drivers(cfg, false)?
     let srv = iosmux.mcp.McpServer.new(cfg, drivers)

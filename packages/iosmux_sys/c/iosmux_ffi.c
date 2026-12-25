@@ -17,6 +17,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <poll.h>
+#include <pthread.h>
 
 #ifdef __linux__
 #include <linux/futex.h>
@@ -500,6 +501,12 @@ static size_t buf_write_cb(const void *ptr, size_t size, size_t nmemb, void *use
     return add;
 }
 
+static pthread_once_t g_curl_init_once = PTHREAD_ONCE_INIT;
+
+static void iosmux_curl_global_init_fn(void) {
+    (void)curl_global_init(CURL_GLOBAL_DEFAULT);
+}
+
 uint64_t iosmux_http_exec(
     const char *method,
     const char *url,
@@ -518,6 +525,8 @@ uint64_t iosmux_http_exec(
         return (uint64_t)(uintptr_t)r;
     }
 
+    (void)pthread_once(&g_curl_init_once, iosmux_curl_global_init_fn);
+
     CURL *curl = curl_easy_init();
     if (!curl) {
         r->curl_code = -1;
@@ -530,6 +539,7 @@ uint64_t iosmux_http_exec(
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, follow_redirects ? 1L : 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(curl, CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
     if (connect_timeout_ms > 0) {
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, (long)connect_timeout_ms);
     }
@@ -670,6 +680,7 @@ typedef struct {
 } IosmuxCacheSlot;
 
 static IosmuxCacheSlot g_cache_slots[IOSMUX_CACHE_SLOTS];
+static pthread_mutex_t g_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 
 int64_t iosmux_stat_mtime_ns(const char *path) {
     if (!path) return -1;
@@ -689,7 +700,7 @@ int64_t iosmux_stat_size(const char *path) {
     return (int64_t)st.st_size;
 }
 
-static int find_cache_slot(const char *key) {
+static int find_cache_slot_locked(const char *key) {
     if (!key) return -1;
     for (int i = 0; i < IOSMUX_CACHE_SLOTS; i++) {
         if (g_cache_slots[i].in_use && g_cache_slots[i].key && strcmp(g_cache_slots[i].key, key) == 0) {
@@ -700,23 +711,35 @@ static int find_cache_slot(const char *key) {
 }
 
 int64_t iosmux_cache_get_len(const char *key, int64_t ttl_ns) {
-    int idx = find_cache_slot(key);
-    if (idx < 0) return -1;
+    pthread_mutex_lock(&g_cache_mu);
+    int idx = find_cache_slot_locked(key);
+    if (idx < 0) {
+        pthread_mutex_unlock(&g_cache_mu);
+        return -1;
+    }
     if (ttl_ns > 0) {
         int64_t now = iosmux_clock_monotonic_ns();
         if (now < g_cache_slots[idx].stored_ns || (now - g_cache_slots[idx].stored_ns) >= ttl_ns) {
+            pthread_mutex_unlock(&g_cache_mu);
             return -1;
         }
     }
-    return (int64_t)g_cache_slots[idx].val_len;
+    int64_t res = (int64_t)g_cache_slots[idx].val_len;
+    pthread_mutex_unlock(&g_cache_mu);
+    return res;
 }
 
 int64_t iosmux_cache_get_copy(const char *key, int64_t ttl_ns, uint8_t *dst, size_t dst_len) {
-    int idx = find_cache_slot(key);
-    if (idx < 0) return -1;
+    pthread_mutex_lock(&g_cache_mu);
+    int idx = find_cache_slot_locked(key);
+    if (idx < 0) {
+        pthread_mutex_unlock(&g_cache_mu);
+        return -1;
+    }
     if (ttl_ns > 0) {
         int64_t now = iosmux_clock_monotonic_ns();
         if (now < g_cache_slots[idx].stored_ns || (now - g_cache_slots[idx].stored_ns) >= ttl_ns) {
+            pthread_mutex_unlock(&g_cache_mu);
             return -1;
         }
     }
@@ -725,12 +748,25 @@ int64_t iosmux_cache_get_copy(const char *key, int64_t ttl_ns, uint8_t *dst, siz
     if (n > 0 && dst && g_cache_slots[idx].val) {
         memcpy(dst, g_cache_slots[idx].val, n);
     }
+    pthread_mutex_unlock(&g_cache_mu);
     return (int64_t)n;
 }
 
 int32_t iosmux_cache_put(const char *key, const uint8_t *val, size_t val_len) {
     if (!key) return -1;
-    int idx = find_cache_slot(key);
+    char *kdup = strdup(key);
+    if (!kdup) return -1;
+    char *vdup = NULL;
+    if (val_len > 0) {
+        vdup = (char *)malloc(val_len);
+        if (!vdup) {
+            free(kdup);
+            return -1;
+        }
+        memcpy(vdup, val, val_len);
+    }
+    pthread_mutex_lock(&g_cache_mu);
+    int idx = find_cache_slot_locked(key);
     if (idx < 0) {
         for (int i = 0; i < IOSMUX_CACHE_SLOTS; i++) {
             if (!g_cache_slots[i].in_use) {
@@ -749,17 +785,6 @@ int32_t iosmux_cache_put(const char *key, const uint8_t *val, size_t val_len) {
         }
         idx = oldest;
     }
-    char *kdup = strdup(key);
-    if (!kdup) return -1;
-    char *vdup = NULL;
-    if (val_len > 0) {
-        vdup = (char *)malloc(val_len);
-        if (!vdup) {
-            free(kdup);
-            return -1;
-        }
-        memcpy(vdup, val, val_len);
-    }
     free(g_cache_slots[idx].key);
     free(g_cache_slots[idx].val);
     g_cache_slots[idx].key = kdup;
@@ -767,19 +792,116 @@ int32_t iosmux_cache_put(const char *key, const uint8_t *val, size_t val_len) {
     g_cache_slots[idx].val_len = val_len;
     g_cache_slots[idx].stored_ns = iosmux_clock_monotonic_ns();
     g_cache_slots[idx].in_use = 1;
+    pthread_mutex_unlock(&g_cache_mu);
     return 0;
 }
 
 void iosmux_cache_del(const char *key) {
-    int idx = find_cache_slot(key);
-    if (idx < 0) return;
-    free(g_cache_slots[idx].key);
-    free(g_cache_slots[idx].val);
-    g_cache_slots[idx].key = NULL;
-    g_cache_slots[idx].val = NULL;
-    g_cache_slots[idx].val_len = 0;
-    g_cache_slots[idx].stored_ns = 0;
-    g_cache_slots[idx].in_use = 0;
+    pthread_mutex_lock(&g_cache_mu);
+    int idx = find_cache_slot_locked(key);
+    if (idx >= 0) {
+        free(g_cache_slots[idx].key);
+        free(g_cache_slots[idx].val);
+        g_cache_slots[idx].key = NULL;
+        g_cache_slots[idx].val = NULL;
+        g_cache_slots[idx].val_len = 0;
+        g_cache_slots[idx].stored_ns = 0;
+        g_cache_slots[idx].in_use = 0;
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+}
+
+/* =========================================================================
+ * Per-Key Single-Flight Mutexes & Non-Blocking Socket Disconnect Poll
+ * ========================================================================= */
+
+#define IOSMUX_KEY_LOCK_SLOTS 64
+
+typedef struct {
+    char *key;
+    pthread_mutex_t mu;
+    int32_t in_use;
+} IosmuxKeyLockSlot;
+
+static pthread_mutex_t g_key_lock_table_mu = PTHREAD_MUTEX_INITIALIZER;
+static IosmuxKeyLockSlot g_key_locks[IOSMUX_KEY_LOCK_SLOTS];
+static pthread_once_t g_key_locks_once = PTHREAD_ONCE_INIT;
+
+static void iosmux_key_locks_init_fn(void) {
+    for (int i = 0; i < IOSMUX_KEY_LOCK_SLOTS; i++) {
+        pthread_mutex_init(&g_key_locks[i].mu, NULL);
+        g_key_locks[i].key = NULL;
+        g_key_locks[i].in_use = 0;
+    }
+}
+
+static uint32_t iosmux_fnv1a_32(const char *s) {
+    uint32_t h = 2166136261u;
+    while (s && *s) {
+        h ^= (uint8_t)*s++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+int32_t iosmux_key_lock(const char *key) {
+    if (!key) return -1;
+    (void)pthread_once(&g_key_locks_once, iosmux_key_locks_init_fn);
+    pthread_mutex_lock(&g_key_lock_table_mu);
+    int slot = -1;
+    for (int i = 0; i < IOSMUX_KEY_LOCK_SLOTS; i++) {
+        if (g_key_locks[i].in_use && g_key_locks[i].key && strcmp(g_key_locks[i].key, key) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < IOSMUX_KEY_LOCK_SLOTS; i++) {
+            if (!g_key_locks[i].in_use) {
+                char *dup = strdup(key);
+                if (dup) {
+                    g_key_locks[i].key = dup;
+                    g_key_locks[i].in_use = 1;
+                    slot = i;
+                }
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        slot = (int)(iosmux_fnv1a_32(key) % IOSMUX_KEY_LOCK_SLOTS);
+    }
+    pthread_mutex_unlock(&g_key_lock_table_mu);
+    pthread_mutex_lock(&g_key_locks[slot].mu);
+    return (int32_t)slot;
+}
+
+void iosmux_key_unlock(int32_t slot) {
+    if (slot < 0 || slot >= IOSMUX_KEY_LOCK_SLOTS) return;
+    pthread_mutex_unlock(&g_key_locks[slot].mu);
+}
+
+/* Wait up to timeout_ms for either client disconnect (returns 1) or timeout (returns 0). */
+int32_t iosmux_fd_poll_disconnect(int32_t fd, int32_t timeout_ms) {
+    if (fd < 0) return 1;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, timeout_ms < 0 ? 0 : timeout_ms);
+    if (rc == 0) return 0;
+    if (rc < 0) {
+        if (errno == EINTR) return 0;
+        return 1;
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return 1;
+    if (pfd.revents & POLLIN) {
+        uint8_t drain[64];
+        ssize_t n = recv(fd, drain, sizeof(drain), MSG_DONTWAIT);
+        if (n == 0) return 1;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 1;
+    }
+    return 0;
 }
 
 /* =========================================================================

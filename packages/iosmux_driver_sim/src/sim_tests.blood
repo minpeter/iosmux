@@ -1674,3 +1674,102 @@ test "sim host health negative cache coalesces timeout errors and recovers after
         iosmux.driver.sim.invalidate_sim_host_health_cache(host)
     }
 }
+
+priv fn sf_probe_ok_worker(
+    cache_key: str,
+    move counter: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Result<str, iosmux.core.IosmuxError> needs { iosmux.sys.Native } {
+    defer std.sync.Shared.release_atomic(move counter)
+    iosmux.driver.sim.run_sim_host_health_probe_coalesced(
+        cache_key,
+        iosmux.driver.sim.SIM_HOST_HEALTH_CACHE_TTL_NS,
+        iosmux.driver.sim.SIM_HOST_HEALTH_ERR_CACHE_TTL_NS,
+        { =>
+            let _ = std.sync.Shared.with(counter, { a => std.sync.Atomic.fetch_add(a, 1u64, .SeqCst) })
+            iosmux.sys.sleep_ms(40u64)
+            .Ok("coalesced-ok")
+        },
+    )
+}
+
+priv fn sf_probe_timeout_worker(
+    cache_key: str,
+    neg_ttl_ns: i64,
+    move counter: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Result<str, iosmux.core.IosmuxError> needs { iosmux.sys.Native } {
+    defer std.sync.Shared.release_atomic(move counter)
+    iosmux.driver.sim.run_sim_host_health_probe_coalesced(
+        cache_key,
+        iosmux.driver.sim.SIM_HOST_HEALTH_CACHE_TTL_NS,
+        neg_ttl_ns,
+        { =>
+            let _ = std.sync.Shared.with(counter, { a => std.sync.Atomic.fetch_add(a, 1u64, .SeqCst) })
+            iosmux.sys.sleep_ms(35u64)
+            .Err(iosmux.core.IosmuxError.Timeout {
+                cmd: "simctl health probe",
+                timeout_secs: 12u64,
+            })
+        },
+    )
+}
+
+test "sim host health single-flight mutex coalesces concurrent ok and timeout probes" {
+    provide { iosmux.sys.Native, std.tasks.PoolTasks } {
+        let host_ok = iosmux.core.HostConfig {
+            transport: .Ssh,
+            ssh_target: .Some("macbox-sf-ok"),
+        }
+        let key_ok = iosmux.driver.sim.sim_host_health_cache_key(host_ok)
+        iosmux.driver.sim.invalidate_sim_host_health_cache(host_ok)
+
+        let ok_calls = std.sync.Shared.new_atomic<u64>(0u64)
+        let (r1, r2) = scope {
+            let t1 = fork { sf_probe_ok_worker(key_ok.clone(), std.sync.Shared.share(ok_calls)) }
+            let t2 = fork { sf_probe_ok_worker(key_ok.clone(), std.sync.Shared.share(ok_calls)) }
+            (std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2))
+        }
+        let ok_count = std.sync.Shared.with(ok_calls, { a => std.sync.Atomic.load(a, .SeqCst) })
+        std.sync.Shared.release_atomic(move ok_calls)
+        assert ok_count == 1u64
+        assert (match r1 { .Ok(v) => v == "coalesced-ok", _ => false })
+        assert (match r2 { .Ok(v) => v == "coalesced-ok", _ => false })
+        iosmux.driver.sim.invalidate_sim_host_health_cache(host_ok)
+
+        // Concurrent failing probes coalesce into 1 invocation and preserve Timeout(12s)
+        let host_err = iosmux.core.HostConfig {
+            transport: .Ssh,
+            ssh_target: .Some("macbox-sf-err"),
+        }
+        let key_err = iosmux.driver.sim.sim_host_health_cache_key(host_err)
+        iosmux.driver.sim.invalidate_sim_host_health_cache(host_err)
+        let neg_ttl_ns: i64 = 120_000_000i64
+
+        let err_calls = std.sync.Shared.new_atomic<u64>(0u64)
+        let (e1, e2) = scope {
+            let t1 = fork { sf_probe_timeout_worker(key_err.clone(), neg_ttl_ns, std.sync.Shared.share(err_calls)) }
+            let t2 = fork { sf_probe_timeout_worker(key_err.clone(), neg_ttl_ns, std.sync.Shared.share(err_calls)) }
+            (std.tasks.Task.join_ok(move t1), std.tasks.Task.join_ok(move t2))
+        }
+        let err_count = std.sync.Shared.with(err_calls, { a => std.sync.Atomic.load(a, .SeqCst) })
+        assert err_count == 1u64
+        assert (match e1 { .Err(.Timeout { timeout_secs: 12u64, .. }) => true, _ => false })
+        assert (match e2 { .Err(.Timeout { timeout_secs: 12u64, .. }) => true, _ => false })
+
+        // After short negative TTL expires, next probe executes cleanly without poisoning.
+        iosmux.sys.sleep_ms(150u64)
+        let recovered = iosmux.driver.sim.run_sim_host_health_probe_coalesced(
+            key_err,
+            iosmux.driver.sim.SIM_HOST_HEALTH_CACHE_TTL_NS,
+            neg_ttl_ns,
+            { =>
+                let _ = std.sync.Shared.with(err_calls, { a => std.sync.Atomic.fetch_add(a, 1u64, .SeqCst) })
+                .Ok("recovered")
+            },
+        )
+        let total_err_calls = std.sync.Shared.with(err_calls, { a => std.sync.Atomic.load(a, .SeqCst) })
+        std.sync.Shared.release_atomic(move err_calls)
+        assert (match recovered { .Ok(v) => v == "recovered", _ => false })
+        assert total_err_calls == 2u64
+        iosmux.driver.sim.invalidate_sim_host_health_cache(host_err)
+    }
+}

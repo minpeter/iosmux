@@ -377,6 +377,45 @@ pub fn SessionRegistry.get_session(r: SessionRegistry, session_id: str) -> Optio
     r.sessions.lookup(session_id)
 }
 
+/// Insert or replace a session state directly (used when seeding a worker-local registry).
+pub fn SessionRegistry.put_session(
+    mut r: SessionRegistry,
+    session_id: str,
+    move st: SessionState,
+) {
+    r.sessions.insert(session_id.clone(), move st)
+}
+
+/// Merge mutable per-session updates produced by an unlocked concurrent worker back into the
+/// shared registry without clobbering concurrent `in_flight_requests`, `closing`, or `finalized`.
+pub fn SessionRegistry.merge_worker_session(
+    mut r: SessionRegistry,
+    st: SessionState,
+) {
+    let sid = st.session_id.clone()
+    let .Some(existing) = r.sessions.remove(sid) else { return }
+    if existing.closing || existing.finalized {
+        r.sessions.insert(sid, move existing)
+        return
+    }
+    existing.device_id = st.device_id.clone()
+    existing.bundle_id = st.bundle_id.clone()
+    existing.record_path = st.record_path.clone()
+    existing.trajectory_enabled = st.trajectory_enabled
+    existing.trajectory_dir = st.trajectory_dir.clone()
+    existing.last_snapshots = st.last_snapshots.clone()
+    existing.fencing_tokens = st.fencing_tokens.clone()
+    existing.leased_devices = st.leased_devices.clone()
+    existing.ephemeral_clones = st.ephemeral_clones.clone()
+    existing.protocol_version = st.protocol_version.clone()
+    existing.client_capabilities = st.client_capabilities.clone()
+    existing.log_level = st.log_level.clone()
+    if st.last_active_at_ns > existing.last_active_at_ns {
+        existing.last_active_at_ns = st.last_active_at_ns
+    }
+    r.sessions.insert(sid, move existing)
+}
+
 pub fn SessionRegistry.active_session_count(r: SessionRegistry) -> u64 {
     r.sessions.len()
 }

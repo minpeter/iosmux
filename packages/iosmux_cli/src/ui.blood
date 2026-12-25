@@ -4,7 +4,9 @@ namespace iosmux.cli.ui
 //
 // Wires `iosmux.cli.ui_assets` (dark-mode SPA HTML, HTTP/1.1 parser & serializer,
 // SSE framing, Host/Origin/Content-Type/Bearer security middleware, and overview
-// JSON builders) to a live `std.sys.Net` TCP listener.
+// JSON builders) to a multi-threaded `std.tasks.PoolTasks` worker pool over
+// `std.sys.Net` so MJPEG live streams, `/api/overview`, `/tap`, `/ax`, and
+// background SWR cache refreshes never block one another.
 
 pub const HEALTH_CACHE_FRESH_TTL_NS: i64 = 12_000_000_000i64
 pub const HEALTH_CACHE_STALE_TTL_NS: i64 = 60_000_000_000i64
@@ -15,23 +17,63 @@ const SCREEN_MAX_DIM: u32 = 720u32
 const SCREEN_JPEG_QUALITY: u32 = 78u32
 const RECV_CHUNK_BYTES: u64 = 8192u64
 
+/// Concurrent HTTP/MJPEG connection worker pool size (accommodates 8 simultaneous
+/// MJPEG streams plus 24 concurrent API/overview/tap/ax/SSE requests without blocking).
+const UI_WORKER_POOL_SIZE: u64 = 32u64
+/// Maximum parallel health probe tasks fanned out across devices.
+const HEALTH_FANOUT_MAX_CONCURRENCY: u64 = 8u64
+
+const BG_CMD_WARMUP: u8 = 1u8
+const BG_CMD_ECO_REFRESH: u8 = 2u8
+const BG_CMD_HEALTH_REFRESH: u8 = 3u8
+
 pub enum CachedEcosystem {
     Fresh { report: iosmux.core.ecosystem.EcosystemReport },
     Stale { report: iosmux.core.ecosystem.EcosystemReport },
     Miss,
 }
 
-priv struct UiState {
+priv enum CachedHealth {
+    Fresh { reports: Vec<iosmux.core.HealthReport> },
+    Stale { reports: Vec<iosmux.core.HealthReport> },
+    Miss,
+}
+
+priv struct HealthCacheSlot {
+    ts_ns: Option<i64> = .None,
+    reports: Vec<iosmux.core.HealthReport> = [],
+}
+
+priv struct EcosystemCacheSlot {
+    ts_ns: Option<i64> = .None,
+    report: Option<iosmux.core.ecosystem.EcosystemReport> = .None,
+}
+
+priv struct UiWorkerCtx {
     config: iosmux.core.IosmuxConfig,
-    drivers: Vec<iosmux.drivers.Driver>,
     phase_manager: iosmux.core.phase_lock.HostPhaseManager,
     policy: iosmux.cli.ui_assets.UiSecurityPolicy,
-    health_cache_ns: Option<i64> = .None,
-    health_cache: Vec<iosmux.core.HealthReport> = [],
-    ecosystem_cache_ns: Option<i64> = .None,
-    ecosystem_cache: Option<iosmux.core.ecosystem.EcosystemReport> = .None,
-    ecosystem_refresh_pending: bool = false,
-    point_dims_cache: Map<str, (f32, f32)> = Map.new<str, (f32, f32)>(),
+    drivers: std.sync.Shared<std.sync.Mutex<Vec<iosmux.drivers.Driver>>>,
+    health_cache: std.sync.Shared<std.sync.Mutex<HealthCacheSlot>>,
+    health_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+    ecosystem_cache: std.sync.Shared<std.sync.Mutex<EcosystemCacheSlot>>,
+    ecosystem_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+    point_dims_cache: std.sync.Shared<std.sync.Mutex<Map<str, (f32, f32)>>>,
+    mjpeg_stream_slots: std.sync.Shared<std.sync.Semaphore>,
+    conn_slots: std.sync.Shared<std.sync.Semaphore>,
+    bg_sink: std.sync.Sink<u8>,
+}
+
+priv fn release_ui_worker_ctx(move ctx: UiWorkerCtx) {
+    std.sync.Shared.release_mutex(move ctx.drivers)
+    std.sync.Shared.release_mutex(move ctx.health_cache)
+    std.sync.Shared.release_mutex(move ctx.health_refresh_lock)
+    std.sync.Shared.release_mutex(move ctx.ecosystem_cache)
+    std.sync.Shared.release_mutex(move ctx.ecosystem_refresh_lock)
+    std.sync.Shared.release_mutex(move ctx.point_dims_cache)
+    std.sync.Shared.release(move ctx.mjpeg_stream_slots)
+    std.sync.Shared.release(move ctx.conn_slots)
+    std.sync.Sink.release(move ctx.bg_sink)
 }
 
 priv fn to_json_value<T: std.Json>(item: T) -> std.json.Value {
@@ -114,33 +156,142 @@ priv fn query_flag_default_true(query: Map<str, str>, key: str) -> bool {
     }
 }
 
-priv fn find_driver_index(drivers: Vec<iosmux.drivers.Driver>, dev_id: str) -> Option<u64> {
-    for i in 0u64..drivers.len() {
-        if drivers[i].id() == dev_id {
-            return .Some(i)
+priv fn clone_driver_by_id(
+    drivers: std.sync.Shared<std.sync.Mutex<Vec<iosmux.drivers.Driver>>>,
+    dev_id: str,
+) -> Option<iosmux.drivers.Driver> {
+    std.sync.Shared.with_mutex(drivers, { mut ds =>
+        for i in 0u64..ds.len() {
+            if ds[i].id() == dev_id {
+                return .Some(ds[i].clone())
+            }
         }
+        .None
+    })
+}
+
+priv fn probe_driver_health_at(
+    move drivers: std.sync.Shared<std.sync.Mutex<Vec<iosmux.drivers.Driver>>>,
+    idx: u64,
+) -> iosmux.core.HealthReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    defer std.sync.Shared.release_mutex(move drivers)
+    let drv_opt: Option<iosmux.drivers.Driver> = std.sync.Shared.with_mutex(drivers, { mut ds =>
+        if idx < ds.len() {
+            .Some(ds[idx].clone())
+        } else {
+            .None
+        }
+    })
+    let .Some(drv) = drv_opt else {
+        return iosmux.core.HealthReport.unavailable("unknown", .IphoneSim, "driver index out of range")
     }
-    .None
+    let dev_id = drv.id()
+    let dev_kind = drv.kind()
+    try {
+        drv.health_check()?
+    } catch {
+        e => iosmux.core.HealthReport.unavailable(dev_id, dev_kind, e.to_string())
+    }
+}
+
+/// Fan out `health_check()` across all configured devices in parallel (bounded by
+/// `HEALTH_FANOUT_MAX_CONCURRENCY`), preserving configured device order. Sibling
+/// simulators on the same host coalesce through `SimDriver`'s single-flight mutex + TTL cache.
+priv fn run_health_probes_parallel(
+    drivers: std.sync.Shared<std.sync.Mutex<Vec<iosmux.drivers.Driver>>>,
+) -> Vec<iosmux.core.HealthReport> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native, std.tasks.Tasks } {
+    let n: u64 = std.sync.Shared.with_mutex(drivers, { mut ds => ds.len() })
+    if n == 0u64 {
+        return []
+    }
+    if n == 1u64 {
+        return [probe_driver_health_at(std.sync.Shared.share(drivers), 0u64)]
+    }
+    let out: Vec<iosmux.core.HealthReport> = Vec.with_capacity<iosmux.core.HealthReport>(n)
+    let start: u64 = 0u64
+    while start < n {
+        let end = if start + HEALTH_FANOUT_MAX_CONCURRENCY < n {
+            start + HEALTH_FANOUT_MAX_CONCURRENCY
+        } else {
+            n
+        }
+        scope {
+            let batch = Vec.new_linear<std.tasks.Task<iosmux.core.HealthReport, std.tasks.NoError>>()
+            for idx in start..end {
+                let t = fork {
+                    probe_driver_health_at(std.sync.Shared.share(drivers), idx)
+                }
+                batch.push_linear(move t)
+            }
+            batch.drain_with({ move t =>
+                out.push(std.tasks.Task.join_ok(move t))
+            })
+        }
+        start = end
+    }
+    out
+}
+
+priv fn peek_health_cache(
+    health_cache: std.sync.Shared<std.sync.Mutex<HealthCacheSlot>>,
+    now_ns: i64,
+    force_refresh: bool,
+) -> CachedHealth {
+    if force_refresh {
+        return .Miss
+    }
+    std.sync.Shared.with_mutex(health_cache, { mut slot =>
+        if slot.reports.is_empty() {
+            return .Miss
+        }
+        let .Some(ts) = slot.ts_ns else {
+            return .Miss
+        }
+        let age = now_ns - ts
+        if age < HEALTH_CACHE_FRESH_TTL_NS {
+            .Fresh { reports: slot.reports.clone() }
+        } else if age < HEALTH_CACHE_STALE_TTL_NS {
+            .Stale { reports: slot.reports.clone() }
+        } else {
+            .Miss
+        }
+    })
+}
+
+priv fn refresh_health_reports_locked(
+    ctx: UiWorkerCtx,
+    force_refresh: bool,
+) -> Vec<iosmux.core.HealthReport> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native, std.tasks.Tasks } {
+    std.sync.Shared.with_mutex(ctx.health_refresh_lock, { mut _guard =>
+        if !force_refresh {
+            let now_check = iosmux.sys.now_monotonic_ns()
+            if peek_health_cache(ctx.health_cache, now_check, false) is .Fresh { reports } {
+                return reports
+            }
+        }
+        let fresh = run_health_probes_parallel(ctx.drivers)
+        let now_done = iosmux.sys.now_monotonic_ns()
+        std.sync.Shared.with_mutex(ctx.health_cache, { mut slot =>
+            slot.reports = fresh.clone()
+            slot.ts_ns = .Some(now_done)
+        })
+        fresh
+    })
 }
 
 priv fn cached_health_reports(
-    mut state: UiState,
+    ctx: UiWorkerCtx,
     force_refresh: bool,
-) -> Vec<iosmux.core.HealthReport> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+) -> Vec<iosmux.core.HealthReport> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native, std.tasks.Tasks } {
     let now = iosmux.sys.now_monotonic_ns()
-    if !force_refresh {
-        if state.health_cache_ns is .Some(ts) {
-            if now - ts < HEALTH_CACHE_FRESH_TTL_NS && !state.health_cache.is_empty() {
-                return state.health_cache.clone()
-            }
+    match peek_health_cache(ctx.health_cache, now, force_refresh) {
+        .Fresh { reports } => reports,
+        .Stale { reports } => {
+            let _ = std.sync.Sink.try_send(ctx.bg_sink, BG_CMD_HEALTH_REFRESH)
+            reports
         }
+        .Miss => refresh_health_reports_locked(ctx, force_refresh),
     }
-    let drvs = state.drivers.clone()
-    let reports = iosmux.cli.drivers.run_doctor_reports(mut drvs)
-    state.drivers = drvs
-    state.health_cache = reports.clone()
-    state.health_cache_ns = .Some(now)
-    reports
 }
 
 pub fn classify_ecosystem_cache_age(
@@ -168,63 +319,88 @@ pub fn classify_ecosystem_cache_age(
     }
 }
 
-priv fn refresh_ecosystem_cache_now(
-    mut state: UiState,
+priv fn peek_ecosystem_cache(
+    ecosystem_cache: std.sync.Shared<std.sync.Mutex<EcosystemCacheSlot>>,
+    now_ns: i64,
+    force_refresh: bool,
+) -> CachedEcosystem {
+    if force_refresh {
+        return .Miss
+    }
+    std.sync.Shared.with_mutex(ecosystem_cache, { mut slot =>
+        classify_ecosystem_cache_age(slot.ts_ns, slot.report, now_ns, false)
+    })
+}
+
+priv fn refresh_ecosystem_report_locked(
+    ctx: UiWorkerCtx,
+    force_refresh: bool,
 ) -> iosmux.core.ecosystem.EcosystemReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
-    let probed = iosmux.core.ecosystem.probe_ecosystem_multi_host(state.config.hosts)
-    state.ecosystem_cache = .Some(probed.clone())
-    state.ecosystem_cache_ns = .Some(iosmux.sys.now_monotonic_ns())
-    state.ecosystem_refresh_pending = false
-    probed
+    std.sync.Shared.with_mutex(ctx.ecosystem_refresh_lock, { mut _guard =>
+        if !force_refresh {
+            let now_check = iosmux.sys.now_monotonic_ns()
+            if peek_ecosystem_cache(ctx.ecosystem_cache, now_check, false) is .Fresh { report } {
+                return report
+            }
+        }
+        let probed = iosmux.core.ecosystem.probe_ecosystem_multi_host(ctx.config.hosts)
+        let now_done = iosmux.sys.now_monotonic_ns()
+        std.sync.Shared.with_mutex(ctx.ecosystem_cache, { mut slot =>
+            slot.report = .Some(probed.clone())
+            slot.ts_ns = .Some(now_done)
+        })
+        probed
+    })
 }
 
 priv fn get_overview_health_and_ecosystem(
-    mut state: UiState,
+    ctx: UiWorkerCtx,
     force_refresh: bool,
     include_ecosystem: bool,
-) -> (Vec<iosmux.core.HealthReport>, Option<iosmux.core.ecosystem.EcosystemReport>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+) -> (Vec<iosmux.core.HealthReport>, Option<iosmux.core.ecosystem.EcosystemReport>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native, std.tasks.Tasks } {
     if !include_ecosystem {
-        let health = cached_health_reports(mut state, force_refresh)
+        let health = cached_health_reports(ctx, force_refresh)
         return (health, .None)
     }
 
     // Avoid firing SSH health probes and SSH ecosystem probes simultaneously against the
     // same remote host (e.g. cold ControlMaster after idle timeout). Serve fresh/SWR
     // ecosystem snapshots immediately and run any ecosystem refresh *after* health_check
-    // finishes (or after flushing the HTTP response on SWR) so it reuses the warm ControlMaster.
+    // finishes (on the dedicated background worker for SWR) so it reuses the warm ControlMaster.
     let now = iosmux.sys.now_monotonic_ns()
-    match classify_ecosystem_cache_age(state.ecosystem_cache_ns, state.ecosystem_cache, now, force_refresh) {
+    match peek_ecosystem_cache(ctx.ecosystem_cache, now, force_refresh) {
         .Fresh { report } => {
-            let health = cached_health_reports(mut state, force_refresh)
+            let health = cached_health_reports(ctx, force_refresh)
             (health, .Some(report))
         }
         .Stale { report } => {
-            let health = cached_health_reports(mut state, force_refresh)
-            state.ecosystem_refresh_pending = true
+            let health = cached_health_reports(ctx, force_refresh)
+            let _ = std.sync.Sink.try_send(ctx.bg_sink, BG_CMD_ECO_REFRESH)
             (health, .Some(report))
         }
         .Miss => {
-            let health = cached_health_reports(mut state, force_refresh)
-            let eco = refresh_ecosystem_cache_now(mut state)
+            let health = cached_health_reports(ctx, force_refresh)
+            let eco = refresh_ecosystem_report_locked(ctx, force_refresh)
             (health, .Some(eco))
         }
     }
 }
 
 priv fn build_live_overview_value(
-    mut state: UiState,
+    ctx: UiWorkerCtx,
     force_refresh: bool,
     include_ecosystem: bool,
-) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
-    let (health, ecosystem) = get_overview_health_and_ecosystem(mut state, force_refresh, include_ecosystem)
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native, std.tasks.Tasks } {
+    let (health, ecosystem) = get_overview_health_and_ecosystem(ctx, force_refresh, include_ecosystem)
+    let dims_snapshot = std.sync.Shared.with_mutex(ctx.point_dims_cache, { mut m => m.clone() })
     let devices_json = iosmux.cli.ui_assets.build_devices_overview_json(
-        state.config,
+        ctx.config,
         health,
-        state.point_dims_cache,
+        dims_snapshot,
     )
     let host_locks_json = iosmux.cli.ui_assets.build_host_locks_json(
-        state.config,
-        state.phase_manager,
+        ctx.config,
+        ctx.phase_manager,
     )
     let lease_mgr = iosmux.core.lease.LeaseManager.default_store()
     let leases: Vec<iosmux.core.lease.DeviceLease> = try {
@@ -247,7 +423,7 @@ priv fn build_live_overview_value(
 }
 
 priv fn build_status_response(
-    state: UiState,
+    ctx: UiWorkerCtx,
 ) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
     let lease_mgr = iosmux.core.lease.LeaseManager.default_store()
     let leases_count: u64 = try {
@@ -264,16 +440,26 @@ priv fn build_status_response(
     b.push("status", iosmux.core.json_str("ok"))
     b.push("service", iosmux.core.json_str("iosmux-ui"))
     b.push("version", iosmux.core.json_str(iosmux.cli.ui_assets.UI_VERSION))
-    b.push("devices_count", std.json.Value.from_u64(state.config.devices.len()))
-    b.push("hosts_count", std.json.Value.from_u64(state.config.hosts.len()))
+    b.push("devices_count", std.json.Value.from_u64(ctx.config.devices.len()))
+    b.push("hosts_count", std.json.Value.from_u64(ctx.config.hosts.len()))
     b.push("active_leases", std.json.Value.from_u64(leases_count))
     b.push("active_services", std.json.Value.from_u64(services_count))
     iosmux.cli.ui_assets.json_response(200u16, "OK", b.finish())
 }
 
-priv fn resolve_point_dims(state: UiState, dev_id: str, kind: iosmux.core.DeviceKind) -> (f32, f32) {
-    match state.point_dims_cache.get_view(dev_id) {
-        .Some(pt) => (pt.0, pt.1),
+priv fn resolve_point_dims(
+    point_dims_cache: std.sync.Shared<std.sync.Mutex<Map<str, (f32, f32)>>>,
+    dev_id: str,
+    kind: iosmux.core.DeviceKind,
+) -> (f32, f32) {
+    let found: Option<(f32, f32)> = std.sync.Shared.with_mutex(point_dims_cache, { mut m =>
+        match m.get_view(dev_id) {
+            .Some(pt) => .Some((pt.0, pt.1)),
+            .None => .None,
+        }
+    })
+    match found {
+        .Some(pt) => pt,
         .None => iosmux.cli.ui_assets.default_point_size_for_kind(kind),
     }
 }
@@ -312,20 +498,17 @@ priv fn encode_rgb_as_jpeg(width: u32, height: u32, rgb: Vec<u8>) -> Option<Vec<
 }
 
 priv fn capture_jpeg_frame(
-    mut state: UiState,
-    idx: u64,
+    mut drv: iosmux.drivers.Driver,
     dev_id: str,
     max_width: u32,
     quality: u8,
 ) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
-    let drv = state.drivers[idx].clone()
     let rgb_res: Option<iosmux.core.RgbFrame> = try {
         drv.screenshot_rgb()?
     } catch {
         _ => .None
     }
     if rgb_res is .Some(frame) {
-        state.drivers[idx] = drv
         return encode_rgb_as_jpeg_with_params(
             frame.width,
             frame.height,
@@ -338,15 +521,14 @@ priv fn capture_jpeg_frame(
     let tmp_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let safe = sanitize_filename_segment(dev_id)
     let pid = iosmux.sys.getpid()
-    let ts = iosmux.sys.now_monotonic_ns()
-    let tmp_path = "$tmp_dir/iosmux-ui-mjpeg-$safe-$pid-$ts.png"
+    let seq = std.sync.next_unique_id()
+    let tmp_path = "$tmp_dir/iosmux-ui-mjpeg-$safe-$pid-$seq.png"
     let shot_ok = try {
         let _meta = drv.screenshot(tmp_path)?
         true
     } catch {
         _ => false
     }
-    state.drivers[idx] = drv
     if !shot_ok {
         return .None
     }
@@ -366,15 +548,14 @@ priv fn capture_jpeg_frame(
 }
 
 priv fn handle_device_screen(
-    mut state: UiState,
+    ctx: UiWorkerCtx,
     dev_id: str,
 ) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
-    let .Some(idx) = find_driver_index(state.drivers, dev_id) else {
+    let .Some(drv) = clone_driver_by_id(ctx.drivers, dev_id) else {
         return iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", "device `$dev_id` not found")
     }
-    let drv = state.drivers[idx].clone()
     let kind = drv.kind()
-    let (pw, ph) = resolve_point_dims(state, dev_id, kind)
+    let (pw, ph) = resolve_point_dims(ctx.point_dims_cache, dev_id, kind)
     let hdrs = iosmux.cli.ui_assets.screen_point_headers(pw, ph)
 
     let rgb_res: Option<iosmux.core.RgbFrame> = try {
@@ -384,7 +565,6 @@ priv fn handle_device_screen(
     }
     if rgb_res is .Some(frame) {
         if encode_rgb_as_jpeg(frame.width, frame.height, frame.rgb) is .Some(jpg_bytes) {
-            state.drivers[idx] = drv
             return iosmux.cli.ui_assets.build_http_response_with_headers(
                 200u16,
                 "OK",
@@ -398,14 +578,14 @@ priv fn handle_device_screen(
     let tmp_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let safe = sanitize_filename_segment(dev_id)
     let pid = iosmux.sys.getpid()
-    let tmp_path = "$tmp_dir/iosmux-ui-screen-$safe-$pid.png"
+    let seq = std.sync.next_unique_id()
+    let tmp_path = "$tmp_dir/iosmux-ui-screen-$safe-$pid-$seq.png"
     let shot_err: Option<str> = try {
         let _meta = drv.screenshot(tmp_path)?
         .None
     } catch {
         e => .Some(e.to_string())
     }
-    state.drivers[idx] = drv
     if shot_err is .Some(msg) {
         return iosmux.cli.ui_assets.json_error_response(502u16, "Bad Gateway", msg)
     }
@@ -432,23 +612,25 @@ priv fn handle_device_screen(
 }
 
 priv fn handle_device_ax(
-    mut state: UiState,
+    ctx: UiWorkerCtx,
     dev_id: str,
 ) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
-    let .Some(idx) = find_driver_index(state.drivers, dev_id) else {
+    let .Some(drv) = clone_driver_by_id(ctx.drivers, dev_id) else {
         return iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", "device `$dev_id` not found")
     }
-    let drv = state.drivers[idx].clone()
     let snap_res: Result<iosmux.core.AxSnapshot, str> = try {
         .Ok(drv.snapshot_ax()?)
     } catch {
         e => .Err(e.to_string())
     }
-    state.drivers[idx] = drv
     match snap_res {
         .Ok(snap) => {
             if snap.point_width > 0.0f32 && snap.point_height > 0.0f32 {
-                state.point_dims_cache.insert(dev_id.clone(), (snap.point_width, snap.point_height))
+                let pw = snap.point_width
+                let ph = snap.point_height
+                std.sync.Shared.with_mutex(ctx.point_dims_cache, { mut m =>
+                    m.insert(dev_id.clone(), (pw, ph))
+                })
             }
             let payload = iosmux.cli.ui_assets.build_ax_response_json(dev_id, snap)
             iosmux.cli.ui_assets.json_response(200u16, "OK", payload)
@@ -458,7 +640,7 @@ priv fn handle_device_ax(
 }
 
 priv fn handle_device_tap(
-    mut state: UiState,
+    ctx: UiWorkerCtx,
     dev_id: str,
     body: Vec<u8>,
 ) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
@@ -466,17 +648,15 @@ priv fn handle_device_tap(
         .Ok(pt) => pt,
         .Err(msg) => return iosmux.cli.ui_assets.json_error_response(400u16, "Bad Request", msg),
     }
-    let .Some(idx) = find_driver_index(state.drivers, dev_id) else {
+    let .Some(drv) = clone_driver_by_id(ctx.drivers, dev_id) else {
         return iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", "device `$dev_id` not found")
     }
-    let drv = state.drivers[idx].clone()
     let tap_err: Option<str> = try {
         drv.tap(coords.0, coords.1)?
         .None
     } catch {
         e => .Some(e.to_string())
     }
-    state.drivers[idx] = drv
     match tap_err {
         .None => iosmux.cli.ui_assets.json_response(
             200u16,
@@ -512,10 +692,10 @@ priv fn handle_lease_release(
 }
 
 priv fn handle_service_start(
-    state: UiState,
+    ctx: UiWorkerCtx,
     body: Vec<u8>,
 ) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
-    let spec = match iosmux.cli.ui_assets.parse_service_start_spec(body.view_of(), state.config) {
+    let spec = match iosmux.cli.ui_assets.parse_service_start_spec(body.view_of(), ctx.config) {
         .Ok(s) => s,
         .Err(err) => return iosmux.cli.ui_assets.json_error_response(err.status, err.reason, err.message),
     }
@@ -561,8 +741,8 @@ priv fn handle_service_stop(
 
 priv fn route_http_request(
     req: iosmux.cli.ui_assets.ParsedHttpRequest,
-    mut state: UiState,
-) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    ctx: UiWorkerCtx,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native, std.tasks.Tasks } {
     if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
         return iosmux.cli.ui_assets.build_index_html_response()
     }
@@ -570,19 +750,19 @@ priv fn route_http_request(
         return iosmux.cli.ui_assets.build_healthz_response()
     }
     if req.method == "GET" && req.path == "/api/status" {
-        return build_status_response(state)
+        return build_status_response(ctx)
     }
     if req.method == "GET" && req.path == "/api/overview" {
         let refresh = query_flag_true(req.query, "refresh")
         let include_eco = query_flag_default_true(req.query, "ecosystem")
-        let overview = build_live_overview_value(mut state, refresh, include_eco)
+        let overview = build_live_overview_value(ctx, refresh, include_eco)
         return iosmux.cli.ui_assets.json_response(200u16, "OK", overview)
     }
     if req.method == "POST" && req.path == "/api/leases/release" {
         return handle_lease_release(req.body)
     }
     if req.method == "POST" && req.path == "/api/services/start" {
-        return handle_service_start(state, req.body)
+        return handle_service_start(ctx, req.body)
     }
     if req.method == "POST" && req.path == "/api/services/stop" {
         return handle_service_stop(req.body)
@@ -591,13 +771,13 @@ priv fn route_http_request(
         let dev_id = pair.0
         let action = pair.1
         if req.method == "GET" && (action == "screen" || action == "screen.jpg") {
-            return handle_device_screen(mut state, dev_id)
+            return handle_device_screen(ctx, dev_id)
         }
         if req.method == "GET" && action == "ax" {
-            return handle_device_ax(mut state, dev_id)
+            return handle_device_ax(ctx, dev_id)
         }
         if req.method == "POST" && action == "tap" {
-            return handle_device_tap(mut state, dev_id, req.body)
+            return handle_device_tap(ctx, dev_id, req.body)
         }
     }
     iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", "not found")
@@ -620,13 +800,22 @@ priv fn send_all_checked(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net
     }
 }
 
+priv fn try_acquire_sem(sem: std.sync.Shared<std.sync.Semaphore>) -> bool {
+    std.sync.Shared.with(sem, { s => std.sync.Semaphore.try_acquire_one(s) })
+}
+
+priv fn release_sem(sem: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with(sem, { s => std.sync.Semaphore.release(s, 1u64) })
+}
+
 priv fn handle_mjpeg_stream(
     fd: std.os.Fd,
-    mut state: UiState,
+    raw_fd: i32,
+    ctx: UiWorkerCtx,
     req: iosmux.cli.ui_assets.ParsedHttpRequest,
     dev_id: str,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, iosmux.sys.Native } {
-    let .Some(idx) = find_driver_index(state.drivers, dev_id) else {
+    let .Some(drv) = clone_driver_by_id(ctx.drivers, dev_id) else {
         let resp = iosmux.cli.ui_assets.json_error_response(
             404u16,
             "Not Found",
@@ -635,6 +824,18 @@ priv fn handle_mjpeg_stream(
         send_all_quiet(fd, resp.view_of())
         return
     }
+    if !try_acquire_sem(ctx.mjpeg_stream_slots) {
+        let limit = iosmux.cli.ui_assets.MAX_CONCURRENT_MJPEG_STREAMS
+        let resp = iosmux.cli.ui_assets.json_error_response(
+            503u16,
+            "Service Unavailable",
+            "too many concurrent MJPEG streams (limit $limit)",
+        )
+        send_all_quiet(fd, resp.view_of())
+        return
+    }
+    defer release_sem(ctx.mjpeg_stream_slots)
+
     let params = iosmux.cli.ui_assets.parse_mjpeg_stream_params(req.query)
     let hdrs = iosmux.cli.ui_assets.build_mjpeg_stream_headers()
     if !send_all_checked(fd, hdrs.view_of()) {
@@ -646,7 +847,7 @@ priv fn handle_mjpeg_stream(
 
     while true {
         let tick_start = iosmux.sys.now_monotonic_ns()
-        if capture_jpeg_frame(mut state, idx, dev_id, params.max_width, params.quality) is .Some(jpeg) {
+        if capture_jpeg_frame(mut drv, dev_id, params.max_width, params.quality) is .Some(jpeg) {
             consecutive_errors = 0u64
             let part_hdr = iosmux.cli.ui_assets.build_mjpeg_part_header(jpeg.len())
             if !send_all_checked(fd, part_hdr.view_of())
@@ -664,7 +865,12 @@ priv fn handle_mjpeg_stream(
         let elapsed_ns = iosmux.sys.now_monotonic_ns() - tick_start
         let elapsed_ms = if elapsed_ns > 0i64 { (elapsed_ns / 1_000_000i64).to_u64() } else { 0u64 }
         if elapsed_ms < interval_ms {
-            iosmux.sys.sleep_ms(interval_ms - elapsed_ms)
+            let rem_ms = interval_ms - elapsed_ms
+            if iosmux.sys.fd_poll_disconnect(raw_fd, rem_ms.to_i32()) {
+                break
+            }
+        } else if iosmux.sys.fd_poll_disconnect(raw_fd, 0i32) {
+            break
         }
     }
     try { std.sys.Net.shutdown_write(fd)? } catch { _ => {} }
@@ -672,8 +878,9 @@ priv fn handle_mjpeg_stream(
 
 priv fn handle_connection(
     fd: std.os.Fd,
-    mut state: UiState,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    raw_fd: i32,
+    ctx: UiWorkerCtx,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } {
     let raw = std.bytes.Bytes.with_capacity(4096u64)
     let started_ns = iosmux.sys.now_monotonic_ns()
     let timeout_ns = iosmux.cli.ui_assets.REQUEST_TOTAL_TIMEOUT_SECS.to_i64() * 1_000_000_000i64
@@ -741,14 +948,14 @@ priv fn handle_connection(
         return
     }
 
-    if iosmux.cli.ui_assets.check_request_security(state.policy, req) is .Some(err_resp) {
+    if iosmux.cli.ui_assets.check_request_security(ctx.policy, req) is .Some(err_resp) {
         send_all_quiet(fd, err_resp.view_of())
         return
     }
 
     // Native multipart MJPEG stream endpoint (`GET /api/devices/:id/stream.mjpeg`).
     if iosmux.cli.ui_assets.match_mjpeg_stream_route(req) is .Some(dev_id) {
-        handle_mjpeg_stream(fd, mut state, req, dev_id)
+        handle_mjpeg_stream(fd, raw_fd, ctx, req, dev_id)
         return
     }
 
@@ -757,7 +964,7 @@ priv fn handle_connection(
         let include_eco = query_flag_true(req.query, "ecosystem")
         let hdrs = iosmux.cli.ui_assets.build_sse_headers([])
         send_all_quiet(fd, hdrs.view_of())
-        let overview = build_live_overview_value(mut state, false, include_eco)
+        let overview = build_live_overview_value(ctx, false, include_eco)
         let ev = iosmux.cli.ui_assets.format_sse_event(
             .Some("overview"),
             overview.encode(),
@@ -771,7 +978,7 @@ priv fn handle_connection(
         return
     }
 
-    let response = route_http_request(req, mut state)
+    let response = route_http_request(req, ctx)
     let status_code = iosmux.cli.ui_assets.extract_http_status(response.view_of())
     let elapsed_ns = iosmux.sys.now_monotonic_ns() - started_ns
     if status_code >= 500u16 || elapsed_ns >= SLOW_REQUEST_LOG_THRESHOLD_NS {
@@ -782,13 +989,200 @@ priv fn handle_connection(
     try { std.sys.Net.shutdown_write(fd)? } catch { _ => {} }
 }
 
+priv fn ui_conn_worker_loop(
+    move conn_rx: std.sync.Receiver<i32>,
+    move ctx: UiWorkerCtx,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } {
+    defer std.sync.Receiver.release(move conn_rx)
+    defer release_ui_worker_ctx(move ctx)
+
+    while true {
+        let fd_opt: Option<i32> = try {
+            .Some(std.sync.Receiver.recv(conn_rx)?)
+        } catch {
+            std.sync.ChannelClosed {} => .None
+        }
+        let .Some(raw_fd) = fd_opt else {
+            break
+        }
+        let conn = std.os.from_raw(raw_fd)
+        handle_connection(conn, raw_fd, ctx)
+        std.sys.Net.close_quiet(move conn)
+        release_sem(ctx.conn_slots)
+    }
+}
+
+priv fn ui_bg_refresh_worker_loop(
+    move bg_rx: std.sync.Receiver<u8>,
+    move ctx: UiWorkerCtx,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } {
+    defer std.sync.Receiver.release(move bg_rx)
+    defer release_ui_worker_ctx(move ctx)
+
+    while true {
+        let cmd_opt: Option<u8> = try {
+            .Some(std.sync.Receiver.recv(bg_rx)?)
+        } catch {
+            std.sync.ChannelClosed {} => .None
+        }
+        let .Some(cmd) = cmd_opt else {
+            break
+        }
+        if cmd == BG_CMD_WARMUP {
+            let started = iosmux.sys.now_monotonic_ns()
+            let _ = get_overview_health_and_ecosystem(ctx, false, true)
+            let elapsed_ms = (iosmux.sys.now_monotonic_ns() - started) / 1_000_000i64
+            std.sys.Stdio.eprintln("[iosmux-ui] initial cache warmup complete (${elapsed_ms}ms)")
+        } else if cmd == BG_CMD_ECO_REFRESH {
+            let _ = std.sync.Shared.try_with_mutex(ctx.ecosystem_refresh_lock, { mut _guard =>
+                let now_check = iosmux.sys.now_monotonic_ns()
+                let still_stale = !(peek_ecosystem_cache(ctx.ecosystem_cache, now_check, false) is .Fresh { .. })
+                if still_stale {
+                    let fresh = iosmux.core.ecosystem.probe_ecosystem_multi_host(ctx.config.hosts)
+                    let now_done = iosmux.sys.now_monotonic_ns()
+                    std.sync.Shared.with_mutex(ctx.ecosystem_cache, { mut slot =>
+                        slot.report = .Some(fresh)
+                        slot.ts_ns = .Some(now_done)
+                    })
+                }
+            })
+        } else if cmd == BG_CMD_HEALTH_REFRESH {
+            let _ = std.sync.Shared.try_with_mutex(ctx.health_refresh_lock, { mut _guard =>
+                let now_check = iosmux.sys.now_monotonic_ns()
+                let still_stale = !(peek_health_cache(ctx.health_cache, now_check, false) is .Fresh { .. })
+                if still_stale {
+                    let fresh = run_health_probes_parallel(ctx.drivers)
+                    let now_done = iosmux.sys.now_monotonic_ns()
+                    std.sync.Shared.with_mutex(ctx.health_cache, { mut slot =>
+                        slot.reports = fresh
+                        slot.ts_ns = .Some(now_done)
+                    })
+                }
+            })
+        }
+    }
+}
+
+priv fn run_ui_accept_pool(
+    listener: std.os.Fd,
+    cfg: iosmux.core.IosmuxConfig,
+    phase_manager: iosmux.core.phase_lock.HostPhaseManager,
+    policy: iosmux.cli.ui_assets.UiSecurityPolicy,
+    drivers: std.sync.Shared<std.sync.Mutex<Vec<iosmux.drivers.Driver>>>,
+    health_cache: std.sync.Shared<std.sync.Mutex<HealthCacheSlot>>,
+    health_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+    ecosystem_cache: std.sync.Shared<std.sync.Mutex<EcosystemCacheSlot>>,
+    ecosystem_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+    point_dims_cache: std.sync.Shared<std.sync.Mutex<Map<str, (f32, f32)>>>,
+    mjpeg_stream_slots: std.sync.Shared<std.sync.Semaphore>,
+    conn_slots: std.sync.Shared<std.sync.Semaphore>,
+    conn_ch: std.sync.Channel<i32>,
+    bg_ch: std.sync.Channel<u8>,
+    conn_rx: std.sync.Receiver<i32>,
+    bg_rx: std.sync.Receiver<u8>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } {
+    scope {
+        // 1. Background cache warmup & async SWR refresh worker (`ui.rs:611,1272-1285`).
+        let bg_task = fork {
+            let bg_ctx = UiWorkerCtx {
+                config: cfg.clone(),
+                phase_manager: phase_manager.clone(),
+                policy: policy.clone(),
+                drivers: std.sync.Shared.share(drivers),
+                health_cache: std.sync.Shared.share(health_cache),
+                health_refresh_lock: std.sync.Shared.share(health_refresh_lock),
+                ecosystem_cache: std.sync.Shared.share(ecosystem_cache),
+                ecosystem_refresh_lock: std.sync.Shared.share(ecosystem_refresh_lock),
+                point_dims_cache: std.sync.Shared.share(point_dims_cache),
+                mjpeg_stream_slots: std.sync.Shared.share(mjpeg_stream_slots),
+                conn_slots: std.sync.Shared.share(conn_slots),
+                bg_sink: std.sync.Channel.sink(bg_ch),
+            }
+            ui_bg_refresh_worker_loop(std.sync.Receiver.share(bg_rx), move bg_ctx)
+        }
+
+        // Kick off non-blocking startup cache pre-warming immediately.
+        let _ = std.sync.Channel.try_send(bg_ch, BG_CMD_WARMUP)
+
+        // 2. Concurrent HTTP/MJPEG connection worker pool.
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _w in 0u64..UI_WORKER_POOL_SIZE {
+            let wt = fork {
+                let w_ctx = UiWorkerCtx {
+                    config: cfg.clone(),
+                    phase_manager: phase_manager.clone(),
+                    policy: policy.clone(),
+                    drivers: std.sync.Shared.share(drivers),
+                    health_cache: std.sync.Shared.share(health_cache),
+                    health_refresh_lock: std.sync.Shared.share(health_refresh_lock),
+                    ecosystem_cache: std.sync.Shared.share(ecosystem_cache),
+                    ecosystem_refresh_lock: std.sync.Shared.share(ecosystem_refresh_lock),
+                    point_dims_cache: std.sync.Shared.share(point_dims_cache),
+                    mjpeg_stream_slots: std.sync.Shared.share(mjpeg_stream_slots),
+                    conn_slots: std.sync.Shared.share(conn_slots),
+                    bg_sink: std.sync.Channel.sink(bg_ch),
+                }
+                ui_conn_worker_loop(std.sync.Receiver.share(conn_rx), move w_ctx)
+            }
+            workers.push_linear(move wt)
+        }
+
+        // 3. Non-blocking accept loop handing sockets to the worker pool.
+        while true {
+            let conn_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept(listener)?)
+            } catch {
+                _ => .None
+            }
+            match move conn_opt {
+                .None => {
+                    iosmux.sys.sleep_ms(50u64)
+                }
+                .Some(conn) => {
+                    if !try_acquire_sem(conn_slots) {
+                        let limit = iosmux.cli.ui_assets.MAX_CONCURRENT_CONNS
+                        std.sys.Stdio.eprintln("[iosmux-ui] rejected connection -> 503 (concurrent limit $limit)")
+                        let resp = iosmux.cli.ui_assets.json_error_response(
+                            503u16,
+                            "Service Unavailable",
+                            "too many concurrent UI connections",
+                        )
+                        send_all_quiet(conn, resp.view_of())
+                        try { std.sys.Net.shutdown_write(conn)? } catch { _ => {} }
+                        std.sys.Net.close_quiet(move conn)
+                        continue
+                    }
+                    let raw_fd = std.os.into_raw(move conn)
+                    if std.sync.Channel.try_send(conn_ch, raw_fd) is .Err(_) {
+                        release_sem(conn_slots)
+                        let busy_conn = std.os.from_raw(raw_fd)
+                        let resp = iosmux.cli.ui_assets.json_error_response(
+                            503u16,
+                            "Service Unavailable",
+                            "too many concurrent UI connections",
+                        )
+                        send_all_quiet(busy_conn, resp.view_of())
+                        try { std.sys.Net.shutdown_write(busy_conn)? } catch { _ => {} }
+                        std.sys.Net.close_quiet(move busy_conn)
+                    }
+                }
+            }
+        }
+
+        std.sync.Channel.close(conn_ch)
+        std.sync.Channel.close(bg_ch)
+        workers.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+        std.tasks.Task.join_ok(move bg_task)
+    }
+}
+
 /// Start the Mission Control Web UI on a specific `bind` address and `port`.
 pub fn serve_mission_control_ui(
     bind: str,
     port: u16,
     cfg: iosmux.core.IosmuxConfig,
     opts: iosmux.cli.ui_assets.UiServerOptions,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } fails { iosmux.core.IosmuxError } {
     if iosmux.cli.ui_assets.validate_bind_policy(bind, opts) is .Err(msg) {
         fail iosmux.core.IosmuxError.Config { msg }
     }
@@ -807,7 +1201,7 @@ pub fn serve_mission_control_ui(
         _ => port
     }
 
-    let drivers = iosmux.cli.drivers.build_drivers(cfg, true)?
+    let built_drivers = iosmux.cli.drivers.build_drivers(cfg, true)?
     let phase_manager = iosmux.core.phase_lock.HostPhaseManager.from_config(cfg)
     let policy = iosmux.cli.ui_assets.UiSecurityPolicy.from_bind_and_options(bind, opts)
 
@@ -823,42 +1217,60 @@ pub fn serve_mission_control_ui(
         "iosmux Mission Control UI v${iosmux.cli.ui_assets.UI_VERSION} listening on http://$host_disp:$actual_port/ (${cfg.devices.len()} devices, ${cfg.hosts.len()} hosts, $auth_label)",
     )
 
-    let state = UiState {
-        config: cfg.clone(),
-        drivers,
-        phase_manager,
-        policy,
-    }
+    let drivers = std.sync.Shared.new_mutex<Vec<iosmux.drivers.Driver>>(move built_drivers)
+    let health_cache = std.sync.Shared.new_mutex<HealthCacheSlot>(HealthCacheSlot {})
+    let health_refresh_lock = std.sync.Shared.new_mutex<bool>(false)
+    let ecosystem_cache = std.sync.Shared.new_mutex<EcosystemCacheSlot>(EcosystemCacheSlot {})
+    let ecosystem_refresh_lock = std.sync.Shared.new_mutex<bool>(false)
+    let point_dims_cache = std.sync.Shared.new_mutex<Map<str, (f32, f32)>>(Map.new<str, (f32, f32)>())
+    let mjpeg_stream_slots = std.sync.Shared.new<std.sync.Semaphore>(
+        std.sync.Semaphore.new(iosmux.cli.ui_assets.MAX_CONCURRENT_MJPEG_STREAMS),
+    )
+    let conn_slots = std.sync.Shared.new<std.sync.Semaphore>(
+        std.sync.Semaphore.new(iosmux.cli.ui_assets.MAX_CONCURRENT_CONNS),
+    )
+    let conn_ch = std.sync.Channel.new<i32>(iosmux.cli.ui_assets.MAX_CONCURRENT_CONNS)
+    let bg_ch = std.sync.Channel.new<u8>(16u64)
 
-    while true {
-        try {
-            let conn = std.sys.Net.accept(listener)?
-            handle_connection(conn, mut state)
-            std.sys.Net.close_quiet(move conn)
-            if state.ecosystem_refresh_pending {
-                let now_post = iosmux.sys.now_monotonic_ns()
-                let still_stale = match state.ecosystem_cache_ns {
-                    .Some(ts) => now_post - ts >= ECOSYSTEM_CACHE_FRESH_TTL_NS,
-                    .None => true,
-                }
-                if still_stale {
-                    let _ = refresh_ecosystem_cache_now(mut state)
-                } else {
-                    state.ecosystem_refresh_pending = false
-                }
-            }
-        } catch {
-            _ => {
-                iosmux.sys.sleep_ms(50u64)
-            }
-        }
-    }
+    defer std.sync.Channel.release(move conn_ch)
+    defer std.sync.Channel.release(move bg_ch)
+    defer std.sync.Shared.release(move conn_slots)
+    defer std.sync.Shared.release(move mjpeg_stream_slots)
+    defer std.sync.Shared.release_mutex(move point_dims_cache)
+    defer std.sync.Shared.release_mutex(move ecosystem_refresh_lock)
+    defer std.sync.Shared.release_mutex(move ecosystem_cache)
+    defer std.sync.Shared.release_mutex(move health_refresh_lock)
+    defer std.sync.Shared.release_mutex(move health_cache)
+    defer std.sync.Shared.release_mutex(move drivers)
+
+    std.sync.Channel.with_receiver(conn_ch, { conn_rx =>
+        std.sync.Channel.with_receiver(bg_ch, { bg_rx =>
+            run_ui_accept_pool(
+                listener,
+                cfg,
+                phase_manager,
+                policy,
+                drivers,
+                health_cache,
+                health_refresh_lock,
+                ecosystem_cache,
+                ecosystem_refresh_lock,
+                point_dims_cache,
+                mjpeg_stream_slots,
+                conn_slots,
+                conn_ch,
+                bg_ch,
+                conn_rx,
+                bg_rx,
+            )
+        })
+    })
 }
 
 /// Default entrypoint matching the CLI contract (`127.0.0.1:7777`).
 pub fn serve_ui(
     cfg: iosmux.core.IosmuxConfig,
     opts: iosmux.cli.ui_assets.UiServerOptions,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } fails { iosmux.core.IosmuxError } {
     serve_mission_control_ui("127.0.0.1", 7777u16, cfg, opts)?
 }

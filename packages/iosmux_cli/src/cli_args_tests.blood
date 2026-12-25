@@ -477,8 +477,9 @@ test "ui_assets HTTP parsing, security middleware, SSE framing, and SPA HTML" {
 
     let html = iosmux.cli.ui_assets.index_html()
     assert(html.starts_with("<!doctype html>"))
-    assert(html.contains("<title>iosmux · Mission Control</title>"))
-    assert(html.contains("stroke=\"#9cc3ea\""))
+    assert(html.contains("<title>iosmux</title>"))
+    assert(html.contains("/api/overview"))
+    assert(html.len() == 81191u64)
     assert(html.ends_with("</html>\n"))
 }
 

@@ -414,13 +414,24 @@ priv fn build_phone_args(d: X86SimDriver, args: Vec<str>) -> Vec<str> {
     full
 }
 
+priv fn map_parked_cli_error(
+    d: X86SimDriver,
+    err: iosmux.core.IosmuxError,
+) -> iosmux.core.IosmuxError {
+    classify_x86sim_parked_error(d.cfg.id, phone_name(d), err)
+}
+
 priv fn run_phone_cli_with_timeout(
     d: X86SimDriver,
     args: Vec<str>,
     timeout_secs: u64,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
     let full = build_phone_args(d, args)
-    run_cli_with_timeout(d, full, timeout_secs)?
+    try {
+        run_cli_with_timeout(d, full, timeout_secs)?
+    } catch {
+        e => fail map_parked_cli_error(d, e)
+    }
 }
 
 priv fn run_phone_cli_stdin(
@@ -434,11 +445,14 @@ priv fn run_phone_cli_stdin(
     let cmd_desc = "$bin $joined"
     let out = run_cli_raw(d, full, command_timeout_secs(d), .Some(stdin_bytes.clone()), cmd_desc)?
     if !exit_is_success(out.status) {
-        fail iosmux.core.IosmuxError.command_failed_with_output(
-            cmd_desc,
-            format_exit_status(out.status),
-            out.stdout,
-            out.stderr,
+        fail map_parked_cli_error(
+            d,
+            iosmux.core.IosmuxError.command_failed_with_output(
+                cmd_desc,
+                format_exit_status(out.status),
+                out.stdout,
+                out.stderr,
+            ),
         )
     }
     out.stdout
@@ -1521,11 +1535,14 @@ pub fn X86SimDriver.type_text(
 
     let safe_stdout = iosmux.core.shell.scrub_secret(out.stdout, text)
     let safe_stderr = iosmux.core.shell.scrub_secret(out.stderr, text)
-    fail iosmux.core.IosmuxError.command_failed_with_output(
-        cmd_desc,
-        format_exit_status(out.status),
-        safe_stdout,
-        safe_stderr,
+    fail map_parked_cli_error(
+        d,
+        iosmux.core.IosmuxError.command_failed_with_output(
+            cmd_desc,
+            format_exit_status(out.status),
+            safe_stdout,
+            safe_stderr,
+        ),
     )
 }
 
@@ -1536,14 +1553,20 @@ pub fn X86SimDriver.press_key(
     match key {
         .Home => { let _ = run_phone_cli(d, ["home"])? }
         .Back => {
-            let ok = try {
+            let esc_res: Result<(), iosmux.core.IosmuxError> = try {
                 let _ = run_phone_cli(d, ["key", "escape"])?
-                true
+                .Ok(())
             } catch {
-                _ => false
+                e => .Err(e)
             }
-            if !ok {
-                let _ = run_phone_cli(d, ["swipe", "back"])?
+            match esc_res {
+                .Ok(_) => {}
+                .Err(e) => match e {
+                    .PhaseViolation { .. } => fail e,
+                    _ => {
+                        let _ = run_phone_cli(d, ["swipe", "back"])?
+                    }
+                },
             }
         }
         .Enter => { let _ = run_phone_cli(d, ["key", "return"])? }
@@ -2645,4 +2668,43 @@ pub fn X86SimDriver.ax_action(
         driver: d.id(),
         op: "ax_action",
     }
+}
+
+/// Detect `x86sim` CLI error output caused by targeting an off/parked device and reclassify it
+/// as `IosmuxError.PhaseViolation` with a `DEVICE_PARKED` marker so HTTP/MCP callers return
+/// `409 Conflict` instead of `502 Bad Gateway` even after health-cache TTL expiry.
+pub fn classify_x86sim_parked_error(
+    device_id: str,
+    phone: Option<str>,
+    err: iosmux.core.IosmuxError,
+) -> iosmux.core.IosmuxError {
+    match err {
+        .CommandFailed { stderr, .. } => {
+            if is_x86sim_parked_stderr(stderr) {
+                let target = phone ?? device_id.clone()
+                iosmux.core.IosmuxError.PhaseViolation {
+                    host: device_id.clone(),
+                    detail: "DEVICE_PARKED: x86sim device `$target` is off/parked; boot or acquire it before live capture or interaction ($stderr)",
+                }
+            } else {
+                err
+            }
+        }
+        _ => err,
+    }
+}
+
+pub fn is_x86sim_parked_stderr(stderr: str) -> bool {
+    let lower = iosmux.core.ascii_lower(stderr)
+    (lower.contains("fb2png: ring:")
+        && (lower.contains("no such file") || lower.contains("os error 2")))
+        || lower.contains(" is off (")
+        || lower.contains("start it: sim_start")
+        || lower.contains("device is off")
+        || lower.contains("is not running")
+        || lower.contains("not booted")
+        || (lower.contains("simhid.sock")
+            && (lower.contains("connection refused")
+                || lower.contains("no such file")
+                || lower.contains("is the device running?")))
 }

@@ -874,11 +874,14 @@ priv fn SimDriver.run_ui_op(
         }
     }
     match last_err {
-        .Some(err) => fail err,
-        .None => fail iosmux.core.IosmuxError.CommandFailed {
-            cmd: "sim-ui",
-            stderr: "no simulator UI backend available",
-        },
+        .Some(err) => fail classify_sim_parked_error(d.cfg.id, err),
+        .None => fail classify_sim_parked_error(
+            d.cfg.id,
+            iosmux.core.IosmuxError.CommandFailed {
+                cmd: "sim-ui",
+                stderr: "no simulator UI backend available",
+            },
+        ),
     }
 }
 
@@ -1567,7 +1570,11 @@ pub fn SimDriver.screenshot(
                 let udid_opt: Option<str> = try { .Some(d.udid()?) } catch { _ => .None }
                 if udid_opt is .Some(udid) {
                     let script = "xcrun simctl io ${iosmux.core.shell.shell_escape(udid)} screenshot ${iosmux.core.shell.shell_escape(out_path)}"
-                    let _ = d.run_host_shell(script)?
+                    let _ = try {
+                        d.run_host_shell(script)?
+                    } catch {
+                        e => fail classify_sim_parked_error(d.cfg.id, e)
+                    }
                 } else {
                     let _ = d.run_ui_op(.Screenshot { path: out_path.clone() }, .None)?
                 }
@@ -1578,7 +1585,11 @@ pub fn SimDriver.screenshot(
                 let u = iosmux.core.shell.shell_escape(udid)
                 let r = iosmux.core.shell.shell_escape(remote_tmp)
                 let script = "trap 'rm -f $r' EXIT; xcrun simctl io $u screenshot $r >/dev/null && base64 < $r"
-                let encoded = d.run_host_shell(script)?
+                let encoded = try {
+                    d.run_host_shell(script)?
+                } catch {
+                    e => fail classify_sim_parked_error(d.cfg.id, e)
+                }
                 let png_bytes = try {
                     iosmux.core.base64.decode(encoded)?
                 } catch {
@@ -1627,8 +1638,12 @@ pub fn SimDriver.screenshot_rgb(
         return .None
     }
     let udid = d.udid()?
-    let cmd = "tmp=$(mktemp /tmp/iosmux-rgb-XXXXXX.jpg); trap 'rm -f \"$$tmp\"' EXIT; xcrun simctl io ${iosmux.core.shell.shell_escape(udid)} screenshot --type=jpeg \"$$tmp\" >/dev/null 2>&1 && base64 < \"$$tmp\""
-    let b64 = d.run_host_shell(cmd)?
+    let cmd = "tmp=$(mktemp /tmp/iosmux-rgb-XXXXXX.jpg); trap 'rm -f \"$$tmp\"' EXIT; xcrun simctl io ${iosmux.core.shell.shell_escape(udid)} screenshot --type=jpeg \"$$tmp\" >/dev/null && base64 < \"$$tmp\""
+    let b64 = try {
+        d.run_host_shell(cmd)?
+    } catch {
+        e => fail classify_sim_parked_error(d.cfg.id, e)
+    }
     let jpeg_bytes = try {
         iosmux.core.base64.decode(b64)?
     } catch {
@@ -2842,4 +2857,35 @@ pub fn SimDriver.sensor_ctl(
     _action: iosmux.core.SensorAction,
 ) -> std.json.Value fails { iosmux.core.IosmuxError } {
     fail iosmux.core.IosmuxError.Unsupported { driver: d.cfg.id.clone(), op: "sensor_ctl" }
+}
+
+/// Reclassify `simctl` / simulator UI failures caused by a shut-down (parked) simulator as
+/// `IosmuxError.PhaseViolation` with a `DEVICE_PARKED` marker so HTTP/MCP callers return
+/// `409 Conflict` immediately without retry loops or `502 Bad Gateway` noise.
+pub fn classify_sim_parked_error(
+    device_id: str,
+    err: iosmux.core.IosmuxError,
+) -> iosmux.core.IosmuxError {
+    match err {
+        .CommandFailed { stderr, .. } => {
+            if is_sim_parked_stderr(stderr) {
+                iosmux.core.IosmuxError.PhaseViolation {
+                    host: device_id.clone(),
+                    detail: "DEVICE_PARKED: simulator `$device_id` is shut down/parked; boot or acquire it before live capture or interaction ($stderr)",
+                }
+            } else {
+                err
+            }
+        }
+        _ => err,
+    }
+}
+
+pub fn is_sim_parked_stderr(stderr: str) -> bool {
+    let lower = iosmux.core.ascii_lower(stderr)
+    lower.contains("state: shutdown")
+        || lower.contains("invalid device state")
+        || lower.contains("device is not booted")
+        || lower.contains("simulator is not booted")
+        || lower.contains("is not booted")
 }

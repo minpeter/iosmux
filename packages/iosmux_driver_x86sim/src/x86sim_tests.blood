@@ -1510,3 +1510,36 @@ test "driver v020 device list health check retail guard and record video vfr fie
         assert(iosmux.core.json_get_u64(rec, "lost_frames") == .Some(1u64))
     }
 }
+
+test "classifies parked x86sim cli errors as phase violation" {
+    let samples: Vec<str> = [
+        "fb2png: ring: No such file or directory (os error 2)",
+        "x86sim: bench-ocr is off (start it: sim_start); its last boot said: ...",
+        "simtouch: cannot connect to /home/u/.local/share/x86sim/var/device-a64-bench-ocr/data/simhid.sock (is the device running?): Connection refused (os error 111)",
+    ]
+    for sample in samples {
+        let err = iosmux.driver.x86sim.classify_x86sim_parked_error(
+            "x86sim-local",
+            .Some("bench-ocr"),
+            iosmux.core.IosmuxError.CommandFailed {
+                cmd: "x86sim --phone bench-ocr screenshot /tmp/a.png",
+                stderr: sample.clone(),
+            },
+        )
+        let ok = match err {
+            .PhaseViolation { host, detail } => host == "x86sim-local" && detail.contains("DEVICE_PARKED"),
+            _ => false,
+        }
+        assert(ok)
+    }
+
+    let other_err = iosmux.driver.x86sim.classify_x86sim_parked_error(
+        "x86sim-local",
+        .Some("bench-ocr"),
+        iosmux.core.IosmuxError.CommandFailed {
+            cmd: "x86sim --phone bench-ocr launch com.example.bad",
+            stderr: "unknown option --bad-flag",
+        },
+    )
+    assert(other_err is .CommandFailed { .. })
+}

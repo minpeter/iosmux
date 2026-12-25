@@ -1773,3 +1773,35 @@ test "sim host health single-flight mutex coalesces concurrent ok and timeout pr
         iosmux.driver.sim.invalidate_sim_host_health_cache(host_err)
     }
 }
+
+test "classifies shutdown simctl error as device parked phase violation" {
+    let samples: Vec<str> = [
+        "An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):\nUnable to run command 'screenshot' because device is in state: Shutdown",
+        "Invalid device state",
+        "Unable to lookup in current state: Shutdown",
+        "Error: simulator is not booted",
+    ]
+    for sample in samples {
+        let err = iosmux.driver.sim.classify_sim_parked_error(
+            "sim-iphone",
+            iosmux.core.IosmuxError.CommandFailed {
+                cmd: "xcrun simctl io UDID screenshot",
+                stderr: sample.clone(),
+            },
+        )
+        let ok = match err {
+            .PhaseViolation { host, detail } => host == "sim-iphone" && detail.contains("DEVICE_PARKED"),
+            _ => false,
+        }
+        assert ok
+    }
+
+    let unrelated = iosmux.driver.sim.classify_sim_parked_error(
+        "sim-iphone",
+        iosmux.core.IosmuxError.CommandFailed {
+            cmd: "xcrun simctl io UDID screenshot",
+            stderr: "ssh: connect to host macbox port 22: Operation timed out",
+        },
+    )
+    assert unrelated is .CommandFailed { .. }
+}

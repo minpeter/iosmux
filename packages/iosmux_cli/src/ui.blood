@@ -681,12 +681,22 @@ priv fn is_fatal_mjpeg_error(err: iosmux.core.IosmuxError) -> bool {
     }
 }
 
+priv fn mjpeg_encode_err(dev_id: str, msg: str) -> (bool, iosmux.core.IosmuxError) {
+    (
+        false,
+        iosmux.core.IosmuxError.CommandFailed {
+            cmd: "$dev_id:mjpeg_encode",
+            stderr: msg.clone(),
+        },
+    )
+}
+
 priv fn capture_jpeg_frame(
     mut drv: iosmux.drivers.Driver,
     dev_id: str,
     max_width: u32,
     quality: u8,
-) -> Result<Vec<u8>, (bool, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+) -> Result<Vec<u8>, (bool, iosmux.core.IosmuxError)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
     let rgb_res: Result<Option<iosmux.core.RgbFrame>, iosmux.core.IosmuxError> = try {
         .Ok(drv.screenshot_rgb()?)
     } catch {
@@ -702,12 +712,12 @@ priv fn capture_jpeg_frame(
                 quality.to_u32(),
             ) {
                 .Some(jpeg) => .Ok(jpeg),
-                .None => .Err((false, "failed to encode RGB frame as JPEG")),
+                .None => .Err(mjpeg_encode_err(dev_id, "failed to encode RGB frame as JPEG")),
             }
         }
         .Ok(.None) => {}
         .Err(e) => {
-            return .Err((is_fatal_mjpeg_error(e), e.to_string()))
+            return .Err((is_fatal_mjpeg_error(e), e))
         }
     }
 
@@ -724,7 +734,7 @@ priv fn capture_jpeg_frame(
     }
     if shot_err is .Some(e) {
         try { std.sys.Fs.remove(tmp_path)? } catch { _ => {} }
-        return .Err((is_fatal_mjpeg_error(e), e.to_string()))
+        return .Err((is_fatal_mjpeg_error(e), e))
     }
     let png_bytes: Option<Vec<u8>> = try {
         .Some(std.sys.Fs.read(tmp_path)?)
@@ -733,14 +743,14 @@ priv fn capture_jpeg_frame(
     }
     try { std.sys.Fs.remove(tmp_path)? } catch { _ => {} }
     let .Some(bytes) = png_bytes else {
-        return .Err((false, "failed to read captured MJPEG frame"))
+        return .Err(mjpeg_encode_err(dev_id, "failed to read captured MJPEG frame"))
     }
     let .Some(decoded) = iosmux.sys.png_decode_rgb_fast(bytes.view_of()) else {
-        return .Err((false, "failed to decode captured MJPEG PNG"))
+        return .Err(mjpeg_encode_err(dev_id, "failed to decode captured MJPEG PNG"))
     }
     match encode_rgb_as_jpeg_with_params(decoded.0, decoded.1, decoded.2, max_width, quality.to_u32()) {
         .Some(jpeg) => .Ok(jpeg),
-        .None => .Err((false, "failed to encode fallback JPEG frame")),
+        .None => .Err(mjpeg_encode_err(dev_id, "failed to encode fallback JPEG frame")),
     }
 }
 
@@ -1041,6 +1051,14 @@ priv fn release_sem(sem: std.sync.Shared<std.sync.Semaphore>) {
     std.sync.Shared.with(sem, { s => std.sync.Semaphore.release(s, 1u64) })
 }
 
+priv fn write_mjpeg_frame(fd: std.os.Fd, jpeg: [u8]) -> bool needs { std.sys.Net } {
+    let crlf: [u8; 2] = b"\r\n"
+    let part_hdr = iosmux.cli.ui_assets.build_mjpeg_part_header(jpeg.len)
+    send_all_checked(fd, part_hdr.view_of())
+        && send_all_checked(fd, jpeg)
+        && send_all_checked(fd, crlf)
+}
+
 priv fn handle_mjpeg_stream(
     fd: std.os.Fd,
     raw_fd: i32,
@@ -1074,24 +1092,48 @@ priv fn handle_mjpeg_stream(
     defer release_sem(ctx.mjpeg_stream_slots)
 
     let params = iosmux.cli.ui_assets.parse_mjpeg_stream_params(req.query)
+    let first_tick = iosmux.sys.now_monotonic_ns()
+    // Preflight the first frame before committing `200 OK` multipart headers so parked,
+    // locked, unsupported, or timed-out devices return a proper 409/501/504/502 JSON error
+    // instead of an empty 200 OK stream.
+    let first_jpeg = match capture_jpeg_frame(mut drv, dev_id, params.max_width, params.quality) {
+        .Ok(jpeg) => jpeg,
+        .Err(err_pair) => {
+            let resp = iosmux.cli.ui_assets.driver_error_response(err_pair.1)
+            send_all_quiet(fd, resp.view_of())
+            return
+        }
+    }
+
     let hdrs = iosmux.cli.ui_assets.build_mjpeg_stream_headers()
-    if !send_all_checked(fd, hdrs.view_of()) {
+    if !send_all_checked(fd, hdrs.view_of()) || !write_mjpeg_frame(fd, first_jpeg.view_of()) {
         return
     }
     let interval_ms: u64 = 1000u64 / params.fps.to_u64()
     let consecutive_errors: u64 = 0u64
-    let crlf: [u8; 2] = b"\r\n"
+    let first_elapsed_ns = iosmux.sys.now_monotonic_ns() - first_tick
+    let first_elapsed_ms = if first_elapsed_ns > 0i64 {
+        (first_elapsed_ns / 1_000_000i64).to_u64()
+    } else {
+        0u64
+    }
+    if first_elapsed_ms < interval_ms {
+        let rem_ms = interval_ms - first_elapsed_ms
+        if iosmux.sys.fd_poll_disconnect(raw_fd, rem_ms.to_i32()) {
+            try { std.sys.Net.shutdown_write(fd)? } catch { _ => {} }
+            return
+        }
+    } else if iosmux.sys.fd_poll_disconnect(raw_fd, 0i32) {
+        try { std.sys.Net.shutdown_write(fd)? } catch { _ => {} }
+        return
+    }
 
     while true {
         let tick_start = iosmux.sys.now_monotonic_ns()
         match capture_jpeg_frame(mut drv, dev_id, params.max_width, params.quality) {
             .Ok(jpeg) => {
                 consecutive_errors = 0u64
-                let part_hdr = iosmux.cli.ui_assets.build_mjpeg_part_header(jpeg.len())
-                if !send_all_checked(fd, part_hdr.view_of())
-                    || !send_all_checked(fd, jpeg.view_of())
-                    || !send_all_checked(fd, crlf)
-                {
+                if !write_mjpeg_frame(fd, jpeg.view_of()) {
                     break
                 }
             }

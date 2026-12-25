@@ -545,10 +545,15 @@ pub fn if_none_match_matches(header: str, etag: str) -> bool {
 pub fn driver_error_response(err: iosmux.core.IosmuxError) -> Vec<u8> {
     let msg = err.to_string()
     match err {
-        .PhaseViolation { .. } => {
+        .PhaseViolation { detail, .. } => {
+            let code = if detail.contains("DEVICE_PARKED") {
+                "device_parked"
+            } else {
+                "phase_violation"
+            }
             let b = std.json.object()
             b.push("error", iosmux.core.json_str(msg))
-            b.push("code", iosmux.core.json_str("phase_violation"))
+            b.push("code", iosmux.core.json_str(code))
             json_response(409u16, "Conflict", b.finish())
         }
         .Unsupported { .. } => {

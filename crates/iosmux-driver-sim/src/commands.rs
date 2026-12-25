@@ -21,6 +21,8 @@ pub const DEFAULT_HOST_SHELL_TIMEOUT_SECS: u64 = 90;
 pub const DEFAULT_PREPARE_SHELL_TIMEOUT_SECS: u64 = 240;
 pub const DEFAULT_BUILD_SHELL_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_XCTEST_SHELL_TIMEOUT_SECS: u64 = 900;
+pub(crate) const HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
+pub(crate) const HEALTH_CHECK_SHELL_TIMEOUT_SECS: u64 = 12;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -55,6 +57,23 @@ pub(crate) async fn run_host_shell_with_timeout(
     timeout: Duration,
     display_override: Option<&str>,
 ) -> Result<String> {
+    run_host_shell_with_ssh_timeout(
+        host,
+        script,
+        timeout,
+        DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+        display_override,
+    )
+    .await
+}
+
+pub(crate) async fn run_host_shell_with_ssh_timeout(
+    host: &HostConfig,
+    script: &str,
+    timeout: Duration,
+    ssh_connect_timeout_secs: u64,
+    display_override: Option<&str>,
+) -> Result<String> {
     let display_cmd = display_override.unwrap_or(script);
     match host.transport {
         HostTransport::Local => {
@@ -68,7 +87,12 @@ pub(crate) async fn run_host_shell_with_timeout(
                 .ok_or_else(|| IosmuxError::Config("ssh host missing ssh_target".into()))?;
             let target = validate_ssh_host(raw_target)?;
             let control_dir = ensure_ssh_control_dir();
-            let args = build_ssh_args(&control_dir, target, script);
+            let args = build_ssh_multiplex_args(
+                &control_dir,
+                target,
+                script,
+                ssh_connect_timeout_secs,
+            );
             let res = run_command_with_timeout("ssh", &args, display_cmd, timeout).await;
             if let Err(IosmuxError::CommandFailed { ref stderr, .. }) = res
                 && is_ssh_mux_error_stderr(stderr)

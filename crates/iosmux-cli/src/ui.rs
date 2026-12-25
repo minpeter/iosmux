@@ -38,6 +38,11 @@ const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_CONCURRENT_CONNS: usize = 256;
 const REQUEST_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+const HEALTH_CACHE_FRESH_TTL: Duration = Duration::from_secs(12);
+const HEALTH_CACHE_STALE_TTL: Duration = Duration::from_secs(60);
+const ECOSYSTEM_CACHE_FRESH_TTL: Duration = Duration::from_secs(60);
+const ECOSYSTEM_CACHE_STALE_TTL: Duration = Duration::from_secs(300);
+const SLOW_REQUEST_LOG_THRESHOLD: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Default)]
 pub struct UiServerOptions {
@@ -54,7 +59,9 @@ pub struct UiServerState {
     pub bearer_token: Option<String>,
     pub allowed_hosts: Vec<String>,
     pub ecosystem_cache: Mutex<Option<(Instant, EcosystemReport)>>,
+    pub ecosystem_refresh_lock: Mutex<()>,
     pub health_cache: Mutex<Option<(Instant, Vec<HealthReport>)>>,
+    pub health_refresh_lock: Mutex<()>,
     pub point_dims_cache: Mutex<HashMap<String, (f32, f32)>>,
 }
 
@@ -389,17 +396,21 @@ fn check_request_security(state: &UiServerState, req: &ParsedHttpRequest) -> Opt
     None
 }
 
-async fn get_health_reports(state: &UiServerState, force: bool) -> Vec<HealthReport> {
-    if !force {
-        let guard = state.health_cache.lock().await;
-        if let Some((ts, ref reports)) = *guard
-            && ts.elapsed() < Duration::from_secs(8)
-        {
-            return reports.clone();
-        }
-    }
-    let mut futs = Vec::with_capacity(state.drivers.len());
-    for drv in &state.drivers {
+fn extract_http_status(resp: &[u8]) -> u16 {
+    let line_end = resp
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(resp.len().min(64));
+    std::str::from_utf8(&resp[..line_end])
+        .ok()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+async fn probe_all_health_reports(drivers: &[Arc<dyn IosDriver>]) -> Vec<HealthReport> {
+    let mut futs = Vec::with_capacity(drivers.len());
+    for drv in drivers {
         let d = Arc::clone(drv);
         let dev_id = d.id().to_string();
         let dev_kind = d.kind();
@@ -412,22 +423,75 @@ async fn get_health_reports(state: &UiServerState, force: bool) -> Vec<HealthRep
             }
         }));
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(futs.len());
     for f in futs {
         if let Ok(rep) = f.await {
             out.push(rep);
         }
     }
+    out
+}
+
+async fn refresh_health_reports_locked(state: &UiServerState, force: bool) -> Vec<HealthReport> {
+    let _refresh_guard = state.health_refresh_lock.lock().await;
+    if !force {
+        let guard = state.health_cache.lock().await;
+        if let Some((ts, ref reports)) = *guard
+            && ts.elapsed() < HEALTH_CACHE_FRESH_TTL
+        {
+            return reports.clone();
+        }
+    }
+    let out = probe_all_health_reports(&state.drivers).await;
     let mut guard = state.health_cache.lock().await;
     *guard = Some((Instant::now(), out.clone()));
     out
 }
 
-async fn get_ecosystem_report(state: &UiServerState, force: bool) -> EcosystemReport {
+async fn get_health_reports(state: &Arc<UiServerState>, force: bool) -> Vec<HealthReport> {
+    if !force {
+        let cached = {
+            let guard = state.health_cache.lock().await;
+            guard
+                .as_ref()
+                .map(|(ts, reports)| (ts.elapsed(), reports.clone()))
+        };
+        if let Some((age, reports)) = cached {
+            if age < HEALTH_CACHE_FRESH_TTL {
+                return reports;
+            }
+            if age < HEALTH_CACHE_STALE_TTL {
+                // Stale-while-revalidate: serve cached snapshot immediately and trigger at most
+                // one singleflight background refresh so periodic UI polls never block for seconds.
+                let st = Arc::clone(state);
+                tokio::spawn(async move {
+                    if let Ok(_guard) = st.health_refresh_lock.try_lock() {
+                        let still_stale = {
+                            let cache = st.health_cache.lock().await;
+                            cache
+                                .as_ref()
+                                .is_none_or(|(ts, _)| ts.elapsed() >= HEALTH_CACHE_FRESH_TTL)
+                        };
+                        if still_stale {
+                            let out = probe_all_health_reports(&st.drivers).await;
+                            let mut cache = st.health_cache.lock().await;
+                            *cache = Some((Instant::now(), out));
+                        }
+                    }
+                });
+                return reports;
+            }
+        }
+    }
+    refresh_health_reports_locked(state, force).await
+}
+
+async fn refresh_ecosystem_report_locked(state: &UiServerState, force: bool) -> EcosystemReport {
+    let _refresh_guard = state.ecosystem_refresh_lock.lock().await;
     if !force {
         let guard = state.ecosystem_cache.lock().await;
         if let Some((ts, ref rep)) = *guard
-            && ts.elapsed() < Duration::from_secs(60)
+            && ts.elapsed() < ECOSYSTEM_CACHE_FRESH_TTL
         {
             return rep.clone();
         }
@@ -436,6 +500,40 @@ async fn get_ecosystem_report(state: &UiServerState, force: bool) -> EcosystemRe
     let mut guard = state.ecosystem_cache.lock().await;
     *guard = Some((Instant::now(), rep.clone()));
     rep
+}
+
+async fn get_ecosystem_report(state: &Arc<UiServerState>, force: bool) -> EcosystemReport {
+    if !force {
+        let cached = {
+            let guard = state.ecosystem_cache.lock().await;
+            guard.as_ref().map(|(ts, rep)| (ts.elapsed(), rep.clone()))
+        };
+        if let Some((age, rep)) = cached {
+            if age < ECOSYSTEM_CACHE_FRESH_TTL {
+                return rep;
+            }
+            if age < ECOSYSTEM_CACHE_STALE_TTL {
+                let st = Arc::clone(state);
+                tokio::spawn(async move {
+                    if let Ok(_guard) = st.ecosystem_refresh_lock.try_lock() {
+                        let still_stale = {
+                            let cache = st.ecosystem_cache.lock().await;
+                            cache
+                                .as_ref()
+                                .is_none_or(|(ts, _)| ts.elapsed() >= ECOSYSTEM_CACHE_FRESH_TTL)
+                        };
+                        if still_stale {
+                            let fresh = probe_ecosystem_multi_host(&st.config.hosts).await;
+                            let mut cache = st.ecosystem_cache.lock().await;
+                            *cache = Some((Instant::now(), fresh));
+                        }
+                    }
+                });
+                return rep;
+            }
+        }
+    }
+    refresh_ecosystem_report_locked(state, force).await
 }
 
 async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Vec<u8> {
@@ -836,10 +934,29 @@ pub async fn serve_mission_control_ui(
         bearer_token: opts.bearer_token,
         allowed_hosts: normalize_allowed_hosts(&opts.allowed_hosts),
         ecosystem_cache: Mutex::new(None),
+        ecosystem_refresh_lock: Mutex::new(()),
         health_cache: Mutex::new(None),
+        health_refresh_lock: Mutex::new(()),
         point_dims_cache: Mutex::new(HashMap::new()),
     });
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+
+    // Pre-warm health and ecosystem caches in the background so the first `/api/overview`
+    // request after service start does not pay full cold probe latency.
+    {
+        let warmup = Arc::clone(&state);
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let _ = tokio::join!(
+                get_health_reports(&warmup, false),
+                get_ecosystem_report(&warmup, false)
+            );
+            eprintln!(
+                "[iosmux-ui] initial cache warmup complete ({}ms)",
+                started.elapsed().as_millis()
+            );
+        });
+    }
 
     eprintln!(
         "iosmux Mission Control UI listening on http://{local_addr}/  (Press Ctrl-C to stop)"
@@ -860,6 +977,7 @@ pub async fn serve_mission_control_ui(
                     }
                 };
                 let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    eprintln!("[iosmux-ui] rejected connection -> 503 (concurrent limit {MAX_CONCURRENT_CONNS})");
                     let resp = json_response(503, "Service Unavailable", &json!({"error": "too many concurrent UI connections"}));
                     let _ = stream.write_all(&resp).await;
                     let _ = stream.shutdown().await;
@@ -868,12 +986,27 @@ pub async fn serve_mission_control_ui(
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let started = Instant::now();
                     match read_full_http_request(&mut stream).await {
                         Ok(req) => {
+                            let method = req.method.clone();
+                            let path = req.path.clone();
                             let resp = handle_request(st, req).await;
+                            let status = extract_http_status(&resp);
+                            let elapsed = started.elapsed();
+                            if status >= 500 || elapsed >= SLOW_REQUEST_LOG_THRESHOLD {
+                                eprintln!(
+                                    "[iosmux-ui] {method} {path} -> {status} ({}ms)",
+                                    elapsed.as_millis()
+                                );
+                            }
                             let _ = stream.write_all(&resp).await;
                         }
                         Err(Some((status, reason, msg))) => {
+                            eprintln!(
+                                "[iosmux-ui] request error -> {status} ({msg}, {}ms)",
+                                started.elapsed().as_millis()
+                            );
                             let resp = json_response(status, reason, &json!({"error": msg}));
                             let _ = stream.write_all(&resp).await;
                         }
@@ -1996,7 +2129,9 @@ mod tests {
             bearer_token: None,
             allowed_hosts: vec![],
             ecosystem_cache: Mutex::new(None),
+            ecosystem_refresh_lock: Mutex::new(()),
             health_cache: Mutex::new(None),
+            health_refresh_lock: Mutex::new(()),
             point_dims_cache: Mutex::new(HashMap::new()),
         };
 
@@ -2043,7 +2178,9 @@ mod tests {
                 "https://iosmux.minpeter.internal:443/".into()
             ]),
             ecosystem_cache: Mutex::new(None),
+            ecosystem_refresh_lock: Mutex::new(()),
             health_cache: Mutex::new(None),
+            health_refresh_lock: Mutex::new(()),
             point_dims_cache: Mutex::new(HashMap::new()),
         });
 
@@ -2093,5 +2230,237 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("non-loopback"));
+    }
+
+    #[test]
+    fn extract_http_status_parses_standard_and_edge_responses() {
+        assert_eq!(
+            extract_http_status(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            200
+        );
+        assert_eq!(
+            extract_http_status(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"),
+            502
+        );
+        assert_eq!(extract_http_status(b"malformed"), 0);
+    }
+
+    #[tokio::test]
+    async fn health_reports_coalesce_concurrent_probes_and_serve_stale_while_revalidating() {
+        use std::future::Future;
+        use std::path::Path;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use iosmux_core::{
+            AppArtifact, Appearance, AxSnapshot, DriverCapabilities, FrameMeta, HealthStatus,
+            IosmuxError, Result as CoreResult, ScrollDir,
+        };
+
+        type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+        struct CountingHealthDriver {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl IosDriver for CountingHealthDriver {
+            fn id(&self) -> &str {
+                "mock-1"
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::X86Sim
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities::default()
+            }
+            fn health_check<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<HealthReport>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let mut rep =
+                        HealthReport::unavailable("mock-1", DeviceKind::X86Sim, format!("probe #{n}"));
+                    rep.status = HealthStatus::Ready;
+                    Ok(rep)
+                })
+            }
+            fn prepare<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn install<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 AppArtifact,
+            ) -> BoxFuture<'async_trait, CoreResult<String>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Err(IosmuxError::Unsupported {
+                        driver: "mock-1".into(),
+                        op: "install".into(),
+                    })
+                })
+            }
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn terminate<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn snapshot_ax<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<AxSnapshot>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Err(IosmuxError::Unsupported {
+                        driver: "mock-1".into(),
+                        op: "snapshot_ax".into(),
+                    })
+                })
+            }
+            fn screenshot<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 Path,
+            ) -> BoxFuture<'async_trait, CoreResult<FrameMeta>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Err(IosmuxError::Unsupported {
+                        driver: "mock-1".into(),
+                        op: "screenshot".into(),
+                    })
+                })
+            }
+            fn tap<'life0, 'async_trait>(
+                &'life0 self,
+                _: f32,
+                _: f32,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn scroll<'life0, 'async_trait>(
+                &'life0 self,
+                _: ScrollDir,
+                _: f32,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn set_appearance<'life0, 'async_trait>(
+                &'life0 self,
+                _: Appearance,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn park<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cfg = IosmuxConfig::default();
+        let state = Arc::new(UiServerState {
+            phase_manager: HostPhaseManager::from_config(&cfg),
+            config: cfg,
+            drivers: vec![Arc::new(CountingHealthDriver {
+                calls: Arc::clone(&calls),
+            })],
+            loopback_bind: true,
+            bearer_token: None,
+            allowed_hosts: vec![],
+            ecosystem_cache: Mutex::new(None),
+            ecosystem_refresh_lock: Mutex::new(()),
+            health_cache: Mutex::new(None),
+            health_refresh_lock: Mutex::new(()),
+            point_dims_cache: Mutex::new(HashMap::new()),
+        });
+
+        // 1. Concurrent cold requests must coalesce into a single probe.
+        let (r1, r2, r3) = tokio::join!(
+            get_health_reports(&state, false),
+            get_health_reports(&state, false),
+            get_health_reports(&state, false),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r1[0].summary, "probe #1");
+        assert_eq!(r2[0].summary, "probe #1");
+        assert_eq!(r3[0].summary, "probe #1");
+
+        // 2. Stale-while-revalidate: backdate cache timestamp into stale window (20s ago).
+        {
+            let mut guard = state.health_cache.lock().await;
+            let (_, reports) = guard.take().unwrap();
+            *guard = Some((Instant::now() - Duration::from_secs(20), reports));
+        }
+        let swr_started = Instant::now();
+        let stale_resp = get_health_reports(&state, false).await;
+        assert!(
+            swr_started.elapsed() < Duration::from_millis(40),
+            "stale-while-revalidate should return cached snapshot without blocking on probe"
+        );
+        assert_eq!(stale_resp[0].summary, "probe #1");
+
+        // Wait briefly for background refresh to complete and verify cache updated to probe #2.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let refreshed = get_health_reports(&state, false).await;
+        assert_eq!(refreshed[0].summary, "probe #2");
+
+        // 3. Explicit force=true bypasses fresh cache and probes synchronously.
+        let forced = get_health_reports(&state, true).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(forced[0].summary, "probe #3");
     }
 }

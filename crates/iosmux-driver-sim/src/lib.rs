@@ -49,12 +49,14 @@ use backend::{
     parse_axe_serve_envelope,
 };
 use commands::{
+    HEALTH_CHECK_SHELL_TIMEOUT_SECS, HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS,
     append_daemon_diagnosis_to_error, build_a11y_settings_cmd, build_biometric_cmd,
     build_crashes_cmd, build_defaults_delete_cmd, build_defaults_read_cmd,
     build_defaults_write_cmd, build_launch_cmd, build_location_cmd, build_logs_script,
     build_privacy_cmd, build_simslim_cmd, build_ssh_args, build_status_bar_cmd,
     ensure_ssh_control_dir, parse_launchctl_app_state, parse_listapps_json, parse_sim_health_probe,
-    run_command_with_stdin_timeout, run_command_with_timeout, run_host_shell_with_timeout,
+    run_command_with_stdin_timeout, run_command_with_timeout, run_host_shell_with_ssh_timeout,
+    run_host_shell_with_timeout,
 };
 
 const MIN_CMD_TIMEOUT_SECS: u64 = 15;
@@ -1035,7 +1037,18 @@ impl IosDriver for SimDriver {
             mem_probe = MACOS_MEMORY_PROBE_SHELL,
             dyld_probe = MACOS_DYLD_CACHE_PROBE_SHELL,
         );
-        match self.run_host_shell(&probe).await {
+        let health_timeout = self
+            .cmd_timeout()
+            .min(Duration::from_secs(HEALTH_CHECK_SHELL_TIMEOUT_SECS));
+        match run_host_shell_with_ssh_timeout(
+            &self.host,
+            &probe,
+            health_timeout,
+            HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS,
+            Some("simctl health probe"),
+        )
+        .await
+        {
             Ok(out) => {
                 let (status, summary, mut details) =
                     parse_sim_health_probe(&out, udid, &self.cfg, &self.host);

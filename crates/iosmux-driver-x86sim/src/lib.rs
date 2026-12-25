@@ -3,10 +3,11 @@ mod commands;
 mod pool;
 pub mod simfb;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -23,6 +24,46 @@ use iosmux_core::{
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::Mutex as AsyncMutex;
+
+const X86SIM_CHECK_CACHE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct X86SimCheckCacheKey {
+    binary: String,
+    file_len: u64,
+    mtime_nanos: u128,
+}
+
+type X86SimCheckCacheEntry = Arc<AsyncMutex<Option<(Instant, Value)>>>;
+
+fn x86sim_check_cache_slot(binary: &str) -> X86SimCheckCacheEntry {
+    static CACHE: OnceLock<StdMutex<HashMap<X86SimCheckCacheKey, X86SimCheckCacheEntry>>> =
+        OnceLock::new();
+    let (file_len, mtime_nanos) = std::fs::metadata(binary)
+        .map(|m| {
+            let nanos = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), nanos)
+        })
+        .unwrap_or((0, 0));
+    let key = X86SimCheckCacheKey {
+        binary: binary.to_string(),
+        file_len,
+        mtime_nanos,
+    };
+    let map = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(None))),
+    )
+}
 
 pub use ax::parse_x86sim_snapshot;
 pub use commands::{
@@ -614,6 +655,21 @@ impl X86SimDriver {
         let raw = self.run_cli(&["pair", watch, phone]).await?;
         Ok(json!({ "ok": true, "watch": watch, "phone": phone, "raw": raw.trim() }))
     }
+
+    async fn run_check_json_coalesced(&self) -> Result<Value> {
+        let slot = x86sim_check_cache_slot(self.bin());
+        let mut guard = slot.lock().await;
+        if let Some((ts, ref cached)) = *guard
+            && ts.elapsed() < X86SIM_CHECK_CACHE_TTL
+        {
+            return Ok(cached.clone());
+        }
+        let parsed = self
+            .run_cli_json_tolerant(&["check", "--json", "--no-aot"])
+            .await?;
+        *guard = Some((Instant::now(), parsed.clone()));
+        Ok(parsed)
+    }
 }
 
 #[async_trait]
@@ -642,10 +698,7 @@ impl IosDriver for X86SimDriver {
 
     async fn health_check(&self) -> Result<HealthReport> {
         let binary_detail = format_binary_detail(self.bin());
-        let parsed = match self
-            .run_cli_json_tolerant(&["check", "--json", "--no-aot"])
-            .await
-        {
+        let parsed = match self.run_check_json_coalesced().await {
             Ok(v) => v,
             Err(err) => {
                 return Ok(HealthReport {
@@ -712,10 +765,11 @@ impl IosDriver for X86SimDriver {
             ),
         ];
 
-        // Host-density inspection via `x86sim limits --json` (falling back to embedded `check.limits`).
-        let limits_json = match self.run_cli_json_tolerant(&["limits", "--json"]).await {
-            Ok(v) => Some(v),
-            Err(_) => parsed.get("limits").cloned(),
+        // `x86sim check --json --no-aot` already embeds the full `limits` object in modern
+        // launchers; only spawn a fallback `x86sim limits --json` subprocess when absent.
+        let limits_json = match parsed.get("limits").filter(|v| v.is_object()).cloned() {
+            Some(v) => Some(v),
+            None => self.run_cli_json_tolerant(&["limits", "--json"]).await.ok(),
         };
         if let Some(lim) = limits_json.as_ref() {
             let devices = lim
@@ -2601,6 +2655,94 @@ exit 0
                 .any(|d| d == &format!("binary={mock_str}")),
             "expected binary detail in {:?}",
             rep.details
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn health_check_uses_embedded_limits_and_coalesces_concurrent_check_calls() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-x86sim-coalesce-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let counter_path = dir.join("check-count");
+        let limits_marker = dir.join("limits-called");
+        let mock = dir.join("mock-x86sim-coalesce.sh");
+        std::fs::write(
+            &mock,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "check" ]; then
+  printf 'x\n' >> '{counter}'
+  sleep 0.1
+  printf '{{"ready":true,"phones":[{{"name":"phone-a","model":"iPhone 17 Pro","os":"iOS 27.2","state":"booted"}},{{"name":"phone-b","model":"Apple Watch","os":"watchOS 27.2","state":"off"}}],"limits":{{"can_boot":true,"usage":{{"devices":1,"mem_available_mb":32000}},"limits":{{"device_swap":true,"device_swap_why":"auto: zram only"}}}}}}\n'
+  exit 0
+fi
+if [ "$1" = "limits" ]; then
+  printf 'called\n' >> '{limits}'
+  exit 1
+fi
+exit 0
+"#,
+                counter = counter_path.display(),
+                limits = limits_marker.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&mock).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock, perms).unwrap();
+
+        let mock_str = mock.to_string_lossy().into_owned();
+        let mut cfg_a = test_device_config(&mock_str);
+        cfg_a.id = "x86sim-a".into();
+        cfg_a.udid = Some("phone-a".into());
+        let mut cfg_b = test_device_config(&mock_str);
+        cfg_b.id = "x86sim-b".into();
+        cfg_b.udid = Some("phone-b".into());
+
+        let drv_a = X86SimDriver::new(cfg_a);
+        let drv_b = X86SimDriver::new(cfg_b);
+
+        let (rep_a, rep_b) = tokio::join!(drv_a.health_check(), drv_b.health_check());
+        let rep_a = rep_a.expect("drv_a health_check should succeed");
+        let rep_b = rep_b.expect("drv_b health_check should succeed");
+
+        assert_eq!(rep_a.status, HealthStatus::Ready);
+        assert_eq!(rep_b.status, HealthStatus::Parked);
+        assert!(
+            rep_a
+                .details
+                .iter()
+                .any(|d| d.contains("host_density=devices=1, mem_available_mb=32000")),
+            "expected embedded limits in {:?}",
+            rep_a.details
+        );
+        assert!(
+            rep_b
+                .details
+                .iter()
+                .any(|d| d.contains("host_density=devices=1, mem_available_mb=32000")),
+            "expected embedded limits in {:?}",
+            rep_b.details
+        );
+        let invocations = std::fs::read_to_string(&counter_path)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            invocations, 1,
+            "concurrent health checks on the same x86sim binary should coalesce to 1 check call"
+        );
+        assert!(
+            !limits_marker.exists(),
+            "x86sim limits --json should not be spawned when check embeds limits"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

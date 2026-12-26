@@ -239,19 +239,6 @@ impl UsbDriver {
         resolve_agent_iphone_socket_for_device(&self.cfg)
     }
 
-    async fn probe_daemon_ipc(&self) -> &'static str {
-        if !self.uses_standard_binary() {
-            return "cli_fallback";
-        }
-        let Some(sock) = self.resolved_socket() else {
-            return "cli_fallback";
-        };
-        match call_daemon_rpc(&sock, "ping", json!({}), Duration::from_millis(500)).await {
-            DaemonCallOutcome::Response(Ok(_)) => "connected",
-            _ => "cli_fallback",
-        }
-    }
-
     async fn try_daemon_rpc_with_timeout(
         &self,
         method: &str,
@@ -565,8 +552,34 @@ impl UsbDriver {
         }
     }
 
-    async fn tap_via_ax_with_occlusion_guard(&self, target: &TapTarget) -> Result<()> {
-        let snap = self.snapshot_ax().await?;
+    async fn snapshot_ax_via_daemon(&self) -> Option<Result<AxSnapshot>> {
+        let source = if self.cfg.prefer_zero_wda_ios27 {
+            AxSource::CoreDeviceZeroWda
+        } else {
+            AxSource::Wda
+        };
+        let (dw, dh) = self.default_point_size();
+        let res = self
+            .try_daemon_rpc(
+                "read",
+                json!({
+                    "app_only": false,
+                    "include_offscreen": false,
+                    "full": false,
+                    "raw": false
+                }),
+            )
+            .await?;
+        Some(res.and_then(|val| {
+            let raw = serde_json::to_string(&val).map_err(|e| IosmuxError::Parse {
+                context: "agent-iphone daemon:read".into(),
+                detail: e.to_string(),
+            })?;
+            parse_agent_iphone_ax(&raw, source, dw, dh)
+        }))
+    }
+
+    async fn tap_via_ax_snapshot(&self, snap: AxSnapshot, target: &TapTarget) -> Result<()> {
         let node = snap
             .resolve_target(target)
             .ok_or_else(|| IosmuxError::CommandFailed {
@@ -1016,31 +1029,15 @@ impl IosDriver for UsbDriver {
     }
 
     async fn snapshot_ax(&self) -> Result<AxSnapshot> {
+        if let Some(res) = self.snapshot_ax_via_daemon().await {
+            return res;
+        }
         let source = if self.cfg.prefer_zero_wda_ios27 {
             AxSource::CoreDeviceZeroWda
         } else {
             AxSource::Wda
         };
         let (dw, dh) = self.default_point_size();
-        if let Some(res) = self
-            .try_daemon_rpc(
-                "read",
-                json!({
-                    "app_only": false,
-                    "include_offscreen": false,
-                    "full": false,
-                    "raw": false
-                }),
-            )
-            .await
-        {
-            let val = res?;
-            let raw = serde_json::to_string(&val).map_err(|e| IosmuxError::Parse {
-                context: "agent-iphone daemon:read".into(),
-                detail: e.to_string(),
-            })?;
-            return parse_agent_iphone_ax(&raw, source, dw, dh);
-        }
         let raw = self
             .run_cli_ro(&["ax", "--max-elements", DEFAULT_AX_MAX_ELEMENTS])
             .await?;
@@ -1288,15 +1285,20 @@ impl IosDriver for UsbDriver {
         match target {
             TapTarget::Point { x, y } => self.tap(*x, *y).await,
             TapTarget::Ref { .. } | TapTarget::Text { .. } => {
-                if self.probe_daemon_ipc().await == "connected" {
-                    return self.tap_via_ax_with_occlusion_guard(target).await;
+                // Fast-path: call daemon `read` directly without a redundant preceding `ping`
+                // RTT. `snapshot_ax_via_daemon()` returns `None` only when the daemon socket is
+                // absent/unreachable (or a custom binary is configured), preserving CLI
+                // `tap --ref/--text` precedence when no daemon is running.
+                if let Some(snap_res) = self.snapshot_ax_via_daemon().await {
+                    return self.tap_via_ax_snapshot(snap_res?, target).await;
                 }
                 let subcmd = build_tap_target_subcmd(target);
                 let args = self.build_cli_args_owned(true, None, &subcmd);
                 if self.run_cli_raw(&args).await.is_ok() {
                     return Ok(());
                 }
-                self.tap_via_ax_with_occlusion_guard(target).await
+                let snap = self.snapshot_ax().await?;
+                self.tap_via_ax_snapshot(snap, target).await
             }
         }
     }
@@ -3321,6 +3323,176 @@ echo '{"ok":true}'
         assert_eq!(recorded[0].1["image_format"], "jpeg");
         assert_eq!(recorded[0].1["elements_mode"], "none");
         assert_eq!(recorded[0].1["include_image"], false);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tap_target_calls_daemon_read_and_act_directly_without_ping_rpc() {
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-usb-tap-noping-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let seen_srv = std::sync::Arc::clone(&seen);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_conn = std::sync::Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let params = req.get("params").cloned().unwrap_or(Value::Null);
+                    seen_conn.lock().await.push((method.clone(), params));
+                    let resp = if method == "read" {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "ok": true,
+                                "screen": {"width": 393.0, "height": 852.0},
+                                "elements": [
+                                    {
+                                        "ref": "e1",
+                                        "role": "Button",
+                                        "label": "Continue",
+                                        "frame": {"x": 100.0, "y": 400.0, "width": 120.0, "height": 44.0}
+                                    }
+                                ]
+                            }
+                        })
+                    } else {
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}})
+                    };
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    let _ = w.write_all(out.as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-tap-direct",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "udid": "00008140-TAP",
+            "agent_iphone_runtime_dir": dir.to_string_lossy()
+        }))
+        .unwrap();
+        let drv = UsbDriver::new(cfg);
+
+        drv.tap_target(&TapTarget::Text {
+            query: "Continue".into(),
+        })
+        .await
+        .expect("tap_target succeeds via direct daemon read + act");
+
+        let recorded = seen.lock().await;
+        let methods: Vec<&str> = recorded.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec!["read", "act"],
+            "tap_target must skip redundant `ping` RTT and call `read` -> `act` directly"
+        );
+        assert_eq!(recorded[1].1["action"], "tap");
+        assert_eq!(recorded[1].1["x"], 160.0);
+        assert_eq!(recorded[1].1["y"], 422.0);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tap_target_propagates_daemon_read_error_without_cli_fallback() {
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-usb-tap-err-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32010,
+                            "message": "CONTROL_LOCK_NOT_HELD: strict lock active"
+                        }
+                    });
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    let _ = w.write_all(out.as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-tap-err",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "udid": "00008140-ERR",
+            "agent_iphone_runtime_dir": dir.to_string_lossy()
+        }))
+        .unwrap();
+        let drv = UsbDriver::new(cfg);
+
+        let err = drv
+            .tap_target(&TapTarget::Ref {
+                ref_id: "e1".into(),
+            })
+            .await
+            .expect_err("daemon read error must propagate directly");
+        assert!(
+            matches!(err, IosmuxError::PhaseViolation { .. }),
+            "expected PhaseViolation from daemon error, got: {err:?}"
+        );
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

@@ -436,8 +436,47 @@ pub fn build_http_response(status: u16, reason: &str, content_type: &str, body: 
     build_http_response_with_headers(status, reason, content_type, &[], body)
 }
 
+const JSON_GZIP_MIN_BYTES: usize = 1024;
+
 fn json_response(status: u16, reason: &str, val: &Value) -> Vec<u8> {
     let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    build_http_response(status, reason, "application/json; charset=utf-8", &body)
+}
+
+fn json_response_for_request(
+    req: &ParsedHttpRequest,
+    status: u16,
+    reason: &str,
+    val: &Value,
+) -> Vec<u8> {
+    let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    if body.len() >= JSON_GZIP_MIN_BYTES {
+        if accepts_gzip(&req.headers) {
+            let mut enc = GzEncoder::new(Vec::with_capacity(body.len() / 3), Compression::fast());
+            if enc.write_all(&body).is_ok()
+                && let Ok(compressed) = enc.finish()
+                && compressed.len() < body.len()
+            {
+                return build_http_response_with_headers(
+                    status,
+                    reason,
+                    "application/json; charset=utf-8",
+                    &[
+                        ("Content-Encoding", "gzip".to_string()),
+                        ("Vary", "Accept-Encoding".to_string()),
+                    ],
+                    &compressed,
+                );
+            }
+        }
+        return build_http_response_with_headers(
+            status,
+            reason,
+            "application/json; charset=utf-8",
+            &[("Vary", "Accept-Encoding".to_string())],
+            &body,
+        );
+    }
     build_http_response(status, reason, "application/json; charset=utf-8", &body)
 }
 
@@ -1042,7 +1081,8 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
             .await
             .unwrap_or_else(|_| (vec![], vec![], vec![]));
 
-            json_response(
+            json_response_for_request(
+                &req,
                 200,
                 "OK",
                 &json!({
@@ -1229,7 +1269,8 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                                         (snap.point_width, snap.point_height),
                                     );
                                 }
-                                json_response(
+                                json_response_for_request(
+                                    &req,
                                     200,
                                     "OK",
                                     &json!({
@@ -4468,5 +4509,84 @@ mod tests {
             0,
             "screenshot_rgb must not be invoked when screenshot_jpeg succeeds"
         );
+    }
+
+    #[test]
+    fn large_json_responses_gzip_compress_with_vary_header_and_small_payloads_skip_gzip() {
+        use flate2::read::GzDecoder;
+        use std::io::Read as _;
+
+        let large_payload = json!({
+            "version": "0.1.0",
+            "devices": (0..12).map(|i| json!({
+                "id": format!("sim-device-{i}"),
+                "status": "Ready",
+                "summary": "Booted simulator device with full runtime telemetry and ecosystem metadata",
+                "details": ["transport=ssh", "runtime=iOS-26.2", "control_master=warm"]
+            })).collect::<Vec<_>>()
+        });
+        let raw_len = serde_json::to_vec(&large_payload).unwrap().len();
+        assert!(raw_len >= JSON_GZIP_MIN_BYTES);
+
+        let gzip_req = parse_http_request(
+            b"GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAccept-Encoding: gzip, br\r\n\r\n",
+        )
+        .unwrap();
+        let gzip_resp = json_response_for_request(&gzip_req, 200, "OK", &large_payload);
+        let split = gzip_resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&gzip_resp[..split]).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head.lines().any(|l| l == "Content-Encoding: gzip"));
+        assert!(head.lines().any(|l| l == "Vary: Accept-Encoding"));
+        let body = &gzip_resp[split + 4..];
+        assert!(
+            body.len() < raw_len / 2,
+            "expected >50% gzip compression on large JSON ({} -> {})",
+            raw_len,
+            body.len()
+        );
+        let mut decoded = String::new();
+        GzDecoder::new(body).read_to_string(&mut decoded).unwrap();
+        let parsed: Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(parsed, large_payload);
+
+        // Plain request without Accept-Encoding returns raw JSON with Vary: Accept-Encoding.
+        let plain_req =
+            parse_http_request(b"GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n")
+                .unwrap();
+        let plain_resp = json_response_for_request(&plain_req, 200, "OK", &large_payload);
+        let psplit = plain_resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap();
+        let phead = std::str::from_utf8(&plain_resp[..psplit]).unwrap();
+        assert!(!phead.contains("Content-Encoding: gzip"));
+        assert!(phead.lines().any(|l| l == "Vary: Accept-Encoding"));
+        assert_eq!(plain_resp[psplit + 4..].len(), raw_len);
+
+        // Explicit gzip;q=0 opts out of compression.
+        let optout_req = parse_http_request(
+            b"GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAccept-Encoding: gzip;q=0\r\n\r\n",
+        )
+        .unwrap();
+        let optout_resp = json_response_for_request(&optout_req, 200, "OK", &large_payload);
+        let osplit = optout_resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap();
+        let ohead = std::str::from_utf8(&optout_resp[..osplit]).unwrap();
+        assert!(!ohead.contains("Content-Encoding: gzip"));
+        assert!(ohead.lines().any(|l| l == "Vary: Accept-Encoding"));
+
+        // Small JSON below threshold skips compression overhead even when gzip is accepted.
+        let small_payload = json!({"ok": true});
+        let small_resp = json_response_for_request(&gzip_req, 200, "OK", &small_payload);
+        let ssplit = small_resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap();
+        let shead = std::str::from_utf8(&small_resp[..ssplit]).unwrap();
+        assert!(!shead.contains("Content-Encoding: gzip"));
+        assert!(!shead.contains("Vary: Accept-Encoding"));
     }
 }

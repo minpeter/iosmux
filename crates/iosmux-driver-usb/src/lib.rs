@@ -2544,18 +2544,49 @@ echo '{"ok":true}'
     }
 
     #[cfg(unix)]
+    struct TestDaemonDir(PathBuf);
+
+    #[cfg(unix)]
+    impl TestDaemonDir {
+        fn new() -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Keep the Unix socket path well under macOS `SUN_LEN` (104 bytes); `std::env::temp_dir()`
+            // on macOS (`/var/folders/.../T/`) consumes ~49 bytes before our subdir + `daemon.sock`.
+            let dir = PathBuf::from("/tmp").join(format!("im-u-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let sock = dir.join("daemon.sock");
+            debug_assert!(
+                sock.as_os_str().len() < 100,
+                "test Unix socket path must stay below macOS SUN_LEN (104B): {}",
+                sock.display()
+            );
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestDaemonDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn daemon_ipc_roundtrip_for_clipboard_alert_ax_action_and_control_lock() {
         use tokio::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "iosmux-usb-ipc-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDaemonDir::new();
         let sock_path = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -2611,7 +2642,7 @@ echo '{"ok":true}'
             "driver": "usb",
             "kind": "physical_ipad",
             "udid": "00008101-TEST",
-            "agent_iphone_runtime_dir": dir.to_string_lossy(),
+            "agent_iphone_runtime_dir": dir.path().to_string_lossy(),
             "bridge_control_lock": true
         }))
         .unwrap();
@@ -2662,7 +2693,6 @@ echo '{"ok":true}'
         assert_eq!(recorded[6].1["end_keep_awake"], false);
 
         server_task.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -2671,14 +2701,7 @@ echo '{"ok":true}'
     {
         use tokio::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "iosmux-usb-lock-bridge-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDaemonDir::new();
         let sock_path = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -2800,7 +2823,7 @@ echo '{"ok":true}'
             "driver": "usb",
             "kind": "physical_iphone",
             "udid": "00008140-LOCK",
-            "agent_iphone_runtime_dir": dir.to_string_lossy(),
+            "agent_iphone_runtime_dir": dir.path().to_string_lossy(),
             "bridge_control_lock": true
         }))
         .unwrap();
@@ -2846,7 +2869,6 @@ echo '{"ok":true}'
         );
 
         server_task.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -2921,14 +2943,7 @@ echo '{"ok":true}'
     async fn daemon_ipc_handles_secret_type_text_scroll_distance_and_rejects_empty_screenshot() {
         use tokio::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "iosmux-usb-ipc-sec-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDaemonDir::new();
         let sock_path = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -2977,7 +2992,7 @@ echo '{"ok":true}'
             "driver": "usb",
             "kind": "physical_iphone",
             "udid": "00008140-TEST",
-            "agent_iphone_runtime_dir": dir.to_string_lossy()
+            "agent_iphone_runtime_dir": dir.path().to_string_lossy()
         }))
         .unwrap();
         let drv = UsbDriver::new(cfg);
@@ -3001,7 +3016,6 @@ echo '{"ok":true}'
         assert!((recorded[1].1["distance_ratio"].as_f64().unwrap() - 0.75).abs() < 1e-6);
 
         server_task.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -3010,14 +3024,7 @@ echo '{"ok":true}'
     {
         use tokio::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "iosmux-usb-default-lock-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDaemonDir::new();
         let sock_path = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -3074,7 +3081,7 @@ echo '{"ok":true}'
             "driver": "usb",
             "kind": "physical_iphone",
             "udid": "00008140-AUTO",
-            "agent_iphone_runtime_dir": dir.to_string_lossy()
+            "agent_iphone_runtime_dir": dir.path().to_string_lossy()
         }))
         .unwrap();
         assert!(default_cfg.effective_bridge_control_lock());
@@ -3089,7 +3096,7 @@ echo '{"ok":true}'
             "kind": "physical_iphone",
             "udid": "00008140-OPT",
             "bridge_control_lock": false,
-            "agent_iphone_runtime_dir": dir.to_string_lossy()
+            "agent_iphone_runtime_dir": dir.path().to_string_lossy()
         }))
         .unwrap();
         assert!(!opt_out_cfg.effective_bridge_control_lock());
@@ -3116,7 +3123,6 @@ echo '{"ok":true}'
         assert!(recorded[2].1.get("session_key").is_none());
 
         server_task.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -3124,14 +3130,7 @@ echo '{"ok":true}'
     async fn health_check_calls_daemon_status_directly_without_redundant_ping_rpc() {
         use tokio::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "iosmux-usb-health-noping-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDaemonDir::new();
         let sock_path = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -3185,7 +3184,7 @@ echo '{"ok":true}'
             "driver": "usb",
             "kind": "physical_iphone",
             "udid": "00008140-DIRECT",
-            "agent_iphone_runtime_dir": dir.to_string_lossy()
+            "agent_iphone_runtime_dir": dir.path().to_string_lossy()
         }))
         .unwrap();
         let drv = UsbDriver::new(cfg);
@@ -3205,7 +3204,6 @@ echo '{"ok":true}'
         );
 
         server_task.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -3213,14 +3211,7 @@ echo '{"ok":true}'
     async fn screenshot_jpeg_passes_through_daemon_jpeg_bytes_verbatim_and_rejects_non_jpeg() {
         use tokio::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "iosmux-usb-jpeg-passthrough-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDaemonDir::new();
         let sock_path = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -3286,7 +3277,7 @@ echo '{"ok":true}'
             "driver": "usb",
             "kind": "physical_iphone",
             "udid": "00008140-JPEG",
-            "agent_iphone_runtime_dir": dir.to_string_lossy()
+            "agent_iphone_runtime_dir": dir.path().to_string_lossy()
         }))
         .unwrap();
         let drv = UsbDriver::new(cfg);
@@ -3325,7 +3316,6 @@ echo '{"ok":true}'
         assert_eq!(recorded[0].1["include_image"], false);
 
         server_task.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -3333,14 +3323,7 @@ echo '{"ok":true}'
     async fn tap_target_calls_daemon_read_and_act_directly_without_ping_rpc() {
         use tokio::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "iosmux-usb-tap-noping-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDaemonDir::new();
         let sock_path = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -3401,7 +3384,7 @@ echo '{"ok":true}'
             "driver": "usb",
             "kind": "physical_iphone",
             "udid": "00008140-TAP",
-            "agent_iphone_runtime_dir": dir.to_string_lossy()
+            "agent_iphone_runtime_dir": dir.path().to_string_lossy()
         }))
         .unwrap();
         let drv = UsbDriver::new(cfg);
@@ -3424,7 +3407,6 @@ echo '{"ok":true}'
         assert_eq!(recorded[1].1["y"], 422.0);
 
         server_task.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -3432,14 +3414,7 @@ echo '{"ok":true}'
     async fn tap_target_propagates_daemon_read_error_without_cli_fallback() {
         use tokio::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "iosmux-usb-tap-err-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDaemonDir::new();
         let sock_path = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -3478,7 +3453,7 @@ echo '{"ok":true}'
             "driver": "usb",
             "kind": "physical_iphone",
             "udid": "00008140-ERR",
-            "agent_iphone_runtime_dir": dir.to_string_lossy()
+            "agent_iphone_runtime_dir": dir.path().to_string_lossy()
         }))
         .unwrap();
         let drv = UsbDriver::new(cfg);
@@ -3495,6 +3470,5 @@ echo '{"ok":true}'
         );
 
         server_task.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

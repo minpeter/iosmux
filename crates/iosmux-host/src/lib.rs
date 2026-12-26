@@ -2755,7 +2755,14 @@ mod tests {
 
     #[tokio::test]
     async fn qemu_provider_round_trips_qmp_lifecycle() {
-        let dir = std::env::temp_dir().join(format!("iosmux-host-qmp-test-{}", std::process::id()));
+        // Use `/tmp` on Unix so the socket path stays well below macOS `SUN_LEN` (104B).
+        let base = if cfg!(unix) {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!("im-hq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let sock_path = dir.join("test.qmp");
         let _ = std::fs::remove_file(&sock_path);

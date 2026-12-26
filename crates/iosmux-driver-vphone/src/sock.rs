@@ -402,12 +402,15 @@ mod tests {
 
     static SOCK_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_sock(label: &str) -> std::path::PathBuf {
+    fn temp_sock(_label: &str) -> std::path::PathBuf {
         let n = SOCK_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "iosmux-vphone-sock-{label}-{}-{n}.sock",
-            std::process::id()
-        ))
+        // Use `/tmp` on Unix with a short filename so macOS `SUN_LEN` (104B) is never exceeded.
+        let base = if cfg!(unix) {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        base.join(format!("im-vs-{}-{n}.sock", std::process::id()))
     }
 
     #[test]

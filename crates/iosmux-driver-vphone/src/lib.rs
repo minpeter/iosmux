@@ -2734,12 +2734,15 @@ mod tests {
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_sock_path(label: &str) -> std::path::PathBuf {
+    fn temp_sock_path(_label: &str) -> std::path::PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "iosmux-vphone-test-{label}-{}-{id}.sock",
-            std::process::id()
-        ))
+        // Use `/tmp` on Unix with a short filename so macOS `SUN_LEN` (104B) is never exceeded.
+        let base = if cfg!(unix) {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        base.join(format!("im-vp-{}-{id}.sock", std::process::id()))
     }
 
     fn test_device_cfg(qmp_socket: Option<String>, vphone_cli: Option<String>) -> DeviceConfig {

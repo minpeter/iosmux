@@ -153,6 +153,17 @@ pub fn ecosystem_catalog() -> Vec<EcosystemToolSpec> {
         ),
         // 2. Linux Swift / iOS Build & Preview Toolchains
         tool(
+            "paron",
+            EcosystemCategory::LinuxSwiftBuild,
+            "paron",
+            "https://github.com/matinzd/paron",
+            "MIT (bundled swift-build: Apache-2.0)",
+            &["linux", "macos"],
+            "Linux-native `.xcodeproj`/`.xcworkspace` & SwiftPM iOS builder (`paron xcodebuild`, `paron build`) powered by Apple `swift-build` (no Mac required; ARM64 simulator & device builds)",
+            "Download release tarball from https://github.com/matinzd/paron/releases and run `paron sdk prepare --sdk <path> --out ~/.local/share/paron/sdks/<Name>.sdk`",
+            "iosmux dev --build-backend auto|paron (Linux-first Xcode fast path)",
+        ),
+        tool(
             "xtool",
             EcosystemCategory::LinuxSwiftBuild,
             "xtool",
@@ -1748,6 +1759,7 @@ mod tests {
         for required in [
             "x86sim",
             "simbox",
+            "paron",
             "xtool",
             "peek",
             "simless",
@@ -2018,6 +2030,9 @@ mod tests {
                 .contains("lynns-lab/XcodeMCPKit")
         );
         assert!(by_id("simless").summary.contains("Kitless"));
+        assert_eq!(by_id("paron").binary, "paron");
+        assert!(by_id("paron").upstream.contains("matinzd/paron"));
+        assert!(by_id("paron").license.contains("MIT"));
 
         assert_eq!(
             parse_mitmproxy_version("Mitmproxy: 8.1.1\nPython: 3.12"),

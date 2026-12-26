@@ -609,7 +609,10 @@ pub struct DevArgs {
     /// Optional macOS build host from `[hosts.*]` for `.xcodeproj`/`.xcworkspace` (defaults to `macbox` or first SSH host)
     #[arg(long)]
     pub build_host: Option<String>,
-    /// Optional Xcode scheme name (auto-discovered via `xcodebuild -list -json` when omitted)
+    /// Xcode build backend (`auto` prefers local Linux `paron` with remote `xcodebuild` fallback; `paron`; `xcodebuild`)
+    #[arg(long, default_value = "auto")]
+    pub build_backend: String,
+    /// Optional Xcode scheme name (auto-discovered via `-list` when omitted)
     #[arg(long)]
     pub scheme: Option<String>,
     /// Xcode build configuration (`Debug` or `Release`, default `Debug`)

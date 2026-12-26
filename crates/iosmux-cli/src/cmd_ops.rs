@@ -8,17 +8,19 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use iosmux_core::lease::{DEFAULT_AUTO_LEASE_TTL_SECS, LeaseHeartbeatGuard};
 use iosmux_core::{
-    AppArtifact, Appearance, DevBuildStage, DevLoopMode, DevLoopReport, DevTargetKind,
-    DeviceConfig, HostConfig, HostPhaseManager, HostTransport, IosDriver, IosmuxConfig,
-    IosmuxError, KeyAction, LeaseManager, ProxyMockRule, ProxyStartSpec, RemoteHostLock,
-    ResignOptions, RouteRequest, ScrollDir, ServiceBackend, ServiceStartSpec, ShipDestination,
-    ShipLockPhase, ShipOptions, SignBackend, TapTarget, TaskRouter, build_simless_command,
-    classify_dev_target, find_binary_in_path, inspect_artifact_for_lanes, list_managed_services,
-    list_proxy_sidecars, load_mock_rules_file, pack_app_to_ipa, probe_ecosystem_multi_host,
-    probe_managed_service, read_managed_service_logs, resign_artifact_with_backend,
-    resolve_remote_build_options, run_archive_pipeline, run_command_vec,
-    run_dev_build_stage_with_options, run_ship_pipeline, run_xtool, start_managed_service,
-    start_proxy_sidecar, stop_managed_service, stop_proxy_sidecar, unpack_ipa_to_app,
+    AppArtifact, Appearance, BuildBackend, DevBuildStage, DevLoopMode, DevLoopReport,
+    DevTargetKind, DeviceConfig, HostConfig, HostPhaseManager, HostTransport, IosDriver,
+    IosmuxConfig, IosmuxError, KeyAction, LeaseManager, ParonBuildOptions, ProxyMockRule,
+    ProxyStartSpec, RemoteHostLock, ResignOptions, RouteRequest, ScrollDir, ServiceBackend,
+    ServiceStartSpec, ShipDestination, ShipLockPhase, ShipOptions, SignBackend, TapTarget,
+    TaskRouter, build_simless_command, classify_dev_target, decide_xcode_build_backend_local,
+    find_binary_in_path, inspect_artifact_for_lanes, list_managed_services, list_proxy_sidecars,
+    load_mock_rules_file, pack_app_to_ipa, preferred_driver_override_for_paron_artifact,
+    probe_ecosystem_multi_host, probe_managed_service, read_managed_service_logs,
+    resign_artifact_with_backend, resolve_remote_build_options, run_archive_pipeline,
+    run_command_vec, run_dev_build_stage_with_backend, run_ship_pipeline, run_xtool,
+    start_managed_service, start_proxy_sidecar, stop_managed_service, stop_proxy_sidecar,
+    unpack_ipa_to_app,
 };
 use iosmux_driver_sim::{
     EphemeralSimPool, run_host_shell_with_timeout_secs, shutdown_all_simulators,
@@ -2990,6 +2992,7 @@ pub async fn cmd_dev(
         preview,
         no_lease,
         build_host,
+        build_backend,
         scheme,
         configuration,
         sdk,
@@ -3005,14 +3008,29 @@ pub async fn cmd_dev(
     let started = Instant::now();
     let parsed_mode = DevLoopMode::parse_str(&mode)
         .with_context(|| format!("unknown dev mode `{mode}` (use run|preview|plan)"))?;
+    let parsed_backend = BuildBackend::parse_str(&build_backend).with_context(|| {
+        format!("unknown --build-backend `{build_backend}` (use auto|paron|xcodebuild)")
+    })?;
     let kind = classify_dev_target(&target);
+    let session_id = std::env::var("IOSMUX_LEASE_OWNER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effective_sdk = sdk.as_deref().unwrap_or("iphonesimulator").to_string();
+    let paron_opts = ParonBuildOptions::from_dev_args(
+        scheme.clone(),
+        configuration.clone(),
+        Some(effective_sdk.clone()),
+        destination.clone(),
+        session_id.clone(),
+    );
     let mut remote_opts = resolve_remote_build_options(
         cfg,
         build_host.as_deref(),
         scheme,
         configuration,
         sdk,
-        destination,
+        destination.clone(),
     )?;
     if let Some(ref mut ro) = remote_opts {
         if ro.host_config.is_none()
@@ -3021,14 +3039,25 @@ pub async fn cmd_dev(
             ro.host_config = Some(hc.clone());
         }
         if ro.session_id.is_none() {
-            ro.session_id = std::env::var("IOSMUX_LEASE_OWNER")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            ro.session_id = session_id;
         }
     }
+    let xcode_decision = (kind == DevTargetKind::XcodeProject).then(|| {
+        decide_xcode_build_backend_local(
+            parsed_backend,
+            cfg,
+            build_host.as_deref(),
+            ephemeral_host.as_deref(),
+            device.as_deref(),
+            &form_factors,
+            &effective_sdk,
+            destination.as_deref(),
+            remote_opts.is_some(),
+        )
+    });
     let mut kitless_preview_notes: Vec<String> = Vec::new();
-    let (build_stage, artifact_report, built_artifact) = if parsed_mode == DevLoopMode::Preview
+    let (build_stage, artifact_report, built_artifact, used_paron, build_notes) = if parsed_mode
+        == DevLoopMode::Preview
         && kind == DevTargetKind::SwiftPackageDir
         && is_kitless_swift_package(Path::new(&target))
         && find_binary_in_path("simless").is_some()
@@ -3038,8 +3067,8 @@ pub async fn cmd_dev(
         let t0 = Instant::now();
         if simless_cfg.is_file() {
             kitless_preview_notes.push(
-                "Tier 0 simless v0.8.0 Kitless SwiftPM workspace already initialized (.simless.json present); run `iosmux preview simless --action run` to render.".into(),
-            );
+                    "Tier 0 simless v0.8.0 Kitless SwiftPM workspace already initialized (.simless.json present); run `iosmux preview simless --action run` to render.".into(),
+                );
             (
                 Some(DevBuildStage {
                     tool: "simless".to_string(),
@@ -3051,14 +3080,16 @@ pub async fn cmd_dev(
                 }),
                 None,
                 None,
+                false,
+                Vec::new(),
             )
         } else {
             let init_cmd = build_simless_command("init", &[]);
             let res = run_command_vec(&init_cmd, Some(target_path), None, 60).await?;
             let summary = if res.ok {
                 kitless_preview_notes.push(
-                    "Tier 0 simless v0.8.0 Kitless auto-init completed (`simless init`); ready for `iosmux preview simless --action run`.".into(),
-                );
+                        "Tier 0 simless v0.8.0 Kitless auto-init completed (`simless init`); ready for `iosmux preview simless --action run`.".into(),
+                    );
                 "simless init succeeded for Kitless SwiftPM package".to_string()
             } else {
                 let err_tail = if res.stderr.trim().is_empty() {
@@ -3078,17 +3109,28 @@ pub async fn cmd_dev(
                 }),
                 None,
                 None,
+                false,
+                Vec::new(),
             )
         }
     } else {
-        run_dev_build_stage_with_options(
+        let outcome = run_dev_build_stage_with_backend(
             &target,
             &kind,
             parsed_mode,
+            xcode_decision.as_ref(),
+            Some(&paron_opts),
             remote_opts.as_ref(),
             Some(phase_mgr),
         )
-        .await?
+        .await?;
+        (
+            outcome.build_stage,
+            outcome.artifact_report,
+            outcome.artifact,
+            outcome.used_paron,
+            outcome.notes,
+        )
     };
     let build_ok = build_stage.as_ref().map(|b| b.ok).unwrap_or(true);
 
@@ -3139,6 +3181,7 @@ pub async fn cmd_dev(
         } else {
             vec![format!("completed in `{parsed_mode:?}` mode")]
         };
+        notes.extend(build_notes);
         notes.extend(kitless_preview_notes);
         notes.extend(preview_notes);
         DevLoopReport {
@@ -3167,7 +3210,7 @@ pub async fn cmd_dev(
             .map(|l| l.device_id.clone())
             .collect();
         let use_lease = !no_lease && LeaseManager::auto_lease_enabled();
-        let mut notes: Vec<String> = Vec::new();
+        let mut notes: Vec<String> = build_notes;
         let mut ephemeral_checkout: Option<(
             String,
             HostConfig,
@@ -3240,10 +3283,15 @@ pub async fn cmd_dev(
                 };
                 (explicit.to_string(), d, acquired)
             } else {
+                let driver_override = if used_paron {
+                    preferred_driver_override_for_paron_artifact(cfg, &effective_sdk, &form_factors)
+                } else {
+                    Vec::new()
+                };
                 let req = RouteRequest {
                     artifact: Some(artifact.clone()),
                     form_factors,
-                    driver_override: vec![],
+                    driver_override,
                     require_native_ax: false,
                 };
                 match router.route_with_leases(&req, &active_leases, Some(&owner)) {
@@ -3517,6 +3565,8 @@ pub async fn cmd_dev(
             notes,
         }
     } else {
+        let mut notes = vec!["build completed without installable .app/.ipa".into()];
+        notes.extend(build_notes);
         DevLoopReport {
             ok: true,
             mode: parsed_mode,
@@ -3531,7 +3581,7 @@ pub async fn cmd_dev(
             ax_compact: None,
             preview_service: None,
             elapsed_ms: started.elapsed().as_millis() as u64,
-            notes: vec!["build completed without installable .app/.ipa".into()],
+            notes,
         }
     };
 
@@ -3561,6 +3611,9 @@ pub async fn cmd_dev(
                 svc.id,
                 svc.url.as_deref().unwrap_or("-")
             );
+        }
+        for note in &report.notes {
+            println!("  note: {note}");
         }
         if let Some(ref ax) = report.ax_compact {
             println!("\n{ax}");

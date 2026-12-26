@@ -22,15 +22,17 @@ use serde_json::Value;
 
 use crate::artifact::{ArtifactPipelineReport, inspect_artifact_for_lanes};
 use crate::config::{
-    DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_LOCK_TIMEOUT_SECS, HostConfig, HostTransport, IosmuxConfig,
+    DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_LOCK_TIMEOUT_SECS, DeviceConfig, HostConfig, HostTransport,
+    IosmuxConfig,
 };
 use crate::ecosystem::{ExternalToolOutput, build_peek_command, run_command_vec, run_xtool};
 use crate::error::{IosmuxError, Result};
 use crate::lease::DeviceLease;
 use crate::phase_lock::HostPhaseManager;
+use crate::preflight::{ParonReadiness, detect_paron_local_readiness};
 use crate::remote_lock::{local_hostname, sanitize_lock_segment};
 use crate::sessions::ManagedService;
-use crate::types::AppArtifact;
+use crate::types::{AppArtifact, DeviceKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -64,6 +66,343 @@ pub enum DevTargetKind {
     AppBundle,
     IpaArchive,
     BundleId,
+}
+
+/// Build backend selector for `.xcodeproj` / `.xcworkspace` targets in `iosmux dev`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildBackend {
+    /// Prefer local Linux `paron` when ready and device-compatible, falling back to `xcodebuild` (e.g. `macbox`).
+    #[default]
+    Auto,
+    /// Require local `paron xcodebuild` (never fall back to remote `xcodebuild`).
+    Paron,
+    /// Bypass `paron` and use `xcodebuild` (remote macOS bridge or local macOS).
+    Xcodebuild,
+}
+
+impl BuildBackend {
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "paron" => Some(Self::Paron),
+            "xcodebuild" | "xcode" | "macbox" => Some(Self::Xcodebuild),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Paron => "paron",
+            Self::Xcodebuild => "xcodebuild",
+        }
+    }
+}
+
+/// Configuration for local Linux-native `.xcodeproj`/`.xcworkspace` builds via `paron xcodebuild`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParonBuildOptions {
+    /// `paron` executable name or absolute path (default `"paron"`).
+    pub paron_bin: String,
+    /// Optional Xcode scheme name (auto-discovered via `paron xcodebuild -list` when omitted).
+    pub scheme: Option<String>,
+    /// Build configuration (`Debug` or `Release`, default `Debug`).
+    pub configuration: String,
+    /// Apple SDK (`iphonesimulator` or `iphoneos`, default `iphonesimulator`).
+    pub sdk: String,
+    /// Optional explicit `-destination` string.
+    pub destination: Option<String>,
+    /// Optional explicit `--sdk-root` override.
+    pub sdk_root: Option<String>,
+    /// Extra raw arguments forwarded to `paron xcodebuild`.
+    pub extra_args: Vec<String>,
+    /// Build command timeout in seconds (default `DEFAULT_BUILD_TIMEOUT_SECS`).
+    pub build_timeout_secs: u64,
+    /// Optional session differentiator for diagnostics.
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+impl Default for ParonBuildOptions {
+    fn default() -> Self {
+        Self {
+            paron_bin: "paron".to_string(),
+            scheme: None,
+            configuration: "Debug".to_string(),
+            sdk: "iphonesimulator".to_string(),
+            destination: None,
+            sdk_root: None,
+            extra_args: Vec::new(),
+            build_timeout_secs: DEFAULT_BUILD_TIMEOUT_SECS,
+            session_id: None,
+        }
+    }
+}
+
+impl ParonBuildOptions {
+    pub fn from_dev_args(
+        scheme: Option<String>,
+        configuration: Option<String>,
+        sdk: Option<String>,
+        destination: Option<String>,
+        session_id: Option<String>,
+    ) -> Self {
+        Self {
+            scheme,
+            configuration: configuration.unwrap_or_else(|| "Debug".to_string()),
+            sdk: sdk.unwrap_or_else(|| "iphonesimulator".to_string()),
+            destination,
+            session_id,
+            ..Self::default()
+        }
+    }
+}
+
+/// Concrete backend execution plan produced by [`decide_xcode_build_backend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedXcodeBackend {
+    ParonOnly,
+    ParonWithXcodebuildFallback,
+    XcodebuildOnly,
+}
+
+/// Pure backend selection decision + human-readable explanation for `.xcodeproj` builds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XcodeBuildDecision {
+    pub backend: SelectedXcodeBackend,
+    pub reason: String,
+}
+
+/// Rich outcome of [`run_dev_build_stage_with_backend`].
+#[derive(Debug, Clone)]
+pub struct DevBuildOutcome {
+    pub build_stage: Option<DevBuildStage>,
+    pub artifact_report: Option<ArtifactPipelineReport>,
+    pub artifact: Option<AppArtifact>,
+    pub used_paron: bool,
+    pub notes: Vec<String>,
+}
+
+/// True if `sdk` is an iOS SDK supported by `paron xcodebuild`.
+pub fn is_paron_supported_sdk(sdk: &str) -> bool {
+    matches!(
+        sdk.trim().to_ascii_lowercase().as_str(),
+        "iphonesimulator" | "iphoneos"
+    )
+}
+
+fn destination_targets_non_ios(dest: &str) -> bool {
+    let low = dest.to_ascii_lowercase();
+    [
+        "watchos",
+        "watch simulator",
+        "visionos",
+        "xros",
+        "tvos",
+        "apple tv",
+        "macos",
+        "catalyst",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
+fn device_matches_form_factors(kind: DeviceKind, form_factors: &[String]) -> bool {
+    if form_factors.is_empty() {
+        return true;
+    }
+    form_factors
+        .iter()
+        .any(|ff| match ff.to_ascii_lowercase().as_str() {
+            "ipad" | "ipados" => kind.is_ipad(),
+            "watch" | "watchos" => kind.is_watch(),
+            "vision" | "visionos" | "xros" => kind.is_vision(),
+            "tv" | "tvos" => kind.is_tv(),
+            "duo" | "foldable" => kind.is_duo(),
+            "iphone" | "ios" => matches!(
+                kind,
+                DeviceKind::IphoneSim
+                    | DeviceKind::X86Sim
+                    | DeviceKind::Vphone
+                    | DeviceKind::PhysicalIphone
+            ),
+            _ => true,
+        })
+}
+
+fn device_accepts_paron_simulator_app(dev: &DeviceConfig) -> bool {
+    dev.driver == "x86sim" && matches!(dev.kind, DeviceKind::X86Sim | DeviceKind::X86SimDuo)
+}
+
+/// Enabled device IDs compatible with an ARM64 `.app` built locally by `paron`.
+///
+/// Prevents `TaskRouter` from picking an Intel `macbox` `IphoneSim` (score 100) over Linux
+/// `x86sim` (score 95) when routing an ARM64 `iphonesimulator` `.app` produced by `paron`.
+pub fn preferred_driver_override_for_paron_artifact(
+    cfg: &IosmuxConfig,
+    sdk: &str,
+    form_factors: &[String],
+) -> Vec<String> {
+    if !sdk.trim().eq_ignore_ascii_case("iphonesimulator") {
+        return Vec::new();
+    }
+    cfg.devices
+        .iter()
+        .filter(|d| {
+            d.enabled
+                && device_accepts_paron_simulator_app(d)
+                && device_matches_form_factors(d.kind, form_factors)
+        })
+        .map(|d| d.id.clone())
+        .collect()
+}
+
+/// Pure selector choosing between Linux-native `paron`, `paron` with remote `xcodebuild`
+/// fallback, and direct `xcodebuild` for `.xcodeproj`/`.xcworkspace` targets.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_xcode_build_backend(
+    requested: BuildBackend,
+    host_os: &str,
+    paron_readiness: &ParonReadiness,
+    cfg: &IosmuxConfig,
+    explicit_build_host: Option<&str>,
+    ephemeral_host: Option<&str>,
+    explicit_device: Option<&str>,
+    form_factors: &[String],
+    sdk: &str,
+    destination: Option<&str>,
+    has_remote_build: bool,
+) -> XcodeBuildDecision {
+    match requested {
+        BuildBackend::Xcodebuild => XcodeBuildDecision {
+            backend: SelectedXcodeBackend::XcodebuildOnly,
+            reason: "explicit `--build-backend xcodebuild` requested".into(),
+        },
+        BuildBackend::Paron => XcodeBuildDecision {
+            backend: SelectedXcodeBackend::ParonOnly,
+            reason: "explicit `--build-backend paron` requested".into(),
+        },
+        BuildBackend::Auto => {
+            if !host_os.eq_ignore_ascii_case("linux") {
+                return XcodeBuildDecision {
+                    backend: SelectedXcodeBackend::XcodebuildOnly,
+                    reason: format!("host OS `{host_os}` uses native xcodebuild"),
+                };
+            }
+            if let Some(host) = explicit_build_host {
+                return XcodeBuildDecision {
+                    backend: SelectedXcodeBackend::XcodebuildOnly,
+                    reason: format!("explicit `--build-host {host}` selects xcodebuild bridge"),
+                };
+            }
+            if let Some(eph) = ephemeral_host {
+                return XcodeBuildDecision {
+                    backend: SelectedXcodeBackend::XcodebuildOnly,
+                    reason: format!("`--ephemeral-host {eph}` targets a macOS CoreSimulator clone"),
+                };
+            }
+            if !sdk.trim().eq_ignore_ascii_case("iphonesimulator") {
+                return XcodeBuildDecision {
+                    backend: SelectedXcodeBackend::XcodebuildOnly,
+                    reason: format!(
+                        "auto Paron fast path targets `iphonesimulator` x86sim lanes (SDK `{sdk}` uses xcodebuild; pass `--build-backend paron` to force Paron)"
+                    ),
+                };
+            }
+            if let Some(dest) = destination
+                && destination_targets_non_ios(dest)
+            {
+                return XcodeBuildDecision {
+                    backend: SelectedXcodeBackend::XcodebuildOnly,
+                    reason: format!("`-destination {dest}` targets a non-iOS platform"),
+                };
+            }
+            if let Some(dev_id) = explicit_device {
+                let compat = cfg
+                    .devices
+                    .iter()
+                    .find(|d| d.id == dev_id)
+                    .is_some_and(|d| d.enabled && device_accepts_paron_simulator_app(d));
+                if !compat {
+                    return XcodeBuildDecision {
+                        backend: SelectedXcodeBackend::XcodebuildOnly,
+                        reason: format!(
+                            "explicit device `{dev_id}` is not an ARM64 Linux `x86sim` iOS lane (avoiding ARM64 `.app` mismatch on Intel Simulator)"
+                        ),
+                    };
+                }
+            } else {
+                let matching_arm64 =
+                    preferred_driver_override_for_paron_artifact(cfg, sdk, form_factors);
+                if matching_arm64.is_empty() && (!cfg.devices.is_empty() || has_remote_build) {
+                    return XcodeBuildDecision {
+                        backend: SelectedXcodeBackend::XcodebuildOnly,
+                        reason: "no enabled ARM64 `x86sim` iOS lane matches requested form factors; keeping xcodebuild".into(),
+                    };
+                }
+            }
+            if !paron_readiness.ready_for_sdk(sdk) {
+                let detail = if paron_readiness.binary_path.is_none() {
+                    "`paron` not found in PATH"
+                } else if !paron_readiness.has_swift_build {
+                    "`paron` bundled `swift-build/swbuild` not found"
+                } else {
+                    "prepared `iPhoneSimulator.sdk` not found for `paron`"
+                };
+                return XcodeBuildDecision {
+                    backend: SelectedXcodeBackend::XcodebuildOnly,
+                    reason: format!("{detail}; using xcodebuild"),
+                };
+            }
+            if has_remote_build {
+                XcodeBuildDecision {
+                    backend: SelectedXcodeBackend::ParonWithXcodebuildFallback,
+                    reason: "Linux-first `paron` fast path ready (auto-fallback to remote xcodebuild on failure)".into(),
+                }
+            } else {
+                XcodeBuildDecision {
+                    backend: SelectedXcodeBackend::ParonOnly,
+                    reason: "Linux-first `paron` fast path ready (no remote build host configured)"
+                        .into(),
+                }
+            }
+        }
+    }
+}
+
+/// Convenience wrapper around [`decide_xcode_build_backend`] probing the local host OS and `paron`.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_xcode_build_backend_local(
+    requested: BuildBackend,
+    cfg: &IosmuxConfig,
+    explicit_build_host: Option<&str>,
+    ephemeral_host: Option<&str>,
+    explicit_device: Option<&str>,
+    form_factors: &[String],
+    sdk: &str,
+    destination: Option<&str>,
+    has_remote_build: bool,
+) -> XcodeBuildDecision {
+    let readiness = if matches!(requested, BuildBackend::Auto) && cfg!(target_os = "linux") {
+        detect_paron_local_readiness(None)
+    } else {
+        ParonReadiness::default()
+    };
+    decide_xcode_build_backend(
+        requested,
+        std::env::consts::OS,
+        &readiness,
+        cfg,
+        explicit_build_host,
+        ephemeral_host,
+        explicit_device,
+        form_factors,
+        sdk,
+        destination,
+        has_remote_build,
+    )
 }
 
 /// Configuration for the transparent local/remote macOS incremental `xcodebuild` bridge.
@@ -323,6 +662,182 @@ pub struct DevLoopReport {
     pub preview_service: Option<ManagedService>,
     pub elapsed_ms: u64,
     pub notes: Vec<String>,
+}
+
+/// Run the build / inspection stage with optional Linux-first `paron` selection and
+/// automatic fallback to remote macOS `xcodebuild` when configured.
+pub async fn run_dev_build_stage_with_backend(
+    target: &str,
+    kind: &DevTargetKind,
+    mode: DevLoopMode,
+    decision: Option<&XcodeBuildDecision>,
+    paron_build: Option<&ParonBuildOptions>,
+    remote_build: Option<&RemoteBuildOptions>,
+    phase_mgr: Option<&HostPhaseManager>,
+) -> Result<DevBuildOutcome> {
+    if *kind != DevTargetKind::XcodeProject {
+        let (build_stage, artifact_report, artifact) =
+            run_dev_build_stage_with_options(target, kind, mode, remote_build, phase_mgr).await?;
+        return Ok(DevBuildOutcome {
+            build_stage,
+            artifact_report,
+            artifact,
+            used_paron: false,
+            notes: Vec::new(),
+        });
+    }
+
+    let sel = decision
+        .map(|d| d.backend)
+        .unwrap_or(SelectedXcodeBackend::XcodebuildOnly);
+    let mut notes = Vec::new();
+    let default_paron = ParonBuildOptions::default();
+    let po = paron_build.unwrap_or(&default_paron);
+
+    if mode == DevLoopMode::Plan {
+        match sel {
+            SelectedXcodeBackend::ParonOnly | SelectedXcodeBackend::ParonWithXcodebuildFallback => {
+                if !is_paron_supported_sdk(&po.sdk) {
+                    return Err(IosmuxError::Config(format!(
+                        "paron only supports `iphonesimulator` and `iphoneos` SDKs (got `{}`)",
+                        po.sdk
+                    )));
+                }
+                if let Some(d) = decision {
+                    notes.push(d.reason.clone());
+                }
+                let (tool, fallback_suffix) = match (sel, remote_build) {
+                    (SelectedXcodeBackend::ParonWithXcodebuildFallback, Some(ro)) => (
+                        format!("paron xcodebuild (auto-fallback: {})", ro.host_name),
+                        format!("; auto-fallback to `{}` on failure", ro.host_name),
+                    ),
+                    _ => ("paron xcodebuild".to_string(), String::new()),
+                };
+                return Ok(DevBuildOutcome {
+                    build_stage: Some(DevBuildStage {
+                        tool,
+                        ok: true,
+                        elapsed_ms: 0,
+                        produced_artifact: None,
+                        summary: format!(
+                            "plan-only: local Linux paron xcodebuild `{target}` -sdk {} -configuration {}{fallback_suffix}",
+                            po.sdk, po.configuration
+                        ),
+                    }),
+                    artifact_report: None,
+                    artifact: None,
+                    used_paron: true,
+                    notes,
+                });
+            }
+            SelectedXcodeBackend::XcodebuildOnly => {
+                let (build_stage, artifact_report, artifact) =
+                    run_dev_build_stage_with_options(target, kind, mode, remote_build, phase_mgr)
+                        .await?;
+                if let Some(d) = decision {
+                    notes.push(d.reason.clone());
+                }
+                return Ok(DevBuildOutcome {
+                    build_stage,
+                    artifact_report,
+                    artifact,
+                    used_paron: false,
+                    notes,
+                });
+            }
+        }
+    }
+
+    match sel {
+        SelectedXcodeBackend::XcodebuildOnly => {
+            let (build_stage, artifact_report, artifact) =
+                run_dev_build_stage_with_options(target, kind, mode, remote_build, phase_mgr)
+                    .await?;
+            if let Some(d) = decision {
+                notes.push(d.reason.clone());
+            }
+            Ok(DevBuildOutcome {
+                build_stage,
+                artifact_report,
+                artifact,
+                used_paron: false,
+                notes,
+            })
+        }
+        SelectedXcodeBackend::ParonOnly => {
+            let (build_stage, artifact_report, artifact) =
+                run_paron_xcodebuild_bridge(target, po).await?;
+            Ok(DevBuildOutcome {
+                build_stage,
+                artifact_report,
+                artifact,
+                used_paron: true,
+                notes,
+            })
+        }
+        SelectedXcodeBackend::ParonWithXcodebuildFallback => {
+            match run_paron_xcodebuild_bridge(target, po).await {
+                Ok((Some(stage), rep, Some(art))) if stage.ok => Ok(DevBuildOutcome {
+                    build_stage: Some(stage),
+                    artifact_report: rep,
+                    artifact: Some(art),
+                    used_paron: true,
+                    notes,
+                }),
+                Ok((stage_opt, _, _)) => {
+                    let raw_reason = stage_opt
+                        .as_ref()
+                        .and_then(|s| s.summary.lines().next())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("no artifact produced");
+                    let reason: String = raw_reason.chars().take(180).collect();
+                    if let Some(ro) = remote_build {
+                        notes.push(format!(
+                            "paron local build failed ({reason}); falling back to xcodebuild on `{}`",
+                            ro.host_name
+                        ));
+                        let (build_stage, artifact_report, artifact) =
+                            run_remote_xcodebuild_bridge(target, ro, phase_mgr).await?;
+                        Ok(DevBuildOutcome {
+                            build_stage,
+                            artifact_report,
+                            artifact,
+                            used_paron: false,
+                            notes,
+                        })
+                    } else {
+                        Ok(DevBuildOutcome {
+                            build_stage: stage_opt,
+                            artifact_report: None,
+                            artifact: None,
+                            used_paron: true,
+                            notes,
+                        })
+                    }
+                }
+                Err(err) => {
+                    if let Some(ro) = remote_build {
+                        notes.push(format!(
+                            "paron local build errored ({err}); falling back to xcodebuild on `{}`",
+                            ro.host_name
+                        ));
+                        let (build_stage, artifact_report, artifact) =
+                            run_remote_xcodebuild_bridge(target, ro, phase_mgr).await?;
+                        Ok(DevBuildOutcome {
+                            build_stage,
+                            artifact_report,
+                            artifact,
+                            used_paron: false,
+                            notes,
+                        })
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Backward-compatible wrapper around [`run_dev_build_stage_with_options`] without a remote Mac bridge.
@@ -694,6 +1209,330 @@ pub fn extract_default_scheme_from_list_json(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Parse the first usable scheme (or fallback target) from plain-text `paron xcodebuild -list` output.
+///
+/// `paron xcodebuild` does not accept `-json` (exit 64); it emits classic Xcode plain-text sections
+/// (`Targets:`, `Build Configurations:`, `Schemes:`). Non-`Tests`/`UITests` schemes are preferred,
+/// falling back to `Targets:` when a project defines no shared `.xcscheme` entries.
+pub fn extract_default_scheme_from_list_text(raw: &str) -> Option<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Targets,
+        Schemes,
+        Other,
+    }
+
+    let mut section = Section::None;
+    let mut schemes = Vec::new();
+    let mut targets = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            section = Section::None;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("Schemes:") {
+            section = Section::Schemes;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("Targets:") {
+            section = Section::Targets;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("Build Configurations:")
+            || trimmed.ends_with(':')
+            || !line.starts_with(char::is_whitespace)
+        {
+            section = Section::Other;
+            continue;
+        }
+        match section {
+            Section::Schemes => schemes.push(trimmed.to_string()),
+            Section::Targets => targets.push(trimmed.to_string()),
+            Section::None | Section::Other => {}
+        }
+    }
+
+    for list in [&schemes, &targets] {
+        if let Some(s) = list
+            .iter()
+            .find(|s| !s.ends_with("Tests") && !s.ends_with("UITests"))
+        {
+            return Some(s.clone());
+        }
+        if let Some(s) = list.first() {
+            return Some(s.clone());
+        }
+    }
+    None
+}
+
+/// Local DerivedData cache path for `paron xcodebuild` (shared per project/configuration/SDK
+/// so incremental builds stay warm and Paron's own build lock coordinates concurrent runs).
+pub fn default_local_paron_derived_data_dir(
+    base_slug: &str,
+    configuration: &str,
+    sdk: &str,
+) -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let cache_slug = local_build_cache_slug(base_slug, None, configuration, sdk);
+    base.join("iosmux").join("paron-dd").join(cache_slug)
+}
+
+/// Construct the argv vector for `paron xcodebuild ... build`.
+///
+/// Defensively strips `-jobs <N>` and `-json` because `paron xcodebuild` rejects those Apple
+/// `xcodebuild` flags with exit code 64.
+pub fn build_paron_xcodebuild_command(
+    paron_bin: &str,
+    proj_rel: &str,
+    is_workspace: bool,
+    scheme: &str,
+    opts: &ParonBuildOptions,
+    derived_data_dir: &Path,
+) -> Vec<String> {
+    let proj_flag = if is_workspace {
+        "-workspace"
+    } else {
+        "-project"
+    };
+    let mut cmd = vec![
+        paron_bin.to_string(),
+        "xcodebuild".to_string(),
+        proj_flag.to_string(),
+        proj_rel.to_string(),
+        "-scheme".to_string(),
+        scheme.to_string(),
+        "-configuration".to_string(),
+        opts.configuration.clone(),
+        "-sdk".to_string(),
+        opts.sdk.clone(),
+        "-derivedDataPath".to_string(),
+        derived_data_dir.display().to_string(),
+    ];
+    if let Some(ref dest) = opts.destination {
+        cmd.push("-destination".to_string());
+        cmd.push(dest.clone());
+    }
+    if let Some(ref sdk_root) = opts.sdk_root {
+        cmd.push("--sdk-root".to_string());
+        cmd.push(sdk_root.clone());
+    }
+    let mut skip_next = false;
+    for extra in &opts.extra_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if extra == "-jobs" {
+            skip_next = true;
+            continue;
+        }
+        if extra == "-json" || extra.starts_with("-jobs=") {
+            continue;
+        }
+        cmd.push(extra.clone());
+    }
+    cmd.push("build".to_string());
+    cmd
+}
+
+fn find_paron_built_app(products_dir: &Path, scheme: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(products_dir).ok()?;
+    let mut apps: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
+                    name.ends_with(".app")
+                        && !name.ends_with("-Runner.app")
+                        && !name.ends_with("Tests.app")
+                })
+        })
+        .collect();
+    apps.sort();
+    let preferred = format!("{scheme}.app");
+    if let Some(exact) = apps.iter().find(|p| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(&preferred))
+    }) {
+        return Some(exact.clone());
+    }
+    apps.into_iter().next()
+}
+
+/// Execute a local Linux-native `.xcodeproj` / `.xcworkspace` build via `paron xcodebuild`.
+pub async fn run_paron_xcodebuild_bridge(
+    target: &str,
+    opts: &ParonBuildOptions,
+) -> Result<(
+    Option<DevBuildStage>,
+    Option<ArtifactPipelineReport>,
+    Option<AppArtifact>,
+)> {
+    if !is_paron_supported_sdk(&opts.sdk) {
+        return Err(IosmuxError::Config(format!(
+            "paron only supports `iphonesimulator` and `iphoneos` SDKs (got `{}`)",
+            opts.sdk
+        )));
+    }
+    let started = Instant::now();
+    let (local_root, proj_rel, is_workspace) = resolve_xcode_project_layout(target)?;
+    let readiness = detect_paron_local_readiness(Some(&opts.paron_bin));
+    let Some(paron_bin) = readiness.binary_path.as_deref() else {
+        return Err(IosmuxError::Config(format!(
+            "paron binary `{}` not found in PATH (install from https://github.com/matinzd/paron/releases)",
+            opts.paron_bin
+        )));
+    };
+    if !readiness.has_swift_build {
+        return Err(IosmuxError::Config(
+            "paron bundled `swift-build/swbuild` not found; run `paron doctor`".into(),
+        ));
+    }
+    if opts.sdk_root.is_none() && !readiness.ready_for_sdk(&opts.sdk) {
+        return Err(IosmuxError::Config(format!(
+            "paron prepared SDK for `{}` not found; run `paron sdk prepare --sdk <path> --out ~/.local/share/paron/sdks/<Name>.sdk`",
+            opts.sdk
+        )));
+    }
+
+    let proj_flag = if is_workspace {
+        "-workspace"
+    } else {
+        "-project"
+    };
+
+    // 1. Auto-discover scheme via plain-text `paron xcodebuild -list` when omitted.
+    let scheme = if let Some(ref s) = opts.scheme {
+        s.clone()
+    } else {
+        let list_cmd = vec![
+            paron_bin.to_string(),
+            "xcodebuild".to_string(),
+            proj_flag.to_string(),
+            proj_rel.clone(),
+            "-list".to_string(),
+        ];
+        let list_out = run_command_vec(&list_cmd, Some(&local_root), None, 60).await?;
+        if !list_out.ok {
+            return Ok((
+                Some(DevBuildStage {
+                    tool: "paron xcodebuild".into(),
+                    ok: false,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    produced_artifact: None,
+                    summary: format!(
+                        "paron xcodebuild -list failed: {}",
+                        summarize_xcodebuild_errors(&list_out.stdout, &list_out.stderr)
+                    ),
+                }),
+                None,
+                None,
+            ));
+        }
+        match extract_default_scheme_from_list_text(&list_out.stdout) {
+            Some(found) => found,
+            None => {
+                return Ok((
+                    Some(DevBuildStage {
+                        tool: "paron xcodebuild".into(),
+                        ok: false,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        produced_artifact: None,
+                        summary: "paron xcodebuild -list found no schemes or targets; pass --scheme <NAME>".into(),
+                    }),
+                    None,
+                    None,
+                ));
+            }
+        }
+    };
+
+    // 2. Build locally into a deterministic DerivedData cache directory.
+    let base_slug = project_build_slug(&local_root);
+    let derived_data =
+        default_local_paron_derived_data_dir(&base_slug, &opts.configuration, &opts.sdk);
+    std::fs::create_dir_all(&derived_data)?;
+
+    let build_cmd = build_paron_xcodebuild_command(
+        paron_bin,
+        &proj_rel,
+        is_workspace,
+        &scheme,
+        opts,
+        &derived_data,
+    );
+    let xb_out = run_command_vec(
+        &build_cmd,
+        Some(&local_root),
+        None,
+        opts.build_timeout_secs.max(1),
+    )
+    .await?;
+    if !xb_out.ok {
+        let summary = summarize_xcodebuild_errors(&xb_out.stdout, &xb_out.stderr);
+        return Ok((
+            Some(DevBuildStage {
+                tool: format!("paron xcodebuild ({scheme})"),
+                ok: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                produced_artifact: None,
+                summary,
+            }),
+            None,
+            None,
+        ));
+    }
+
+    // 3. Locate built `.app` bundle and inspect Mach-O slices.
+    let products_dir = derived_data
+        .join("Build/Products")
+        .join(format!("{}-{}", opts.configuration, opts.sdk));
+    let Some(local_app) = find_paron_built_app(&products_dir, &scheme) else {
+        return Ok((
+            Some(DevBuildStage {
+                tool: format!("paron xcodebuild ({scheme})"),
+                ok: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                produced_artifact: None,
+                summary: format!(
+                    "paron xcodebuild succeeded but no `.app` found in `{}`",
+                    products_dir.display()
+                ),
+            }),
+            None,
+            None,
+        ));
+    };
+
+    let rep = inspect_artifact_for_lanes(&local_app).ok();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok((
+        Some(DevBuildStage {
+            tool: format!("paron xcodebuild ({scheme})"),
+            ok: true,
+            elapsed_ms,
+            produced_artifact: Some(local_app.display().to_string()),
+            summary: format!(
+                "built `{scheme}` ({}/{}) locally via paron -> {}",
+                opts.configuration,
+                opts.sdk,
+                local_app.display()
+            ),
+        }),
+        rep,
+        Some(AppArtifact::AppBundle { path: local_app }),
+    ))
 }
 
 /// Extract concise Swift/Clang/Xcode compiler errors from verbose `xcodebuild` output.
@@ -1519,5 +2358,442 @@ CompileSwift normal x86_64 ContentView.swift
 
         let _ = std::fs::remove_dir_all(&proj_dir);
         let _ = std::fs::remove_dir_all(&lock_dir);
+    }
+
+    #[test]
+    fn parses_build_backend_and_paron_list_text() {
+        assert_eq!(BuildBackend::parse_str("auto"), Some(BuildBackend::Auto));
+        assert_eq!(BuildBackend::parse_str("PARON"), Some(BuildBackend::Paron));
+        assert_eq!(
+            BuildBackend::parse_str("xcodebuild"),
+            Some(BuildBackend::Xcodebuild)
+        );
+        assert_eq!(
+            BuildBackend::parse_str("macbox"),
+            Some(BuildBackend::Xcodebuild)
+        );
+        assert_eq!(BuildBackend::parse_str("invalid"), None);
+
+        let project_list = r#"Information about project "HelloSwiftUI":
+    Targets:
+        HelloSwiftUITests
+        HelloSwiftUI
+
+    Build Configurations:
+        Debug
+        Release
+
+    Schemes:
+        HelloSwiftUITests
+        HelloSwiftUI
+        HelloSwiftUIUITests
+"#;
+        assert_eq!(
+            extract_default_scheme_from_list_text(project_list).as_deref(),
+            Some("HelloSwiftUI")
+        );
+
+        let workspace_list = r#"Information about workspace "Demo":
+    Schemes:
+        DemoUITests
+        DemoApp
+"#;
+        assert_eq!(
+            extract_default_scheme_from_list_text(workspace_list).as_deref(),
+            Some("DemoApp")
+        );
+
+        let target_fallback = r#"Information about project "Bare":
+    Targets:
+        BareApp
+
+    Build Configurations:
+        Debug
+
+    Schemes:
+"#;
+        assert_eq!(
+            extract_default_scheme_from_list_text(target_fallback).as_deref(),
+            Some("BareApp")
+        );
+    }
+
+    #[test]
+    fn paron_xcodebuild_command_never_emits_jobs_or_json() {
+        let opts = ParonBuildOptions {
+            scheme: Some("HelloSwiftUI".into()),
+            configuration: "Debug".into(),
+            sdk: "iphonesimulator".into(),
+            extra_args: vec![
+                "-jobs".into(),
+                "4".into(),
+                "-json".into(),
+                "-jobs=2".into(),
+                "-quiet".into(),
+            ],
+            ..Default::default()
+        };
+        let cmd = build_paron_xcodebuild_command(
+            "/home/u/.local/bin/paron",
+            "HelloSwiftUI.xcodeproj",
+            false,
+            "HelloSwiftUI",
+            &opts,
+            Path::new("/tmp/paron-dd"),
+        );
+        assert!(
+            !cmd.iter()
+                .any(|a| a == "-jobs" || a.starts_with("-jobs=") || a == "-json")
+        );
+        assert!(cmd.contains(&"-quiet".to_string()));
+        assert_eq!(cmd.last().map(String::as_str), Some("build"));
+    }
+
+    #[test]
+    fn decide_xcode_build_backend_protects_intel_sim_and_selects_linux_fast_path() {
+        let cfg: IosmuxConfig = toml::from_str(
+            r#"
+[hosts.macbox]
+transport = "ssh"
+ssh_target = "macbox"
+
+[[devices]]
+id = "sim-iphone"
+driver = "sim"
+kind = "iphone_sim"
+host = "macbox"
+enabled = true
+
+[[devices]]
+id = "sim-ipad"
+driver = "sim"
+kind = "ipad_sim"
+host = "macbox"
+enabled = true
+
+[[devices]]
+id = "x86sim-local"
+driver = "x86sim"
+kind = "x86sim"
+enabled = true
+
+[[devices]]
+id = "x86sim-watch"
+driver = "x86sim"
+kind = "x86sim_watch"
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        let ready = ParonReadiness {
+            binary_path: Some("/home/u/.local/bin/paron".into()),
+            has_swift_build: true,
+            has_iphone_simulator_sdk: true,
+            has_iphoneos_sdk: true,
+        };
+
+        // 1. Linux + Auto + iphonesimulator + x86sim-local available -> Paron with macbox fallback
+        let d = decide_xcode_build_backend(
+            BuildBackend::Auto,
+            "linux",
+            &ready,
+            &cfg,
+            None,
+            None,
+            None,
+            &[],
+            "iphonesimulator",
+            None,
+            true,
+        );
+        assert_eq!(d.backend, SelectedXcodeBackend::ParonWithXcodebuildFallback);
+        assert_eq!(
+            preferred_driver_override_for_paron_artifact(&cfg, "iphonesimulator", &[]),
+            vec!["x86sim-local".to_string()]
+        );
+
+        // 2. Explicit Intel sim-iphone -> must stay on xcodebuild (never ARM64 .app on Intel sim)
+        let d_sim = decide_xcode_build_backend(
+            BuildBackend::Auto,
+            "linux",
+            &ready,
+            &cfg,
+            None,
+            None,
+            Some("sim-iphone"),
+            &[],
+            "iphonesimulator",
+            None,
+            true,
+        );
+        assert_eq!(d_sim.backend, SelectedXcodeBackend::XcodebuildOnly);
+
+        // 3. Explicit x86sim-local -> Paron fast path
+        let d_x86 = decide_xcode_build_backend(
+            BuildBackend::Auto,
+            "linux",
+            &ready,
+            &cfg,
+            None,
+            None,
+            Some("x86sim-local"),
+            &[],
+            "iphonesimulator",
+            None,
+            true,
+        );
+        assert_eq!(
+            d_x86.backend,
+            SelectedXcodeBackend::ParonWithXcodebuildFallback
+        );
+
+        // 4. Form-factor ipad (only Intel sim-ipad matches) -> xcodebuild
+        let d_ipad = decide_xcode_build_backend(
+            BuildBackend::Auto,
+            "linux",
+            &ready,
+            &cfg,
+            None,
+            None,
+            None,
+            &["ipad".into()],
+            "iphonesimulator",
+            None,
+            true,
+        );
+        assert_eq!(d_ipad.backend, SelectedXcodeBackend::XcodebuildOnly);
+
+        // 5. watchsimulator or explicit --build-host or --ephemeral-host or macOS -> xcodebuild
+        for (os, bhost, eph, sdk, dest) in [
+            ("macos", None, None, "iphonesimulator", None),
+            ("linux", Some("macbox"), None, "iphonesimulator", None),
+            ("linux", None, Some("macbox"), "iphonesimulator", None),
+            ("linux", None, None, "watchsimulator", None),
+            ("linux", None, None, "iphoneos", None),
+            (
+                "linux",
+                None,
+                None,
+                "iphonesimulator",
+                Some("platform=watchOS Simulator"),
+            ),
+        ] {
+            let dec = decide_xcode_build_backend(
+                BuildBackend::Auto,
+                os,
+                &ready,
+                &cfg,
+                bhost,
+                eph,
+                None,
+                &[],
+                sdk,
+                dest,
+                true,
+            );
+            assert_eq!(
+                dec.backend,
+                SelectedXcodeBackend::XcodebuildOnly,
+                "expected XcodebuildOnly for os={os} bhost={bhost:?} eph={eph:?} sdk={sdk} dest={dest:?}"
+            );
+        }
+
+        // 6. Missing Paron readiness -> XcodebuildOnly
+        let d_missing = decide_xcode_build_backend(
+            BuildBackend::Auto,
+            "linux",
+            &ParonReadiness::default(),
+            &cfg,
+            None,
+            None,
+            None,
+            &[],
+            "iphonesimulator",
+            None,
+            true,
+        );
+        assert_eq!(d_missing.backend, SelectedXcodeBackend::XcodebuildOnly);
+
+        // 7. Explicit Paron / Xcodebuild overrides
+        let d_force_paron = decide_xcode_build_backend(
+            BuildBackend::Paron,
+            "linux",
+            &ready,
+            &cfg,
+            Some("macbox"),
+            None,
+            None,
+            &[],
+            "iphoneos",
+            None,
+            true,
+        );
+        assert_eq!(d_force_paron.backend, SelectedXcodeBackend::ParonOnly);
+
+        let d_force_xb = decide_xcode_build_backend(
+            BuildBackend::Xcodebuild,
+            "linux",
+            &ready,
+            &cfg,
+            None,
+            None,
+            None,
+            &[],
+            "iphonesimulator",
+            None,
+            true,
+        );
+        assert_eq!(d_force_xb.backend, SelectedXcodeBackend::XcodebuildOnly);
+    }
+
+    #[tokio::test]
+    async fn paron_plan_mode_and_fallback_behavior_work() {
+        let proj_dir =
+            std::env::temp_dir().join(format!("iosmux-paron-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proj_dir);
+        std::fs::create_dir_all(proj_dir.join("Demo.xcodeproj")).unwrap();
+
+        let decision = XcodeBuildDecision {
+            backend: SelectedXcodeBackend::ParonWithXcodebuildFallback,
+            reason: "Linux-first `paron` fast path ready".into(),
+        };
+        let remote = RemoteBuildOptions {
+            host_name: "macbox".into(),
+            ssh_target: Some("macbox".into()),
+            ..Default::default()
+        };
+        let paron_opts = ParonBuildOptions {
+            paron_bin: "/nonexistent/paron-test-bin".into(),
+            ..Default::default()
+        };
+
+        // Plan mode reports Paron fast path + auto-fallback without executing anything.
+        let plan_out = run_dev_build_stage_with_backend(
+            &proj_dir.display().to_string(),
+            &DevTargetKind::XcodeProject,
+            DevLoopMode::Plan,
+            Some(&decision),
+            Some(&paron_opts),
+            Some(&remote),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(plan_out.used_paron);
+        let stage = plan_out.build_stage.unwrap();
+        assert!(stage.ok);
+        assert!(stage.tool.contains("paron xcodebuild"));
+        assert!(stage.summary.contains("auto-fallback to `macbox`"));
+
+        // Strict ParonOnly rejects unsupported watchsimulator SDK cleanly.
+        let bad_paron = ParonBuildOptions {
+            sdk: "watchsimulator".into(),
+            ..Default::default()
+        };
+        let strict_dec = XcodeBuildDecision {
+            backend: SelectedXcodeBackend::ParonOnly,
+            reason: "explicit paron".into(),
+        };
+        let err = run_dev_build_stage_with_backend(
+            &proj_dir.display().to_string(),
+            &DevTargetKind::XcodeProject,
+            DevLoopMode::Plan,
+            Some(&strict_dec),
+            Some(&bad_paron),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("iphonesimulator"));
+
+        // ParonWithXcodebuildFallback falls back to remote xcodebuild when Paron errors, recording a note.
+        let lock_dir =
+            std::env::temp_dir().join(format!("iosmux-paron-plan-locks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lock_dir);
+        let phase_mgr = HostPhaseManager::with_lock_dir(lock_dir.clone());
+        let local_remote = RemoteBuildOptions {
+            host_name: "fallback-host".into(),
+            ssh_target: None,
+            enforce_two_phase: false,
+            ..Default::default()
+        };
+        let fb_out = run_dev_build_stage_with_backend(
+            &proj_dir.display().to_string(),
+            &DevTargetKind::XcodeProject,
+            DevLoopMode::Run,
+            Some(&decision),
+            Some(&paron_opts),
+            Some(&local_remote),
+            Some(&phase_mgr),
+        )
+        .await
+        .unwrap();
+        assert!(!fb_out.used_paron);
+        assert!(
+            fb_out
+                .notes
+                .iter()
+                .any(|n| n.contains("falling back to xcodebuild on `fallback-host`")),
+            "expected fallback note, got {:?}",
+            fb_out.notes
+        );
+
+        // Also cover the non-zero exit fallback path (when paron runs and returns ok=false).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake_root =
+                std::env::temp_dir().join(format!("iosmux-paron-fakebin-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&fake_root);
+            let bin_dir = fake_root.join("bin");
+            let swb_dir = fake_root.join("lib/paron/swift-build");
+            let sdk_dir = fake_root.join("sdks/iPhoneSimulator.sdk");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::create_dir_all(&swb_dir).unwrap();
+            std::fs::create_dir_all(&sdk_dir).unwrap();
+            std::fs::write(swb_dir.join("swbuild"), "").unwrap();
+            std::fs::write(sdk_dir.join("SDKSettings.json"), "{}").unwrap();
+            let fake_paron = bin_dir.join("paron");
+            std::fs::write(
+                &fake_paron,
+                "#!/bin/sh\necho 'error: unsupported Metal shader build phase' >&2\nexit 1\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_paron, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let failing_paron = ParonBuildOptions {
+                paron_bin: fake_paron.display().to_string(),
+                scheme: Some("Demo".into()),
+                sdk_root: Some(sdk_dir.display().to_string()),
+                ..Default::default()
+            };
+            let fb_fail = run_dev_build_stage_with_backend(
+                &proj_dir.display().to_string(),
+                &DevTargetKind::XcodeProject,
+                DevLoopMode::Run,
+                Some(&decision),
+                Some(&failing_paron),
+                Some(&local_remote),
+                Some(&phase_mgr),
+            )
+            .await
+            .unwrap();
+            assert!(!fb_fail.used_paron);
+            assert!(
+                fb_fail
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("paron local build failed")
+                        && n.contains("falling back to xcodebuild on `fallback-host`")),
+                "expected failed-stage fallback note, got {:?}",
+                fb_fail.notes
+            );
+            let _ = std::fs::remove_dir_all(&fake_root);
+        }
+
+        let _ = std::fs::remove_dir_all(&lock_dir);
+        let _ = std::fs::remove_dir_all(&proj_dir);
     }
 }

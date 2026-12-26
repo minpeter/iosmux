@@ -1187,6 +1187,13 @@ impl McpServer {
         let mode_str = args.get("mode").and_then(Value::as_str).unwrap_or("run");
         let mode = iosmux_core::DevLoopMode::parse_str(mode_str)
             .ok_or_else(|| format!("unknown dev mode `{mode_str}` (use run|preview|plan)"))?;
+        let backend_str = args
+            .get("build_backend")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        let build_backend = iosmux_core::BuildBackend::parse_str(backend_str).ok_or_else(|| {
+            format!("unknown build_backend `{backend_str}` (use auto|paron|xcodebuild)")
+        })?;
         let include_image = args
             .get("include_image")
             .and_then(Value::as_bool)
@@ -1198,38 +1205,79 @@ impl McpServer {
             .unwrap_or(0)
             .clamp(0, 3600);
         let form_factors = string_array(&args, "form_factors");
+        let explicit_build_host = args.get("build_host").and_then(Value::as_str);
+        let explicit_device = args
+            .get("device_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let scheme = args
+            .get("scheme")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let configuration = args
+            .get("configuration")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let sdk = args
+            .get("sdk")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let destination = args
+            .get("destination")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let effective_sdk = sdk.as_deref().unwrap_or("iphonesimulator").to_string();
 
         let kind = iosmux_core::classify_dev_target(target);
+        let paron_opts = iosmux_core::ParonBuildOptions::from_dev_args(
+            scheme.clone(),
+            configuration.clone(),
+            Some(effective_sdk.clone()),
+            destination.clone(),
+            Some(session_id.to_string()),
+        );
         let mut remote_opts = iosmux_core::resolve_remote_build_options(
             &self.config,
-            args.get("build_host").and_then(Value::as_str),
-            args.get("scheme")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            args.get("configuration")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            args.get("sdk")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            args.get("destination")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+            explicit_build_host,
+            scheme,
+            configuration,
+            sdk,
+            destination.clone(),
         )
         .map_err(|e| e.to_string())?;
         if let Some(ref mut ro) = remote_opts {
             ro.session_id = Some(session_id.to_string());
         }
-        let (build_stage, artifact_report, built_artifact) =
-            iosmux_core::run_dev_build_stage_with_options(
-                target,
-                &kind,
-                mode,
-                remote_opts.as_ref(),
-                Some(&self.phase_manager),
+        let xcode_decision = (kind == iosmux_core::DevTargetKind::XcodeProject).then(|| {
+            iosmux_core::decide_xcode_build_backend_local(
+                build_backend,
+                &self.config,
+                explicit_build_host,
+                None,
+                explicit_device,
+                &form_factors,
+                &effective_sdk,
+                destination.as_deref(),
+                remote_opts.is_some(),
             )
-            .await
-            .map_err(|e| e.to_string())?;
+        });
+        let outcome = iosmux_core::run_dev_build_stage_with_backend(
+            target,
+            &kind,
+            mode,
+            xcode_decision.as_ref(),
+            Some(&paron_opts),
+            remote_opts.as_ref(),
+            Some(&self.phase_manager),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let build_stage = outcome.build_stage;
+        let artifact_report = outcome.artifact_report;
+        let built_artifact = outcome.artifact;
+        let used_paron = outcome.used_paron;
+        let build_notes = outcome.notes;
         let build_ok = build_stage.as_ref().map(|b| b.ok).unwrap_or(true);
 
         // Plan or preview-build-only mode returns without mutating any device.
@@ -1260,6 +1308,7 @@ impl McpServer {
                 (None, None)
             };
             let mut notes = vec![format!("completed in `{mode:?}` mode")];
+            notes.extend(build_notes);
             if let Some(ref pe) = preview_error {
                 notes.push(format!("preview service failed to start: {pe}"));
             }
@@ -1297,6 +1346,8 @@ impl McpServer {
         }
 
         if !build_ok {
+            let mut notes = vec!["build stage failed before device deploy".into()];
+            notes.extend(build_notes);
             let report = iosmux_core::DevLoopReport {
                 ok: false,
                 mode,
@@ -1311,7 +1362,7 @@ impl McpServer {
                 ax_compact: None,
                 preview_service: None,
                 elapsed_ms: started.elapsed().as_millis() as u64,
-                notes: vec!["build stage failed before device deploy".into()],
+                notes,
             };
             let report_val = serde_json::to_value(report).unwrap_or(Value::Null);
             return Err(
@@ -1320,6 +1371,10 @@ impl McpServer {
         }
 
         let Some(artifact) = built_artifact else {
+            let mut notes = vec![
+                "build stage completed without installable .app/.ipa (use mode=\"preview\" with start_preview=true for SwiftUI #Preview)".into(),
+            ];
+            notes.extend(build_notes);
             let report = iosmux_core::DevLoopReport {
                 ok: true,
                 mode,
@@ -1337,9 +1392,7 @@ impl McpServer {
                 ax_compact: None,
                 preview_service: None,
                 elapsed_ms: started.elapsed().as_millis() as u64,
-                notes: vec![
-                    "build stage completed without installable .app/.ipa (use mode=\"preview\" with start_preview=true for SwiftUI #Preview)".into(),
-                ],
+                notes,
             };
             return Ok(ToolOutput::json_val(
                 &serde_json::to_value(report).unwrap_or(Value::Null),
@@ -1368,10 +1421,19 @@ impl McpServer {
             let l = guard.lease.clone();
             (explicit.to_string(), d, guard, l)
         } else {
+            let driver_override = if used_paron {
+                iosmux_core::preferred_driver_override_for_paron_artifact(
+                    &self.config,
+                    &effective_sdk,
+                    &form_factors,
+                )
+            } else {
+                vec![]
+            };
             let req = RouteRequest {
                 artifact: Some(artifact.clone()),
                 form_factors,
-                driver_override: vec![],
+                driver_override,
                 require_native_ax: false,
             };
             let active_leases = self.lease_manager().list().unwrap_or_default();
@@ -1600,6 +1662,7 @@ impl McpServer {
             .find(|d| d.id == device_id)
             .map(|d| d.driver.clone());
         let mut notes = vec!["session defaults updated to active device_id + bundle_id".into()];
+        notes.extend(build_notes);
         if let Some(ref pe) = preview_error {
             notes.push(format!("preview service failed to start: {pe}"));
         }

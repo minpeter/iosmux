@@ -498,57 +498,76 @@ async fn exec_single_device_action(
             if *annotate {
                 let (snap_res, rgb_res) = tokio::join!(drv.snapshot_ax(), drv.screenshot_rgb());
                 let snap = snap_res?;
-                let frame = if let Ok(Some(rgb_frame)) = rgb_res {
-                    rgb_frame
-                } else {
-                    let meta = drv.screenshot(out).await?;
-                    let img = image::open(&meta.path)?.to_rgb8();
-                    iosmux_core::RgbFrame {
-                        width: img.width(),
-                        height: img.height(),
-                        rgb: img.into_raw(),
-                    }
+                let rgb_frame = match rgb_res {
+                    Ok(Some(f)) => Some(f),
+                    _ => None,
                 };
-                let mut annotated = frame.rgb;
-                render_som_overlay(frame.width, frame.height, &mut annotated, &snap, false);
-                if let Some(parent) = out.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let is_png = out
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-                if is_png {
-                    use image::ImageEncoder;
-                    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-                    let file = std::fs::File::create(out)?;
-                    let writer = std::io::BufWriter::new(file);
-                    let enc = PngEncoder::new_with_quality(
-                        writer,
-                        CompressionType::Fast,
-                        FilterType::Sub,
-                    );
-                    enc.write_image(
-                        &annotated,
-                        frame.width,
-                        frame.height,
-                        image::ExtendedColorType::Rgb8,
-                    )?;
+                let fallback_path = if rgb_frame.is_none() {
+                    Some(drv.screenshot(out).await?.path)
                 } else {
-                    let img = image::RgbImage::from_raw(frame.width, frame.height, annotated)
-                        .context("invalid RGB buffer for annotated screenshot")?;
-                    img.save(out)?;
-                }
-                let bytes = std::fs::metadata(out)?.len();
+                    None
+                };
+                let out_path = out.clone();
+                let nodes_len = snap.nodes.len();
+                let (width, height, bytes) =
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<(u32, u32, u64)> {
+                        let frame = match rgb_frame {
+                            Some(f) => f,
+                            None => {
+                                let p = fallback_path.expect("fallback screenshot path");
+                                let img = image::open(&p)?.to_rgb8();
+                                iosmux_core::RgbFrame {
+                                    width: img.width(),
+                                    height: img.height(),
+                                    rgb: img.into_raw(),
+                                }
+                            }
+                        };
+                        let mut annotated = frame.rgb;
+                        render_som_overlay(frame.width, frame.height, &mut annotated, &snap, false);
+                        if let Some(parent) = out_path.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        let is_png = out_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+                        if is_png {
+                            use image::ImageEncoder;
+                            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+                            let file = std::fs::File::create(&out_path)?;
+                            let writer = std::io::BufWriter::new(file);
+                            let enc = PngEncoder::new_with_quality(
+                                writer,
+                                CompressionType::Fast,
+                                FilterType::Sub,
+                            );
+                            enc.write_image(
+                                &annotated,
+                                frame.width,
+                                frame.height,
+                                image::ExtendedColorType::Rgb8,
+                            )?;
+                        } else {
+                            let img =
+                                image::RgbImage::from_raw(frame.width, frame.height, annotated)
+                                    .context("invalid RGB buffer for annotated screenshot")?;
+                            img.save(&out_path)?;
+                        }
+                        let bytes = std::fs::metadata(&out_path)?.len();
+                        Ok((frame.width, frame.height, bytes))
+                    })
+                    .await
+                    .context("annotated screenshot task join failed")??;
                 Ok(json!({
                     "path": out,
-                    "width": frame.width,
-                    "height": frame.height,
+                    "width": width,
+                    "height": height,
                     "bytes": bytes,
                     "annotated": true,
-                    "nodes": snap.nodes.len(),
+                    "nodes": nodes_len,
                 }))
             } else {
                 let meta = drv.screenshot(out).await?;

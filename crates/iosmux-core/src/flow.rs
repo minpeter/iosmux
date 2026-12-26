@@ -299,21 +299,31 @@ fn build_effective_vars(
 }
 
 /// Fast trace frame helper: prefers zero-copy RGB -> compact JPEG (2-5ms on SHM),
-/// falling back to `drv.screenshot()` PNG when RGB isn't available.
+/// offloading CPU downscaling, JPEG encoding, and disk write to `spawn_blocking` so the
+/// async runtime stays responsive, falling back to `drv.screenshot()` PNG when RGB isn't available.
 async fn capture_trace_frame(drv: &dyn IosDriver, dir: &Path, stem: &str) -> Option<PathBuf> {
     if let Ok(Some(frame)) = drv.screenshot_rgb().await {
-        let (dw, dh, scaled) =
-            crate::som::downscale_rgb(frame.width, frame.height, &frame.rgb, 720);
-        let mut buf = std::io::Cursor::new(Vec::with_capacity((dw as usize * dh as usize) / 5));
-        use image::ImageEncoder;
-        if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 74)
-            .write_image(&scaled, dw, dh, image::ExtendedColorType::Rgb8)
-            .is_ok()
-        {
-            let jpg_path = dir.join(format!("{stem}.jpg"));
-            if std::fs::write(&jpg_path, buf.into_inner()).is_ok() {
-                return Some(jpg_path);
+        let jpg_path = dir.join(format!("{stem}.jpg"));
+        let saved = tokio::task::spawn_blocking(move || -> Option<PathBuf> {
+            let (dw, dh, scaled) =
+                crate::som::downscale_rgb(frame.width, frame.height, &frame.rgb, 720);
+            let mut buf = std::io::Cursor::new(Vec::with_capacity((dw as usize * dh as usize) / 5));
+            use image::ImageEncoder;
+            if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 74)
+                .write_image(&scaled, dw, dh, image::ExtendedColorType::Rgb8)
+                .is_ok()
+                && std::fs::write(&jpg_path, buf.into_inner()).is_ok()
+            {
+                Some(jpg_path)
+            } else {
+                None
             }
+        })
+        .await
+        .ok()
+        .flatten();
+        if saved.is_some() {
+            return saved;
         }
     }
     let png_path = dir.join(format!("{stem}.png"));
@@ -545,11 +555,16 @@ pub async fn run_flow(
     };
 
     if let Some(dir) = artifacts_dir {
-        if let Ok(json_str) = serde_json::to_string_pretty(&report) {
-            let _ = std::fs::write(dir.join("flow-trace.json"), json_str);
-        }
-        let html = crate::report::render_flow_trace_html(&report);
-        let _ = std::fs::write(dir.join("flow-trace.html"), html);
+        let dir_owned = dir.to_path_buf();
+        let report_for_io = report.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(json_str) = serde_json::to_string_pretty(&report_for_io) {
+                let _ = std::fs::write(dir_owned.join("flow-trace.json"), json_str);
+            }
+            let html = crate::report::render_flow_trace_html(&report_for_io);
+            let _ = std::fs::write(dir_owned.join("flow-trace.html"), html);
+        })
+        .await;
     }
 
     report

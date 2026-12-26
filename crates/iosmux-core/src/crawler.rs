@@ -6,9 +6,12 @@
 //! structured JSON (`crawl-report.json`) and a Mermaid state graph (`crawl-graph.mmd`).
 
 use std::collections::HashSet;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AxAuditReport, audit_ax_snapshot};
@@ -278,6 +281,25 @@ pub fn render_mermaid_graph(screens: &[CrawledScreen], transitions: &[CrawlTrans
     lines.join("\n")
 }
 
+/// Fast, zero-clone PNG writer using `CompressionType::Fast` + `FilterType::Sub` directly
+/// from a borrowed RGB8 slice (avoiding a 12-17 MiB buffer clone and default zlib level-6 cost).
+fn write_rgb_png_fast(path: &Path, width: u32, height: u32, rgb: &[u8]) -> std::io::Result<()> {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(3);
+    if width == 0 || height == 0 || rgb.len() != expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid RGB buffer dimensions for PNG encoding",
+        ));
+    }
+    let file = std::fs::File::create(path)?;
+    let writer = BufWriter::new(file);
+    PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub)
+        .write_image(rgb, width, height, ExtendedColorType::Rgb8)
+        .map_err(|e| std::io::Error::other(e.to_string()))
+}
+
 /// Capture an RGB frame from `drv` using `screenshot_rgb()` fast path or temp PNG fallback.
 async fn capture_rgb_frame(drv: &dyn IosDriver, tmp_png: &Path) -> Result<RgbFrame> {
     if let Ok(Some(rgb)) = drv.screenshot_rgb().await {
@@ -327,7 +349,15 @@ pub async fn crawl_app(drv: &dyn IosDriver, opts: &CrawlOptions) -> Result<Crawl
            -> Result<(String, AxSnapshot, bool)> {
         let snap = drv.snapshot_ax().await?;
         let frame = capture_rgb_frame(drv, &tmp_png).await?;
-        let health = analyze_screen_health(frame.width, frame.height, &frame.rgb);
+        let (frame, health) = tokio::task::spawn_blocking(move || {
+            let health = analyze_screen_health(frame.width, frame.height, &frame.rgb);
+            (frame, health)
+        })
+        .await
+        .map_err(|e| crate::error::IosmuxError::Parse {
+            context: "crawl screen health join".into(),
+            detail: e.to_string(),
+        })?;
         let hash = u64::from_str_radix(&health.dhash_hex, 16).unwrap_or(0);
 
         // Match against existing discovered screens (exact identity + close perceptual hash).
@@ -341,28 +371,36 @@ pub async fn crawl_app(drv: &dyn IosDriver, opts: &CrawlOptions) -> Result<Crawl
 
         let sid = format!("S{}", screens.len() + 1);
         let raw_png = opts.out_dir.join(format!("{sid}.png"));
-        if let Some(img) = image::RgbImage::from_raw(frame.width, frame.height, frame.rgb.clone()) {
-            let _ = img.save(&raw_png);
-        }
+        let som_png = opts
+            .save_som
+            .then(|| opts.out_dir.join(format!("{sid}_som.png")));
+        let raw_png_io = raw_png.clone();
+        let som_png_io = som_png.clone();
+        let snap_for_io = snap.clone();
+        let check_contrast = opts.check_contrast;
 
-        let som_png = if opts.save_som {
-            let mut som_rgb = frame.rgb.clone();
-            render_som_overlay(frame.width, frame.height, &mut som_rgb, &snap, false);
-            let p = opts.out_dir.join(format!("{sid}_som.png"));
-            if let Some(img) = image::RgbImage::from_raw(frame.width, frame.height, som_rgb) {
-                let _ = img.save(&p);
+        // Offload contrast audit, zero-clone fast PNG encoding, and in-place SoM overlay to
+        // a single blocking task so tokio workers and concurrent lease heartbeats never stall.
+        let (audit, contrast_findings) = tokio::task::spawn_blocking(move || {
+            let audit = audit_ax_snapshot(&snap_for_io);
+            let contrast_findings = if check_contrast {
+                estimate_ax_contrast(frame.width, frame.height, &frame.rgb, &snap_for_io, 4.5)
+            } else {
+                Vec::new()
+            };
+            let _ = write_rgb_png_fast(&raw_png_io, frame.width, frame.height, &frame.rgb);
+            if let Some(ref p) = som_png_io {
+                let mut som_rgb = frame.rgb;
+                render_som_overlay(frame.width, frame.height, &mut som_rgb, &snap_for_io, false);
+                let _ = write_rgb_png_fast(p, frame.width, frame.height, &som_rgb);
             }
-            Some(p)
-        } else {
-            None
-        };
-
-        let audit = audit_ax_snapshot(&snap);
-        let contrast_findings = if opts.check_contrast {
-            estimate_ax_contrast(frame.width, frame.height, &frame.rgb, &snap, 4.5)
-        } else {
-            Vec::new()
-        };
+            (audit, contrast_findings)
+        })
+        .await
+        .map_err(|e| crate::error::IosmuxError::Parse {
+            context: "crawl screen artifact encode join".into(),
+            detail: e.to_string(),
+        })?;
 
         screens.push(CrawledScreen {
             screen_id: sid.clone(),
@@ -657,5 +695,26 @@ mod tests {
         let mut tried2 = HashSet::new();
         tried2.insert(("S1".into(), key));
         assert!(pick_next_crawl_candidate(&snap, "S1", &tried2, false).is_none());
+    }
+
+    #[test]
+    fn write_rgb_png_fast_roundtrips_pixels_and_rejects_mismatched_len() {
+        let dir =
+            std::env::temp_dir().join(format!("iosmux-crawler-png-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("fast.png");
+        let rgb = vec![
+            10, 20, 30, 40, 50, 60, // row 0
+            70, 80, 90, 100, 110, 120, // row 1
+        ];
+        write_rgb_png_fast(&path, 2, 2, &rgb).expect("fast PNG encode should succeed");
+        let decoded = image::open(&path).expect("valid PNG").to_rgb8();
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+        assert_eq!(decoded.into_raw(), rgb);
+
+        let bad = write_rgb_png_fast(&path, 2, 2, &[1, 2, 3]);
+        assert!(bad.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

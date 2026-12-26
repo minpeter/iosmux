@@ -325,22 +325,32 @@ impl McpServer {
                 .pulse_device_heartbeat(session_id, &device_id)
                 .await?;
             let html_path = out_dir.join("crawl-report.html");
-            if let Some(parent) = html_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "failed to create crawl output directory `{}`: {e}",
-                        parent.display()
-                    )
-                })?;
-            }
-            std::fs::write(&html_path, iosmux_core::render_crawl_html(&report)).map_err(|e| {
-                format!(
-                    "failed to write crawl HTML report `{}`: {e}",
-                    html_path.display()
+            let html_path_io = html_path.clone();
+            let report_for_html = report.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                if let Some(parent) = html_path_io.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        format!(
+                            "failed to create crawl output directory `{}`: {e}",
+                            parent.display()
+                        )
+                    })?;
+                }
+                std::fs::write(
+                    &html_path_io,
+                    iosmux_core::render_crawl_html(&report_for_html),
                 )
-            })?;
+                .map_err(|e| {
+                    format!(
+                        "failed to write crawl HTML report `{}`: {e}",
+                        html_path_io.display()
+                    )
+                })
+            })
+            .await
+            .map_err(|e| format!("crawl HTML report task join failed: {e}"))??;
             let mermaid = iosmux_core::render_mermaid_graph(&report.screens, &report.transitions);
             Ok(ToolOutput::json_val(&json!({
                 "report": report,

@@ -31,8 +31,26 @@ pub fn escape_html(s: &str) -> String {
 }
 
 /// Read an image from `path`, downscale to `max_dim`, and return an inline `data:image/jpeg;base64,...` URI.
+///
+/// Fast-path: if the input file is already a JPEG whose dimensions are within `max_dim`, passes the
+/// original JPEG bytes straight through to base64 without decode/downscale/re-encode loss or CPU cost.
 pub fn inline_jpeg_data_uri(path: &Path, max_dim: u32) -> Option<String> {
-    let img = image::open(path).ok()?.to_rgb8();
+    let raw = std::fs::read(path).ok()?;
+    if max_dim > 0
+        && raw.len() >= 4
+        && raw[0] == 0xFF
+        && raw[1] == 0xD8
+        && let Ok((w, h)) =
+            image::ImageReader::with_format(Cursor::new(&raw), image::ImageFormat::Jpeg)
+                .into_dimensions()
+        && w > 0
+        && h > 0
+        && w.max(h) <= max_dim
+    {
+        return Some(format!("data:image/jpeg;base64,{}", base64::encode(&raw)));
+    }
+
+    let img = image::load_from_memory(&raw).ok()?.to_rgb8();
     let (dw, dh, scaled) = downscale_rgb(img.width(), img.height(), &img.into_raw(), max_dim);
     let mut buf = Cursor::new(Vec::with_capacity((dw as usize * dh as usize) / 5));
     JpegEncoder::new_with_quality(&mut buf, 76)
@@ -969,5 +987,51 @@ mod tests {
 
         let err = render_report_auto(&json!({"hello": "world"})).unwrap_err();
         assert!(err.to_string().contains("unrecognized report JSON"));
+    }
+
+    #[test]
+    fn inline_jpeg_data_uri_passes_through_small_jpeg_and_downscales_large_jpeg() {
+        let dir =
+            std::env::temp_dir().join(format!("iosmux-report-jpeg-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1) Already <= max_dim JPEG should pass through byte-for-byte without re-encoding.
+        let small_path = dir.join("small.jpg");
+        let small_rgb = vec![180u8; 64 * 48 * 3];
+        let mut small_buf = Cursor::new(Vec::new());
+        JpegEncoder::new_with_quality(&mut small_buf, 82)
+            .write_image(&small_rgb, 64, 48, ExtendedColorType::Rgb8)
+            .unwrap();
+        let small_bytes = small_buf.into_inner();
+        std::fs::write(&small_path, &small_bytes).unwrap();
+
+        let uri = inline_jpeg_data_uri(&small_path, 380).expect("small JPEG URI");
+        assert_eq!(
+            uri,
+            format!("data:image/jpeg;base64,{}", base64::encode(&small_bytes)),
+            "JPEG within max_dim should pass through untouched"
+        );
+
+        // 2) Larger JPEG (> max_dim) must be downscaled to <= max_dim.
+        let large_path = dir.join("large.jpg");
+        let large_rgb = vec![90u8; 400 * 200 * 3];
+        let mut large_buf = Cursor::new(Vec::new());
+        JpegEncoder::new_with_quality(&mut large_buf, 80)
+            .write_image(&large_rgb, 400, 200, ExtendedColorType::Rgb8)
+            .unwrap();
+        std::fs::write(&large_path, large_buf.into_inner()).unwrap();
+
+        let large_uri = inline_jpeg_data_uri(&large_path, 160).expect("large JPEG URI");
+        let b64 = large_uri
+            .strip_prefix("data:image/jpeg;base64,")
+            .expect("jpeg data uri prefix");
+        let decoded_bytes = base64::decode(b64).expect("valid base64");
+        let dims =
+            image::ImageReader::with_format(Cursor::new(&decoded_bytes), image::ImageFormat::Jpeg)
+                .into_dimensions()
+                .expect("valid output JPEG");
+        assert!(dims.0.max(dims.1) <= 160, "expected <=160px, got {dims:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

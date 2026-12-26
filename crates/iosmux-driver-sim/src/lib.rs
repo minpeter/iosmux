@@ -82,6 +82,12 @@ const SIM_HOST_HEALTH_CACHE_TTL: Duration = Duration::from_secs(3);
 /// simulators on the same host share a failure immediately instead of cascading
 /// `N * 12s` SSH timeouts, while still auto-recovering cleanly after 2 seconds.
 const SIM_HOST_HEALTH_ERR_CACHE_TTL: Duration = Duration::from_secs(2);
+/// Long TTL for static/slow-changing macOS host metadata (`simslim --version`,
+/// `sysctl -n hw.memsize`, and the 18-glob `dyld_shared_cache` probe) when healthy.
+const SIM_HOST_STATIC_HEALTH_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Shorter TTL when any static host check was missing/degraded so newly installed
+/// tools or warmed caches surface quickly without waiting 5 minutes.
+const SIM_HOST_STATIC_HEALTH_DEGRADED_TTL: Duration = Duration::from_secs(30);
 /// Idle TTL for persistent `axe serve` pipes (aligned with SSH `ControlPersist=120s`),
 /// preventing idle local `ssh` and remote `axe serve` daemons on `macbox` from leaking.
 const DEFAULT_AXE_SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -133,14 +139,105 @@ impl CachedSimHostProbeError {
     }
 }
 
-type SimHostHealthCacheEntry = Arc<
-    Mutex<
-        Option<(
-            Instant,
-            std::result::Result<String, CachedSimHostProbeError>,
-        )>,
-    >,
->;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedSimHostStaticMeta {
+    simslim_line: String,
+    hw_memsize_line: Option<String>,
+    dyld_section: String,
+}
+
+impl CachedSimHostStaticMeta {
+    fn is_complete_healthy(&self) -> bool {
+        !self.simslim_line.is_empty()
+            && self.simslim_line != "simslim:missing"
+            && self.hw_memsize_line.is_some()
+            && self.dyld_section.contains("DYLD_CACHE_FILES=present")
+    }
+
+    fn effective_ttl(&self, healthy_ttl: Duration, degraded_ttl: Duration) -> Duration {
+        if self.is_complete_healthy() {
+            healthy_ttl
+        } else {
+            degraded_ttl
+        }
+    }
+}
+
+#[derive(Default)]
+struct SimHostHealthCacheState {
+    recent: Option<(
+        Instant,
+        std::result::Result<String, CachedSimHostProbeError>,
+    )>,
+    static_meta: Option<(Instant, CachedSimHostStaticMeta)>,
+}
+
+type SimHostHealthCacheEntry = Arc<Mutex<SimHostHealthCacheState>>;
+
+fn build_sim_health_full_probe() -> String {
+    format!(
+        "{REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; \
+         (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; \
+         df -h / | tail -n 1; echo '---IOSMUX_SEP---'; \
+         {mem_probe}; echo '---IOSMUX_SEP---'; \
+         {dyld_probe}",
+        mem_probe = MACOS_MEMORY_PROBE_SHELL,
+        dyld_probe = MACOS_DYLD_CACHE_FILES_PROBE_SHELL,
+    )
+}
+
+fn build_sim_health_dynamic_probe() -> String {
+    format!(
+        "{REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; \
+         df -h / | tail -n 1; echo '---IOSMUX_SEP---'; \
+         vm_stat 2>/dev/null || true"
+    )
+}
+
+fn extract_sim_host_static_meta(full_probe_output: &str) -> Option<CachedSimHostStaticMeta> {
+    let mut parts = full_probe_output.split("---IOSMUX_SEP---");
+    let _dev_section = parts.next()?;
+    let simslim_line = parts.next()?.trim().to_string();
+    let _disk_line = parts.next()?;
+    let mem_section = parts.next()?;
+    let dyld_section = parts.next()?.trim().to_string();
+    let hw_memsize_line = mem_section
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && line.chars().all(|c| c.is_ascii_digit())
+                && line
+                    .parse::<u64>()
+                    .is_ok_and(|bytes| bytes >= 64 * 1024 * 1024)
+        })
+        .map(ToOwned::to_owned);
+    Some(CachedSimHostStaticMeta {
+        simslim_line,
+        hw_memsize_line,
+        dyld_section,
+    })
+}
+
+fn reassemble_sim_health_probe(
+    dynamic_output: &str,
+    static_meta: &CachedSimHostStaticMeta,
+) -> String {
+    let mut parts = dynamic_output.split("---IOSMUX_SEP---");
+    let dev_section = parts.next().map(str::trim).unwrap_or("");
+    let disk_line = parts.next().map(str::trim).unwrap_or("");
+    let vm_stat_section = parts.next().map(str::trim).unwrap_or("");
+    let mem_section = match static_meta.hw_memsize_line.as_deref() {
+        Some(memsize) if !vm_stat_section.is_empty() => format!("{memsize}\n{vm_stat_section}"),
+        Some(memsize) => memsize.to_string(),
+        None => vm_stat_section.to_string(),
+    };
+    format!(
+        "{dev_section}\n---IOSMUX_SEP---\n{simslim}\n---IOSMUX_SEP---\n{disk_line}\n---IOSMUX_SEP---\n{mem_section}\n---IOSMUX_SEP---\n{dyld}\n",
+        simslim = static_meta.simslim_line,
+        dyld = static_meta.dyld_section,
+    )
+}
 
 fn sim_host_health_cache_key(host: &HostConfig) -> SimHostHealthCacheKey {
     match host.transport {
@@ -163,16 +260,17 @@ fn sim_host_health_cache_slot(key: SimHostHealthCacheKey) -> SimHostHealthCacheE
     Arc::clone(
         guard
             .entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(None))),
+            .or_insert_with(|| Arc::new(Mutex::new(SimHostHealthCacheState::default()))),
     )
 }
 
 async fn invalidate_sim_host_health_cache(host: &HostConfig) {
     let slot = sim_host_health_cache_slot(sim_host_health_cache_key(host));
     let mut guard = slot.lock().await;
-    *guard = None;
+    guard.recent = None;
 }
 
+#[cfg(test)]
 async fn run_sim_host_health_probe_coalesced<F, Fut>(
     slot: &SimHostHealthCacheEntry,
     ttl: Duration,
@@ -184,7 +282,7 @@ where
     Fut: std::future::Future<Output = Result<String>>,
 {
     let mut guard = slot.lock().await;
-    if let Some((ts, ref cached)) = *guard {
+    if let Some((ts, ref cached)) = guard.recent {
         let elapsed = ts.elapsed();
         match cached {
             Ok(val) if elapsed < ttl => return Ok(val.clone()),
@@ -194,17 +292,70 @@ where
     }
     match probe_fn().await {
         Ok(out) => {
-            *guard = Some((Instant::now(), Ok(out.clone())));
+            guard.recent = Some((Instant::now(), Ok(out.clone())));
             Ok(out)
         }
         Err(err) => {
             if !err_ttl.is_zero() {
-                *guard = Some((
+                guard.recent = Some((
                     Instant::now(),
                     Err(CachedSimHostProbeError::from_error(&err)),
                 ));
             } else {
-                *guard = None;
+                guard.recent = None;
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn run_sim_host_health_probe_split_coalesced<F, Fut>(
+    slot: &SimHostHealthCacheEntry,
+    ttl: Duration,
+    err_ttl: Duration,
+    static_healthy_ttl: Duration,
+    static_degraded_ttl: Duration,
+    probe_fn: F,
+) -> Result<String>
+where
+    F: FnOnce(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let mut guard = slot.lock().await;
+    if let Some((ts, ref cached)) = guard.recent {
+        let elapsed = ts.elapsed();
+        match cached {
+            Ok(val) if elapsed < ttl => return Ok(val.clone()),
+            Err(err) if !err_ttl.is_zero() && elapsed < err_ttl => return Err(err.to_error()),
+            _ => {}
+        }
+    }
+    let cached_static = guard.static_meta.as_ref().and_then(|(ts, meta)| {
+        let st_ttl = meta.effective_ttl(static_healthy_ttl, static_degraded_ttl);
+        (ts.elapsed() < st_ttl).then(|| meta.clone())
+    });
+    let dynamic_only = cached_static.is_some();
+    match probe_fn(dynamic_only).await {
+        Ok(raw_out) => {
+            let assembled = if let Some(ref meta) = cached_static {
+                reassemble_sim_health_probe(&raw_out, meta)
+            } else {
+                if let Some(meta) = extract_sim_host_static_meta(&raw_out) {
+                    guard.static_meta = Some((Instant::now(), meta));
+                }
+                raw_out
+            };
+            guard.recent = Some((Instant::now(), Ok(assembled.clone())));
+            Ok(assembled)
+        }
+        Err(err) => {
+            if !err_ttl.is_zero() {
+                guard.recent = Some((
+                    Instant::now(),
+                    Err(CachedSimHostProbeError::from_error(&err)),
+                ));
+            } else {
+                guard.recent = None;
             }
             Err(err)
         }
@@ -1280,31 +1431,32 @@ impl IosDriver for SimDriver {
             }
         };
 
-        let probe = format!(
-            "{REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; \
-             (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; \
-             df -h / | tail -n 1; echo '---IOSMUX_SEP---'; \
-             {mem_probe}; echo '---IOSMUX_SEP---'; \
-             {dyld_probe}",
-            mem_probe = MACOS_MEMORY_PROBE_SHELL,
-            dyld_probe = MACOS_DYLD_CACHE_FILES_PROBE_SHELL,
-        );
         let health_timeout = self
             .cmd_timeout()
             .min(Duration::from_secs(HEALTH_CHECK_SHELL_TIMEOUT_SECS));
         let slot = sim_host_health_cache_slot(sim_host_health_cache_key(&self.host));
-        match run_sim_host_health_probe_coalesced(
+        match run_sim_host_health_probe_split_coalesced(
             &slot,
             SIM_HOST_HEALTH_CACHE_TTL,
             SIM_HOST_HEALTH_ERR_CACHE_TTL,
-            || {
-                run_host_shell_with_ssh_timeout(
-                    &self.host,
-                    &probe,
-                    health_timeout,
-                    HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS,
-                    Some("simctl health probe"),
-                )
+            SIM_HOST_STATIC_HEALTH_CACHE_TTL,
+            SIM_HOST_STATIC_HEALTH_DEGRADED_TTL,
+            |dynamic_only| {
+                let probe = if dynamic_only {
+                    build_sim_health_dynamic_probe()
+                } else {
+                    build_sim_health_full_probe()
+                };
+                async move {
+                    run_host_shell_with_ssh_timeout(
+                        &self.host,
+                        &probe,
+                        health_timeout,
+                        HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS,
+                        Some("simctl health probe"),
+                    )
+                    .await
+                }
             },
         )
         .await
@@ -2683,7 +2835,8 @@ fi
     async fn host_health_probe_coalesces_concurrent_simulators_and_does_not_cache_errors() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let slot: SimHostHealthCacheEntry = Arc::new(Mutex::new(None));
+        let slot: SimHostHealthCacheEntry =
+            Arc::new(Mutex::new(SimHostHealthCacheState::default()));
         let invocations = Arc::new(AtomicUsize::new(0));
         let sample_raw = "\
 == Devices ==
@@ -2762,7 +2915,8 @@ DYLD_CACHE_FILES=present
 
         // Concurrent failing probes coalesce via short negative cache (no N * 12s cascade)
         // and preserve the original error variant/message.
-        let err_slot: SimHostHealthCacheEntry = Arc::new(Mutex::new(None));
+        let err_slot: SimHostHealthCacheEntry =
+            Arc::new(Mutex::new(SimHostHealthCacheState::default()));
         let err_calls = Arc::new(AtomicUsize::new(0));
         let es1 = Arc::clone(&err_slot);
         let es2 = Arc::clone(&err_slot);
@@ -3053,5 +3207,186 @@ DYLD_CACHE_FILES=present
             err,
             IosmuxError::PhaseViolation { ref detail, .. } if detail.contains("DEVICE_PARKED")
         ));
+    }
+
+    #[tokio::test]
+    async fn host_health_probe_caches_static_meta_and_preserves_parse_parity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let slot: SimHostHealthCacheEntry =
+            Arc::new(Mutex::new(SimHostHealthCacheState::default()));
+        let full_calls = Arc::new(AtomicUsize::new(0));
+        let dynamic_calls = Arc::new(AtomicUsize::new(0));
+
+        let full_raw = "\
+== Devices ==
+    iPhone 17 Pro (UDID-IPHONE) (Booted)
+    iPad Pro 13-inch (M5) (UDID-IPAD) (Shutdown)
+---IOSMUX_SEP---
+simslim 0.19.0
+---IOSMUX_SEP---
+/dev/disk1s4s1 160Gi 12Gi 21Gi 36% /
+---IOSMUX_SEP---
+17179869184
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free: 200000.
+Pages inactive: 200000.
+Pages speculative: 10000.
+---IOSMUX_SEP---
+DYLD_CACHE_FILES=present
+";
+        let dynamic_raw = "\
+== Devices ==
+    iPhone 17 Pro (UDID-IPHONE) (Booted)
+    iPad Pro 13-inch (M5) (UDID-IPAD) (Shutdown)
+---IOSMUX_SEP---
+/dev/disk1s4s1 160Gi 12Gi 21Gi 36% /
+---IOSMUX_SEP---
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free: 200000.
+Pages inactive: 200000.
+Pages speculative: 10000.
+";
+
+        let fc = Arc::clone(&full_calls);
+        let dc = Arc::clone(&dynamic_calls);
+        let first = run_sim_host_health_probe_split_coalesced(
+            &slot,
+            Duration::from_millis(20),
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+            Duration::from_millis(40),
+            move |dynamic_only| async move {
+                if dynamic_only {
+                    dc.fetch_add(1, Ordering::SeqCst);
+                    Ok(dynamic_raw.to_string())
+                } else {
+                    fc.fetch_add(1, Ordering::SeqCst);
+                    Ok(full_raw.to_string())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(full_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dynamic_calls.load(Ordering::SeqCst), 0);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let fc2 = Arc::clone(&full_calls);
+        let dc2 = Arc::clone(&dynamic_calls);
+        let second = run_sim_host_health_probe_split_coalesced(
+            &slot,
+            Duration::from_millis(20),
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+            Duration::from_millis(40),
+            move |dynamic_only| async move {
+                if dynamic_only {
+                    dc2.fetch_add(1, Ordering::SeqCst);
+                    Ok(dynamic_raw.to_string())
+                } else {
+                    fc2.fetch_add(1, Ordering::SeqCst);
+                    Ok(full_raw.to_string())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(full_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            dynamic_calls.load(Ordering::SeqCst),
+            1,
+            "second probe after dynamic TTL should reuse cached static meta and run dynamic-only probe"
+        );
+
+        let dcfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "sim-iphone",
+            "driver": "sim",
+            "kind": "iphone_sim",
+            "udid": "UDID-IPHONE"
+        }))
+        .unwrap();
+        let host = HostConfig::default();
+        assert_eq!(
+            parse_sim_health_probe(&first, "UDID-IPHONE", &dcfg, &host),
+            parse_sim_health_probe(&second, "UDID-IPHONE", &dcfg, &host),
+            "reassembled dynamic probe must match full probe output identically"
+        );
+
+        // Verify dynamic probe omits static checks (`simslim`, `hw.memsize`, `dyld_sim_shared_cache`).
+        let dyn_script = build_sim_health_dynamic_probe();
+        assert!(dyn_script.contains("xcrun simctl list devices"));
+        assert!(dyn_script.contains("df -h /"));
+        assert!(dyn_script.contains("vm_stat"));
+        assert!(!dyn_script.contains("simslim"));
+        assert!(!dyn_script.contains("hw.memsize"));
+        assert!(!dyn_script.contains("dyld_sim_shared_cache"));
+    }
+
+    #[tokio::test]
+    async fn host_health_static_meta_refreshes_sooner_when_degraded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let slot: SimHostHealthCacheEntry =
+            Arc::new(Mutex::new(SimHostHealthCacheState::default()));
+        let full_calls = Arc::new(AtomicUsize::new(0));
+        let degraded_raw = "\
+== Devices ==
+    iPhone 17 Pro (UDID-IPHONE) (Booted)
+---IOSMUX_SEP---
+simslim:missing
+---IOSMUX_SEP---
+/dev/disk1s4s1 160Gi 12Gi 21Gi 36% /
+---IOSMUX_SEP---
+17179869184
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free: 200000.
+---IOSMUX_SEP---
+DYLD_CACHE_FILES=missing
+";
+        let recovered_raw = degraded_raw
+            .replace("simslim:missing", "simslim 0.19.0")
+            .replace("DYLD_CACHE_FILES=missing", "DYLD_CACHE_FILES=present");
+
+        let fc1 = Arc::clone(&full_calls);
+        let _ = run_sim_host_health_probe_split_coalesced(
+            &slot,
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+            Duration::from_secs(300),
+            Duration::from_millis(25),
+            move |dynamic_only| async move {
+                assert!(!dynamic_only);
+                fc1.fetch_add(1, Ordering::SeqCst);
+                Ok(degraded_raw.to_string())
+            },
+        )
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        let fc2 = Arc::clone(&full_calls);
+        let out = run_sim_host_health_probe_split_coalesced(
+            &slot,
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+            Duration::from_secs(300),
+            Duration::from_millis(25),
+            move |dynamic_only| async move {
+                assert!(
+                    !dynamic_only,
+                    "degraded static meta must expire after degraded_ttl and trigger full re-probe"
+                );
+                fc2.fetch_add(1, Ordering::SeqCst);
+                Ok(recovered_raw)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(full_calls.load(Ordering::SeqCst), 2);
+        assert!(out.contains("simslim 0.19.0"));
+        assert!(out.contains("DYLD_CACHE_FILES=present"));
     }
 }

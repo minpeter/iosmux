@@ -642,47 +642,23 @@ impl IosDriver for UsbDriver {
             Duration::from_millis(2500)
         };
 
-        // Fast-path: if the local `agent-iphone daemon` socket answers `status` directly,
-        // avoid spawning `devices` + `status` subprocesses altogether. Bound by a short
-        // doctor budget so an offline/busy remote device behind a running daemon never
-        // blocks `iosmux doctor` for the full 90s command timeout.
-        let daemon_ipc_state = self.probe_daemon_ipc().await;
-        if daemon_ipc_state == "connected" {
-            let daemon_status_budget = status_budget.max(Duration::from_secs(4));
-            match self
-                .try_daemon_rpc_with_timeout("status", json!({}), daemon_status_budget)
-                .await
-            {
-                Some(Ok(val)) => {
-                    if let Ok(raw_status) = serde_json::to_string(&val)
-                        && let Some(caps) = parse_status_rsd_capabilities(&raw_status)
-                    {
-                        let mut details = vec![
-                            format!("usbmuxd_socket={usbmux_exists}"),
-                            "daemon_ipc=connected".to_string(),
-                            format!("prefer_zero_wda_ios27={}", self.cfg.prefer_zero_wda_ios27),
-                        ];
-                        if let Some(ref up) = usbmux_path_detail {
-                            details.push(up.clone());
-                        }
-                        if let Some(ref sock) = resolved_sock {
-                            details.push(format!("daemon_socket={}", sock.display()));
-                        }
-                        let udid = caps.udid.as_deref().or(configured_udid).unwrap_or("?");
-                        details.push(format!("udid={udid}"));
-                        if let Some(host) = configured_host {
-                            details.push(format!("endpoint={host}"));
-                        }
-                        let transport = caps.transport.as_deref().unwrap_or("wifi");
-                        return Ok(self.build_status_health_report(&caps, udid, transport, details));
-                    }
-                }
-                Some(Err(err)) => {
+        // Fast-path: call `status` directly on the local `agent-iphone daemon` socket instead
+        // of burning a redundant `ping` RTT beforehand. `try_daemon_rpc_with_timeout` returns
+        // `None` when the socket is missing/refused (or non-standard binary), preserving the
+        // `cli_fallback` path while saving one Unix socket round-trip on every healthy poll.
+        let daemon_status_budget = status_budget.max(Duration::from_secs(4));
+        let daemon_ipc_state = match self
+            .try_daemon_rpc_with_timeout("status", json!({}), daemon_status_budget)
+            .await
+        {
+            Some(Ok(val)) => {
+                if let Ok(raw_status) = serde_json::to_string(&val)
+                    && let Some(caps) = parse_status_rsd_capabilities(&raw_status)
+                {
                     let mut details = vec![
                         format!("usbmuxd_socket={usbmux_exists}"),
                         "daemon_ipc=connected".to_string(),
                         format!("prefer_zero_wda_ios27={}", self.cfg.prefer_zero_wda_ios27),
-                        format!("daemon_status_error={err}"),
                     ];
                     if let Some(ref up) = usbmux_path_detail {
                         details.push(up.clone());
@@ -690,26 +666,48 @@ impl IosDriver for UsbDriver {
                     if let Some(ref sock) = resolved_sock {
                         details.push(format!("daemon_socket={}", sock.display()));
                     }
-                    if let Some(u) = configured_udid {
-                        details.push(format!("udid={u}"));
-                    }
+                    let udid = caps.udid.as_deref().or(configured_udid).unwrap_or("?");
+                    details.push(format!("udid={udid}"));
                     if let Some(host) = configured_host {
                         details.push(format!("endpoint={host}"));
                     }
-                    return Ok(HealthReport {
-                        device_id: self.cfg.id.clone(),
-                        kind: self.cfg.kind,
-                        status: HealthStatus::Degraded,
-                        summary: format!(
-                            "agent-iphone daemon reachable, but device status probe failed: {err}"
-                        ),
-                        details,
-                        checked_at: Utc::now(),
-                    });
+                    let transport = caps.transport.as_deref().unwrap_or("wifi");
+                    return Ok(self.build_status_health_report(&caps, udid, transport, details));
                 }
-                None => {}
+                "connected"
             }
-        }
+            Some(Err(err)) => {
+                let mut details = vec![
+                    format!("usbmuxd_socket={usbmux_exists}"),
+                    "daemon_ipc=connected".to_string(),
+                    format!("prefer_zero_wda_ios27={}", self.cfg.prefer_zero_wda_ios27),
+                    format!("daemon_status_error={err}"),
+                ];
+                if let Some(ref up) = usbmux_path_detail {
+                    details.push(up.clone());
+                }
+                if let Some(ref sock) = resolved_sock {
+                    details.push(format!("daemon_socket={}", sock.display()));
+                }
+                if let Some(u) = configured_udid {
+                    details.push(format!("udid={u}"));
+                }
+                if let Some(host) = configured_host {
+                    details.push(format!("endpoint={host}"));
+                }
+                return Ok(HealthReport {
+                    device_id: self.cfg.id.clone(),
+                    kind: self.cfg.kind,
+                    status: HealthStatus::Degraded,
+                    summary: format!(
+                        "agent-iphone daemon reachable, but device status probe failed: {err}"
+                    ),
+                    details,
+                    checked_at: Utc::now(),
+                });
+            }
+            None => "cli_fallback",
+        };
 
         // Direct explicit host (e.g. Tailscale WAN IP) probe: `agent-iphone devices` only
         // enumerates USB + local `devices.json`, so probe `status` directly when `host` is set.
@@ -1132,6 +1130,70 @@ impl IosDriver for UsbDriver {
             bytes,
             captured_at: Utc::now(),
         })
+    }
+
+    async fn screenshot_jpeg(&self, max_dim: u32, quality: u8) -> Result<Option<Vec<u8>>> {
+        let clamped_dim = max_dim.clamp(64, 4096);
+        let clamped_quality = quality.clamp(1, 100);
+        // Request `.jpg` + `image_format: "jpeg"` + `include_image: false` directly from the
+        // `agent-iphone` daemon so iOS on-device hardware JPEG is returned verbatim with zero
+        // CPU decode/re-encode overhead.
+        let file_name = unique_capture_filename("jpg");
+        let v: Value = if let Some(res) = self
+            .try_daemon_rpc(
+                "observe",
+                json!({
+                    "output_path": file_name,
+                    "elements_mode": "none",
+                    "max_dim": clamped_dim,
+                    "include_image": false,
+                    "image_format": "jpeg",
+                    "image_quality": clamped_quality,
+                }),
+            )
+            .await
+        {
+            res?
+        } else {
+            let max_dim_str = clamped_dim.to_string();
+            let raw = self
+                .run_cli_ro(&[
+                    "screenshot",
+                    "--fast",
+                    "--max-dim",
+                    &max_dim_str,
+                    "--output",
+                    &file_name,
+                ])
+                .await?;
+            serde_json::from_str(raw.trim()).map_err(|err| IosmuxError::Parse {
+                context: "agent-iphone screenshot --fast".into(),
+                detail: format!("malformed JSON: {err}"),
+            })?
+        };
+
+        let Some(saved_path) = v
+            .get("screenshot_path")
+            .or_else(|| v.get("path"))
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+        else {
+            return Ok(None);
+        };
+        if !tokio::fs::try_exists(&saved_path).await.unwrap_or(false) {
+            return Ok(None);
+        }
+
+        let bytes = tokio::fs::read(&saved_path).await?;
+        let _ = tokio::fs::remove_file(&saved_path).await;
+        // Verify JPEG SOI (`FF D8 FF`) before passthrough; if the backend produced a PNG or
+        // other image format (e.g. older `agent-iphone` CLI ignoring `.jpg`), return `Ok(None)`
+        // so the caller cleanly falls back to `screenshot_rgb()`.
+        if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            Ok(Some(bytes))
+        } else {
+            Ok(None)
+        }
     }
 
     async fn screenshot_rgb(&self) -> Result<Option<RgbFrame>> {
@@ -3050,6 +3112,215 @@ echo '{"ok":true}'
         assert!(recorded[1].1.get("session_key").is_some());
         assert_eq!(recorded[2].0, "act");
         assert!(recorded[2].1.get("session_key").is_none());
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn health_check_calls_daemon_status_directly_without_redundant_ping_rpc() {
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-usb-health-noping-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = std::sync::Arc::clone(&seen);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_conn = std::sync::Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    seen_conn.lock().await.push(method.clone());
+                    let result = if method == "status" {
+                        json!({
+                            "ok": true,
+                            "connected": true,
+                            "udid": "00008140-DIRECT",
+                            "product_type": "iPhone17,3",
+                            "ios_version": "27.2.1",
+                            "transport": "wifi",
+                            "rsd_services": ["com.apple.coredevice.displayservice"]
+                        })
+                    } else {
+                        json!({"ok": true})
+                    };
+                    let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    let _ = w.write_all(out.as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-direct-status",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "udid": "00008140-DIRECT",
+            "agent_iphone_runtime_dir": dir.to_string_lossy()
+        }))
+        .unwrap();
+        let drv = UsbDriver::new(cfg);
+
+        let report = drv.health_check().await.expect("health_check succeeds");
+        assert_eq!(report.status, HealthStatus::Ready);
+        assert!(
+            report.details.iter().any(|d| d == "daemon_ipc=connected"),
+            "details should report daemon_ipc=connected: {:?}",
+            report.details
+        );
+        let methods = seen.lock().await.clone();
+        assert_eq!(
+            methods,
+            vec!["status".to_string()],
+            "health_check must call `status` directly without a redundant `ping` RTT"
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn screenshot_jpeg_passes_through_daemon_jpeg_bytes_verbatim_and_rejects_non_jpeg() {
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-usb-jpeg-passthrough-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Prepare one real JPEG file and one PNG file (to verify non-JPEG returns Ok(None)).
+        let jpeg_path = dir.join("hw_frame.jpg");
+        let png_path = dir.join("non_jpeg.png");
+        let sample_img = image::RgbImage::from_fn(4, 4, |x, y| {
+            image::Rgb([(x * 50) as u8, (y * 50) as u8, 200])
+        });
+        sample_img.save(&jpeg_path).unwrap();
+        sample_img.save(&png_path).unwrap();
+        let expected_jpeg_bytes = std::fs::read(&jpeg_path).unwrap();
+        assert_eq!(&expected_jpeg_bytes[..3], &[0xFF, 0xD8, 0xFF]);
+
+        let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let seen_srv = std::sync::Arc::clone(&seen);
+        let call_no = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call_no_srv = std::sync::Arc::clone(&call_no);
+        let jp = jpeg_path.clone();
+        let pp = png_path.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_conn = std::sync::Arc::clone(&seen_srv);
+                let idx = call_no_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let target_path = if idx == 0 { jp.clone() } else { pp.clone() };
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let params = req.get("params").cloned().unwrap_or(Value::Null);
+                    seen_conn.lock().await.push((method, params));
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "ok": true,
+                            "screenshot_path": target_path.to_string_lossy()
+                        }
+                    });
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    let _ = w.write_all(out.as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-jpeg-pass",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "udid": "00008140-JPEG",
+            "agent_iphone_runtime_dir": dir.to_string_lossy()
+        }))
+        .unwrap();
+        let drv = UsbDriver::new(cfg);
+
+        let passthrough = drv
+            .screenshot_jpeg(640, 72)
+            .await
+            .expect("screenshot_jpeg succeeds")
+            .expect("returns verbatim JPEG bytes");
+        assert_eq!(
+            passthrough, expected_jpeg_bytes,
+            "JPEG bytes must be returned verbatim without CPU re-encoding"
+        );
+        assert!(
+            !jpeg_path.exists(),
+            "temp JPEG file must be cleaned up after read"
+        );
+
+        let non_jpeg = drv
+            .screenshot_jpeg(640, 72)
+            .await
+            .expect("non-JPEG gracefully returns Ok(None)");
+        assert!(non_jpeg.is_none());
+        assert!(
+            !png_path.exists(),
+            "temp non-JPEG file must also be cleaned up"
+        );
+
+        let recorded = seen.lock().await;
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, "observe");
+        assert_eq!(recorded[0].1["max_dim"], 640);
+        assert_eq!(recorded[0].1["image_quality"], 72);
+        assert_eq!(recorded[0].1["image_format"], "jpeg");
+        assert_eq!(recorded[0].1["elements_mode"], "none");
+        assert_eq!(recorded[0].1["include_image"], false);
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

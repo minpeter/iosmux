@@ -346,6 +346,13 @@ impl IosDriver for ResilientDriver {
             .await
     }
 
+    async fn screenshot_jpeg(&self, max_dim: u32, quality: u8) -> Result<Option<Vec<u8>>> {
+        self.exec_read("screenshot_jpeg", || {
+            self.inner.screenshot_jpeg(max_dim, quality)
+        })
+        .await
+    }
+
     async fn tap(&self, x: f32, y: f32) -> Result<()> {
         self.exec_write("tap", || self.inner.tap(x, y)).await
     }

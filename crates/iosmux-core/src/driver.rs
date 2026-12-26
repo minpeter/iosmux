@@ -40,6 +40,14 @@ pub trait IosDriver: Send + Sync {
         Ok(None)
     }
 
+    /// Optional pre-encoded JPEG fast-path for drivers whose backend already produces a hardware-
+    /// or daemon-resized JPEG bounded by `max_dim` pixels at `quality` (1..=100), avoiding an
+    /// unnecessary JPEG decode + RGB downscale + lossy JPEG re-encode cycle in UI/MJPEG handlers.
+    /// Drivers without native sized-JPEG capture return `Ok(None)` to fall back to `screenshot_rgb()`.
+    async fn screenshot_jpeg(&self, _max_dim: u32, _quality: u8) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
     async fn tap(&self, x: f32, y: f32) -> Result<()>;
     async fn scroll(&self, dir: ScrollDir, distance_ratio: f32) -> Result<()>;
     async fn set_appearance(&self, mode: Appearance) -> Result<()>;

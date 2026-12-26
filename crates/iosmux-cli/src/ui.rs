@@ -1301,6 +1301,31 @@ async fn capture_screen_once(
     let (point_width, point_height) =
         cached_dims.unwrap_or_else(|| default_point_size_for_kind(drv.kind()));
 
+    // Zero-reencode fast-path for drivers whose backend already returns a sized hardware JPEG
+    // (e.g. `UsbDriver` via `agent-iphone observe --max-dim 720 --image-format jpeg`).
+    match drv.screenshot_jpeg(720, 78).await {
+        Ok(Some(bytes)) => {
+            if cached_dims.is_none() {
+                maybe_spawn_point_dims_warmup(state, Arc::clone(&drv), dev_id).await;
+            }
+            return ScreenCaptureOutcome::Image {
+                content_type: "image/jpeg",
+                bytes,
+                point_width,
+                point_height,
+            };
+        }
+        Ok(None) => {}
+        Err(
+            e @ (IosmuxError::PhaseViolation { .. }
+            | IosmuxError::Unsupported { .. }
+            | IosmuxError::Timeout { .. }),
+        ) => {
+            return ScreenCaptureOutcome::ErrorResponse(driver_error_response(&e));
+        }
+        Err(_) => {}
+    }
+
     match drv.screenshot_rgb().await {
         Ok(Some(frame)) => {
             let jpeg = tokio::task::spawn_blocking(move || {
@@ -1446,6 +1471,17 @@ async fn capture_jpeg_frame(
             },
         )
     };
+    match drv.screenshot_jpeg(max_width, quality).await {
+        Ok(Some(bytes)) => return Ok(bytes),
+        Ok(None) => {}
+        Err(e) => {
+            let fatal = matches!(
+                e,
+                IosmuxError::PhaseViolation { .. } | IosmuxError::Unsupported { .. }
+            );
+            return Err((fatal, e));
+        }
+    }
     match drv.screenshot_rgb().await {
         Ok(Some(frame)) => {
             let encoded = tokio::task::spawn_blocking(move || {
@@ -4172,5 +4208,265 @@ mod tests {
             "chained ecosystem refresh should run sequentially right after health_check completes"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn ui_screen_and_mjpeg_use_screenshot_jpeg_fast_path_without_reencode() {
+        use std::future::Future;
+        use std::path::Path;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use iosmux_core::{
+            AppArtifact, Appearance, AxSnapshot, AxSource, DriverCapabilities, FrameMeta,
+            HealthReport, RgbFrame, ScrollDir,
+        };
+
+        type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+        struct JpegPassthroughDriver {
+            jpeg_bytes: Vec<u8>,
+            jpeg_calls: Arc<AtomicUsize>,
+            rgb_calls: Arc<AtomicUsize>,
+            last_params: Arc<Mutex<Option<(u32, u8)>>>,
+        }
+
+        impl IosDriver for JpegPassthroughDriver {
+            fn id(&self) -> &str {
+                "usb-fast-jpeg"
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::PhysicalIphone
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities::default()
+            }
+            fn health_check<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<HealthReport>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    let mut h = HealthReport::unavailable(
+                        "usb-fast-jpeg",
+                        DeviceKind::PhysicalIphone,
+                        "ok",
+                    );
+                    h.status = HealthStatus::Ready;
+                    Ok(h)
+                })
+            }
+            fn prepare<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn install<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 AppArtifact,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<String>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok("com.example.app".into()) })
+            }
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn terminate<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn snapshot_ax<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<AxSnapshot>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Ok(AxSnapshot {
+                        source: AxSource::CoreDeviceZeroWda,
+                        point_width: 393.0,
+                        point_height: 852.0,
+                        front_bundle_id: None,
+                        rev: String::new(),
+                        screen_identity: String::new(),
+                        nodes: vec![],
+                    })
+                })
+            }
+            fn screenshot<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 Path,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<FrameMeta>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    unreachable!(
+                        "screenshot fallback must not be called when screenshot_jpeg succeeds"
+                    )
+                })
+            }
+            fn screenshot_rgb<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<Option<RgbFrame>>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let rgb_calls = Arc::clone(&self.rgb_calls);
+                Box::pin(async move {
+                    rgb_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                })
+            }
+            fn screenshot_jpeg<'life0, 'async_trait>(
+                &'life0 self,
+                max_dim: u32,
+                quality: u8,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<Option<Vec<u8>>>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let jpeg_calls = Arc::clone(&self.jpeg_calls);
+                let last_params = Arc::clone(&self.last_params);
+                let bytes = self.jpeg_bytes.clone();
+                Box::pin(async move {
+                    jpeg_calls.fetch_add(1, Ordering::SeqCst);
+                    *last_params.lock().await = Some((max_dim, quality));
+                    Ok(Some(bytes))
+                })
+            }
+            fn tap<'life0, 'async_trait>(
+                &'life0 self,
+                _: f32,
+                _: f32,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn scroll<'life0, 'async_trait>(
+                &'life0 self,
+                _: ScrollDir,
+                _: f32,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn set_appearance<'life0, 'async_trait>(
+                &'life0 self,
+                _: Appearance,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn park<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let sentinel_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0xFF, 0xD9];
+        let jpeg_calls = Arc::new(AtomicUsize::new(0));
+        let rgb_calls = Arc::new(AtomicUsize::new(0));
+        let last_params = Arc::new(Mutex::new(None));
+        let drv: Arc<dyn IosDriver> = Arc::new(JpegPassthroughDriver {
+            jpeg_bytes: sentinel_jpeg.clone(),
+            jpeg_calls: Arc::clone(&jpeg_calls),
+            rgb_calls: Arc::clone(&rgb_calls),
+            last_params: Arc::clone(&last_params),
+        });
+
+        let cfg = IosmuxConfig::default();
+        let state = Arc::new(UiServerState {
+            phase_manager: HostPhaseManager::from_config(&cfg),
+            config: cfg,
+            drivers: vec![Arc::clone(&drv)],
+            loopback_bind: true,
+            bearer_token: None,
+            allowed_hosts: vec![],
+            ecosystem_cache: Mutex::new(None),
+            ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
+            health_cache: Mutex::new(None),
+            health_transient_failures: Mutex::new(HashMap::new()),
+            health_refresh_lock: Mutex::new(()),
+            point_dims_cache: Mutex::new(HashMap::from([(
+                "usb-fast-jpeg".to_string(),
+                (393.0, 852.0),
+            )])),
+            point_dims_warmup_attempts: Mutex::new(HashMap::new()),
+            screen_inflight: Mutex::new(HashMap::new()),
+            mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+        });
+
+        let screen_out =
+            capture_screen_once(&state, Arc::clone(&drv), "usb-fast-jpeg".into()).await;
+        match screen_out {
+            ScreenCaptureOutcome::Image {
+                content_type,
+                bytes,
+                ..
+            } => {
+                assert_eq!(content_type, "image/jpeg");
+                assert_eq!(bytes, sentinel_jpeg);
+            }
+            ScreenCaptureOutcome::ErrorResponse(_) => panic!("expected passthrough JPEG image"),
+        }
+        assert_eq!(*last_params.lock().await, Some((720, 78)));
+
+        let mjpeg_out = capture_jpeg_frame(&drv, 540, 65)
+            .await
+            .expect("capture_jpeg_frame succeeds via passthrough");
+        assert_eq!(mjpeg_out, sentinel_jpeg);
+        assert_eq!(*last_params.lock().await, Some((540, 65)));
+        assert_eq!(jpeg_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            rgb_calls.load(Ordering::SeqCst),
+            0,
+            "screenshot_rgb must not be invoked when screenshot_jpeg succeeds"
+        );
     }
 }

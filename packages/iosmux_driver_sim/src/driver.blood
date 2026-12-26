@@ -13,6 +13,120 @@ pub const SIM_HOST_HEALTH_CACHE_TTL_NS: i64 = 3_000_000_000i64
 /// simulators on the same host share a failure immediately instead of cascading
 /// `N * 12s` SSH timeouts, while still auto-recovering cleanly after 2 seconds.
 pub const SIM_HOST_HEALTH_ERR_CACHE_TTL_NS: i64 = 2_000_000_000i64
+/// Long TTL for static/slow-changing macOS host metadata (`simslim --version`,
+/// `sysctl -n hw.memsize`, and the 18-glob `dyld_shared_cache` probe) when healthy.
+pub const SIM_HOST_STATIC_HEALTH_CACHE_TTL_NS: i64 = 300_000_000_000i64
+/// Shorter TTL when any static host check was missing/degraded so newly installed
+/// tools or warmed caches surface quickly without waiting 5 minutes.
+pub const SIM_HOST_STATIC_HEALTH_DEGRADED_TTL_NS: i64 = 30_000_000_000i64
+
+pub struct CachedSimHostStaticMeta {
+    pub simslim_line: str,
+    pub hw_memsize_line: Option<str>,
+    pub dyld_section: str,
+}
+
+pub fn CachedSimHostStaticMeta.is_complete_healthy(m: CachedSimHostStaticMeta) -> bool {
+    !m.simslim_line.is_empty()
+        && m.simslim_line != "simslim:missing"
+        && (m.hw_memsize_line is .Some(_))
+        && m.dyld_section.contains("DYLD_CACHE_FILES=present")
+}
+
+pub fn CachedSimHostStaticMeta.encode_json(m: CachedSimHostStaticMeta) -> str {
+    let b = std.json.object()
+    b.push("simslim_line", iosmux.core.json_str(m.simslim_line))
+    if m.hw_memsize_line is .Some(ms) {
+        b.push("hw_memsize_line", iosmux.core.json_str(ms))
+    }
+    b.push("dyld_section", iosmux.core.json_str(m.dyld_section))
+    b.finish().encode()
+}
+
+pub fn CachedSimHostStaticMeta.decode_json(raw: str) -> Option<CachedSimHostStaticMeta> {
+    let .Some(val) = iosmux.core.json_parse_opt(raw) else {
+        return .None
+    }
+    let simslim_line = iosmux.core.json_get_str(val, "simslim_line") ?? ""
+    let hw_memsize_line = iosmux.core.json_get_str(val, "hw_memsize_line")
+    let dyld_section = iosmux.core.json_get_str(val, "dyld_section") ?? ""
+    .Some(CachedSimHostStaticMeta {
+        simslim_line,
+        hw_memsize_line,
+        dyld_section,
+    })
+}
+
+pub fn build_sim_health_full_probe() -> str {
+    let mem_probe = iosmux.core.sim_guard.MACOS_MEMORY_PROBE_SHELL
+    let dyld_probe = iosmux.core.sim_guard.MACOS_DYLD_CACHE_FILES_PROBE_SHELL
+    "${REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; df -h / | tail -n 1; echo '---IOSMUX_SEP---'; $mem_probe; echo '---IOSMUX_SEP---'; $dyld_probe"
+}
+
+pub fn build_sim_health_dynamic_probe() -> str {
+    "${REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; df -h / | tail -n 1; echo '---IOSMUX_SEP---'; vm_stat 2>/dev/null || true"
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len == 0u64 {
+        return false
+    }
+    for b in bs {
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn extract_sim_host_static_meta(full_probe_output: str) -> Option<CachedSimHostStaticMeta> {
+    let parts = full_probe_output.split("---IOSMUX_SEP---")
+    if parts.len() < 5u64 {
+        return .None
+    }
+    let simslim_line = parts[1u64].trim()
+    let mem_section = parts[3u64]
+    let dyld_section = parts[4u64].trim()
+    let hw_memsize_line: Option<str> = .None
+    for raw_line in mem_section.lines() {
+        let line = raw_line.trim()
+        if is_all_ascii_digits(line) {
+            let parsed_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(line)?)
+            } catch {
+                _ => .None
+            }
+            if parsed_opt is .Some(bytes) {
+                if bytes >= 67_108_864u64 {
+                    hw_memsize_line = .Some(line.clone())
+                    break
+                }
+            }
+        }
+    }
+    .Some(CachedSimHostStaticMeta {
+        simslim_line,
+        hw_memsize_line,
+        dyld_section,
+    })
+}
+
+pub fn reassemble_sim_health_probe(
+    dynamic_output: str,
+    static_meta: CachedSimHostStaticMeta,
+) -> str {
+    let parts = dynamic_output.split("---IOSMUX_SEP---")
+    let dev_section = if parts.len() > 0u64 { parts[0u64].trim() } else { "" }
+    let disk_line = if parts.len() > 1u64 { parts[1u64].trim() } else { "" }
+    let vm_stat_section = if parts.len() > 2u64 { parts[2u64].trim() } else { "" }
+    let mem_section = match static_meta.hw_memsize_line {
+        .Some(memsize) if !vm_stat_section.is_empty() => "$memsize\n$vm_stat_section",
+        .Some(memsize) => memsize,
+        .None => vm_stat_section,
+    }
+    "$dev_section\n---IOSMUX_SEP---\n${static_meta.simslim_line}\n---IOSMUX_SEP---\n$disk_line\n---IOSMUX_SEP---\n$mem_section\n---IOSMUX_SEP---\n${static_meta.dyld_section}\n"
+}
 
 pub enum CachedSimHostProbeError {
     Timeout { cmd: str, timeout_secs: u64 },
@@ -109,10 +223,63 @@ pub fn sim_host_health_err_cache_key(cache_key: str) -> str {
     "${cache_key}:err"
 }
 
+pub fn sim_host_static_ok_cache_key(cache_key: str) -> str {
+    "${cache_key}:static_ok"
+}
+
+pub fn sim_host_static_deg_cache_key(cache_key: str) -> str {
+    "${cache_key}:static_deg"
+}
+
 pub fn invalidate_sim_host_health_cache(host: iosmux.core.HostConfig) needs { iosmux.sys.Native } {
     let key = sim_host_health_cache_key(host)
     iosmux.sys.cache_del(key)
     iosmux.sys.cache_del(sim_host_health_err_cache_key(key))
+}
+
+pub fn clear_sim_host_static_meta_cache(cache_key: str) needs { iosmux.sys.Native } {
+    iosmux.sys.cache_del(cache_key)
+    iosmux.sys.cache_del(sim_host_health_err_cache_key(cache_key))
+    iosmux.sys.cache_del(sim_host_static_ok_cache_key(cache_key))
+    iosmux.sys.cache_del(sim_host_static_deg_cache_key(cache_key))
+}
+
+pub fn lookup_sim_host_static_meta(
+    cache_key: str,
+    healthy_ttl_ns: i64,
+    degraded_ttl_ns: i64,
+) -> Option<CachedSimHostStaticMeta> needs { iosmux.sys.Native } {
+    if healthy_ttl_ns > 0i64 {
+        if iosmux.sys.cache_get_str(sim_host_static_ok_cache_key(cache_key), healthy_ttl_ns) is .Some(raw) {
+            if CachedSimHostStaticMeta.decode_json(raw) is .Some(meta) {
+                return .Some(meta)
+            }
+        }
+    }
+    if degraded_ttl_ns > 0i64 {
+        if iosmux.sys.cache_get_str(sim_host_static_deg_cache_key(cache_key), degraded_ttl_ns) is .Some(raw) {
+            if CachedSimHostStaticMeta.decode_json(raw) is .Some(meta) {
+                return .Some(meta)
+            }
+        }
+    }
+    .None
+}
+
+pub fn store_sim_host_static_meta(
+    cache_key: str,
+    meta: CachedSimHostStaticMeta,
+) needs { iosmux.sys.Native } {
+    let ok_key = sim_host_static_ok_cache_key(cache_key)
+    let deg_key = sim_host_static_deg_cache_key(cache_key)
+    let encoded = meta.encode_json()
+    if meta.is_complete_healthy() {
+        iosmux.sys.cache_del(deg_key)
+        iosmux.sys.cache_put_str(ok_key, encoded)
+    } else {
+        iosmux.sys.cache_del(ok_key)
+        iosmux.sys.cache_put_str(deg_key, encoded)
+    }
 }
 
 pub fn lookup_sim_host_health_cache(
@@ -154,6 +321,50 @@ pub fn store_sim_host_health_cache(
             } else {
                 iosmux.sys.cache_del(err_key)
             }
+        }
+    }
+}
+
+/// Per-host single-flight mutex coalescing + short positive/negative TTL cache +
+/// split static host metadata cache (300s healthy / 30s degraded) so warm health polls
+/// skip static probes (`simslim --version`, `hw.memsize`, 18-glob `dyld_shared_cache`).
+pub fn run_sim_host_health_probe_split_coalesced(
+    cache_key: str,
+    ttl_ns: i64,
+    err_ttl_ns: i64,
+    static_healthy_ttl_ns: i64,
+    static_degraded_ttl_ns: i64,
+    probe_fn: (bool) -> Result<str, iosmux.core.IosmuxError> from { probe_fn },
+) -> Result<str, iosmux.core.IosmuxError> needs { iosmux.sys.Native } {
+    let lock_slot = iosmux.sys.key_lock(cache_key)
+    defer iosmux.sys.key_unlock(lock_slot)
+    if lookup_sim_host_health_cache(cache_key, ttl_ns, err_ttl_ns) is .Some(cached) {
+        return cached
+    }
+    let cached_static = lookup_sim_host_static_meta(
+        cache_key,
+        static_healthy_ttl_ns,
+        static_degraded_ttl_ns,
+    )
+    let dynamic_only = cached_static is .Some(_)
+    let fresh = probe_fn(dynamic_only)
+    match fresh {
+        .Ok(raw_out) => {
+            let assembled = match cached_static {
+                .Some(meta) => reassemble_sim_health_probe(raw_out, meta),
+                .None => {
+                    if extract_sim_host_static_meta(raw_out) is .Some(meta) {
+                        store_sim_host_static_meta(cache_key, meta)
+                    }
+                    raw_out
+                }
+            }
+            store_sim_host_health_cache(cache_key, err_ttl_ns, .Ok(assembled.clone()))
+            .Ok(assembled)
+        }
+        .Err(err) => {
+            store_sim_host_health_cache(cache_key, err_ttl_ns, .Err(err.clone()))
+            .Err(err)
         }
     }
 }
@@ -1297,10 +1508,6 @@ pub fn SimDriver.health_check(
         },
     }
 
-    let mem_probe = iosmux.core.sim_guard.MACOS_MEMORY_PROBE_SHELL
-    let dyld_probe = iosmux.core.sim_guard.MACOS_DYLD_CACHE_FILES_PROBE_SHELL
-    let probe = "${REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; df -h / | tail -n 1; echo '---IOSMUX_SEP---'; $mem_probe; echo '---IOSMUX_SEP---'; $dyld_probe"
-
     let cache_key = sim_host_health_cache_key(d.host)
     let base_to = d.cmd_timeout_secs()
     let health_to = if base_to < iosmux.driver.sim.commands.HEALTH_CHECK_SHELL_TIMEOUT_SECS {
@@ -1308,15 +1515,19 @@ pub fn SimDriver.health_check(
     } else {
         iosmux.driver.sim.commands.HEALTH_CHECK_SHELL_TIMEOUT_SECS
     }
-    let lock_slot = iosmux.sys.key_lock(cache_key)
-    let run_res: Result<str, iosmux.core.IosmuxError> = match lookup_sim_host_health_cache(
+    let run_res = run_sim_host_health_probe_split_coalesced(
         cache_key,
         SIM_HOST_HEALTH_CACHE_TTL_NS,
         SIM_HOST_HEALTH_ERR_CACHE_TTL_NS,
-    ) {
-        .Some(cached) => cached,
-        .None => {
-            let fresh: Result<str, iosmux.core.IosmuxError> = try {
+        SIM_HOST_STATIC_HEALTH_CACHE_TTL_NS,
+        SIM_HOST_STATIC_HEALTH_DEGRADED_TTL_NS,
+        { dynamic_only =>
+            let probe = if dynamic_only {
+                build_sim_health_dynamic_probe()
+            } else {
+                build_sim_health_full_probe()
+            }
+            try {
                 .Ok(iosmux.driver.sim.commands.run_host_shell_with_ssh_timeout(
                     d.host,
                     probe,
@@ -1327,11 +1538,8 @@ pub fn SimDriver.health_check(
             } catch {
                 e => .Err(e)
             }
-            store_sim_host_health_cache(cache_key, SIM_HOST_HEALTH_ERR_CACHE_TTL_NS, fresh)
-            fresh
-        }
-    }
-    iosmux.sys.key_unlock(lock_slot)
+        },
+    )
     match run_res {
         .Ok(out) => {
             let (status, summary, details) = iosmux.driver.sim.commands.parse_sim_health_probe(out, udid, d.cfg, d.host)

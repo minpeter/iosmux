@@ -441,6 +441,60 @@ test "report escaping, matrix N/A, trace script safety, and auto dispatch" {
     }
 }
 
+test "inline_jpeg_data_uri passes through small jpeg and downscales large jpeg" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("iosmux-report-jpeg-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. Small JPEG within max_dim passes through byte-for-byte without re-encoding.
+        let small_rgba: Vec<u8> = Vec.with_capacity<u8>(64u64 * 48u64 * 4u64)
+        for _ in 0u64..(64u64 * 48u64) {
+            small_rgba.push(180u8)
+            small_rgba.push(180u8)
+            small_rgba.push(180u8)
+            small_rgba.push(255u8)
+        }
+        let small_bytes = image.jpeg_encode(image.Image { w: 64u32, h: 48u32, pixels: move small_rgba }, 82u32)?
+        let small_path = dir.join("small.jpg")?
+        std.sys.Fs.write(small_path, small_bytes.clone())?
+
+        let .Some(small_uri) = iosmux.core.report.inline_jpeg_data_uri(small_path, 380u32) else {
+            assert(false)
+            return
+        }
+        let expected_uri = "data:image/jpeg;base64,${iosmux.core.base64.encode(small_bytes)}"
+        assert(small_uri == expected_uri)
+
+        // 2. Larger JPEG (> max_dim) is downscaled to <= max_dim.
+        let large_rgba: Vec<u8> = Vec.with_capacity<u8>(400u64 * 200u64 * 4u64)
+        for _ in 0u64..(400u64 * 200u64) {
+            large_rgba.push(90u8)
+            large_rgba.push(90u8)
+            large_rgba.push(90u8)
+            large_rgba.push(255u8)
+        }
+        let large_bytes = image.jpeg_encode(image.Image { w: 400u32, h: 200u32, pixels: move large_rgba }, 80u32)?
+        let large_path = dir.join("large.jpg")?
+        std.sys.Fs.write(large_path, large_bytes)?
+
+        let .Some(large_uri) = iosmux.core.report.inline_jpeg_data_uri(large_path, 160u32) else {
+            assert(false)
+            return
+        }
+        let .Some(b64) = iosmux.core.strip_prefix_str(large_uri, "data:image/jpeg;base64,") else {
+            assert(false)
+            return
+        }
+        let decoded_bytes = iosmux.core.base64.decode(b64)?
+        let .Some((dw, dh)) = iosmux.core.report.parse_jpeg_dimensions(decoded_bytes.view_of()) else {
+            assert(false)
+            return
+        }
+        let max_side = if dw >= dh { dw } else { dh }
+        assert(max_side <= 160u32 && dw > 0u32 && dh > 0u32)
+    }
+}
+
 // =============================================================================
 // 6. Telemetry tests
 // =============================================================================

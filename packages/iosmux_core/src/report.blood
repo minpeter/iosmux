@@ -15,9 +15,67 @@ pub fn escape_html(s: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
 }
 
+/// O(1) JPEG SOF header scanner returning `(width, height)` without decoding pixels.
+pub fn parse_jpeg_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len < 4u64 || bytes[0u64] != 0xffu8 || bytes[1u64] != 0xd8u8 {
+        return .None
+    }
+    let pos: u64 = 2u64
+    while pos + 1u64 < bytes.len {
+        if bytes[pos] != 0xffu8 {
+            pos += 1u64
+            continue
+        }
+        while pos < bytes.len && bytes[pos] == 0xffu8 {
+            pos += 1u64
+        }
+        if pos >= bytes.len {
+            break
+        }
+        let marker = bytes[pos]
+        pos += 1u64
+        if marker == 0x00u8 || marker == 0xd9u8 || marker == 0xdau8 {
+            break
+        }
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd8u8) {
+            continue
+        }
+        if pos + 2u64 > bytes.len {
+            break
+        }
+        let seg_len = (bytes[pos].to_u64() << 8u64) | bytes[pos + 1u64].to_u64()
+        if seg_len < 2u64 || pos + seg_len > bytes.len {
+            break
+        }
+        let is_sof = (marker >= 0xc0u8 && marker <= 0xc3u8)
+            || (marker >= 0xc5u8 && marker <= 0xc7u8)
+            || (marker >= 0xc9u8 && marker <= 0xcbu8)
+            || (marker >= 0xcdu8 && marker <= 0xcfu8)
+        if is_sof && seg_len >= 7u64 {
+            let h = (bytes[pos + 3u64].to_u32() << 8u32) | bytes[pos + 4u64].to_u32()
+            let w = (bytes[pos + 5u64].to_u32() << 8u32) | bytes[pos + 6u64].to_u32()
+            return .Some((w, h))
+        }
+        pos += seg_len
+    }
+    .None
+}
+
 /// Read an image from `path`, downscale to `max_dim`, and return an inline `data:image/jpeg;base64,...` URI.
+///
+/// Fast-path: if the input file is already a JPEG whose dimensions are within `max_dim`, passes the
+/// original JPEG bytes straight through to base64 without decode/downscale/re-encode loss or CPU cost.
 pub fn inline_jpeg_data_uri(path: str, max_dim: u32) -> Option<str> needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    if max_dim > 0u32 {
+        if parse_jpeg_dimensions(raw.view_of()) is .Some((w, h)) {
+            let max_side = if w >= h { w } else { h }
+            if w > 0u32 && h > 0u32 && max_side <= max_dim {
+                let b64 = iosmux.core.base64.encode(raw)
+                return .Some("data:image/jpeg;base64,$b64")
+            }
+        }
+    }
     let img = try { image.decode(raw, image.Caps.default())? } catch { _ => return .None }
     let px_count = img.w.to_u64() * img.h.to_u64()
     if px_count == 0u64 || img.pixels.len() < px_count * 4u64 {

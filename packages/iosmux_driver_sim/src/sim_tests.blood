@@ -1939,3 +1939,112 @@ test "ssh_axe_serve_and_ui_op_scripts_include_booted_precheck" {
     }
     assert is_parked
 }
+
+test "host_health_probe_caches_static_meta_and_preserves_parse_parity" {
+    provide { iosmux.sys.Native } {
+        let key = "sim_health:test:split_parity_${iosmux.sys.getpid()}"
+        iosmux.driver.sim.clear_sim_host_static_meta_cache(key)
+        defer iosmux.driver.sim.clear_sim_host_static_meta_cache(key)
+
+        let full_raw = "== Devices ==\n    iPhone 17 Pro (UDID-IPHONE) (Booted)\n    iPad Pro 13-inch (M5) (UDID-IPAD) (Shutdown)\n---IOSMUX_SEP---\nsimslim 0.19.0\n---IOSMUX_SEP---\n/dev/disk1s4s1 160Gi 12Gi 21Gi 36% /\n---IOSMUX_SEP---\n17179869184\nMach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 200000.\nPages inactive: 200000.\nPages speculative: 10000.\n---IOSMUX_SEP---\nDYLD_CACHE_FILES=present\n"
+        let dynamic_raw = "== Devices ==\n    iPhone 17 Pro (UDID-IPHONE) (Booted)\n    iPad Pro 13-inch (M5) (UDID-IPAD) (Shutdown)\n---IOSMUX_SEP---\n/dev/disk1s4s1 160Gi 12Gi 21Gi 36% /\n---IOSMUX_SEP---\nMach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 200000.\nPages inactive: 200000.\nPages speculative: 10000.\n"
+
+        let full_calls: u64 = 0u64
+        let dyn_calls: u64 = 0u64
+
+        let r1 = iosmux.driver.sim.run_sim_host_health_probe_split_coalesced(
+            key,
+            15_000_000i64,
+            1_000_000_000i64,
+            300_000_000_000i64,
+            30_000_000_000i64,
+            { dynamic_only =>
+                assert !dynamic_only
+                full_calls += 1u64
+                .Ok(full_raw.clone())
+            },
+        )
+        let .Ok(out1) = r1 else { assert false; return }
+        assert full_calls == 1u64
+
+        // Wait past short 15ms recent TTL while staying inside 300s static meta TTL.
+        iosmux.sys.sleep_ms(30u64)
+
+        let r2 = iosmux.driver.sim.run_sim_host_health_probe_split_coalesced(
+            key,
+            15_000_000i64,
+            1_000_000_000i64,
+            300_000_000_000i64,
+            30_000_000_000i64,
+            { dynamic_only =>
+                assert dynamic_only
+                dyn_calls += 1u64
+                .Ok(dynamic_raw.clone())
+            },
+        )
+        let .Ok(out2) = r2 else { assert false; return }
+        assert full_calls == 1u64
+        assert dyn_calls == 1u64
+
+        let cfg = iosmux.core.DeviceConfig {
+            id: "sim-iphone",
+            driver: "sim",
+            kind: .IphoneSim,
+            udid: .Some("UDID-IPHONE"),
+        }
+        let host = iosmux.core.HostConfig {
+            transport: .Ssh,
+            ssh_target: .Some("macbox"),
+        }
+        let p1 = iosmux.driver.sim.commands.parse_sim_health_probe(out1, "UDID-IPHONE", cfg, host)
+        let p2 = iosmux.driver.sim.commands.parse_sim_health_probe(out2, "UDID-IPHONE", cfg, host)
+        assert p1.0 == p2.0
+        assert p1.1 == p2.1
+        assert p1.2 == p2.2
+    }
+}
+
+test "host_health_probe_degraded_static_meta_uses_shorter_ttl" {
+    provide { iosmux.sys.Native } {
+        let key = "sim_health:test:split_degraded_${iosmux.sys.getpid()}"
+        iosmux.driver.sim.clear_sim_host_static_meta_cache(key)
+        defer iosmux.driver.sim.clear_sim_host_static_meta_cache(key)
+
+        let degraded_raw = "== Devices ==\n    iPhone 17 Pro (UDID-IPHONE) (Booted)\n---IOSMUX_SEP---\nsimslim:missing\n---IOSMUX_SEP---\n/dev/disk1s4s1 160Gi 12Gi 21Gi 36% /\n---IOSMUX_SEP---\n17179869184\nMach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 200000.\n---IOSMUX_SEP---\nDYLD_CACHE_FILES=missing\n"
+        let recovered_raw = "== Devices ==\n    iPhone 17 Pro (UDID-IPHONE) (Booted)\n---IOSMUX_SEP---\nsimslim 0.19.0\n---IOSMUX_SEP---\n/dev/disk1s4s1 160Gi 12Gi 21Gi 36% /\n---IOSMUX_SEP---\n17179869184\nMach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 200000.\n---IOSMUX_SEP---\nDYLD_CACHE_FILES=present\n"
+
+        let full_calls: u64 = 0u64
+        let r1 = iosmux.driver.sim.run_sim_host_health_probe_split_coalesced(
+            key,
+            10_000_000i64,
+            1_000_000_000i64,
+            300_000_000_000i64,
+            25_000_000i64,
+            { dynamic_only =>
+                assert !dynamic_only
+                full_calls += 1u64
+                .Ok(degraded_raw.clone())
+            },
+        )
+        assert r1 is .Ok(_)
+
+        iosmux.sys.sleep_ms(40u64)
+
+        let r2 = iosmux.driver.sim.run_sim_host_health_probe_split_coalesced(
+            key,
+            10_000_000i64,
+            1_000_000_000i64,
+            300_000_000_000i64,
+            25_000_000i64,
+            { dynamic_only =>
+                assert !dynamic_only
+                full_calls += 1u64
+                .Ok(recovered_raw.clone())
+            },
+        )
+        let .Ok(out2) = r2 else { assert false; return }
+        assert full_calls == 2u64
+        assert out2.contains("simslim 0.19.0")
+        assert out2.contains("DYLD_CACHE_FILES=present")
+    }
+}

@@ -59,6 +59,7 @@ const POINT_DIMS_WARMUP_COOLDOWN: Duration = Duration::from_secs(60);
 const SLOW_REQUEST_LOG_THRESHOLD: Duration = Duration::from_secs(1);
 
 static SCREEN_INFLIGHT_SEQ: AtomicU64 = AtomicU64::new(1);
+static AX_INFLIGHT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub enum ScreenCaptureOutcome {
     Image {
@@ -71,6 +72,13 @@ pub enum ScreenCaptureOutcome {
 }
 
 type ScreenInflightSlot = (u64, watch::Receiver<Option<Arc<ScreenCaptureOutcome>>>);
+
+pub enum AxCaptureOutcome {
+    Json(Vec<u8>),
+    ErrorResponse(Vec<u8>),
+}
+
+type AxInflightSlot = (u64, watch::Receiver<Option<Arc<AxCaptureOutcome>>>);
 
 #[derive(Debug, Clone, Default)]
 pub struct UiServerOptions {
@@ -95,6 +103,7 @@ pub struct UiServerState {
     pub point_dims_cache: Mutex<HashMap<String, (f32, f32)>>,
     pub point_dims_warmup_attempts: Mutex<HashMap<String, Instant>>,
     pub screen_inflight: Mutex<HashMap<String, ScreenInflightSlot>>,
+    pub ax_inflight: Mutex<HashMap<String, AxInflightSlot>>,
     pub mjpeg_stream_slots: Arc<Semaphore>,
 }
 
@@ -420,15 +429,7 @@ async fn maybe_spawn_point_dims_warmup(
     }
     let st = Arc::clone(state);
     tokio::spawn(async move {
-        if let Ok(snap) = drv.snapshot_ax().await
-            && snap.point_width > 0.0
-            && snap.point_height > 0.0
-        {
-            st.point_dims_cache
-                .lock()
-                .await
-                .insert(dev_id, (snap.point_width, snap.point_height));
-        }
+        let _ = capture_ax_singleflight_outcome(&st, drv, dev_id).await;
     });
 }
 
@@ -443,17 +444,16 @@ fn json_response(status: u16, reason: &str, val: &Value) -> Vec<u8> {
     build_http_response(status, reason, "application/json; charset=utf-8", &body)
 }
 
-fn json_response_for_request(
+fn json_bytes_response_for_request(
     req: &ParsedHttpRequest,
     status: u16,
     reason: &str,
-    val: &Value,
+    body: &[u8],
 ) -> Vec<u8> {
-    let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
     if body.len() >= JSON_GZIP_MIN_BYTES {
         if accepts_gzip(&req.headers) {
             let mut enc = GzEncoder::new(Vec::with_capacity(body.len() / 3), Compression::fast());
-            if enc.write_all(&body).is_ok()
+            if enc.write_all(body).is_ok()
                 && let Ok(compressed) = enc.finish()
                 && compressed.len() < body.len()
             {
@@ -474,10 +474,20 @@ fn json_response_for_request(
             reason,
             "application/json; charset=utf-8",
             &[("Vary", "Accept-Encoding".to_string())],
-            &body,
+            body,
         );
     }
-    build_http_response(status, reason, "application/json; charset=utf-8", &body)
+    build_http_response(status, reason, "application/json; charset=utf-8", body)
+}
+
+fn json_response_for_request(
+    req: &ParsedHttpRequest,
+    status: u16,
+    reason: &str,
+    val: &Value,
+) -> Vec<u8> {
+    let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    json_bytes_response_for_request(req, status, reason, &body)
 }
 
 async fn read_full_http_request(
@@ -1261,29 +1271,7 @@ async fn handle_request(state: Arc<UiServerState>, req: ParsedHttpRequest) -> Ve
                         if let Some(resp) = cached_parked_conflict_response(&state, &dev_id).await {
                             return resp;
                         }
-                        match drv.snapshot_ax().await {
-                            Ok(snap) => {
-                                if snap.point_width > 0.0 && snap.point_height > 0.0 {
-                                    state.point_dims_cache.lock().await.insert(
-                                        dev_id.clone(),
-                                        (snap.point_width, snap.point_height),
-                                    );
-                                }
-                                json_response_for_request(
-                                    &req,
-                                    200,
-                                    "OK",
-                                    &json!({
-                                        "device_id": dev_id,
-                                        "point_width": snap.point_width,
-                                        "point_height": snap.point_height,
-                                        "node_count": snap.nodes.len(),
-                                        "compact": snap.to_compact_text(false, Some(80)),
-                                    }),
-                                )
-                            }
-                            Err(e) => driver_error_response(&e),
-                        }
+                        capture_ax_singleflight(&state, &req, Arc::clone(drv), dev_id).await
                     }
                     ("POST", "tap") => {
                         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
@@ -1494,6 +1482,95 @@ async fn capture_screen_singleflight(
 
     let fallback = capture_screen_once(state, drv, dev_id).await;
     render_screen_outcome(&fallback)
+}
+
+fn render_ax_outcome(req: &ParsedHttpRequest, outcome: &AxCaptureOutcome) -> Vec<u8> {
+    match outcome {
+        AxCaptureOutcome::Json(body) => json_bytes_response_for_request(req, 200, "OK", body),
+        AxCaptureOutcome::ErrorResponse(resp) => resp.clone(),
+    }
+}
+
+async fn capture_ax_once(
+    state: &Arc<UiServerState>,
+    drv: Arc<dyn IosDriver>,
+    dev_id: String,
+) -> AxCaptureOutcome {
+    match drv.snapshot_ax().await {
+        Ok(snap) => {
+            if snap.point_width > 0.0 && snap.point_height > 0.0 {
+                state
+                    .point_dims_cache
+                    .lock()
+                    .await
+                    .insert(dev_id.clone(), (snap.point_width, snap.point_height));
+            }
+            let payload = json!({
+                "device_id": dev_id,
+                "point_width": snap.point_width,
+                "point_height": snap.point_height,
+                "node_count": snap.nodes.len(),
+                "compact": snap.to_compact_text(false, Some(80)),
+            });
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            AxCaptureOutcome::Json(body)
+        }
+        Err(e) => AxCaptureOutcome::ErrorResponse(driver_error_response(&e)),
+    }
+}
+
+/// Coalesce concurrent in-flight `snapshot_ax()` requests (both `GET /api/devices/:id/ax` and
+/// background `point_dims_cache` warmup) for the same device into a single RPC without caching
+/// across sequential requests (so post-tap AX reads always inspect fresh UI state).
+async fn capture_ax_singleflight_outcome(
+    state: &Arc<UiServerState>,
+    drv: Arc<dyn IosDriver>,
+    dev_id: String,
+) -> Arc<AxCaptureOutcome> {
+    let mut rx = {
+        let mut inflight = state.ax_inflight.lock().await;
+        if let Some((_, existing_rx)) = inflight.get(&dev_id) {
+            existing_rx.clone()
+        } else {
+            let gen_id = AX_INFLIGHT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = watch::channel(None);
+            inflight.insert(dev_id.clone(), (gen_id, rx.clone()));
+            drop(inflight);
+
+            let st_bg = Arc::clone(state);
+            let drv_bg = Arc::clone(&drv);
+            let dev_bg = dev_id.clone();
+            tokio::spawn(async move {
+                let outcome = Arc::new(capture_ax_once(&st_bg, drv_bg, dev_bg.clone()).await);
+                {
+                    let mut map = st_bg.ax_inflight.lock().await;
+                    if map.get(&dev_bg).is_some_and(|(id, _)| *id == gen_id) {
+                        map.remove(&dev_bg);
+                    }
+                }
+                let _ = tx.send(Some(outcome));
+            });
+            rx
+        }
+    };
+
+    if let Ok(guard) = rx.wait_for(|v| v.is_some()).await
+        && let Some(outcome) = guard.as_ref()
+    {
+        return Arc::clone(outcome);
+    }
+
+    Arc::new(capture_ax_once(state, drv, dev_id).await)
+}
+
+async fn capture_ax_singleflight(
+    state: &Arc<UiServerState>,
+    req: &ParsedHttpRequest,
+    drv: Arc<dyn IosDriver>,
+    dev_id: String,
+) -> Vec<u8> {
+    let outcome = capture_ax_singleflight_outcome(state, drv, dev_id).await;
+    render_ax_outcome(req, &outcome)
 }
 
 /// Capture one frame from `drv`, downscale to `max_width`, and encode as JPEG.
@@ -1804,6 +1881,7 @@ pub async fn serve_mission_control_ui(
         point_dims_cache: Mutex::new(HashMap::new()),
         point_dims_warmup_attempts: Mutex::new(HashMap::new()),
         screen_inflight: Mutex::new(HashMap::new()),
+        ax_inflight: Mutex::new(HashMap::new()),
         mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
     });
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
@@ -1983,6 +2061,7 @@ mod tests {
             point_dims_cache: Mutex::new(HashMap::new()),
             point_dims_warmup_attempts: Mutex::new(HashMap::new()),
             screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         };
 
@@ -2037,6 +2116,7 @@ mod tests {
             point_dims_cache: Mutex::new(HashMap::new()),
             point_dims_warmup_attempts: Mutex::new(HashMap::new()),
             screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         });
 
@@ -2286,6 +2366,7 @@ mod tests {
             point_dims_cache: Mutex::new(HashMap::new()),
             point_dims_warmup_attempts: Mutex::new(HashMap::new()),
             screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         });
 
@@ -2665,6 +2746,7 @@ mod tests {
             point_dims_cache: Mutex::new(HashMap::new()),
             point_dims_warmup_attempts: Mutex::new(HashMap::new()),
             screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(1)),
         });
 
@@ -2824,6 +2906,7 @@ mod tests {
             point_dims_cache: Mutex::new(HashMap::new()),
             point_dims_warmup_attempts: Mutex::new(HashMap::new()),
             screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         });
 
@@ -3175,6 +3258,7 @@ mod tests {
             point_dims_cache: Mutex::new(HashMap::new()),
             point_dims_warmup_attempts: Mutex::new(HashMap::new()),
             screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         });
 
@@ -3466,6 +3550,7 @@ mod tests {
             point_dims_cache: Mutex::new(HashMap::new()),
             point_dims_warmup_attempts: Mutex::new(HashMap::new()),
             screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         });
 
@@ -3741,6 +3826,7 @@ mod tests {
             point_dims_cache: Mutex::new(HashMap::new()),
             point_dims_warmup_attempts: Mutex::new(HashMap::new()),
             screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         });
 
@@ -3979,6 +4065,7 @@ mod tests {
             point_dims_cache: Mutex::new(HashMap::from([("sim-sf".into(), (393.0, 852.0))])),
             point_dims_warmup_attempts: Mutex::new(HashMap::new()),
             screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         });
 
@@ -4208,6 +4295,7 @@ mod tests {
             point_dims_cache: Mutex::new(HashMap::new()),
             point_dims_warmup_attempts: Mutex::new(HashMap::new()),
             screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         });
 
@@ -4480,6 +4568,7 @@ mod tests {
             )])),
             point_dims_warmup_attempts: Mutex::new(HashMap::new()),
             screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
         });
 
@@ -4588,5 +4677,292 @@ mod tests {
         let shead = std::str::from_utf8(&small_resp[..ssplit]).unwrap();
         assert!(!shead.contains("Content-Encoding: gzip"));
         assert!(!shead.contains("Vary: Accept-Encoding"));
+    }
+
+    #[tokio::test]
+    async fn ax_singleflight_coalesces_concurrent_requests_and_warmup_while_preserving_fresh_sequential_and_gzip()
+     {
+        use std::future::Future;
+        use std::path::Path;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use flate2::read::GzDecoder;
+        use iosmux_core::{
+            AppArtifact, Appearance, AxNode, AxSnapshot, AxSource, DriverCapabilities, FrameMeta,
+            HealthReport, RectF32, ScrollDir,
+        };
+        use std::io::Read as _;
+        use tokio::sync::Notify;
+
+        type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+        struct GatedAxDriver {
+            calls: Arc<AtomicUsize>,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl IosDriver for GatedAxDriver {
+            fn id(&self) -> &str {
+                "sim-ax-sf"
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::IpadSim
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities::default()
+            }
+            fn health_check<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<HealthReport>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    let mut h =
+                        HealthReport::unavailable("sim-ax-sf", DeviceKind::IpadSim, "ready");
+                    h.status = HealthStatus::Ready;
+                    Ok(h)
+                })
+            }
+            fn prepare<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn install<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 AppArtifact,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<String>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok("com.example.app".into()) })
+            }
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn terminate<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn snapshot_ax<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<AxSnapshot>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let calls = Arc::clone(&self.calls);
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    let seq = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    entered.notify_one();
+                    release.notified().await;
+                    let nodes: Vec<AxNode> = (0..32)
+                        .map(|i| AxNode {
+                            ref_id: Some(format!("@e{}", i + 1)),
+                            id: format!("btn_{seq}_{i}"),
+                            role: "AXButton".into(),
+                            label: format!("Action Button {seq}-{i} with descriptive text"),
+                            value: None,
+                            clickable: true,
+                            frame: RectF32 {
+                                x: 10.0,
+                                y: (i as f32) * 32.0,
+                                w: 200.0,
+                                h: 30.0,
+                            },
+                            hidden_content_below: false,
+                            activation_point: None,
+                            occluded: false,
+                            under: None,
+                            is_secure: false,
+                        })
+                        .collect();
+                    Ok(AxSnapshot {
+                        source: AxSource::Axe,
+                        point_width: 1032.0,
+                        point_height: 1376.0,
+                        front_bundle_id: Some(format!("com.example.seq{seq}")),
+                        rev: String::new(),
+                        screen_identity: String::new(),
+                        nodes,
+                    }
+                    .finalize())
+                })
+            }
+            fn screenshot<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 Path,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<FrameMeta>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { unreachable!() })
+            }
+            fn tap<'life0, 'async_trait>(
+                &'life0 self,
+                _: f32,
+                _: f32,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn scroll<'life0, 'async_trait>(
+                &'life0 self,
+                _: ScrollDir,
+                _: f32,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn set_appearance<'life0, 'async_trait>(
+                &'life0 self,
+                _: Appearance,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn park<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let drv: Arc<dyn IosDriver> = Arc::new(GatedAxDriver {
+            calls: Arc::clone(&calls),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let cfg = IosmuxConfig::default();
+        let state = Arc::new(UiServerState {
+            phase_manager: HostPhaseManager::from_config(&cfg),
+            config: cfg,
+            drivers: vec![Arc::clone(&drv)],
+            loopback_bind: true,
+            bearer_token: None,
+            allowed_hosts: vec![],
+            ecosystem_cache: Mutex::new(None),
+            ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
+            health_cache: Mutex::new(None),
+            health_transient_failures: Mutex::new(HashMap::new()),
+            health_refresh_lock: Mutex::new(()),
+            point_dims_cache: Mutex::new(HashMap::new()),
+            point_dims_warmup_attempts: Mutex::new(HashMap::new()),
+            screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
+            mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+        });
+
+        // 1. Trigger background point_dims warmup first, then fire concurrent gzip + plain `/ax` requests.
+        maybe_spawn_point_dims_warmup(&state, Arc::clone(&drv), "sim-ax-sf".into()).await;
+        entered.notified().await;
+
+        let req_gzip = parse_http_request(
+            b"GET /api/devices/sim-ax-sf/ax HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAccept-Encoding: gzip\r\n\r\n",
+        )
+        .unwrap();
+        let req_plain = parse_http_request(
+            b"GET /api/devices/sim-ax-sf/ax HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n",
+        )
+        .unwrap();
+
+        let h1 = tokio::spawn(handle_request(Arc::clone(&state), req_gzip));
+        let h2 = tokio::spawn(handle_request(Arc::clone(&state), req_plain));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "warmup + concurrent /ax requests must coalesce into 1 snapshot_ax() call"
+        );
+        release.notify_one();
+
+        let (r1, r2) = tokio::join!(h1, h2);
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.point_dims_cache.lock().await.get("sim-ax-sf"),
+            Some(&(1032.0, 1376.0))
+        );
+
+        let s1 = r1.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let h1_str = std::str::from_utf8(&r1[..s1]).unwrap();
+        assert!(h1_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(h1_str.lines().any(|l| l == "Content-Encoding: gzip"));
+        let mut decoded = String::new();
+        GzDecoder::new(&r1[s1 + 4..])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        let j1: Value = serde_json::from_str(&decoded).unwrap();
+
+        let s2 = r2.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let h2_str = std::str::from_utf8(&r2[..s2]).unwrap();
+        assert!(h2_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!h2_str.contains("Content-Encoding: gzip"));
+        let j2: Value = serde_json::from_slice(&r2[s2 + 4..]).unwrap();
+
+        assert_eq!(j1, j2);
+        assert_eq!(j1["node_count"], 32);
+        assert!(j1["compact"].as_str().unwrap().contains("com.example.seq1"));
+
+        // 2. Sequential request after completion must NOT be served stale; it must invoke snapshot_ax again.
+        let req_seq = parse_http_request(
+            b"GET /api/devices/sim-ax-sf/ax HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n",
+        )
+        .unwrap();
+        let h3 = tokio::spawn(handle_request(Arc::clone(&state), req_seq));
+        entered.notified().await;
+        release.notify_one();
+        let r3 = h3.await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let s3 = r3.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let j3: Value = serde_json::from_slice(&r3[s3 + 4..]).unwrap();
+        assert!(j3["compact"].as_str().unwrap().contains("com.example.seq2"));
     }
 }

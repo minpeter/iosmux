@@ -2786,6 +2786,7 @@ impl IosDriver for HeartbeatPulsingDriver {
     delegate_pulsing_async!(snapshot_ax<>() -> AxSnapshot);
     delegate_pulsing_async!(screenshot<'a>(out_path: &'a Path) -> FrameMeta);
     delegate_pulsing_async!(screenshot_rgb<>() -> Option<RgbFrame>);
+    delegate_pulsing_async!(screenshot_jpeg<>(max_dim: u32, quality: u8) -> Option<Vec<u8>>);
     delegate_pulsing_async!(tap<>(x: f32, y: f32) -> ());
     delegate_pulsing_async!(scroll<>(dir: ScrollDir, distance_ratio: f32) -> ());
     delegate_pulsing_async!(set_appearance<>(mode: Appearance) -> ());
@@ -3093,16 +3094,40 @@ pub(crate) fn temp_screenshot_path(device_id: &str) -> PathBuf {
     ))
 }
 
-/// Capture an inline JPEG directly from zero-copy RGB SHM when available (zero disk I/O,
-/// zero PNG encode/decode), falling back to temp PNG only for drivers without SHM capture.
+/// Capture an inline JPEG directly from hardware JPEG passthrough (zero pixel decode/re-encode)
+/// or zero-copy RGB SHM when available (zero disk I/O, zero PNG encode/decode), falling back to
+/// temp PNG only for drivers without in-memory capture.
 pub(crate) async fn capture_inline_image_for_mcp(
     drv: &Arc<dyn IosDriver>,
     device_id: &str,
     max_dim: u32,
     annotate: Option<(&AxSnapshot, bool)>,
 ) -> Result<(String, &'static str, u32, u32), String> {
-    if let Ok(Some(frame)) = drv.screenshot_rgb().await {
-        return encode_rgb_for_mcp(frame.width, frame.height, &frame.rgb, max_dim, annotate);
+    if annotate.is_none() && max_dim > 0 {
+        match drv.screenshot_jpeg(max_dim, 80).await {
+            Ok(Some(jpeg)) => {
+                let (w, h) =
+                    image::ImageReader::with_format(Cursor::new(&jpeg), image::ImageFormat::Jpeg)
+                        .into_dimensions()
+                        .unwrap_or((0, 0));
+                return Ok((base64::encode(&jpeg), "image/jpeg", w, h));
+            }
+            Ok(None) => {}
+            Err(e @ (IosmuxError::PhaseViolation { .. } | IosmuxError::Timeout { .. })) => {
+                return Err(e.to_string());
+            }
+            Err(_) => {}
+        }
+    }
+    match drv.screenshot_rgb().await {
+        Ok(Some(frame)) => {
+            return encode_rgb_for_mcp(frame.width, frame.height, &frame.rgb, max_dim, annotate);
+        }
+        Ok(None) => {}
+        Err(e @ (IosmuxError::PhaseViolation { .. } | IosmuxError::Timeout { .. })) => {
+            return Err(e.to_string());
+        }
+        Err(_) => {}
     }
     let tmp_path = temp_screenshot_path(device_id);
     let meta = drv.screenshot(&tmp_path).await.map_err(|e| e.to_string())?;

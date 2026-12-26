@@ -1614,3 +1614,163 @@ async fn idle_lease_reaper_releases_stdio_leases_without_destroying_session() {
     srv.release_all_sessions().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn mcp_inline_image_uses_hardware_jpeg_passthrough_through_pulsing_driver_and_fast_fails_parked()
+ {
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{ExtendedColorType, ImageEncoder};
+    use iosmux_core::{IosDriver, IosmuxError, RgbFrame, base64};
+
+    let mut real_jpeg = Cursor::new(Vec::new());
+    let pixels = vec![128u8; 32 * 48 * 3];
+    JpegEncoder::new_with_quality(&mut real_jpeg, 80)
+        .write_image(&pixels, 32, 48, ExtendedColorType::Rgb8)
+        .unwrap();
+    let jpeg_bytes = real_jpeg.into_inner();
+
+    struct JpegMockDriver {
+        jpeg_bytes: Vec<u8>,
+        fail_parked: Arc<AtomicBool>,
+        jpeg_calls: Arc<AtomicUsize>,
+        rgb_calls: Arc<AtomicUsize>,
+        file_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl IosDriver for JpegMockDriver {
+        fn id(&self) -> &str {
+            "usb-mcp-jpeg"
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::PhysicalIphone
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+        async fn health_check(&self) -> CoreResult<HealthReport> {
+            Ok(HealthReport {
+                device_id: self.id().into(),
+                kind: self.kind(),
+                status: HealthStatus::Ready,
+                summary: "ok".into(),
+                details: vec![],
+                checked_at: chrono::Utc::now(),
+            })
+        }
+        async fn prepare(&self) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn install(&self, _: &AppArtifact) -> CoreResult<String> {
+            Ok("com.example.app".into())
+        }
+        async fn open(&self, _: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn terminate(&self, _: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn snapshot_ax(&self) -> CoreResult<AxSnapshot> {
+            Ok(AxSnapshot {
+                source: AxSource::CoreDeviceZeroWda,
+                point_width: 393.0,
+                point_height: 852.0,
+                front_bundle_id: None,
+                rev: String::new(),
+                screen_identity: String::new(),
+                nodes: vec![],
+            })
+        }
+        async fn screenshot(&self, _: &Path) -> CoreResult<FrameMeta> {
+            self.file_calls.fetch_add(1, Ordering::SeqCst);
+            Err(IosmuxError::CommandFailed {
+                cmd: "screenshot".into(),
+                stderr: "should not reach temp-file fallback".into(),
+            })
+        }
+        async fn screenshot_rgb(&self) -> CoreResult<Option<RgbFrame>> {
+            self.rgb_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(RgbFrame {
+                width: 16,
+                height: 24,
+                rgb: vec![64u8; 16 * 24 * 3],
+            }))
+        }
+        async fn screenshot_jpeg(
+            &self,
+            _max_dim: u32,
+            _quality: u8,
+        ) -> CoreResult<Option<Vec<u8>>> {
+            self.jpeg_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_parked.load(Ordering::SeqCst) {
+                return Err(IosmuxError::PhaseViolation {
+                    host: "local".into(),
+                    detail: "DEVICE_PARKED: locked".into(),
+                });
+            }
+            Ok(Some(self.jpeg_bytes.clone()))
+        }
+        async fn tap(&self, _: f32, _: f32) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn scroll(&self, _: ScrollDir, _: f32) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn set_appearance(&self, _: Appearance) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn park(&self) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    let fail_parked = Arc::new(AtomicBool::new(false));
+    let jpeg_calls = Arc::new(AtomicUsize::new(0));
+    let rgb_calls = Arc::new(AtomicUsize::new(0));
+    let file_calls = Arc::new(AtomicUsize::new(0));
+    let inner: Arc<dyn IosDriver> = Arc::new(JpegMockDriver {
+        jpeg_bytes: jpeg_bytes.clone(),
+        fail_parked: Arc::clone(&fail_parked),
+        jpeg_calls: Arc::clone(&jpeg_calls),
+        rgb_calls: Arc::clone(&rgb_calls),
+        file_calls: Arc::clone(&file_calls),
+    });
+
+    // Verify `HeartbeatPulsingDriver` delegates `screenshot_jpeg` rather than dropping to default `Ok(None)`.
+    let wrapped: Arc<dyn IosDriver> =
+        Arc::new(HeartbeatPulsingDriver::new(Arc::clone(&inner), None));
+    let (b64, mime, w, h) = capture_inline_image_for_mcp(&wrapped, "usb-mcp-jpeg", 720, None)
+        .await
+        .expect("unannotated observe should use hardware JPEG passthrough");
+    assert_eq!(mime, "image/jpeg");
+    assert_eq!((w, h), (32, 48));
+    assert_eq!(b64, base64::encode(&jpeg_bytes));
+    assert_eq!(jpeg_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rgb_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(file_calls.load(Ordering::SeqCst), 0);
+
+    // Annotated observe (SoM overlay) must still use RGB path so overlay is rendered cleanly.
+    let snap = wrapped.snapshot_ax().await.unwrap();
+    let (_, mime_ann, w_ann, h_ann) =
+        capture_inline_image_for_mcp(&wrapped, "usb-mcp-jpeg", 720, Some((&snap, true)))
+            .await
+            .expect("annotated observe should use RGB+SoM path");
+    assert_eq!(mime_ann, "image/jpeg");
+    assert_eq!((w_ann, h_ann), (16, 24));
+    assert_eq!(jpeg_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rgb_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(file_calls.load(Ordering::SeqCst), 0);
+
+    // PhaseViolation from `screenshot_jpeg` must fail fast without falling through to `screenshot_rgb` or `screenshot`.
+    fail_parked.store(true, Ordering::SeqCst);
+    let err = capture_inline_image_for_mcp(&wrapped, "usb-mcp-jpeg", 720, None)
+        .await
+        .expect_err("parked PhaseViolation must fail fast");
+    assert!(err.contains("DEVICE_PARKED"), "unexpected error: {err}");
+    assert_eq!(jpeg_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(rgb_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(file_calls.load(Ordering::SeqCst), 0);
+}

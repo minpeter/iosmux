@@ -1412,8 +1412,7 @@ impl McpServer {
             .filter(|s| !s.is_empty())
         {
             let d = self
-                .router
-                .find(explicit)
+                .find_or_build_driver(explicit)
                 .ok_or_else(|| format!("device `{explicit}` not found"))?;
             let guard = self
                 .acquire_device_mutation_guard(session_id, explicit, "dev", wait_secs)

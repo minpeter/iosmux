@@ -2515,6 +2515,7 @@ enabled = true
             has_swift_build: true,
             has_iphone_simulator_sdk: true,
             has_iphoneos_sdk: true,
+            ..Default::default()
         };
 
         // 1. Linux + Auto + iphonesimulator + x86sim-local available -> Paron with macbox fallback

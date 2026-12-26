@@ -291,7 +291,7 @@ pub fn tool_schemas() -> Value {
     let flow_step_schema = json!({
         "type": "object",
         "properties": {
-            "op": { "type": "string", "minLength": 1, "description": "Flow op (e.g. open, tap, type, assert, wait_for)." },
+            "op": { "type": "string", "minLength": 1, "description": "Flow op (e.g. prepare, install, trust_cert, open, tap, type, assert, wait_for, screenshot, park)." },
             "name": { "type": "string" },
             "retries": { "type": "integer", "minimum": 0, "maximum": 20 },
             "retry_delay_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
@@ -326,8 +326,12 @@ pub fn tool_schemas() -> Value {
             "lat": { "type": "number", "minimum": -90, "maximum": 90 },
             "lon": { "type": "number", "minimum": -180, "maximum": 180 },
             "clear": { "type": "boolean" },
+            "target": { "type": "string" },
             "out_path": { "type": "string" },
             "max_errors": { "type": "integer", "minimum": 0 },
+            "terminate_existing": { "type": "boolean" },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "env": { "type": "object", "additionalProperties": { "type": "string" } },
             "fields": { "type": "object", "additionalProperties": { "type": "string" } },
             "submit": { "type": "boolean" },
             "payload": { "type": "object", "additionalProperties": {} }
@@ -1138,7 +1142,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_exec",
-            "description": "Run low-level driver actions (`prepare`, `install`, `open`, `terminate`, `screenshot`, `appearance`, `alert`, `clipboard_*`, `ax_action`, `park`, `stop`).",
+            "description": "Run low-level driver actions (`prepare`, `install`, `open`, `terminate`, `screenshot`, `appearance`, `trust_cert`, `alert`, `clipboard_*`, `ax_action`, `park`, `stop`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1149,12 +1153,15 @@ pub fn tool_schemas() -> Value {
                             "prepare", "install", "open", "terminate", "ax",
                             "tap", "type", "key", "scroll", "open_url",
                             "wait_still", "logs", "recover", "screenshot",
-                            "appearance", "clipboard_get", "clipboard_set",
+                            "appearance", "trust_cert", "clipboard_get", "clipboard_set",
                             "alert", "ax_action", "park", "stop"
                         ]
                     },
                     "target": { "type": "string", "minLength": 1 },
                     "bundle_id": { "type": "string", "minLength": 1 },
+                    "launch_args": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "terminate_existing": { "type": "boolean", "default": false },
                     "format": { "type": "string", "enum": ["compact", "diff", "json"] },
                     "ref_id": { "type": "string", "minLength": 1 },
                     "text": { "type": "string" },

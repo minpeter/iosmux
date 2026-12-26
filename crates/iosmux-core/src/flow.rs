@@ -13,9 +13,9 @@ use crate::driver::IosDriver;
 use crate::error::{IosmuxError, Result};
 use crate::report::escape_html;
 use crate::types::{
-    Appearance, BiometricAction, BiometricKind, DeviceCondition, DeviceOrientation,
-    DynamicTypeSize, EdgeSwipeKind, HardwareAction, KeyAction, LocationSpec, PrivacyAction,
-    ScrollDir, StatusBarSpec, TapTarget,
+    AppArtifact, Appearance, BiometricAction, BiometricKind, DeviceCondition, DeviceOrientation,
+    DynamicTypeSize, EdgeSwipeKind, HardwareAction, KeyAction, LaunchOptions, LocationSpec,
+    PrivacyAction, ScrollDir, StatusBarSpec, TapTarget,
 };
 
 /// Declarative test flow specification loadable from TOML or JSON.
@@ -119,12 +119,20 @@ pub struct FlowStep {
     #[serde(default, skip_serializing_if = "is_false")]
     pub clear: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_errors: Option<usize>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub submit: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminate_existing: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
     // Table fields MUST stay after scalar fields for TOML serialization.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,14 +291,40 @@ pub fn interpolate_vars(input: &str, vars: &BTreeMap<String, String>) -> String 
     out
 }
 
+/// Sanitize any device ID (including ad-hoc `sim:<host>:<udid>@ipad` targets)
+/// into a safe single path segment for flow `${device_id_safe}` and artifact subdirs.
+pub fn sanitize_device_id_for_path(device_id: &str) -> String {
+    let mut out = String::with_capacity(device_id.len());
+    for ch in device_id.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(['-', '.']);
+    if trimmed.is_empty() {
+        "device".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn build_effective_vars(
     spec: &FlowSpec,
     overrides: &BTreeMap<String, String>,
+    device_id: &str,
 ) -> BTreeMap<String, String> {
     let mut vars = spec.vars.clone();
     if let Some(ref bid) = spec.bundle_id {
         vars.entry("bundle_id".into())
             .or_insert_with(|| bid.clone());
+    }
+    if !device_id.is_empty() {
+        vars.entry("device_id".into())
+            .or_insert_with(|| device_id.to_string());
+        vars.entry("device_id_safe".into())
+            .or_insert_with(|| sanitize_device_id_for_path(device_id));
     }
     for (k, v) in overrides {
         vars.insert(k.clone(), v.clone());
@@ -342,7 +376,7 @@ pub async fn run_flow(
     var_overrides: &BTreeMap<String, String>,
     artifacts_dir: Option<&Path>,
 ) -> FlowRunReport {
-    let vars = build_effective_vars(spec, var_overrides);
+    let vars = build_effective_vars(spec, var_overrides, drv.id());
     if let Some(dir) = artifacts_dir {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -651,11 +685,50 @@ async fn execute_flow_step(
     };
 
     match step.op.to_ascii_lowercase().as_str() {
+        "prepare" => drv.prepare().await,
+        "install" => {
+            let target = interp(&step.target)
+                .or_else(|| interp(&step.out_path))
+                .or_else(|| interp(&step.text))
+                .ok_or_else(|| {
+                    IosmuxError::Config("`install` requires `target` (.app or .ipa path)".into())
+                })?;
+            drv.install(&AppArtifact::parse(&target)).await?;
+            Ok(())
+        }
+        "trust_cert" => {
+            let cert = interp(&step.target)
+                .or_else(|| interp(&step.out_path))
+                .or_else(|| interp(&step.text))
+                .ok_or_else(|| {
+                    IosmuxError::Config(
+                        "`trust_cert` requires `target` (Root CA .pem/.cer path)".into(),
+                    )
+                })?;
+            drv.trust_cert(&PathBuf::from(cert)).await
+        }
         "open" => {
             let bid = interp(&step.bundle_id)
                 .or_else(|| default_bundle.map(ToOwned::to_owned))
                 .ok_or_else(|| IosmuxError::Config("`open` requires `bundle_id`".into()))?;
-            drv.open(&bid).await
+            if !step.args.is_empty() || !step.env.is_empty() || step.terminate_existing {
+                let opts = LaunchOptions {
+                    args: step
+                        .args
+                        .iter()
+                        .map(|a| interpolate_vars(a, vars))
+                        .collect(),
+                    env: step
+                        .env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), interpolate_vars(v, vars)))
+                        .collect(),
+                    terminate_running: step.terminate_existing,
+                };
+                drv.launch_app(&bid, &opts).await
+            } else {
+                drv.open(&bid).await
+            }
         }
         "terminate" => {
             let bid = interp(&step.bundle_id)
@@ -894,6 +967,11 @@ async fn execute_flow_step(
                         .unwrap_or_else(|| Path::new("."))
                         .join("flow-shot.png")
                 });
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
             drv.screenshot(&p).await?;
             Ok(())
         }
@@ -951,6 +1029,8 @@ async fn execute_flow_step(
                 .collect();
             drv.key_combo(&keys).await
         }
+        "park" => drv.park().await,
+        "stop" => drv.force_stop().await,
         "sleep" => {
             tokio::time::sleep(Duration::from_millis(step.duration_ms.unwrap_or(500))).await;
             Ok(())
@@ -1334,7 +1414,7 @@ contains = ["About"]
         let spec: FlowSpec = toml::from_str(toml_src).expect("valid TOML flow");
         assert_eq!(spec.name, "smoke");
         assert_eq!(spec.steps.len(), 3);
-        let vars = build_effective_vars(&spec, &BTreeMap::new());
+        let vars = build_effective_vars(&spec, &BTreeMap::new(), "x86sim-local");
         assert_eq!(
             interpolate_vars("${bundle_id}:${section}", &vars),
             "com.apple.Preferences:General"
@@ -1687,5 +1767,187 @@ contains = ["Home"]
         assert!(rep.steps[0].skipped);
         assert!(!rep.steps[1].skipped);
         assert_eq!(drv.taps.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn storybook_capture_flow_supports_prepare_install_trust_cert_launch_env_and_park() {
+        use crate::types::{
+            AxSnapshot, AxSource, DeviceKind, DriverCapabilities, FrameMeta, HealthReport,
+            HealthStatus,
+        };
+        use std::sync::Mutex;
+
+        struct CaptureMock {
+            log: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl IosDriver for CaptureMock {
+            fn id(&self) -> &str {
+                "sim:macbox:AAAAAAAA-1111-2222-3333-444444444444"
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::IphoneSim
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities::default()
+            }
+            async fn health_check(&self) -> Result<HealthReport> {
+                Ok(HealthReport {
+                    device_id: self.id().into(),
+                    kind: self.kind(),
+                    status: HealthStatus::Ready,
+                    summary: "ok".into(),
+                    details: vec![],
+                    checked_at: chrono::Utc::now(),
+                })
+            }
+            async fn prepare(&self) -> Result<()> {
+                self.log.lock().unwrap().push("prepare".into());
+                Ok(())
+            }
+            async fn install(&self, artifact: &AppArtifact) -> Result<String> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("install:{artifact:?}"));
+                Ok("com.example.App".into())
+            }
+            async fn trust_cert(&self, cert_path: &Path) -> Result<()> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("trust_cert:{}", cert_path.display()));
+                Ok(())
+            }
+            async fn open(&self, bundle_id: &str) -> Result<()> {
+                self.log.lock().unwrap().push(format!("open:{bundle_id}"));
+                Ok(())
+            }
+            async fn launch_app(&self, bundle_id: &str, opts: &LaunchOptions) -> Result<()> {
+                self.log.lock().unwrap().push(format!(
+                    "launch:{bundle_id}:term={}:args={:?}:env={:?}",
+                    opts.terminate_running, opts.args, opts.env
+                ));
+                Ok(())
+            }
+            async fn terminate(&self, bundle_id: &str) -> Result<()> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("terminate:{bundle_id}"));
+                Ok(())
+            }
+            async fn snapshot_ax(&self) -> Result<AxSnapshot> {
+                Ok(AxSnapshot {
+                    source: AxSource::Axe,
+                    point_width: 402.0,
+                    point_height: 874.0,
+                    front_bundle_id: Some("com.example.App".into()),
+                    rev: String::new(),
+                    screen_identity: String::new(),
+                    nodes: vec![],
+                }
+                .finalize())
+            }
+            async fn screenshot(&self, out_path: &Path) -> Result<FrameMeta> {
+                assert!(
+                    out_path.parent().is_some_and(Path::exists),
+                    "screenshot parent dir must exist before driver capture: {}",
+                    out_path.display()
+                );
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("shot:{}", out_path.display()));
+                Ok(FrameMeta {
+                    path: out_path.to_path_buf(),
+                    width: 1,
+                    height: 1,
+                    bytes: 0,
+                    captured_at: chrono::Utc::now(),
+                })
+            }
+            async fn tap(&self, _: f32, _: f32) -> Result<()> {
+                Ok(())
+            }
+            async fn scroll(&self, _: ScrollDir, _: f32) -> Result<()> {
+                Ok(())
+            }
+            async fn set_appearance(&self, mode: Appearance) -> Result<()> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("appearance:{mode:?}"));
+                Ok(())
+            }
+            async fn park(&self) -> Result<()> {
+                self.log.lock().unwrap().push("park".into());
+                Ok(())
+            }
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("iosmux-flow-storybook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let spec_toml = format!(
+            r#"
+name = "storybook-capture"
+bundle_id = "com.example.App"
+
+[vars]
+out_root = "{}"
+
+[[steps]]
+op = "prepare"
+
+[[steps]]
+op = "trust_cert"
+target = "/tmp/rootCA.pem"
+
+[[steps]]
+op = "install"
+target = "/tmp/App.app"
+
+[[steps]]
+op = "appearance"
+mode = "dark"
+
+[[steps]]
+op = "open"
+terminate_existing = true
+args = ["--story", "inbox"]
+[steps.env]
+STORYBOOK_SCREEN = "inbox-${{device_id_safe}}"
+
+[[steps]]
+op = "screenshot"
+out_path = "${{out_root}}/${{device_id_safe}}/inbox-dark.png"
+
+[[steps]]
+op = "park"
+"#,
+            tmp.display()
+        );
+        let spec: FlowSpec = toml::from_str(&spec_toml).unwrap();
+        let drv = CaptureMock {
+            log: Mutex::new(Vec::new()),
+        };
+        let rep = run_flow(&drv, &spec, &BTreeMap::new(), None).await;
+        assert!(rep.passed, "flow failed: {rep:?}");
+
+        let entries = drv.log.lock().unwrap().clone();
+        assert_eq!(entries[0], "prepare");
+        assert_eq!(entries[1], "trust_cert:/tmp/rootCA.pem");
+        assert!(entries[2].starts_with("install:"));
+        assert_eq!(entries[3], "appearance:Dark");
+        assert!(entries[4].contains("term=true"));
+        assert!(entries[4].contains("STORYBOOK_SCREEN"));
+        assert!(entries[4].contains("sim-macbox-AAAAAAAA-1111-2222-3333-444444444444"));
+        assert!(
+            entries[5].ends_with("/sim-macbox-AAAAAAAA-1111-2222-3333-444444444444/inbox-dark.png")
+        );
+        assert_eq!(entries[6], "park");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

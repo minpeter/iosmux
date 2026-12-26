@@ -2176,3 +2176,271 @@ async fn stdio_inline_fast_path_runs_concurrently_with_inflight_tool_call() {
 
     srv_task.await.unwrap();
 }
+
+struct LaunchAndCertRecordingDriver {
+    id: String,
+    launched: std::sync::Mutex<Vec<(String, iosmux_core::LaunchOptions)>>,
+    trusted_certs: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+#[async_trait]
+impl IosDriver for LaunchAndCertRecordingDriver {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn kind(&self) -> DeviceKind {
+        DeviceKind::IphoneSim
+    }
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            native_ax_tree: true,
+            ..Default::default()
+        }
+    }
+    async fn health_check(&self) -> CoreResult<HealthReport> {
+        Ok(HealthReport {
+            device_id: self.id.clone(),
+            kind: DeviceKind::IphoneSim,
+            status: HealthStatus::Ready,
+            summary: "recording stub".into(),
+            details: vec![],
+            checked_at: Utc::now(),
+        })
+    }
+    async fn prepare(&self) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn install(&self, _: &AppArtifact) -> CoreResult<String> {
+        Ok("com.example.storybook".into())
+    }
+    async fn open(&self, _: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn launch_app(
+        &self,
+        bundle_id: &str,
+        opts: &iosmux_core::LaunchOptions,
+    ) -> CoreResult<()> {
+        self.launched
+            .lock()
+            .unwrap()
+            .push((bundle_id.to_string(), opts.clone()));
+        Ok(())
+    }
+    async fn trust_cert(&self, cert_path: &Path) -> CoreResult<()> {
+        self.trusted_certs
+            .lock()
+            .unwrap()
+            .push(cert_path.to_path_buf());
+        Ok(())
+    }
+    async fn terminate(&self, _: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn snapshot_ax(&self) -> CoreResult<AxSnapshot> {
+        Ok(AxSnapshot {
+            source: AxSource::X86Sim,
+            point_width: 390.0,
+            point_height: 844.0,
+            front_bundle_id: Some("com.example.storybook".into()),
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![],
+        }
+        .finalize())
+    }
+    async fn screenshot(&self, out_path: &Path) -> CoreResult<FrameMeta> {
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]));
+        img.save(out_path).unwrap();
+        Ok(FrameMeta {
+            path: out_path.to_path_buf(),
+            width: 8,
+            height: 8,
+            bytes: std::fs::metadata(out_path).unwrap().len(),
+            captured_at: Utc::now(),
+        })
+    }
+    async fn tap(&self, _: f32, _: f32) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn scroll(&self, _: ScrollDir, _: f32) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn set_appearance(&self, _: Appearance) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn park(&self) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn mcp_resolves_adhoc_sim_targets_and_supports_trust_cert_open_env_and_flow_ops() {
+    let cfg: IosmuxConfig = serde_json::from_value(json!({
+        "hosts": {
+            "macbox": {
+                "transport": "ssh",
+                "ssh_target": "macbox",
+                "enforce_two_phase": true,
+                "max_concurrent_sims": 2
+            }
+        },
+        "devices": [
+            {
+                "id": "sim-iphone",
+                "driver": "sim",
+                "host": "macbox",
+                "kind": "iphone_sim",
+                "udid": "AAAAAAAA-1111-2222-3333-444444444444",
+                "enabled": true
+            }
+        ]
+    }))
+    .unwrap();
+
+    let rec = Arc::new(LaunchAndCertRecordingDriver {
+        id: "rec-sim".into(),
+        launched: std::sync::Mutex::new(Vec::new()),
+        trusted_certs: std::sync::Mutex::new(Vec::new()),
+    });
+    let router = Arc::new(TaskRouter::new(
+        vec![Arc::clone(&rec) as Arc<dyn IosDriver>],
+    ));
+    let srv = McpServer::new(cfg, router)
+        .with_profile(McpProfile::Agent)
+        .with_idle_lease_timeout(None);
+
+    // 1. Ad-hoc `sim:<host>:<udid>[@form_factor]` resolves, caches, and inherits host name.
+    let adhoc_id = "sim:macbox:11111111-2222-3333-4444-555555555555@ipad";
+    let d1 = srv
+        .find_or_build_driver(adhoc_id)
+        .expect("ad-hoc sim target must resolve against configured host");
+    assert_eq!(d1.id(), adhoc_id);
+    assert_eq!(d1.kind(), DeviceKind::IpadSim);
+    assert_eq!(d1.host_name(), Some("macbox"));
+    let d2 = srv.find_or_build_driver(adhoc_id).unwrap();
+    assert!(Arc::ptr_eq(&d1, &d2), "ad-hoc driver should be cached");
+    assert!(srv.is_lease_managed_device(adhoc_id));
+
+    // Unknown host or malformed UDID must be rejected.
+    assert!(
+        srv.find_or_build_driver("sim:unknown-host:11111111-2222-3333-4444-555555555555")
+            .is_none()
+    );
+    assert!(srv.find_or_build_driver("sim:macbox:bad;udid").is_none());
+
+    // `iosmux_session(action="set")` accepts ad-hoc sim target.
+    let sess_resp = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_session",
+                "arguments": { "action": "set", "device_id": adhoc_id }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(sess_resp["result"]["isError"], false);
+
+    // 2. `iosmux_exec` supports `trust_cert` and `open` with `launch_args`/`env`/`terminate_existing`.
+    let cert_resp = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_exec",
+                "arguments": {
+                    "device_id": "rec-sim",
+                    "action": "trust_cert",
+                    "target": "/tmp/proxy-ca.pem"
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(cert_resp["result"]["isError"], false);
+    assert_eq!(
+        rec.trusted_certs.lock().unwrap().as_slice(),
+        &[PathBuf::from("/tmp/proxy-ca.pem")]
+    );
+
+    let open_resp = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_exec",
+                "arguments": {
+                    "device_id": "rec-sim",
+                    "action": "open",
+                    "bundle_id": "com.example.storybook",
+                    "launch_args": ["-storybook"],
+                    "env": { "STORY_ID": "home/default", "MOCK_API": "1" },
+                    "terminate_existing": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(open_resp["result"]["isError"], false);
+    {
+        let launched = rec.launched.lock().unwrap();
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0].0, "com.example.storybook");
+        assert_eq!(launched[0].1.args, vec!["-storybook"]);
+        assert_eq!(
+            launched[0].1.env.get("STORY_ID").map(String::as_str),
+            Some("home/default")
+        );
+        assert!(launched[0].1.terminate_running);
+    }
+
+    // 3. `iosmux_flow` schema validates and executes end-to-end with prepare/install/trust_cert/open+env/screenshot/park.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("iosmux-mcp-flow-dogfood-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let flow_resp = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_flow",
+                "arguments": {
+                    "device_id": "rec-sim",
+                    "flow": {
+                        "name": "storybook-capture",
+                        "bundle_id": "com.example.storybook",
+                        "steps": [
+                            { "op": "prepare" },
+                            { "op": "install", "target": "/tmp/Storybook.app" },
+                            { "op": "trust_cert", "target": "/tmp/dev-ca.pem" },
+                            {
+                                "op": "open",
+                                "terminate_existing": true,
+                                "args": ["-capture"],
+                                "env": { "STORY_SLUG": "card-grid" }
+                            },
+                            {
+                                "op": "screenshot",
+                                "out_path": format!("{}/${{device_id_safe}}/card-grid.png", tmp_dir.display())
+                            },
+                            { "op": "park" }
+                        ]
+                    }
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        flow_resp["result"]["isError"], false,
+        "unexpected flow error: {flow_resp}"
+    );
+    assert!(tmp_dir.join("rec-sim/card-grid.png").exists());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

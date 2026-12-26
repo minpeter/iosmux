@@ -71,7 +71,7 @@ pub enum Commands {
 
     /// Execute a unified IosDriver action on one or more comma-separated device IDs (parallel fan-out)
     Exec {
-        /// Configured device ID (or comma-separated IDs like `x86sim-local,sim-iphone`)
+        /// Configured device ID or ad-hoc `sim:<host>:<udid>[@iphone|@ipad|@watch|@vision|@tv|@duo]` (comma-separated for parallel fan-out)
         device_id: String,
 
         /// Optional override for simulator agent-device wrapper binary
@@ -377,7 +377,7 @@ pub enum Commands {
 
     /// Execute a declarative TOML/JSON UI test flow with retries, variable overrides, failure artifacts, and JUnit XML output
     Run {
-        /// Device ID(s) from config (comma-separated for parallel fleet execution, e.g. x86sim-local,macbox-slim)
+        /// Device ID(s) from config or ad-hoc `sim:<host>:<udid>` targets (comma-separated for parallel fleet execution gated by host `max_concurrent_sims`)
         device_id: String,
         /// Path to declarative .toml or .json flow file
         flow: PathBuf,
@@ -390,6 +390,9 @@ pub enum Commands {
         /// Optional path to write CI-standard JUnit XML report
         #[arg(long)]
         junit: Option<PathBuf>,
+        /// Wait up to N seconds in the fair FIFO lease queue if a target device is busy (0 = fail immediately)
+        #[arg(long = "wait-lease", default_value_t = 0)]
+        wait_lease: u64,
     },
 
     /// Start the JSON-RPC 2.0 MCP server (stdio by default, or Streamable HTTP via `--http`)
@@ -859,8 +862,19 @@ pub enum ExecAction {
     Prepare,
     /// Install a .app or .ipa artifact
     Install { target: String },
-    /// Launch an installed app by bundle ID
-    Open { bundle_id: String },
+    /// Launch an installed app by bundle ID (supports optional launch args, env vars, and terminate-existing)
+    Open {
+        bundle_id: String,
+        /// Optional launch argument passed to the app (repeatable; hyphenated values like `-AppleLanguages` allowed)
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Optional launch environment variable in `KEY=VALUE` form (repeatable)
+        #[arg(long = "env")]
+        env: Vec<String>,
+        /// Terminate any running instance of the app before launching
+        #[arg(long)]
+        terminate_existing: bool,
+    },
     /// Terminate an app by bundle ID
     Terminate { bundle_id: String },
     /// Capture normalized Accessibility tree snapshot

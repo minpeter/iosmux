@@ -147,6 +147,12 @@ pub struct ParonReadiness {
     pub has_swift_build: bool,
     pub has_iphone_simulator_sdk: bool,
     pub has_iphoneos_sdk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<String>,
+    /// True when the local `paron` cache directory exists and contains populated entries
+    /// (distinguishing warm ~8s incremental builds from cold ~3-5m first-run macro/PCM builds).
+    #[serde(default)]
+    pub cache_warm: bool,
 }
 
 impl ParonReadiness {
@@ -189,6 +195,28 @@ pub fn detect_paron_readiness_with(
     env_sim_sdk: Option<&Path>,
     env_os_sdk: Option<&Path>,
     xdg_data_home: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> ParonReadiness {
+    let default_cache = home_dir.map(|h| h.join(".cache"));
+    detect_paron_readiness_with_cache(
+        binary_path,
+        env_swift_build,
+        env_sim_sdk,
+        env_os_sdk,
+        xdg_data_home,
+        default_cache.as_deref(),
+        home_dir,
+    )
+}
+
+/// Pure, testable detector for `paron` readiness including explicit `$XDG_CACHE_HOME` cold/warm cache probing.
+pub fn detect_paron_readiness_with_cache(
+    binary_path: Option<&str>,
+    env_swift_build: Option<&Path>,
+    env_sim_sdk: Option<&Path>,
+    env_os_sdk: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    xdg_cache_home: Option<&Path>,
     home_dir: Option<&Path>,
 ) -> ParonReadiness {
     let resolved_bin = binary_path
@@ -240,11 +268,24 @@ pub fn detect_paron_readiness_with(
         false
     };
 
+    let paron_cache_path = xdg_cache_home
+        .map(|c| c.join("paron"))
+        .or_else(|| home_dir.map(|h| h.join(".cache/paron")));
+    let cache_warm = paron_cache_path.as_deref().is_some_and(|dir| {
+        std::fs::read_dir(dir)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some()
+    });
+    let cache_dir = paron_cache_path.map(|p| p.display().to_string());
+
     ParonReadiness {
         binary_path: resolved_bin,
         has_swift_build,
         has_iphone_simulator_sdk: has_sdk(env_sim_sdk, "iPhoneSimulator.sdk"),
         has_iphoneos_sdk: has_sdk(env_os_sdk, "iPhoneOS.sdk"),
+        cache_dir,
+        cache_warm,
     }
 }
 
@@ -277,16 +318,20 @@ fn detect_paron_readiness_for_binary(resolved_bin: Option<&str>) -> ParonReadine
     let xdg_data_home = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let home_dir = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
 
-    detect_paron_readiness_with(
+    detect_paron_readiness_with_cache(
         resolved_bin,
         env_swift_build.as_deref(),
         env_sim_sdk.as_deref(),
         env_os_sdk.as_deref(),
         xdg_data_home.as_deref(),
+        xdg_cache_home.as_deref(),
         home_dir.as_deref(),
     )
 }
@@ -1605,17 +1650,29 @@ fn check_paron_preflight(probe: &HostPreflightProbe) -> PreflightCheck {
                 ),
                 fix_tool_id: None,
             },
-            Some(path) if pr.is_ready() => PreflightCheck {
-                id: "tool.paron".into(),
-                category: PreflightCategory::Toolchain,
-                severity: PreflightSeverity::Optional,
-                status: PreflightStatus::Ok,
-                current: format!("{} (sdks: {})", path, pr.available_sdk_labels().join(", ")),
-                requirement: requirement.into(),
-                impact: None,
-                remediation: None,
-                fix_tool_id: None,
-            },
+            Some(path) if pr.is_ready() => {
+                let cache_note = if pr.cache_warm {
+                    "cache: warm"
+                } else {
+                    "cache: cold (first build warms Swift macros & SDK PCMs ~3-5m)"
+                };
+                PreflightCheck {
+                    id: "tool.paron".into(),
+                    category: PreflightCategory::Toolchain,
+                    severity: PreflightSeverity::Optional,
+                    status: PreflightStatus::Ok,
+                    current: format!(
+                        "{} (sdks: {}; {})",
+                        path,
+                        pr.available_sdk_labels().join(", "),
+                        cache_note
+                    ),
+                    requirement: requirement.into(),
+                    impact: None,
+                    remediation: None,
+                    fix_tool_id: None,
+                }
+            }
             Some(path) => {
                 let mut missing = Vec::new();
                 if !pr.has_swift_build {
@@ -1753,6 +1810,7 @@ mod tests {
                 has_swift_build: true,
                 has_iphone_simulator_sdk: true,
                 has_iphoneos_sdk: true,
+                ..Default::default()
             }),
             binaries: bins,
         }
@@ -2145,6 +2203,7 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
             has_swift_build: true,
             has_iphone_simulator_sdk: false,
             has_iphoneos_sdk: false,
+            ..Default::default()
         });
         let rep_partial = evaluate_host_preflight(&cfg, false, &probe_partial);
         assert_eq!(rep_partial.required_failures, 0);
@@ -2191,18 +2250,34 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
         std::fs::write(swb_dir.join("swbuild"), "").unwrap();
         std::fs::write(sim_sdk.join("SDKSettings.json"), "{}").unwrap();
 
-        let detected = detect_paron_readiness_with(
+        let detected = detect_paron_readiness_with_cache(
             Some(&paron_bin.display().to_string()),
             None,
             None,
             None,
             Some(&root.join("share")),
+            Some(&root.join("cache")),
             None,
         );
         assert!(detected.has_swift_build);
         assert!(detected.ready_for_sdk("iphonesimulator"));
         assert!(!detected.ready_for_sdk("iphoneos"));
         assert!(detected.is_ready());
+        assert!(!detected.cache_warm);
+
+        let paron_cache = root.join("cache/paron");
+        std::fs::create_dir_all(&paron_cache).unwrap();
+        std::fs::write(paron_cache.join("sdk.pcm"), "warm").unwrap();
+        let detected_warm = detect_paron_readiness_with_cache(
+            Some(&paron_bin.display().to_string()),
+            None,
+            None,
+            None,
+            Some(&root.join("share")),
+            Some(&root.join("cache")),
+            None,
+        );
+        assert!(detected_warm.cache_warm);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -3271,9 +3271,15 @@ pub async fn cmd_dev(
             let drivers = build_drivers(cfg, false)?;
             let router = TaskRouter::new(drivers);
             if let Some(explicit) = device.as_deref() {
-                let d = router
-                    .find(explicit)
-                    .with_context(|| format!("device `{explicit}` not found"))?;
+                let d = match router.find(explicit) {
+                    Some(d) => d,
+                    None => {
+                        let resolved = cfg
+                            .resolve_device(explicit)
+                            .with_context(|| format!("device `{explicit}` not found"))?;
+                        build_driver(&resolved, cfg)?
+                    }
+                };
                 let acquired = if use_lease {
                     if let Some(w) = wait_secs.filter(|&w| w > 0) {
                         Some(
@@ -3416,10 +3422,9 @@ pub async fn cmd_dev(
         });
         let host_lock_timeout_secs = crawl_host.as_ref().map(|(_, secs)| *secs).unwrap_or(0);
         let dev_timeout_secs = cfg
-            .devices
-            .iter()
-            .find(|d| d.id == device_id)
-            .or_else(|| ephemeral_checkout.as_ref().map(|(_, _, _, d)| d))
+            .resolve_device(&device_id)
+            .ok()
+            .or_else(|| ephemeral_checkout.as_ref().map(|(_, _, _, d)| d.clone()))
             .map(|d| d.timeout_secs)
             .unwrap_or(0);
         let heartbeat_max_idle_secs =
@@ -3886,10 +3891,7 @@ pub async fn cmd_mcp(cfg: IosmuxConfig, args: Box<McpArgs>) -> Result<()> {
 
 pub async fn cmd_serve(cfg: &IosmuxConfig, device_id: String) -> Result<()> {
     let dev = cfg
-        .devices
-        .iter()
-        .find(|d| d.id == device_id)
-        .cloned()
+        .resolve_device(&device_id)
         .with_context(|| format!("device `{device_id}` not found in config"))?;
     let drv = build_driver(&dev, cfg)?;
     run_persistent_serve_daemon(&device_id, drv).await?;

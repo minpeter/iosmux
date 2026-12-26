@@ -1,6 +1,6 @@
 //! Device interaction, inspection, streaming, preview, and `x86sim` management subcommands.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use iosmux_core::lease::{DEFAULT_AUTO_LEASE_TTL_SECS, LeaseHeartbeatGuard};
 use iosmux_core::{
     A11ySettings, AppArtifact, Appearance, BiometricAction, BiometricKind, DeviceConfig,
     DeviceOrientation, DynamicTypeSize, HardwareAction, HealthStatus, HostConfig, HostPhaseManager,
-    HostTransport, IosDriver, IosmuxConfig, KeyAction, LeaseManager, LocationSpec,
+    HostTransport, IosDriver, IosmuxConfig, KeyAction, LaunchOptions, LeaseManager, LocationSpec,
     PreflightSeverity, PreflightStatus, PrivacyAction, RouteRequest, ScrollDir, StatusBarSpec,
     TapTarget, TaskRouter, apply_ecosystem_installs, build_peek_command, build_prefire_command,
     build_serve_sim_command, build_simless_command, build_simslim_auto_report_command,
@@ -303,11 +303,48 @@ async fn exec_single_device_action(
             let bid = drv.install(&AppArtifact::parse(target)).await?;
             Ok(json!({ "ok": true, "device_id": device_id, "action": "install", "bundle_id": bid }))
         }
-        ExecAction::Open { bundle_id } => {
-            drv.open(bundle_id).await?;
-            Ok(
-                json!({ "ok": true, "device_id": device_id, "action": "open", "bundle_id": bundle_id }),
-            )
+        ExecAction::Open {
+            bundle_id,
+            args,
+            env,
+            terminate_existing,
+        } => {
+            if args.is_empty() && env.is_empty() && !*terminate_existing {
+                drv.open(bundle_id).await?;
+                Ok(json!({
+                    "ok": true,
+                    "device_id": device_id,
+                    "action": "open",
+                    "bundle_id": bundle_id
+                }))
+            } else {
+                let mut env_map = BTreeMap::new();
+                for kv in env {
+                    let (k, v) = kv
+                        .split_once('=')
+                        .with_context(|| format!("invalid --env `{kv}` (expected KEY=VALUE)"))?;
+                    let key = k.trim();
+                    if key.is_empty() {
+                        bail!("invalid --env `{kv}` (empty variable name)");
+                    }
+                    env_map.insert(key.to_string(), v.to_string());
+                }
+                let opts = LaunchOptions {
+                    args: args.clone(),
+                    env: env_map,
+                    terminate_running: *terminate_existing,
+                };
+                drv.launch_app(bundle_id, &opts).await?;
+                Ok(json!({
+                    "ok": true,
+                    "device_id": device_id,
+                    "action": "open",
+                    "bundle_id": bundle_id,
+                    "args": args,
+                    "env_keys": opts.env.keys().collect::<Vec<_>>(),
+                    "terminate_existing": terminate_existing,
+                }))
+            }
         }
         ExecAction::Terminate { bundle_id } => {
             drv.terminate(bundle_id).await?;
@@ -1544,21 +1581,16 @@ pub async fn cmd_exec(
     let valid_ids: Vec<&str> = cfg.devices.iter().map(|d| d.id.as_str()).collect();
     let mut targets = Vec::new();
     for id in &ids {
-        let mut dev = cfg
-            .devices
-            .iter()
-            .find(|d| d.id == *id)
-            .cloned()
-            .with_context(|| {
-                format!(
-                    "device `{id}` not found in {} (available: [{}])",
-                    cfg_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "<none>".into()),
-                    valid_ids.join(", ")
-                )
-            })?;
+        let mut dev = cfg.resolve_device(id).with_context(|| {
+            format!(
+                "device `{id}` not found in {} (available: [{}]; ad-hoc simulator syntax: `sim:<host>:<udid>[@iphone|@ipad|@watch|@vision|@tv|@duo]`)",
+                cfg_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<none>".into()),
+                valid_ids.join(", ")
+            )
+        })?;
         if let Some(cmd) = &ad_cmd {
             dev.agent_device_cmd = Some(cmd.clone());
         }
@@ -2163,10 +2195,7 @@ pub async fn cmd_stream(
     json_mode: bool,
 ) -> Result<()> {
     let dev = cfg
-        .devices
-        .iter()
-        .find(|d| d.id == device_id)
-        .cloned()
+        .resolve_device(&device_id)
         .with_context(|| format!("device `{device_id}` not found in config"))?;
     let effective_port = port.or(dev.stream_port);
     let drv = build_driver(&dev, cfg)?;
@@ -2317,10 +2346,7 @@ pub async fn cmd_bench(
     json_mode: bool,
 ) -> Result<()> {
     let dev = cfg
-        .devices
-        .iter()
-        .find(|d| d.id == device_id)
-        .cloned()
+        .resolve_device(&device_id)
         .with_context(|| format!("device `{device_id}` not found in config"))?;
     let drv = build_driver(&dev, cfg)?;
     let n = shots.max(1);
@@ -2534,7 +2560,10 @@ mod tests {
             y: 20.0
         }));
         assert!(!exec_action_is_read_only(&ExecAction::Open {
-            bundle_id: "com.apple.Preferences".into()
+            bundle_id: "com.apple.Preferences".into(),
+            args: vec![],
+            env: vec![],
+            terminate_existing: false,
         }));
         assert!(!exec_action_is_read_only(&ExecAction::DefaultsWrite {
             bundle_id: "com.example.app".into(),

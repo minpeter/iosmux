@@ -288,7 +288,13 @@ async fn run_async(cli: Cli) -> Result<()> {
             vars,
             artifacts,
             junit,
-        } => cmd_qa::cmd_run(&cfg, device_id, flow, vars, artifacts, junit, json_mode).await,
+            wait_lease,
+        } => {
+            cmd_qa::cmd_run(
+                &cfg, &phase_mgr, device_id, flow, vars, artifacts, junit, wait_lease, json_mode,
+            )
+            .await
+        }
         Commands::Matrix(args) => cmd_qa::cmd_matrix(&cfg, args, json_mode).await,
         Commands::Crawl(args) => cmd_qa::cmd_crawl(&cfg, args, json_mode).await,
         Commands::Qa {
@@ -876,6 +882,73 @@ mod tests {
                 Cli::try_parse_from(sub.clone()).is_ok(),
                 "failed to parse {sub:?}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_exec_open_launch_opts_and_run_wait_lease_with_adhoc_targets() {
+        match Cli::try_parse_from([
+            "iosmux",
+            "exec",
+            "sim:macbox:AAAAAAAA-1111-2222-3333-444444444444@iphone",
+            "open",
+            "com.example.storybook",
+            "--arg",
+            "-capture",
+            "--env",
+            "STORY=home",
+            "--env",
+            "MOCK=1",
+            "--terminate-existing",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Exec {
+                device_id,
+                action:
+                    crate::cli::ExecAction::Open {
+                        bundle_id,
+                        args,
+                        env,
+                        terminate_existing,
+                    },
+                ..
+            } => {
+                assert_eq!(
+                    device_id,
+                    "sim:macbox:AAAAAAAA-1111-2222-3333-444444444444@iphone"
+                );
+                assert_eq!(bundle_id, "com.example.storybook");
+                assert_eq!(args, vec!["-capture"]);
+                assert_eq!(env, vec!["STORY=home", "MOCK=1"]);
+                assert!(terminate_existing);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        match Cli::try_parse_from([
+            "iosmux",
+            "run",
+            "sim:macbox:11111111-2222-3333-4444-555555555555,sim:macbox:22222222-3333-4444-5555-666666666666",
+            "storybook.toml",
+            "--wait-lease",
+            "45",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Run {
+                device_id,
+                flow,
+                wait_lease,
+                ..
+            } => {
+                assert!(device_id.contains("sim:macbox:11111111"));
+                assert_eq!(flow, PathBuf::from("storybook.toml"));
+                assert_eq!(wait_lease, 45);
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 }

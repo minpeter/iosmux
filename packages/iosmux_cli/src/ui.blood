@@ -87,6 +87,7 @@ priv struct UiWorkerCtx {
     health_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>,
     ecosystem_cache: std.sync.Shared<std.sync.Mutex<EcosystemCacheSlot>>,
     ecosystem_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+    ecosystem_refresh_pending: std.sync.Shared<std.sync.Mutex<bool>>,
     point_dims_cache: std.sync.Shared<std.sync.Mutex<Map<str, (f32, f32)>>>,
     point_dims_warmup_attempts: std.sync.Shared<std.sync.Mutex<Map<str, i64>>>,
     point_dims_warmup_queue: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
@@ -105,6 +106,7 @@ priv fn release_ui_worker_ctx(move ctx: UiWorkerCtx) {
     std.sync.Shared.release_mutex(move ctx.health_refresh_lock)
     std.sync.Shared.release_mutex(move ctx.ecosystem_cache)
     std.sync.Shared.release_mutex(move ctx.ecosystem_refresh_lock)
+    std.sync.Shared.release_mutex(move ctx.ecosystem_refresh_pending)
     std.sync.Shared.release_mutex(move ctx.point_dims_cache)
     std.sync.Shared.release_mutex(move ctx.point_dims_warmup_attempts)
     std.sync.Shared.release_mutex(move ctx.point_dims_warmup_queue)
@@ -509,6 +511,7 @@ priv fn get_overview_health_and_ecosystem(
     match (health_state, eco_state) {
         (.Fresh { reports: h }, .Fresh { report: e }) => (h, .Some(e)),
         (.Fresh { reports: h }, .Stale { report: e }) => {
+            std.sync.Shared.with_mutex(ctx.ecosystem_refresh_pending, { mut p => p = true })
             let _ = std.sync.Sink.try_send(ctx.bg_sink, BG_CMD_ECO_REFRESH)
             (h, .Some(e))
         }
@@ -517,6 +520,7 @@ priv fn get_overview_health_and_ecosystem(
             (h, .Some(e))
         }
         (.Stale { reports: h }, .Stale { report: e }) => {
+            std.sync.Shared.with_mutex(ctx.ecosystem_refresh_pending, { mut p => p = true })
             let _ = std.sync.Sink.try_send(ctx.bg_sink, BG_CMD_HEALTH_AND_ECO_REFRESH)
             (h, .Some(e))
         }
@@ -526,6 +530,7 @@ priv fn get_overview_health_and_ecosystem(
         }
         (.Miss, .Stale { report: e }) => {
             let h = refresh_health_reports_locked(ctx, force_refresh)
+            std.sync.Shared.with_mutex(ctx.ecosystem_refresh_pending, { mut p => p = true })
             let _ = std.sync.Sink.try_send(ctx.bg_sink, BG_CMD_ECO_REFRESH)
             (h, .Some(e))
         }
@@ -1599,13 +1604,23 @@ priv fn ui_bg_refresh_worker_loop(
             let elapsed_ms = (iosmux.sys.now_monotonic_ns() - started) / 1_000_000i64
             std.sys.Stdio.eprintln("[iosmux-ui] initial cache warmup complete (${elapsed_ms}ms)")
         } else if cmd == BG_CMD_ECO_REFRESH {
+            std.sync.Shared.with_mutex(ctx.ecosystem_refresh_pending, { mut p => p = false })
             bg_refresh_ecosystem_if_stale(ctx)
         } else if cmd == BG_CMD_HEALTH_REFRESH {
             bg_refresh_health_if_stale(ctx)
+            let chain_eco = std.sync.Shared.with_mutex(ctx.ecosystem_refresh_pending, { mut p =>
+                let was = p
+                p = false
+                was
+            })
+            if chain_eco {
+                bg_refresh_ecosystem_if_stale(ctx)
+            }
         } else if cmd == BG_CMD_HEALTH_AND_ECO_REFRESH {
             // Run ecosystem refresh *after* health probes finish so both share the warm
             // SSH ControlMaster sequentially instead of racing cold handshakes after idle.
             bg_refresh_health_if_stale(ctx)
+            std.sync.Shared.with_mutex(ctx.ecosystem_refresh_pending, { mut p => p = false })
             bg_refresh_ecosystem_if_stale(ctx)
         }
     }
@@ -1679,6 +1694,7 @@ priv fn run_ui_accept_pool(
     health_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>,
     ecosystem_cache: std.sync.Shared<std.sync.Mutex<EcosystemCacheSlot>>,
     ecosystem_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>,
+    ecosystem_refresh_pending: std.sync.Shared<std.sync.Mutex<bool>>,
     point_dims_cache: std.sync.Shared<std.sync.Mutex<Map<str, (f32, f32)>>>,
     point_dims_warmup_attempts: std.sync.Shared<std.sync.Mutex<Map<str, i64>>>,
     point_dims_warmup_queue: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
@@ -1706,6 +1722,7 @@ priv fn run_ui_accept_pool(
                 health_refresh_lock: std.sync.Shared.share(health_refresh_lock),
                 ecosystem_cache: std.sync.Shared.share(ecosystem_cache),
                 ecosystem_refresh_lock: std.sync.Shared.share(ecosystem_refresh_lock),
+                ecosystem_refresh_pending: std.sync.Shared.share(ecosystem_refresh_pending),
                 point_dims_cache: std.sync.Shared.share(point_dims_cache),
                 point_dims_warmup_attempts: std.sync.Shared.share(point_dims_warmup_attempts),
                 point_dims_warmup_queue: std.sync.Shared.share(point_dims_warmup_queue),
@@ -1731,6 +1748,7 @@ priv fn run_ui_accept_pool(
                 health_refresh_lock: std.sync.Shared.share(health_refresh_lock),
                 ecosystem_cache: std.sync.Shared.share(ecosystem_cache),
                 ecosystem_refresh_lock: std.sync.Shared.share(ecosystem_refresh_lock),
+                ecosystem_refresh_pending: std.sync.Shared.share(ecosystem_refresh_pending),
                 point_dims_cache: std.sync.Shared.share(point_dims_cache),
                 point_dims_warmup_attempts: std.sync.Shared.share(point_dims_warmup_attempts),
                 point_dims_warmup_queue: std.sync.Shared.share(point_dims_warmup_queue),
@@ -1761,6 +1779,7 @@ priv fn run_ui_accept_pool(
                     health_refresh_lock: std.sync.Shared.share(health_refresh_lock),
                     ecosystem_cache: std.sync.Shared.share(ecosystem_cache),
                     ecosystem_refresh_lock: std.sync.Shared.share(ecosystem_refresh_lock),
+                    ecosystem_refresh_pending: std.sync.Shared.share(ecosystem_refresh_pending),
                     point_dims_cache: std.sync.Shared.share(point_dims_cache),
                     point_dims_warmup_attempts: std.sync.Shared.share(point_dims_warmup_attempts),
                     point_dims_warmup_queue: std.sync.Shared.share(point_dims_warmup_queue),
@@ -1874,6 +1893,7 @@ pub fn serve_mission_control_ui(
     let health_refresh_lock = std.sync.Shared.new_mutex<bool>(false)
     let ecosystem_cache = std.sync.Shared.new_mutex<EcosystemCacheSlot>(EcosystemCacheSlot {})
     let ecosystem_refresh_lock = std.sync.Shared.new_mutex<bool>(false)
+    let ecosystem_refresh_pending = std.sync.Shared.new_mutex<bool>(false)
     let point_dims_cache = std.sync.Shared.new_mutex<Map<str, (f32, f32)>>(Map.new<str, (f32, f32)>())
     let point_dims_warmup_attempts = std.sync.Shared.new_mutex<Map<str, i64>>(Map.new<str, i64>())
     let point_dims_warmup_queue = std.sync.Shared.new_mutex<Vec<str>>([])
@@ -1903,6 +1923,7 @@ pub fn serve_mission_control_ui(
     defer std.sync.Shared.release_mutex(move point_dims_warmup_queue)
     defer std.sync.Shared.release_mutex(move point_dims_warmup_attempts)
     defer std.sync.Shared.release_mutex(move point_dims_cache)
+    defer std.sync.Shared.release_mutex(move ecosystem_refresh_pending)
     defer std.sync.Shared.release_mutex(move ecosystem_refresh_lock)
     defer std.sync.Shared.release_mutex(move ecosystem_cache)
     defer std.sync.Shared.release_mutex(move health_refresh_lock)
@@ -1924,6 +1945,7 @@ pub fn serve_mission_control_ui(
                     health_refresh_lock,
                     ecosystem_cache,
                     ecosystem_refresh_lock,
+                    ecosystem_refresh_pending,
                     point_dims_cache,
                     point_dims_warmup_attempts,
                     point_dims_warmup_queue,

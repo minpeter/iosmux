@@ -1876,3 +1876,47 @@ test "run_command_bytes_with_timeout preserves arbitrary non-utf8 binary stdout"
         assert out[9u64] == 70u8
     }
 }
+
+test "ssh_axe_serve_and_ui_op_scripts_include_booted_precheck" {
+    let axe_cmd = iosmux.driver.sim.build_ssh_axe_serve_cmd("SIM-UDID-1")
+    assert axe_cmd.contains("CoreSimulator/Devices/SIM-UDID-1/device.plist")
+    assert axe_cmd.contains("Unable to run command 'axe serve' because device is not booted")
+    assert axe_cmd.contains("exec axe serve --udid SIM-UDID-1")
+
+    let booted_alias = iosmux.driver.sim.build_ssh_axe_serve_cmd("booted")
+    assert !booted_alias.contains("device.plist")
+    assert booted_alias.contains("exec axe serve --udid booted")
+
+    let tap_cmd = iosmux.driver.sim.build_ssh_ui_op_script(
+        "sim-use",
+        ["tap", "10", "20"],
+        .Some("SIM-UDID-1"),
+        true,
+    )
+    assert tap_cmd.contains("CoreSimulator/Devices/SIM-UDID-1/device.plist")
+    assert tap_cmd.contains("Unable to run command 'sim-use' because device is not booted")
+    assert tap_cmd.contains("sim-use tap 10 20")
+
+    // `open` skips the booted precheck so backends that auto-boot remain unaffected.
+    let open_cmd = iosmux.driver.sim.build_ssh_ui_op_script(
+        "agent-device",
+        ["open", "com.apple.Preferences"],
+        .Some("SIM-UDID-1"),
+        false,
+    )
+    assert !open_cmd.contains("device.plist")
+    assert open_cmd.contains("agent-device open com.apple.Preferences")
+
+    let err = iosmux.driver.sim.classify_sim_parked_error(
+        "sim-iphone",
+        iosmux.core.IosmuxError.CommandFailed {
+            cmd: "axe serve",
+            stderr: "axe serve exited before printing ready line: Unable to run command 'axe serve' because device is not booted (state=1)",
+        },
+    )
+    let is_parked = match err {
+        .PhaseViolation { detail, .. } => detail.contains("DEVICE_PARKED"),
+        _ => false,
+    }
+    assert is_parked
+}

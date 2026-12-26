@@ -713,7 +713,7 @@ priv fn SimDriver.run_axe_serve_once(
         }
         .Some(target) => {
             let control_dir = iosmux.driver.sim.commands.ensure_ssh_control_dir()
-            let remote_cmd = "${REMOTE_PATH_PREFIX}axe serve --udid ${iosmux.core.shell.shell_escape(udid)}"
+            let remote_cmd = build_ssh_axe_serve_cmd(udid)
             let ssh_args = iosmux.driver.sim.commands.build_ssh_args(control_dir, target, remote_cmd)
             let c = std.sys.command("ssh")
             for a in ssh_args {
@@ -1019,15 +1019,8 @@ priv fn SimDriver.run_ui_op_with_backend(
             e => .Err(e)
         }
     } else {
-        let esc_args: Vec<str> = Vec.with_capacity<str>(args.len())
-        for a in args {
-            esc_args.push(iosmux.core.shell.shell_escape(a))
-        }
-        let script = if esc_args.is_empty() {
-            "${REMOTE_PATH_PREFIX}${iosmux.core.shell.shell_escape(bin)}"
-        } else {
-            "${REMOTE_PATH_PREFIX}${iosmux.core.shell.shell_escape(bin)} ${std.text.join(esc_args, " ")}"
-        }
+        let precheck_booted = !(op is iosmux.driver.sim.backend.UiOp.Open { .. })
+        let script = build_ssh_ui_op_script(bin, args, d.cfg.udid, precheck_booted)
         try {
             .Ok(d.run_host_shell_redacted(script, display_cmd, secret)?)
         } catch {
@@ -2926,11 +2919,13 @@ pub fn SimDriver.sensor_ctl(
 ///
 /// On iOS 26.5+ CoreSimulator, `xcrun simctl io <UDID> screenshot` against a `Shutdown`
 /// simulator prints `Defaulting to display: ...` and hangs indefinitely instead of exiting
-/// with error 405, leaving orphan remote `simctl` processes after SSH timeout. Checking
-/// `device.plist` inside the same shell avoids any extra SSH RTT while failing fast when
-/// the simulator is not booted (and falls through safely if `device.plist` is absent, e.g.
-/// for `"booted"` aliases or custom device sets).
-pub fn build_sim_booted_precheck_fragment(udid: str) -> str {
+/// with error 405, leaving orphan remote `simctl` processes after SSH timeout. Similarly,
+/// `axe serve` / UI backends against a `Shutdown` simulator pay ~500-900ms of Metal +
+/// FBSimulatorControl startup before failing. Checking `device.plist` inside the same shell
+/// avoids any extra SSH RTT while failing fast when the simulator is not booted (and falls
+/// through safely if `device.plist` is absent, e.g. for `"booted"` aliases or custom device
+/// sets).
+pub fn build_sim_booted_precheck_fragment_for(udid: str, op_name: str) -> str {
     if udid.is_empty() || iosmux.core.eq_ignore_ascii_case(udid, "booted") {
         return ""
     }
@@ -2941,7 +2936,53 @@ pub fn build_sim_booted_precheck_fragment(udid: str) -> str {
             return ""
         }
     }
-    "p=\"$$HOME/Library/Developer/CoreSimulator/Devices/$udid/device.plist\"; if [ -f \"$$p\" ]; then st=$(plutil -extract state raw \"$$p\" 2>/dev/null || true); if [ -n \"$$st\" ] && [ \"$$st\" != \"3\" ]; then echo \"Unable to run command 'screenshot' because device is not booted (state=$$st)\" >&2; exit 1; fi; fi; "
+    let op_bs: [u8] = op_name
+    let safe_op = std.bytes.Bytes.with_capacity(op_bs.len)
+    for b in op_bs {
+        let ok = iosmux.core.is_ascii_alnum(b) || b == 32u8 || b == 45u8 || b == 95u8 || b == 46u8
+        if ok {
+            safe_op.push_byte(b)
+        }
+    }
+    let safe_label = try { safe_op.to_str()? } catch { std.Malformed { .. } => "" }
+    let label = if safe_label.is_empty() { "sim" } else { safe_label }
+    "p=\"$$HOME/Library/Developer/CoreSimulator/Devices/$udid/device.plist\"; if [ -f \"$$p\" ]; then st=$(plutil -extract state raw \"$$p\" 2>/dev/null || true); if [ -n \"$$st\" ] && [ \"$$st\" != \"3\" ]; then echo \"Unable to run command '$label' because device is not booted (state=$$st)\" >&2; exit 1; fi; fi; "
+}
+
+pub fn build_sim_booted_precheck_fragment(udid: str) -> str {
+    build_sim_booted_precheck_fragment_for(udid, "screenshot")
+}
+
+pub fn build_ssh_axe_serve_cmd(udid: str) -> str {
+    let pre = build_sim_booted_precheck_fragment_for(udid, "axe serve")
+    let u = iosmux.core.shell.shell_escape(udid)
+    "${REMOTE_PATH_PREFIX}${pre}exec axe serve --udid $u"
+}
+
+pub fn build_ssh_ui_op_script(
+    bin: str,
+    args: Vec<str>,
+    udid: Option<str>,
+    precheck_booted: bool,
+) -> str {
+    let pre = if precheck_booted {
+        match udid {
+            .Some(u) => build_sim_booted_precheck_fragment_for(u.trim(), bin),
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    let esc_args: Vec<str> = Vec.with_capacity<str>(args.len())
+    for a in args {
+        esc_args.push(iosmux.core.shell.shell_escape(a))
+    }
+    let esc_bin = iosmux.core.shell.shell_escape(bin)
+    if esc_args.is_empty() {
+        "${REMOTE_PATH_PREFIX}${pre}${esc_bin}"
+    } else {
+        "${REMOTE_PATH_PREFIX}${pre}${esc_bin} ${std.text.join(esc_args, " ")}"
+    }
 }
 
 pub fn build_local_screenshot_png_script(udid: str, out_str: str) -> str {

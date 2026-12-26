@@ -469,10 +469,7 @@ impl SimDriver {
             }
             Some(target) => {
                 let control_dir = ensure_ssh_control_dir();
-                let remote_cmd = format!(
-                    "{REMOTE_PATH_PREFIX}axe serve --udid {}",
-                    shell_escape(udid)
-                );
+                let remote_cmd = build_ssh_axe_serve_cmd(udid);
                 let ssh_args = build_ssh_args(&control_dir, target, &remote_cmd);
                 let mut c = Command::new("ssh");
                 c.args(&ssh_args);
@@ -501,7 +498,7 @@ impl SimDriver {
                 stderr: "failed to capture stdout pipe".into(),
             })?;
         let stderr_tail = Arc::new(StdMutex::new(String::new()));
-        if let Some(mut stderr_pipe) = child.stderr.take() {
+        let stderr_task = child.stderr.take().map(|mut stderr_pipe| {
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 let mut chunk = [0u8; 1024];
@@ -522,8 +519,8 @@ impl SimDriver {
                         guard.drain(..cut);
                     }
                 }
-            });
-        }
+            })
+        });
         let mut reader = BufReader::new(stdout);
         let mut ready_line = String::new();
         let n = tokio::time::timeout(timeout, reader.read_line(&mut ready_line))
@@ -535,7 +532,9 @@ impl SimDriver {
             .map_err(IosmuxError::Io)?;
         if n == 0 {
             let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            if let Some(handle) = stderr_task {
+                let _ = tokio::time::timeout(Duration::from_millis(250), handle).await;
+            }
             let captured = read_stderr_tail(&stderr_tail);
             if let Some(target) = ssh_target.as_deref()
                 && is_ssh_mux_error_stderr(&captured)
@@ -964,16 +963,9 @@ impl SimDriver {
         let raw_res = if run_local {
             run_command_with_timeout(&bin, &args, &display_cmd, self.cmd_timeout()).await
         } else {
-            let escaped_args = args
-                .iter()
-                .map(|a| shell_escape(a))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let script = if escaped_args.is_empty() {
-                format!("{REMOTE_PATH_PREFIX}{}", shell_escape(&bin))
-            } else {
-                format!("{REMOTE_PATH_PREFIX}{} {escaped_args}", shell_escape(&bin))
-            };
+            let precheck_booted = !matches!(op, UiOp::Open(_));
+            let script =
+                build_ssh_ui_op_script(&bin, &args, self.cfg.udid.as_deref(), precheck_booted);
             self.run_host_shell_redacted(&script, &display_cmd, secret)
                 .await
         };
@@ -2361,11 +2353,13 @@ impl IosDriver for SimDriver {
 ///
 /// On iOS 26.5+ CoreSimulator, `xcrun simctl io <UDID> screenshot` against a `Shutdown`
 /// simulator prints `Defaulting to display: ...` and hangs indefinitely instead of exiting
-/// with error 405, leaving orphan remote `simctl` processes after SSH timeout. Checking
-/// `device.plist` inside the same shell avoids any extra SSH RTT while failing fast when
-/// the simulator is not booted (and falls through safely if `device.plist` is absent, e.g.
-/// for `"booted"` aliases or custom device sets).
-fn build_sim_booted_precheck_fragment(udid: &str) -> String {
+/// with error 405, leaving orphan remote `simctl` processes after SSH timeout. Similarly,
+/// `axe serve` / UI backends against a `Shutdown` simulator pay ~500-900ms of Metal +
+/// FBSimulatorControl startup before failing. Checking `device.plist` inside the same shell
+/// avoids any extra SSH RTT while failing fast when the simulator is not booted (and falls
+/// through safely if `device.plist` is absent, e.g. for `"booted"` aliases or custom device
+/// sets).
+fn build_sim_booted_precheck_fragment_for(udid: &str, op_name: &str) -> String {
     if udid.is_empty()
         || udid.eq_ignore_ascii_case("booted")
         || !udid
@@ -2374,16 +2368,65 @@ fn build_sim_booted_precheck_fragment(udid: &str) -> String {
     {
         return String::new();
     }
+    let safe_op: String = op_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+        .collect();
+    let label = if safe_op.is_empty() {
+        "sim"
+    } else {
+        safe_op.as_str()
+    };
     format!(
         "p=\"$HOME/Library/Developer/CoreSimulator/Devices/{udid}/device.plist\"; \
          if [ -f \"$p\" ]; then \
            st=$(plutil -extract state raw \"$p\" 2>/dev/null || true); \
            if [ -n \"$st\" ] && [ \"$st\" != \"3\" ]; then \
-             echo \"Unable to run command 'screenshot' because device is not booted (state=$st)\" >&2; \
+             echo \"Unable to run command '{label}' because device is not booted (state=$st)\" >&2; \
              exit 1; \
            fi; \
          fi; "
     )
+}
+
+fn build_sim_booted_precheck_fragment(udid: &str) -> String {
+    build_sim_booted_precheck_fragment_for(udid, "screenshot")
+}
+
+fn build_ssh_axe_serve_cmd(udid: &str) -> String {
+    format!(
+        "{REMOTE_PATH_PREFIX}{pre}exec axe serve --udid {u}",
+        pre = build_sim_booted_precheck_fragment_for(udid, "axe serve"),
+        u = shell_escape(udid),
+    )
+}
+
+fn build_ssh_ui_op_script(
+    bin: &str,
+    args: &[String],
+    udid: Option<&str>,
+    precheck_booted: bool,
+) -> String {
+    let pre = if precheck_booted {
+        udid.map(str::trim)
+            .map(|u| build_sim_booted_precheck_fragment_for(u, bin))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let escaped_args = args
+        .iter()
+        .map(|a| shell_escape(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if escaped_args.is_empty() {
+        format!("{REMOTE_PATH_PREFIX}{pre}{}", shell_escape(bin))
+    } else {
+        format!(
+            "{REMOTE_PATH_PREFIX}{pre}{} {escaped_args}",
+            shell_escape(bin)
+        )
+    }
 }
 
 fn build_local_screenshot_png_script(udid: &str, out_str: &str) -> String {
@@ -2956,5 +2999,49 @@ DYLD_CACHE_FILES=present
         assert!(cert.contains("mktemp -d /tmp/iosmux-cert-XXXXXX"));
         assert!(!cert.contains("XXXXXX.pem"));
         assert!(cert.contains("add-root-cert \"$f\""));
+    }
+
+    #[test]
+    fn ssh_axe_serve_and_ui_op_scripts_include_booted_precheck() {
+        let axe_cmd = build_ssh_axe_serve_cmd("SIM-UDID-1");
+        assert!(axe_cmd.contains("CoreSimulator/Devices/SIM-UDID-1/device.plist"));
+        assert!(axe_cmd.contains("Unable to run command 'axe serve' because device is not booted"));
+        assert!(axe_cmd.contains("exec axe serve --udid SIM-UDID-1"));
+
+        let booted_alias = build_ssh_axe_serve_cmd("booted");
+        assert!(!booted_alias.contains("device.plist"));
+        assert!(booted_alias.contains("exec axe serve --udid booted"));
+
+        let tap_cmd = build_ssh_ui_op_script(
+            "sim-use",
+            &["tap".into(), "10".into(), "20".into()],
+            Some("SIM-UDID-1"),
+            true,
+        );
+        assert!(tap_cmd.contains("CoreSimulator/Devices/SIM-UDID-1/device.plist"));
+        assert!(tap_cmd.contains("Unable to run command 'sim-use' because device is not booted"));
+        assert!(tap_cmd.contains("sim-use tap 10 20"));
+
+        // `open` skips the booted precheck so backends that auto-boot remain unaffected.
+        let open_cmd = build_ssh_ui_op_script(
+            "agent-device",
+            &["open".into(), "com.apple.Preferences".into()],
+            Some("SIM-UDID-1"),
+            false,
+        );
+        assert!(!open_cmd.contains("device.plist"));
+        assert!(open_cmd.contains("agent-device open com.apple.Preferences"));
+
+        let err = classify_sim_parked_error(
+            "sim-iphone",
+            IosmuxError::CommandFailed {
+                cmd: "axe serve".into(),
+                stderr: "axe serve exited before printing ready line: Unable to run command 'axe serve' because device is not booted (state=1)".into(),
+            },
+        );
+        assert!(matches!(
+            err,
+            IosmuxError::PhaseViolation { ref detail, .. } if detail.contains("DEVICE_PARKED")
+        ));
     }
 }

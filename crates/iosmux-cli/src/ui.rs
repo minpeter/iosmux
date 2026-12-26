@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,7 @@ pub struct UiServerState {
     pub allowed_hosts: Vec<String>,
     pub ecosystem_cache: Mutex<Option<(Instant, EcosystemReport)>>,
     pub ecosystem_refresh_lock: Mutex<()>,
+    pub ecosystem_refresh_pending: AtomicBool,
     pub health_cache: Mutex<Option<(Instant, Vec<HealthReport>)>>,
     pub health_transient_failures: Mutex<HashMap<String, u8>>,
     pub health_refresh_lock: Mutex<()>,
@@ -753,23 +754,36 @@ async fn peek_health_cache(state: &UiServerState, force: bool) -> CachedHealth {
 }
 
 fn spawn_health_background_refresh(state: &Arc<UiServerState>, chain_ecosystem: bool) {
+    if chain_ecosystem {
+        state
+            .ecosystem_refresh_pending
+            .store(true, Ordering::Release);
+    }
     let st = Arc::clone(state);
     tokio::spawn(async move {
-        if let Ok(_guard) = st.health_refresh_lock.try_lock() {
-            let still_stale = {
-                let cache = st.health_cache.lock().await;
-                cache
-                    .as_ref()
-                    .is_none_or(|(ts, _)| ts.elapsed() >= HEALTH_CACHE_FRESH_TTL)
-            };
-            if still_stale {
-                let out = probe_all_health_reports(&st.drivers).await;
-                let _ = store_health_reports_with_grace(&st, out, false).await;
-            }
+        let Ok(health_guard) = st.health_refresh_lock.try_lock() else {
+            // Another task already owns the health refresh; it will observe
+            // `ecosystem_refresh_pending` and run the ecosystem refresh sequentially
+            // once health probes finish, preventing concurrent cold SSH races.
+            return;
+        };
+        let still_stale = {
+            let cache = st.health_cache.lock().await;
+            cache
+                .as_ref()
+                .is_none_or(|(ts, _)| ts.elapsed() >= HEALTH_CACHE_FRESH_TTL)
+        };
+        if still_stale {
+            let out = probe_all_health_reports(&st.drivers).await;
+            let _ = store_health_reports_with_grace(&st, out, false).await;
         }
+        let run_ecosystem =
+            st.ecosystem_refresh_pending.swap(false, Ordering::AcqRel) || chain_ecosystem;
+        drop(health_guard);
+
         // Run ecosystem refresh *after* health probes finish so both share the warm SSH
         // ControlMaster sequentially instead of racing cold handshakes after idle periods.
-        if chain_ecosystem && let Ok(_eco_guard) = st.ecosystem_refresh_lock.try_lock() {
+        if run_ecosystem && let Ok(_eco_guard) = st.ecosystem_refresh_lock.try_lock() {
             let still_stale = {
                 let cache = st.ecosystem_cache.lock().await;
                 cache
@@ -1706,6 +1720,7 @@ pub async fn serve_mission_control_ui(
         allowed_hosts: normalize_allowed_hosts(&opts.allowed_hosts),
         ecosystem_cache: Mutex::new(None),
         ecosystem_refresh_lock: Mutex::new(()),
+        ecosystem_refresh_pending: AtomicBool::new(false),
         health_cache: Mutex::new(None),
         health_transient_failures: Mutex::new(HashMap::new()),
         health_refresh_lock: Mutex::new(()),
@@ -1884,6 +1899,7 @@ mod tests {
             allowed_hosts: vec![],
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
             health_cache: Mutex::new(None),
             health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
@@ -1937,6 +1953,7 @@ mod tests {
             ]),
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
             health_cache: Mutex::new(None),
             health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
@@ -2185,6 +2202,7 @@ mod tests {
             allowed_hosts: vec![],
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
             health_cache: Mutex::new(None),
             health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
@@ -2563,6 +2581,7 @@ mod tests {
             allowed_hosts: vec![],
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
             health_cache: Mutex::new(None),
             health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
@@ -2721,6 +2740,7 @@ mod tests {
             allowed_hosts: vec![],
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
             health_cache: Mutex::new(None),
             health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
@@ -3071,6 +3091,7 @@ mod tests {
             allowed_hosts: vec![],
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
             health_cache: Mutex::new(None),
             health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
@@ -3361,6 +3382,7 @@ mod tests {
             allowed_hosts: vec![],
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
             health_cache: Mutex::new(Some((Instant::now(), vec![parked_report]))),
             health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
@@ -3635,6 +3657,7 @@ mod tests {
             allowed_hosts: vec![],
             ecosystem_cache: Mutex::new(Some((long_ago, seeded_eco))),
             ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
             health_cache: Mutex::new(Some((long_ago, vec![stale_h]))),
             health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
@@ -3872,6 +3895,7 @@ mod tests {
             allowed_hosts: vec![],
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
             health_cache: Mutex::new(None),
             health_transient_failures: Mutex::new(HashMap::new()),
             health_refresh_lock: Mutex::new(()),
@@ -3903,5 +3927,250 @@ mod tests {
         assert_eq!(rgb_calls.load(Ordering::SeqCst), 2);
         assert!(r4.starts_with(b"HTTP/1.1 200 OK\r\n"));
         assert_ne!(r1, r4);
+    }
+
+    #[tokio::test]
+    async fn concurrent_stale_overview_refreshes_never_race_ecosystem_ahead_of_health() {
+        use std::future::Future;
+        use std::path::Path;
+        use std::pin::Pin;
+        use std::sync::atomic::AtomicUsize;
+
+        use iosmux_core::{
+            AppArtifact, Appearance, AxSnapshot, AxSource, DriverCapabilities, FrameMeta, ScrollDir,
+        };
+        use tokio::sync::Notify;
+
+        type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+        struct GateHealthDriver {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl IosDriver for GateHealthDriver {
+            fn id(&self) -> &str {
+                "sim-gate"
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::IphoneSim
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities::default()
+            }
+            fn prepare<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn health_check<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<HealthReport>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                let calls = Arc::clone(&self.calls);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    release.notified().await;
+                    let mut h = HealthReport::unavailable("sim-gate", DeviceKind::IphoneSim, "ok");
+                    h.status = HealthStatus::Ready;
+                    Ok(h)
+                })
+            }
+            fn install<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 AppArtifact,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<String>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok("ok".into()) })
+            }
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn terminate<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn snapshot_ax<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<AxSnapshot>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Ok(AxSnapshot {
+                        source: AxSource::Axe,
+                        point_width: 393.0,
+                        point_height: 852.0,
+                        front_bundle_id: None,
+                        rev: String::new(),
+                        screen_identity: String::new(),
+                        nodes: vec![],
+                    })
+                })
+            }
+            fn screenshot<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 Path,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<FrameMeta>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Err(IosmuxError::Unsupported {
+                        driver: "sim".into(),
+                        op: "screenshot".into(),
+                    })
+                })
+            }
+            fn tap<'life0, 'async_trait>(
+                &'life0 self,
+                _: f32,
+                _: f32,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn scroll<'life0, 'async_trait>(
+                &'life0 self,
+                _: ScrollDir,
+                _: f32,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn set_appearance<'life0, 'async_trait>(
+                &'life0 self,
+                _: Appearance,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn park<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, iosmux_core::Result<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cfg = IosmuxConfig::default();
+        let stale_ts = Instant::now() - ECOSYSTEM_CACHE_FRESH_TTL - Duration::from_secs(10);
+        let stale_health = HealthReport::unavailable("sim-gate", DeviceKind::IphoneSim, "stale");
+        let stale_eco = EcosystemReport {
+            total: 0,
+            installed_count: 0,
+            available_anywhere_count: 0,
+            probed_hosts: vec!["stale-marker".into()],
+            tools: vec![],
+        };
+        let state = Arc::new(UiServerState {
+            phase_manager: HostPhaseManager::from_config(&cfg),
+            config: cfg,
+            drivers: vec![Arc::new(GateHealthDriver {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                calls: Arc::clone(&calls),
+            })],
+            loopback_bind: true,
+            bearer_token: None,
+            allowed_hosts: vec![],
+            ecosystem_cache: Mutex::new(Some((stale_ts, stale_eco))),
+            ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
+            health_cache: Mutex::new(Some((stale_ts, vec![stale_health]))),
+            health_transient_failures: Mutex::new(HashMap::new()),
+            health_refresh_lock: Mutex::new(()),
+            point_dims_cache: Mutex::new(HashMap::new()),
+            point_dims_warmup_attempts: Mutex::new(HashMap::new()),
+            screen_inflight: Mutex::new(HashMap::new()),
+            mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+        });
+
+        // 1st stale request starts health refresh (without ecosystem chaining yet) and blocks inside health_check.
+        let _ = get_overview_health_and_ecosystem(&state, false, false).await;
+        entered.notified().await;
+
+        // 2nd & 3rd concurrent stale requests with ecosystem=1 must NOT run ecosystem probe
+        // while health_check is still in flight; they only mark `ecosystem_refresh_pending`.
+        let _ = get_overview_health_and_ecosystem(&state, false, true).await;
+        let _ = get_overview_health_and_ecosystem(&state, false, true).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        {
+            let eco_guard = state.ecosystem_cache.lock().await;
+            let (_, rep) = eco_guard.as_ref().unwrap();
+            assert_eq!(
+                rep.probed_hosts,
+                vec!["stale-marker".to_string()],
+                "ecosystem refresh must not run concurrently before in-flight health refresh completes"
+            );
+        }
+
+        // Release health_check; the owning task must now chain the pending ecosystem refresh sequentially.
+        release.notify_one();
+        let mut refreshed = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let eco_guard = state.ecosystem_cache.lock().await;
+            if let Some((_, rep)) = eco_guard.as_ref()
+                && rep.probed_hosts != vec!["stale-marker".to_string()]
+            {
+                refreshed = true;
+                break;
+            }
+        }
+        assert!(
+            refreshed,
+            "chained ecosystem refresh should run sequentially right after health_check completes"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

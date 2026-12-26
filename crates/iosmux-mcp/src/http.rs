@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::McpServer;
-use crate::server::MCP_PROTOCOL_VERSION_2026_07_28;
+use crate::server::{JsonRpcResponse, MCP_PROTOCOL_VERSION_2026_07_28};
 use crate::session::MAX_SESSIONS;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -243,6 +243,24 @@ fn json_http_response(
         extra_headers,
         &body,
     )
+}
+
+fn jsonrpc_http_response(
+    status: u16,
+    reason: &str,
+    extra_headers: &[(&str, &str)],
+    resp: JsonRpcResponse,
+) -> Vec<u8> {
+    match resp {
+        JsonRpcResponse::PreSerialized(raw) => build_http_response(
+            status,
+            reason,
+            Some("application/json"),
+            extra_headers,
+            raw.as_bytes(),
+        ),
+        JsonRpcResponse::Value(val) => json_http_response(status, reason, extra_headers, &val),
+    }
 }
 
 async fn read_chunked_body(
@@ -726,7 +744,9 @@ async fn handle_mcp_post(server: &McpServer, req: HttpRequest) -> Vec<u8> {
             .handle_http_jsonrpc_with_guard(&session_id, payload, req_guard)
             .await
         {
-            Some(resp) => json_http_response(200, "OK", &[("Mcp-Session-Id", &session_id)], &resp),
+            Some(resp) => {
+                jsonrpc_http_response(200, "OK", &[("Mcp-Session-Id", &session_id)], resp)
+            }
             None => build_http_response(
                 202,
                 "Accepted",
@@ -795,20 +815,16 @@ async fn handle_mcp_post(server: &McpServer, req: HttpRequest) -> Vec<u8> {
                     Some(MCP_PROTOCOL_VERSION_2026_07_28),
                 )
                 .await;
-            let spawned_async_task = resp
-                .as_ref()
-                .and_then(|r| r.get("result"))
-                .and_then(|res| res.get("task"))
-                .is_some();
+            let spawned_async_task = resp.as_ref().is_some_and(JsonRpcResponse::has_spawned_task);
             if !spawned_async_task {
                 let _ = server.release_session(&ephemeral_sid).await;
             }
             return match resp {
-                Some(r) => json_http_response(
+                Some(r) => jsonrpc_http_response(
                     200,
                     "OK",
                     &[("Mcp-Protocol-Version", MCP_PROTOCOL_VERSION_2026_07_28)],
-                    &r,
+                    r,
                 ),
                 None => build_http_response(
                     202,
@@ -849,7 +865,7 @@ async fn handle_mcp_post(server: &McpServer, req: HttpRequest) -> Vec<u8> {
         .handle_http_jsonrpc_with_guard_and_protocol(session_id, payload, req_guard, header_proto)
         .await
     {
-        Some(resp) => json_http_response(200, "OK", &[("Mcp-Session-Id", session_id)], &resp),
+        Some(resp) => jsonrpc_http_response(200, "OK", &[("Mcp-Session-Id", session_id)], resp),
         None => build_http_response(
             202,
             "Accepted",

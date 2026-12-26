@@ -2,7 +2,7 @@ use std::future::Future;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::codecs::jpeg::JpegEncoder;
@@ -20,7 +20,7 @@ use iosmux_core::{
 };
 use iosmux_driver_sim::EphemeralSimPool;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::JoinSet;
 
@@ -691,6 +691,98 @@ fn idle_lease_timeout_from_env() -> Option<Duration> {
     }
 }
 
+struct FilteredToolCache {
+    tools_value: Value,
+    tools_array_json: String,
+    tool_count: usize,
+}
+
+static FULL_TOOL_CACHE: OnceLock<Arc<FilteredToolCache>> = OnceLock::new();
+static AGENT_TOOL_CACHE: OnceLock<Arc<FilteredToolCache>> = OnceLock::new();
+
+fn is_tool_enabled_for(profile: McpProfile, tool_groups: Option<&[String]>, name: &str) -> bool {
+    if let Some(groups) = tool_groups {
+        let grp = tool_group_for(name);
+        return groups.iter().any(|g| g == "all" || g == grp);
+    }
+    if profile == McpProfile::Agent {
+        return AGENT_CORE_TOOLS.contains(&name);
+    }
+    true
+}
+
+fn build_filtered_tool_cache(
+    profile: McpProfile,
+    tool_groups: Option<&[String]>,
+) -> Arc<FilteredToolCache> {
+    let items = all_tool_definitions_slice();
+    let tools_vec: Vec<Value> = if tool_groups.is_none() && profile == McpProfile::Full {
+        items.to_vec()
+    } else {
+        items
+            .iter()
+            .filter(|t| {
+                let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+                is_tool_enabled_for(profile, tool_groups, name)
+            })
+            .cloned()
+            .collect()
+    };
+    let tool_count = tools_vec.len();
+    let tools_value = Value::Array(tools_vec);
+    // Every element of `all_tool_definitions_slice()` is already recursively canonicalized
+    // in `cached_catalog()`, so `serde_json::to_string(&tools_value)` emits canonical JSON.
+    let tools_array_json = serde_json::to_string(&tools_value).unwrap_or_else(|_| "[]".to_string());
+    Arc::new(FilteredToolCache {
+        tools_value,
+        tools_array_json,
+        tool_count,
+    })
+}
+
+/// JSON-RPC response payload supporting either a structured `serde_json::Value` or a
+/// pre-serialized canonical JSON string (used on hot paths like `tools/list` and `ping`
+/// to avoid per-call cloning and re-serialization of large tool catalogs).
+pub(crate) enum JsonRpcResponse {
+    Value(Value),
+    PreSerialized(String),
+}
+
+impl JsonRpcResponse {
+    pub(crate) fn into_json_string(self) -> Result<String, serde_json::Error> {
+        match self {
+            Self::PreSerialized(s) => Ok(s),
+            Self::Value(v) => serde_json::to_string(&v),
+        }
+    }
+
+    pub(crate) fn into_value(self) -> Value {
+        match self {
+            Self::Value(v) => v,
+            Self::PreSerialized(s) => serde_json::from_str(&s).unwrap_or(Value::Null),
+        }
+    }
+
+    pub(crate) fn has_spawned_task(&self) -> bool {
+        match self {
+            Self::PreSerialized(_) => false,
+            Self::Value(v) => v.get("result").and_then(|r| r.get("task")).is_some(),
+        }
+    }
+}
+
+/// Pure lightweight stdio JSON-RPC methods that touch no external I/O and can safely run
+/// inline on the stdio reader loop without spawning a `JoinSet` task or cloning `McpServer`.
+fn is_inline_stdio_method(req: &Value) -> bool {
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        return true;
+    };
+    matches!(
+        method,
+        "ping" | "tools/list" | "server/discover" | "initialize" | "prompts/list" | "initialized"
+    ) || method.starts_with("notifications/")
+}
+
 #[derive(Clone)]
 
 pub struct McpServer {
@@ -701,7 +793,8 @@ pub struct McpServer {
     pub(crate) tasks: TaskRegistry,
     profile: McpProfile,
     pub(crate) auto_lease: bool,
-    tool_groups: Option<Vec<String>>,
+    tool_groups: Option<Arc<[String]>>,
+    tool_cache: Arc<OnceLock<Arc<FilteredToolCache>>>,
     /// Default JSONL recording path used only by the un-scoped `default` stdio session
     /// when it has no session-specific `record_path`.
     pub(crate) default_record_path: Option<PathBuf>,
@@ -724,6 +817,7 @@ impl McpServer {
             profile: McpProfile::Full,
             auto_lease: true,
             tool_groups: None,
+            tool_cache: Arc::new(OnceLock::new()),
             default_record_path: None,
             default_record_lock: Arc::new(Mutex::new(())),
             ephemeral_pool: EphemeralSimPool::default_store(),
@@ -757,7 +851,7 @@ impl McpServer {
 
     /// Build the `server/discover` JSON-RPC result payload without requiring a session.
     pub(crate) fn discover_result(&self) -> Value {
-        let tool_count = self.filtered_tool_schemas().as_array().map_or(0, Vec::len);
+        let tool_count = self.filtered_tool_cache().tool_count;
         let profile = match self.profile {
             McpProfile::Agent => "agent",
             McpProfile::Full => "full",
@@ -1016,6 +1110,7 @@ impl McpServer {
     /// Select the tool disclosure profile (`McpProfile::Agent` = 15 core tools, `McpProfile::Full` = all tools).
     pub fn with_profile(mut self, profile: McpProfile) -> Self {
         self.profile = profile;
+        self.tool_cache = Arc::new(OnceLock::new());
         self
     }
 
@@ -1490,9 +1585,46 @@ impl McpServer {
             .filter(|g| !g.is_empty())
             .collect();
         if !normalized.is_empty() {
-            self.tool_groups = Some(normalized);
+            self.tool_groups = Some(normalized.into());
+            self.tool_cache = Arc::new(OnceLock::new());
         }
         self
+    }
+
+    fn filtered_tool_cache(&self) -> &Arc<FilteredToolCache> {
+        if self.tool_groups.is_none() {
+            return match self.profile {
+                McpProfile::Full => FULL_TOOL_CACHE
+                    .get_or_init(|| build_filtered_tool_cache(McpProfile::Full, None)),
+                McpProfile::Agent => AGENT_TOOL_CACHE
+                    .get_or_init(|| build_filtered_tool_cache(McpProfile::Agent, None)),
+            };
+        }
+        self.tool_cache
+            .get_or_init(|| build_filtered_tool_cache(self.profile, self.tool_groups.as_deref()))
+    }
+
+    fn format_tools_list_response(&self, id: &Value) -> String {
+        let id_json = serde_json::to_string(id).unwrap_or_else(|_| "null".to_string());
+        let tools_json = &self.filtered_tool_cache().tools_array_json;
+        // Reserve 1 extra byte for the trailing '\n' appended by stdio framing.
+        let mut out = String::with_capacity(45 + id_json.len() + tools_json.len());
+        out.push_str(r#"{"id":"#);
+        out.push_str(&id_json);
+        out.push_str(r#","jsonrpc":"2.0","result":{"tools":"#);
+        out.push_str(tools_json);
+        out.push_str("}}");
+        out
+    }
+
+    fn format_ping_response(id: &Value) -> String {
+        let id_json = serde_json::to_string(id).unwrap_or_else(|_| "null".to_string());
+        // Reserve 1 extra byte for the trailing '\n' appended by stdio framing.
+        let mut out = String::with_capacity(35 + id_json.len());
+        out.push_str(r#"{"id":"#);
+        out.push_str(&id_json);
+        out.push_str(r#","jsonrpc":"2.0","result":{}}"#);
+        out
     }
 
     /// Export the canonicalized `tools/list` JSON array for the active profile/groups.
@@ -1501,14 +1633,7 @@ impl McpServer {
     }
 
     fn is_tool_enabled(&self, name: &str) -> bool {
-        if let Some(ref groups) = self.tool_groups {
-            let grp = tool_group_for(name);
-            return groups.iter().any(|g| g == "all" || g == grp);
-        }
-        if self.profile == McpProfile::Agent {
-            return AGENT_CORE_TOOLS.contains(&name);
-        }
-        true
+        is_tool_enabled_for(self.profile, self.tool_groups.as_deref(), name)
     }
 
     /// Validate a `tools/call` invocation strictly against the active filtered tool catalog
@@ -1532,19 +1657,7 @@ impl McpServer {
     }
 
     fn filtered_tool_schemas(&self) -> Value {
-        let items = all_tool_definitions_slice();
-        if self.tool_groups.is_none() && self.profile == McpProfile::Full {
-            return Value::Array(items.to_vec());
-        }
-        let filtered: Vec<Value> = items
-            .iter()
-            .filter(|t| {
-                let name = t.get("name").and_then(Value::as_str).unwrap_or("");
-                self.is_tool_enabled(name)
-            })
-            .cloned()
-            .collect();
-        Value::Array(filtered)
+        self.filtered_tool_cache().tools_value.clone()
     }
 
     async fn record_tool_call(&self, session_id: &str, name: &str, args: &Value) {
@@ -1618,12 +1731,21 @@ impl McpServer {
         }
     }
 
-    /// Run stdio JSON-RPC 2.0 loop with concurrent per-request dispatch so slow operations
-    /// on one device never head-of-line block `ping`, `devices`, or calls to other devices.
+    /// Run stdio JSON-RPC 2.0 loop with inline fast-path handling for lightweight RPCs
+    /// (`ping`, `tools/list`, `server/discover`, `initialize`, `prompts/list`, notifications)
+    /// and concurrent per-request `JoinSet` dispatch for device/I/O operations so slow calls
+    /// on one device never head-of-line block fast calls or other devices.
     pub async fn run_stdio(&self) -> std::io::Result<()> {
-        let stdin = tokio::io::stdin();
-        let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
-        let mut reader = BufReader::new(stdin);
+        let reader = BufReader::new(tokio::io::stdin());
+        self.run_stdio_io(reader, tokio::io::stdout()).await
+    }
+
+    pub(crate) async fn run_stdio_io<R, W>(&self, mut reader: R, writer: W) -> std::io::Result<()>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        let stdout = Arc::new(Mutex::new(writer));
         let mut line = String::new();
         let mut inflight = JoinSet::new();
 
@@ -1662,28 +1784,36 @@ impl McpServer {
                         "id": Value::Null,
                         "error": { "code": -32700, "message": format!("parse error: {e}") }
                     });
-                    let mut out = stdout.lock().await;
-                    let serialized = serde_json::to_string(&err_resp).unwrap_or_else(|_| {
+                    let mut serialized = serde_json::to_string(&err_resp).unwrap_or_else(|_| {
                         "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}".into()
                     });
-                    out.write_all(format!("{serialized}\n").as_bytes()).await?;
+                    serialized.push('\n');
+                    let mut out = stdout.lock().await;
+                    out.write_all(serialized.as_bytes()).await?;
                     out.flush().await?;
                     continue;
                 }
             };
 
-            let srv = self.clone();
-            let out_w = Arc::clone(&stdout);
-            inflight.spawn(async move {
-                if let Some(resp) = srv.handle_message(req).await
-                    && let Ok(serialized) = serde_json::to_string(&resp)
-                {
-                    let line = format!("{serialized}\n");
-                    let mut out = out_w.lock().await;
-                    let _ = out.write_all(line.as_bytes()).await;
-                    let _ = out.flush().await;
+            if is_inline_stdio_method(&req) {
+                if let Some(mut serialized) = self.handle_message_serialized(req).await {
+                    serialized.push('\n');
+                    let mut out = stdout.lock().await;
+                    out.write_all(serialized.as_bytes()).await?;
+                    out.flush().await?;
                 }
-            });
+            } else {
+                let srv = self.clone();
+                let out_w = Arc::clone(&stdout);
+                inflight.spawn(async move {
+                    if let Some(mut serialized) = srv.handle_message_serialized(req).await {
+                        serialized.push('\n');
+                        let mut out = out_w.lock().await;
+                        let _ = out.write_all(serialized.as_bytes()).await;
+                        let _ = out.flush().await;
+                    }
+                });
+            }
 
             // Reap completed tasks without blocking reads.
             while inflight.try_join_next().is_some() {}
@@ -1698,14 +1828,32 @@ impl McpServer {
         Ok(())
     }
 
+    /// Handle a single JSON-RPC 2.0 message over stdio and return its compact canonical
+    /// JSON string directly (avoiding cloning/re-serializing cached responses like `tools/list`).
+    pub(crate) async fn handle_message_serialized(&self, msg: Value) -> Option<String> {
+        self.handle_message_response(msg, true)
+            .await
+            .and_then(|resp| resp.into_json_string().ok())
+    }
+
     /// Handle a single JSON-RPC 2.0 message over stdio (or programmatic callers).
     ///
     /// Supports optional named session isolation via `params.arguments._session_id`,
     /// `params._meta.session_id`, or `iosmux_session`'s `session_id` argument.
-    pub async fn handle_message(&self, mut msg: Value) -> Option<Value> {
+    pub async fn handle_message(&self, msg: Value) -> Option<Value> {
+        self.handle_message_response(msg, false)
+            .await
+            .map(JsonRpcResponse::into_value)
+    }
+
+    async fn handle_message_response(
+        &self,
+        mut msg: Value,
+        prefer_preserialized: bool,
+    ) -> Option<JsonRpcResponse> {
         if msg.get("method").and_then(Value::as_str) == Some("server/discover") {
             let (_, resp) = self.handle_discover_request(&msg);
-            return Some(resp);
+            return Some(JsonRpcResponse::Value(resp));
         }
         let session_id = extract_stdio_session_id(&mut msg);
         let create_if_missing = !is_session_release_call(&msg);
@@ -1716,18 +1864,23 @@ impl McpServer {
         {
             session::SessionEnter::Entered(g) => Some(g),
             session::SessionEnter::Missing => None,
-            session::SessionEnter::Closing => return session_closing_jsonrpc_error(&msg),
+            session::SessionEnter::Closing => {
+                return session_closing_jsonrpc_error(&msg).map(JsonRpcResponse::Value);
+            }
         };
-        let resp = if let Some(ref g) = req_guard {
-            session::scope_request_session(
-                session_id.clone(),
-                g.state_arc(),
-                Box::pin(self.handle_jsonrpc_inner(&session_id, msg, false, true, None)),
+        let resp = self
+            .dispatch_validated_jsonrpc(
+                &session_id,
+                msg,
+                req_guard
+                    .as_ref()
+                    .map(session::SessionRequestGuard::state_arc),
+                false,
+                req_guard.is_some(),
+                None,
+                prefer_preserialized,
             )
-            .await
-        } else {
-            Box::pin(self.handle_jsonrpc_inner(&session_id, msg, false, false, None)).await
-        };
+            .await;
         if let Some(g) = req_guard {
             g.finish().await;
         }
@@ -1760,21 +1913,25 @@ impl McpServer {
         let resp = if let Some(err_resp) =
             check_and_strip_http_session_override(&sid, &mut msg, &session_proto, None)
         {
-            Some(err_resp)
-        } else if let Some(ref g) = req_guard {
-            session::scope_request_session(
-                sid.clone(),
-                g.state_arc(),
-                Box::pin(self.handle_jsonrpc_inner(&sid, msg, true, true, None)),
+            Some(JsonRpcResponse::Value(err_resp))
+        } else {
+            self.dispatch_validated_jsonrpc(
+                &sid,
+                msg,
+                req_guard
+                    .as_ref()
+                    .map(session::SessionRequestGuard::state_arc),
+                true,
+                req_guard.is_some(),
+                None,
+                false,
             )
             .await
-        } else {
-            Box::pin(self.handle_jsonrpc_inner(&sid, msg, true, false, None)).await
         };
         if let Some(g) = req_guard {
             g.finish().await;
         }
-        resp
+        resp.map(JsonRpcResponse::into_value)
     }
 
     /// Handle an HTTP `/mcp` JSON-RPC 2.0 message whose [`SessionRequestGuard`] was already
@@ -1784,7 +1941,7 @@ impl McpServer {
         session_id: &str,
         msg: Value,
         req_guard: session::SessionRequestGuard,
-    ) -> Option<Value> {
+    ) -> Option<JsonRpcResponse> {
         self.handle_http_jsonrpc_with_guard_and_protocol(session_id, msg, req_guard, None)
             .await
     }
@@ -1796,7 +1953,7 @@ impl McpServer {
         mut msg: Value,
         req_guard: session::SessionRequestGuard,
         header_protocol_version: Option<&str>,
-    ) -> Option<Value> {
+    ) -> Option<JsonRpcResponse> {
         let sid = sanitize_session_id(session_id).unwrap_or_else(|| DEFAULT_SESSION_ID.to_string());
         let session_proto = req_guard.state_arc().lock().await.protocol_version.clone();
         let resp = if let Some(err_resp) = check_and_strip_http_session_override(
@@ -1805,12 +1962,16 @@ impl McpServer {
             &session_proto,
             header_protocol_version,
         ) {
-            Some(err_resp)
+            Some(JsonRpcResponse::Value(err_resp))
         } else {
-            session::scope_request_session(
-                sid.clone(),
-                req_guard.state_arc(),
-                Box::pin(self.handle_jsonrpc_inner(&sid, msg, true, true, header_protocol_version)),
+            self.dispatch_validated_jsonrpc(
+                &sid,
+                msg,
+                Some(req_guard.state_arc()),
+                true,
+                true,
+                header_protocol_version,
+                true,
             )
             .await
         };
@@ -1818,82 +1979,88 @@ impl McpServer {
         resp
     }
 
-    async fn handle_jsonrpc_inner(
+    /// Validate JSON-RPC 2.0 envelope + `_meta` + session touch once, serving pure lightweight
+    /// methods (`ping`, `tools/list`, notifications, errors) directly without heap-boxing the
+    /// full `tools/call` dispatch future, and forwarding all other methods to `handle_jsonrpc_inner`.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_validated_jsonrpc(
         &self,
         session_id: &str,
         msg: Value,
+        session_state: Option<Arc<Mutex<SessionState>>>,
         strict_http_session: bool,
         has_self_in_flight: bool,
         header_protocol_version: Option<&str>,
-    ) -> Option<Value> {
-        const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
-            MCP_PROTOCOL_VERSION_2026_07_28,
-            MCP_PROTOCOL_VERSION_2025_11_25,
-            "2025-06-18",
-            "2025-03-26",
-            "2024-11-05",
-        ];
-
+        prefer_preserialized: bool,
+    ) -> Option<JsonRpcResponse> {
         if !msg.is_object() {
-            return Some(json!({
+            return Some(JsonRpcResponse::Value(json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
                 "error": { "code": -32600, "message": "invalid request: expected JSON-RPC object" }
-            }));
+            })));
         }
 
         let raw_id = msg.get("id").cloned().unwrap_or(Value::Null);
         if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return Some(json!({
+            return Some(JsonRpcResponse::Value(json!({
                 "jsonrpc": "2.0",
                 "id": raw_id,
                 "error": { "code": -32600, "message": "invalid request: jsonrpc must be \"2.0\"" }
-            }));
+            })));
         }
 
-        let Some(method) = msg
+        let Some(method_str) = msg
             .get("method")
             .and_then(Value::as_str)
             .filter(|m| !m.is_empty())
         else {
-            return Some(json!({
+            return Some(JsonRpcResponse::Value(json!({
                 "jsonrpc": "2.0",
                 "id": raw_id,
                 "error": { "code": -32600, "message": "invalid request: missing or non-string `method`" }
-            }));
+            })));
         };
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
 
         // Notifications (`notifications/*` or legacy `initialized`) expect no reply.
-        let is_notification_method =
-            method.starts_with("notifications/") || method == "initialized";
-        if is_notification_method {
+        if method_str.starts_with("notifications/") || method_str == "initialized" {
             return None;
         }
         let id = match msg.get("id") {
             Some(v) if v.is_string() || v.is_number() => v.clone(),
             _ => {
-                return Some(json!({
+                return Some(JsonRpcResponse::Value(json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
                     "error": { "code": -32600, "message": "invalid request: missing required non-null `id`" }
-                }));
+                })));
             }
         };
 
-        let meta_ctx = match parse_request_meta_context(&params) {
-            Ok(ctx) => ctx,
-            Err(err_msg) => {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32602, "message": err_msg }
-                }));
+        let meta_ctx = {
+            let params_ref = msg.get("params").unwrap_or(&Value::Null);
+            match parse_request_meta_context(params_ref) {
+                Ok(ctx) => ctx,
+                Err(err_msg) => {
+                    return Some(JsonRpcResponse::Value(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": err_msg }
+                    })));
+                }
             }
         };
 
+        let fallback_state;
+        let active_state = match session_state.as_ref() {
+            Some(arc) => Some(arc),
+            None => {
+                fallback_state = self.sessions.get_bound_session(session_id);
+                fallback_state.as_ref()
+            }
+        };
         let (session_protocol_version, is_ephemeral_stateless) =
-            if let Some(state_arc) = self.sessions.get_bound_session(session_id) {
+            if let Some(state_arc) = active_state {
                 let mut st = state_arc.lock().await;
                 st.touch();
                 if let Some(ref caps) = meta_ctx.client_capabilities {
@@ -1907,6 +2074,32 @@ impl McpServer {
                 (MCP_PROTOCOL_VERSION_2025_11_25.to_string(), false)
             };
 
+        match method_str {
+            "ping" => {
+                if prefer_preserialized {
+                    return Some(JsonRpcResponse::PreSerialized(Self::format_ping_response(
+                        &id,
+                    )));
+                }
+                return Some(JsonRpcResponse::Value(
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                ));
+            }
+            "tools/list" => {
+                if prefer_preserialized {
+                    return Some(JsonRpcResponse::PreSerialized(
+                        self.format_tools_list_response(&id),
+                    ));
+                }
+                return Some(JsonRpcResponse::Value(json!({
+                    "id": canonicalize_json(&id),
+                    "jsonrpc": "2.0",
+                    "result": { "tools": self.filtered_tool_schemas() }
+                })));
+            }
+            _ => {}
+        }
+
         let effective_protocol_version = meta_ctx
             .protocol_version
             .as_deref()
@@ -1914,6 +2107,63 @@ impl McpServer {
             .unwrap_or(&session_protocol_version)
             .to_string();
         let is_2026 = effective_protocol_version == MCP_PROTOCOL_VERSION_2026_07_28;
+        let method = method_str.to_string();
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        let resp_val = if let Some(state_arc) = session_state {
+            session::scope_request_session(
+                session_id.to_string(),
+                state_arc,
+                Box::pin(self.handle_jsonrpc_inner(
+                    session_id,
+                    &method,
+                    id,
+                    params,
+                    meta_ctx,
+                    is_2026,
+                    is_ephemeral_stateless,
+                    strict_http_session,
+                    has_self_in_flight,
+                )),
+            )
+            .await
+        } else {
+            Box::pin(self.handle_jsonrpc_inner(
+                session_id,
+                &method,
+                id,
+                params,
+                meta_ctx,
+                is_2026,
+                is_ephemeral_stateless,
+                strict_http_session,
+                has_self_in_flight,
+            ))
+            .await
+        };
+        resp_val.map(JsonRpcResponse::Value)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_jsonrpc_inner(
+        &self,
+        session_id: &str,
+        method: &str,
+        id: Value,
+        params: Value,
+        meta_ctx: RequestMetaContext,
+        is_2026: bool,
+        is_ephemeral_stateless: bool,
+        strict_http_session: bool,
+        has_self_in_flight: bool,
+    ) -> Option<Value> {
+        const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
+            MCP_PROTOCOL_VERSION_2026_07_28,
+            MCP_PROTOCOL_VERSION_2025_11_25,
+            "2025-06-18",
+            "2025-03-26",
+            "2024-11-05",
+        ];
 
         match method {
             "server/discover" => Some(json!({
@@ -1951,7 +2201,6 @@ impl McpServer {
                     }
                 }))
             }
-            "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
             "resources/list" => Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -2011,11 +2260,6 @@ impl McpServer {
                     })),
                 }
             }
-            "tools/list" => Some(json!({
-                "id": canonicalize_json(&id),
-                "jsonrpc": "2.0",
-                "result": { "tools": self.filtered_tool_schemas() }
-            })),
             "tasks/get" => {
                 let Some(task_id) = params
                     .get("taskId")

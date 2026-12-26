@@ -1922,3 +1922,257 @@ async fn mcp_dev_build_backend_schema_and_plan_routing() {
 
     let _ = std::fs::remove_dir_all(&proj_dir);
 }
+
+#[tokio::test]
+async fn preserialized_tools_list_and_ping_match_value_serialization_byte_for_byte() {
+    let router = Arc::new(TaskRouter::new(vec![]));
+    let servers = [
+        (
+            "full",
+            McpServer::new(IosmuxConfig::default(), Arc::clone(&router))
+                .with_profile(McpProfile::Full),
+        ),
+        (
+            "agent",
+            McpServer::new(IosmuxConfig::default(), Arc::clone(&router))
+                .with_profile(McpProfile::Agent),
+        ),
+        (
+            "groups:core",
+            McpServer::new(IosmuxConfig::default(), Arc::clone(&router))
+                .with_tool_groups(vec!["core".to_string()]),
+        ),
+    ];
+
+    let ids = [
+        json!(1),
+        json!(0),
+        json!(9876543210u64),
+        json!("req-42"),
+        json!("quote\"slash\\nl\n"),
+    ];
+
+    for (label, srv) in &servers {
+        for id in &ids {
+            for method in ["tools/list", "ping"] {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method
+                });
+                let expected_val = srv.handle_message(req.clone()).await.unwrap();
+                let expected_bytes = serde_json::to_string(&expected_val).unwrap();
+                let fast_bytes = srv.handle_message_serialized(req).await.unwrap();
+                assert_eq!(
+                    fast_bytes, expected_bytes,
+                    "pre-serialized {method} drifted for {label} id={id}"
+                );
+            }
+        }
+
+        // Error and validation parity on pre-serialized path.
+        for bad_req in [
+            json!({"jsonrpc": "1.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "method": "tools/list"}),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/list",
+                "params": { "_meta": "not-an-object" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "ping",
+                "params": { "_meta": { "io.modelcontextprotocol/logLevel": "bogus" } }
+            }),
+        ] {
+            let expected_val = srv.handle_message(bad_req.clone()).await.unwrap();
+            let expected_bytes = serde_json::to_string(&expected_val).unwrap();
+            let fast_bytes = srv.handle_message_serialized(bad_req).await.unwrap();
+            assert_eq!(
+                fast_bytes, expected_bytes,
+                "error parity drifted for {label}"
+            );
+        }
+
+        // Notifications return None on both paths.
+        let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert!(srv.handle_message(notif.clone()).await.is_none());
+        assert!(srv.handle_message_serialized(notif).await.is_none());
+    }
+}
+
+struct SlowObserveDriver {
+    id: String,
+    gate: Arc<tokio::sync::Notify>,
+    started: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl IosDriver for SlowObserveDriver {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn kind(&self) -> DeviceKind {
+        DeviceKind::IphoneSim
+    }
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            native_ax_tree: true,
+            ..Default::default()
+        }
+    }
+    async fn health_check(&self) -> CoreResult<HealthReport> {
+        Ok(HealthReport {
+            device_id: self.id.clone(),
+            kind: DeviceKind::IphoneSim,
+            status: HealthStatus::Ready,
+            summary: "slow stub".into(),
+            details: vec![],
+            checked_at: Utc::now(),
+        })
+    }
+    async fn prepare(&self) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn install(&self, _: &AppArtifact) -> CoreResult<String> {
+        Ok("com.example.app".into())
+    }
+    async fn open(&self, _: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn terminate(&self, _: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn snapshot_ax(&self) -> CoreResult<AxSnapshot> {
+        self.started.notify_one();
+        self.gate.notified().await;
+        Ok(AxSnapshot {
+            source: AxSource::X86Sim,
+            point_width: 390.0,
+            point_height: 844.0,
+            front_bundle_id: Some("com.example.app".into()),
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![],
+        }
+        .finalize())
+    }
+    async fn screenshot(&self, out_path: &Path) -> CoreResult<FrameMeta> {
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]));
+        img.save(out_path).unwrap();
+        Ok(FrameMeta {
+            path: out_path.to_path_buf(),
+            width: 8,
+            height: 8,
+            bytes: std::fs::metadata(out_path).unwrap().len(),
+            captured_at: Utc::now(),
+        })
+    }
+    async fn tap(&self, _: f32, _: f32) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn scroll(&self, _: ScrollDir, _: f32) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn set_appearance(&self, _: Appearance) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn park(&self) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn stdio_inline_fast_path_runs_concurrently_with_inflight_tool_call() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let drv = Arc::new(SlowObserveDriver {
+        id: "slow-sim".into(),
+        gate: Arc::clone(&gate),
+        started: Arc::clone(&started),
+    });
+    let router = Arc::new(TaskRouter::new(vec![drv]));
+    let srv = McpServer::new(IosmuxConfig::default(), router)
+        .with_profile(McpProfile::Agent)
+        .with_idle_lease_timeout(None);
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(128 * 1024);
+    let (server_tx, client_rx) = tokio::io::duplex(256 * 1024);
+
+    let srv_task = tokio::spawn(async move {
+        srv.run_stdio_io(BufReader::new(server_rx), server_tx)
+            .await
+            .unwrap();
+    });
+
+    let mut client_lines = BufReader::new(client_rx).lines();
+
+    // 1. Start a slow `tools/call` (`iosmux_observe`) that blocks on `gate`.
+    client_tx
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"iosmux_observe","arguments":{"device_id":"slow-sim","include_image":false,"diff":false}}}
+"#,
+        )
+        .await
+        .unwrap();
+    client_tx.flush().await.unwrap();
+
+    // Wait until the slow driver is definitely in flight.
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("slow observe should start");
+
+    // 2. Send inline fast-path `ping`, `tools/list`, and `server/discover` while observe is blocked.
+    client_tx
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":1,"method":"ping"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"server/discover"}
+"#,
+        )
+        .await
+        .unwrap();
+    client_tx.flush().await.unwrap();
+
+    let mut fast_responses = Vec::new();
+    for _ in 0..3 {
+        let line = tokio::time::timeout(Duration::from_secs(2), client_lines.next_line())
+            .await
+            .expect("inline fast-path response must not block on slow tools/call")
+            .unwrap()
+            .unwrap();
+        let val: Value = serde_json::from_str(&line).unwrap();
+        fast_responses.push(val);
+    }
+    assert_eq!(fast_responses[0]["id"], 1);
+    assert_eq!(fast_responses[0]["result"], json!({}));
+    assert_eq!(fast_responses[1]["id"], 2);
+    assert_eq!(
+        fast_responses[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        15
+    );
+    assert_eq!(fast_responses[2]["id"], 3);
+    assert_eq!(fast_responses[2]["result"]["toolCount"], 15);
+
+    // 3. Unblock the slow `tools/call`, close stdin, and verify clean completion.
+    gate.notify_one();
+    drop(client_tx);
+
+    let slow_line = tokio::time::timeout(Duration::from_secs(2), client_lines.next_line())
+        .await
+        .expect("slow observe response should arrive after gate release")
+        .unwrap()
+        .unwrap();
+    let slow_val: Value = serde_json::from_str(&slow_line).unwrap();
+    assert_eq!(slow_val["id"], 100);
+    assert_eq!(slow_val["result"]["isError"], false);
+
+    srv_task.await.unwrap();
+}

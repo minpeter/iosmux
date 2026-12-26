@@ -133,25 +133,38 @@ impl McpServer {
         let baseline_path = args
             .get("baseline_path")
             .and_then(Value::as_str)
-            .ok_or_else(|| "`iosmux_visual_diff` requires `baseline_path`".to_string())?;
-        let base_img = image::open(baseline_path)
-            .map_err(|e| format!("failed to open baseline `{baseline_path}`: {e}"))?
-            .to_rgb8();
-        let baseline = RgbFrame {
-            width: base_img.width(),
-            height: base_img.height(),
-            rgb: base_img.into_raw(),
-        };
-
-        let current = if let Some(cur_path) = args.get("current_path").and_then(Value::as_str) {
-            let cur_img = image::open(cur_path)
-                .map_err(|e| format!("failed to open current `{cur_path}`: {e}"))?
+            .ok_or_else(|| "`iosmux_visual_diff` requires `baseline_path`".to_string())?
+            .to_string();
+        let baseline = tokio::task::spawn_blocking(move || {
+            let base_img = image::open(&baseline_path)
+                .map_err(|e| format!("failed to open baseline `{baseline_path}`: {e}"))?
                 .to_rgb8();
-            RgbFrame {
-                width: cur_img.width(),
-                height: cur_img.height(),
-                rgb: cur_img.into_raw(),
-            }
+            Ok::<RgbFrame, String>(RgbFrame {
+                width: base_img.width(),
+                height: base_img.height(),
+                rgb: base_img.into_raw(),
+            })
+        })
+        .await
+        .map_err(|e| format!("baseline decode task join error: {e}"))??;
+
+        let current = if let Some(cur_path) = args
+            .get("current_path")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+        {
+            tokio::task::spawn_blocking(move || {
+                let cur_img = image::open(&cur_path)
+                    .map_err(|e| format!("failed to open current `{cur_path}`: {e}"))?
+                    .to_rgb8();
+                Ok::<RgbFrame, String>(RgbFrame {
+                    width: cur_img.width(),
+                    height: cur_img.height(),
+                    rgb: cur_img.into_raw(),
+                })
+            })
+            .await
+            .map_err(|e| format!("current decode task join error: {e}"))??
         } else {
             let (device_id, drv) = self.resolve_driver(session_id, &args).await?;
             self.with_crawl_permit(session_id, &device_id, &drv, false, async {
@@ -160,15 +173,21 @@ impl McpServer {
                 } else {
                     let tmp = temp_screenshot_path(&device_id);
                     let meta = drv.screenshot(&tmp).await.map_err(|e| e.to_string())?;
-                    let img = image::open(&meta.path)
-                        .map_err(|e| format!("failed to decode screenshot: {e}"))?
-                        .to_rgb8();
-                    let _ = tokio::fs::remove_file(&tmp).await;
-                    Ok(RgbFrame {
-                        width: img.width(),
-                        height: img.height(),
-                        rgb: img.into_raw(),
+                    let meta_path = meta.path.clone();
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        let img = image::open(&meta_path)
+                            .map_err(|e| format!("failed to decode screenshot: {e}"))?
+                            .to_rgb8();
+                        Ok::<RgbFrame, String>(RgbFrame {
+                            width: img.width(),
+                            height: img.height(),
+                            rgb: img.into_raw(),
+                        })
                     })
+                    .await
+                    .map_err(|e| format!("screenshot decode task join error: {e}"))?;
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    decoded
                 }
             })
             .await?
@@ -211,27 +230,46 @@ impl McpServer {
             .get("include_image")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let diff_out = args.get("diff_out_path").and_then(Value::as_str);
+        let diff_out = args
+            .get("diff_out_path")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         let max_dim = args.get("max_dim").and_then(Value::as_u64).unwrap_or(720) as u32;
 
-        let render_overlay = include_image || diff_out.is_some();
-        let (report, overlay_opt) = compare_rgb_frames(&baseline, &current, &opts, render_overlay);
+        let (report_json, inline_b64) = tokio::task::spawn_blocking(move || {
+            let render_overlay = include_image || diff_out.is_some();
+            let (report, overlay_opt) =
+                compare_rgb_frames(&baseline, &current, &opts, render_overlay);
 
-        if let (Some(path), Some(ov)) = (diff_out, &overlay_opt) {
-            let img = image::RgbImage::from_raw(ov.width, ov.height, ov.rgb.clone())
-                .ok_or_else(|| "invalid diff overlay buffer".to_string())?;
-            img.save(path)
-                .map_err(|e| format!("failed to save diff image `{path}`: {e}"))?;
-        }
+            let report_json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
+            let Some(ov) = overlay_opt else {
+                return Ok::<(String, Option<String>), String>((report_json, None));
+            };
 
-        let report_json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
-        if include_image && let Some(ov) = overlay_opt {
-            let (dw, dh, drgb) = downscale_rgb(ov.width, ov.height, &ov.rgb, max_dim);
-            let mut jpeg_buf = Cursor::new(Vec::new());
-            JpegEncoder::new_with_quality(&mut jpeg_buf, 82)
-                .write_image(&drgb, dw, dh, ExtendedColorType::Rgb8)
-                .map_err(|e| format!("JPEG encode failed: {e}"))?;
-            let b64 = base64::encode(&jpeg_buf.into_inner());
+            let inline_b64 = if include_image {
+                let (dw, dh, drgb) = downscale_rgb(ov.width, ov.height, &ov.rgb, max_dim);
+                let mut jpeg_buf = Cursor::new(Vec::new());
+                JpegEncoder::new_with_quality(&mut jpeg_buf, 82)
+                    .write_image(&drgb, dw, dh, ExtendedColorType::Rgb8)
+                    .map_err(|e| format!("JPEG encode failed: {e}"))?;
+                Some(base64::encode(&jpeg_buf.into_inner()))
+            } else {
+                None
+            };
+
+            if let Some(path) = diff_out {
+                let img = image::RgbImage::from_raw(ov.width, ov.height, ov.rgb)
+                    .ok_or_else(|| "invalid diff overlay buffer".to_string())?;
+                img.save(&path)
+                    .map_err(|e| format!("failed to save diff image `{path}`: {e}"))?;
+            }
+
+            Ok((report_json, inline_b64))
+        })
+        .await
+        .map_err(|e| format!("visual diff task join error: {e}"))??;
+
+        if let Some(b64) = inline_b64 {
             return Ok(ToolOutput::text_and_image(report_json, b64, "image/jpeg"));
         }
 

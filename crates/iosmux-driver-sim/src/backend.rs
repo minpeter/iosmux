@@ -1006,7 +1006,7 @@ pub(crate) fn build_axe_serve_line(op: &UiOp<'_>, dw: f32, dh: f32) -> Option<St
     }
 }
 
-pub(crate) fn parse_axe_serve_envelope(line: &str, display_cmd: &str) -> Result<String> {
+pub(crate) fn parse_axe_serve_envelope_value(line: &str, display_cmd: &str) -> Result<Value> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Err(IosmuxError::Parse {
@@ -1014,7 +1014,7 @@ pub(crate) fn parse_axe_serve_envelope(line: &str, display_cmd: &str) -> Result<
             detail: "empty response line from axe serve".into(),
         });
     }
-    let val: Value = serde_json::from_str(trimmed).map_err(|e| IosmuxError::Parse {
+    let mut val: Value = serde_json::from_str(trimmed).map_err(|e| IosmuxError::Parse {
         context: display_cmd.to_string(),
         detail: format!("invalid JSON from axe serve: {e}"),
     })?;
@@ -1033,11 +1033,19 @@ pub(crate) fn parse_axe_serve_envelope(line: &str, display_cmd: &str) -> Result<
             stderr: msg.to_string(),
         });
     }
-    let payload = val
-        .get("data")
-        .and_then(|d| d.get("result").or(Some(d)))
-        .unwrap_or(&val);
-    serde_json::to_string(payload).map_err(|e| IosmuxError::Parse {
+    if let Some(mut data) = val.as_object_mut().and_then(|obj| obj.remove("data")) {
+        if let Some(result) = data.as_object_mut().and_then(|obj| obj.remove("result")) {
+            return Ok(result);
+        }
+        return Ok(data);
+    }
+    Ok(val)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_axe_serve_envelope(line: &str, display_cmd: &str) -> Result<String> {
+    let payload = parse_axe_serve_envelope_value(line, display_cmd)?;
+    serde_json::to_string(&payload).map_err(|e| IosmuxError::Parse {
         context: display_cmd.to_string(),
         detail: e.to_string(),
     })
@@ -1086,7 +1094,7 @@ pub(crate) fn is_missing_backend_error(err: &IosmuxError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ax::parse_sim_ax;
+    use crate::ax::{parse_sim_ax, parse_sim_ax_value};
     use iosmux_core::AxSource;
 
     #[test]
@@ -1362,11 +1370,30 @@ mod tests {
         let ok_env = r#"{"command":"describe-ui","data":{"result":[{"AXLabel":"Settings","children":[]}]},"didError":false}"#;
         let payload = parse_axe_serve_envelope(ok_env, "axe serve").unwrap();
         let snap = parse_sim_ax(&payload, AxSource::Axe, 402.0, 874.0).unwrap();
+        let payload_val = parse_axe_serve_envelope_value(ok_env, "axe serve").unwrap();
+        let direct_snap = parse_sim_ax_value(&payload_val, AxSource::Axe, 402.0, 874.0).unwrap();
         assert_eq!(snap.nodes.len(), 1);
         assert_eq!(snap.nodes[0].label, "Settings");
+        assert_eq!(direct_snap.nodes.len(), snap.nodes.len());
+        assert_eq!(direct_snap.nodes[0].label, snap.nodes[0].label);
+        assert_eq!(direct_snap.rev, snap.rev);
+        assert_eq!(direct_snap.screen_identity, snap.screen_identity);
+        assert_eq!(direct_snap.front_bundle_id, snap.front_bundle_id);
+
+        // Envelopes without `data.result` return `data` (or root when `data` is absent) without cloning.
+        let data_only = r#"{"command":"tap","data":{"ok":true},"didError":false}"#;
+        assert_eq!(
+            parse_axe_serve_envelope_value(data_only, "axe serve").unwrap(),
+            json!({"ok": true})
+        );
+        let no_data = r#"{"ready":true,"didError":false}"#;
+        assert_eq!(
+            parse_axe_serve_envelope_value(no_data, "axe serve").unwrap(),
+            json!({"ready": true, "didError": false})
+        );
 
         let err_env = r#"{"command":"describe-ui","data":{},"didError":true,"error":{"code":"commandFailed","message":"No translation object returned"}}"#;
-        let err = parse_axe_serve_envelope(err_env, "axe serve").unwrap_err();
+        let err = parse_axe_serve_envelope_value(err_env, "axe serve").unwrap_err();
         assert!(err.to_string().contains("No translation object"));
     }
 

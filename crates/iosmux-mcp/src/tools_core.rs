@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::server::{
     HeartbeatPulsingDriver, McpServer, ToolMutationKind, ToolOutput, capture_inline_image_for_mcp,
-    classify_tool_mutation, encode_path_image_for_mcp, fence_untrusted_text,
+    classify_tool_mutation, encode_path_image_for_mcp_async, fence_untrusted_text,
     matching_enabled_device_ids, parse_location_spec, parse_scroll_dir, parse_tap_target_from_obj,
     string_array, temp_screenshot_path,
 };
@@ -2147,7 +2147,8 @@ impl McpServer {
                         };
                         let som = snap_opt.as_ref().map(|s| (s, false));
                         let (b64, mime, _, _) =
-                            encode_path_image_for_mcp(&meta.path, max_dim, som)?;
+                            encode_path_image_for_mcp_async(meta.path.clone(), max_dim, som)
+                                .await?;
                         if explicit.is_none() {
                             let _ = tokio::fs::remove_file(&out_path).await;
                         }

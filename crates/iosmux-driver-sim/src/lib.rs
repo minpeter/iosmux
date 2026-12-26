@@ -49,12 +49,13 @@ pub use ephemeral::{
 };
 
 use ax::{
-    default_point_size_for_kind, extract_root_app_label, parse_sim_ax, well_known_apple_bundle_id,
+    default_point_size_for_kind, extract_root_app_label, parse_sim_ax, parse_sim_ax_value,
+    well_known_apple_bundle_id,
 };
 use backend::{
     AxeServeChild, UiOp, build_axe_serve_line, build_backend_command, clamp_scroll_ratio,
     enrich_baguette_command_error, is_missing_backend_error, is_prebound_wrapper,
-    is_synthesized_ref, parse_auto_backend_probe, parse_axe_serve_envelope,
+    is_synthesized_ref, parse_auto_backend_probe, parse_axe_serve_envelope_value,
 };
 use commands::{
     HEALTH_CHECK_SHELL_TIMEOUT_SECS, HEALTH_CHECK_SSH_CONNECT_TIMEOUT_SECS,
@@ -266,6 +267,11 @@ async fn shutdown_axe_serve_child(mut child: AxeServeChild) {
     }
 }
 
+enum UiOpOutput {
+    Text(String),
+    Json(Value),
+}
+
 pub struct SimDriver {
     cfg: DeviceConfig,
     host: HostConfig,
@@ -308,9 +314,11 @@ impl SimDriver {
     }
 
     async fn snapshot_ax_once(&self) -> Result<AxSnapshot> {
-        let raw = self.run_ui_op(UiOp::Snapshot, None).await?;
         let (dw, dh) = self.default_point_size();
-        parse_sim_ax(&raw, self.ax_source(), dw, dh)
+        match self.run_ui_op(UiOp::Snapshot, None).await? {
+            UiOpOutput::Json(val) => parse_sim_ax_value(&val, self.ax_source(), dw, dh),
+            UiOpOutput::Text(raw) => parse_sim_ax(&raw, self.ax_source(), dw, dh),
+        }
     }
 
     async fn resolve_front_bundle_id(&self, mut snap: AxSnapshot) -> AxSnapshot {
@@ -551,7 +559,7 @@ impl SimDriver {
                 stderr: detail,
             });
         }
-        let _ = parse_axe_serve_envelope(&ready_line, "axe serve (ready)")?;
+        let _ = parse_axe_serve_envelope_value(&ready_line, "axe serve (ready)")?;
         let generation = self.axe_serve_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         self.spawn_axe_serve_idle_reaper(generation, cancel_rx);
@@ -566,7 +574,7 @@ impl SimDriver {
         })
     }
 
-    async fn run_axe_serve_once(&self, cmd_line: &str, display_cmd: &str) -> Result<String> {
+    async fn run_axe_serve_once(&self, cmd_line: &str, display_cmd: &str) -> Result<Value> {
         let udid = self.udid()?;
         let timeout = self.cmd_timeout();
         let mut guard = self.axe_serve.lock().await;
@@ -595,7 +603,7 @@ impl SimDriver {
             match read_res {
                 Ok(Ok(n)) if n > 0 => {
                     proc.last_used = Instant::now();
-                    return parse_axe_serve_envelope(&line, display_cmd);
+                    return parse_axe_serve_envelope_value(&line, display_cmd);
                 }
                 Ok(Ok(_)) => {
                     // EOF from axe serve -> drop and reconnect once
@@ -654,7 +662,7 @@ impl SimDriver {
         display_cmd: &str,
         secret: Option<&str>,
         retry_on_ax_cold: bool,
-    ) -> Result<String> {
+    ) -> Result<Value> {
         let mut res = self.run_axe_serve_once(cmd_line, display_cmd).await;
         if let Err(IosmuxError::CommandFailed { ref stderr, .. }) = res
             && ((retry_on_ax_cold && stderr.contains("No translation object"))
@@ -797,7 +805,7 @@ impl SimDriver {
     /// or `axe` / `sim-use` / `agent-device` / `baguette` on the host).
     /// When `sim_backend = "auto"`, automatically resolves the best available backend
     /// and falls back down the chain if the primary backend is missing or fails to spawn.
-    async fn run_ui_op(&self, op: UiOp<'_>, secret: Option<&str>) -> Result<String> {
+    async fn run_ui_op(&self, op: UiOp<'_>, secret: Option<&str>) -> Result<UiOpOutput> {
         let primary = self.resolve_backend().await;
         let chain: Vec<SimBackend> = if self.cfg.sim_backend == SimBackend::Auto {
             let mut order = vec![primary];
@@ -845,7 +853,7 @@ impl SimDriver {
         backend: SimBackend,
         op: &UiOp<'_>,
         secret: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<UiOpOutput> {
         let viewport = self.default_point_size();
 
         // AXe, sim-use, and baguette do not understand iosmux's synthesized `@eN` refs; resolve
@@ -938,7 +946,8 @@ impl SimDriver {
                 let retry_ax = matches!(op, UiOp::Snapshot);
                 return self
                     .run_axe_serve(&cmd_line, &display_cmd, secret, retry_ax)
-                    .await;
+                    .await
+                    .map(UiOpOutput::Json);
             }
         }
 
@@ -979,10 +988,11 @@ impl SimDriver {
             raw_res
         };
 
-        match secret {
+        let out = match secret {
             Some(sec) if !sec.is_empty() => res.map_err(|err| scrub_secret_in_error(err, sec)),
             _ => res,
-        }
+        }?;
+        Ok(UiOpOutput::Text(out))
     }
 
     async fn install_local_app_over_ssh(&self, udid: &str, local_path: &Path) -> Result<String> {

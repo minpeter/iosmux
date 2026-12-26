@@ -3121,7 +3121,7 @@ pub(crate) async fn capture_inline_image_for_mcp(
     }
     match drv.screenshot_rgb().await {
         Ok(Some(frame)) => {
-            return encode_rgb_for_mcp(frame.width, frame.height, &frame.rgb, max_dim, annotate);
+            return encode_rgb_for_mcp_async(frame, max_dim, annotate).await;
         }
         Ok(None) => {}
         Err(e @ (IosmuxError::PhaseViolation { .. } | IosmuxError::Timeout { .. })) => {
@@ -3131,9 +3131,49 @@ pub(crate) async fn capture_inline_image_for_mcp(
     }
     let tmp_path = temp_screenshot_path(device_id);
     let meta = drv.screenshot(&tmp_path).await.map_err(|e| e.to_string())?;
-    let res = encode_path_image_for_mcp(&meta.path, max_dim, annotate);
+    let res = encode_path_image_for_mcp_async(meta.path, max_dim, annotate).await;
     let _ = tokio::fs::remove_file(&tmp_path).await;
     res
+}
+
+pub(crate) async fn encode_rgb_for_mcp_async(
+    frame: RgbFrame,
+    max_dim: u32,
+    annotate: Option<(&AxSnapshot, bool)>,
+) -> Result<(String, &'static str, u32, u32), String> {
+    let owned_annotate = annotate.map(|(snap, interactive_only)| (snap.clone(), interactive_only));
+    tokio::task::spawn_blocking(move || {
+        encode_rgb_for_mcp(
+            frame.width,
+            frame.height,
+            &frame.rgb,
+            max_dim,
+            owned_annotate
+                .as_ref()
+                .map(|(snap, interactive_only)| (snap, *interactive_only)),
+        )
+    })
+    .await
+    .map_err(|e| format!("image encode task join error: {e}"))?
+}
+
+pub(crate) async fn encode_path_image_for_mcp_async(
+    path: PathBuf,
+    max_dim: u32,
+    annotate: Option<(&AxSnapshot, bool)>,
+) -> Result<(String, &'static str, u32, u32), String> {
+    let owned_annotate = annotate.map(|(snap, interactive_only)| (snap.clone(), interactive_only));
+    tokio::task::spawn_blocking(move || {
+        encode_path_image_for_mcp(
+            &path,
+            max_dim,
+            owned_annotate
+                .as_ref()
+                .map(|(snap, interactive_only)| (snap, *interactive_only)),
+        )
+    })
+    .await
+    .map_err(|e| format!("image encode task join error: {e}"))?
 }
 
 pub(crate) fn encode_rgb_for_mcp(

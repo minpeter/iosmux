@@ -164,11 +164,19 @@ pub(crate) fn parse_sim_ax(
     }
 
     let val = parse_sim_json_tolerant(trimmed, &format!("{source:?} AX snapshot"))?;
+    parse_sim_ax_value(&val, source, default_w, default_h)
+}
 
+pub(crate) fn parse_sim_ax_value(
+    val: &Value,
+    source: AxSource,
+    default_w: f32,
+    default_h: f32,
+) -> Result<AxSnapshot> {
     if !val.is_object() && !val.is_array() {
         return Err(IosmuxError::Parse {
             context: format!("{source:?} AX snapshot"),
-            detail: format!("expected JSON object or array, got `{trimmed}`"),
+            detail: format!("expected JSON object or array, got `{val}`"),
         });
     }
 

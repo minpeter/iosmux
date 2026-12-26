@@ -1774,3 +1774,41 @@ async fn mcp_inline_image_uses_hardware_jpeg_passthrough_through_pulsing_driver_
     assert_eq!(rgb_calls.load(Ordering::SeqCst), 1);
     assert_eq!(file_calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn mcp_async_image_encoders_offload_to_blocking_pool() {
+    use crate::server::{encode_path_image_for_mcp_async, encode_rgb_for_mcp_async};
+    use iosmux_core::RgbFrame;
+
+    let frame = RgbFrame {
+        width: 120,
+        height: 240,
+        rgb: vec![0x66; 120 * 240 * 3],
+    };
+    let (b64_rgb, mime_rgb, w_rgb, h_rgb) = encode_rgb_for_mcp_async(frame, 80, None)
+        .await
+        .expect("async RGB encode should succeed");
+    assert_eq!(mime_rgb, "image/jpeg");
+    assert_eq!((w_rgb, h_rgb), (40, 80));
+    assert!(!b64_rgb.is_empty());
+
+    let tmp_png = std::env::temp_dir().join(format!(
+        "iosmux-mcp-async-enc-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let img = image::RgbImage::from_pixel(100, 200, image::Rgb([32, 128, 224]));
+    img.save(&tmp_png).expect("write temp png");
+
+    let (b64_path, mime_path, w_path, h_path) =
+        encode_path_image_for_mcp_async(tmp_png.clone(), 100, None)
+            .await
+            .expect("async path encode should succeed");
+    let _ = std::fs::remove_file(&tmp_png);
+    assert_eq!(mime_path, "image/jpeg");
+    assert_eq!((w_path, h_path), (50, 100));
+    assert!(!b64_path.is_empty());
+}

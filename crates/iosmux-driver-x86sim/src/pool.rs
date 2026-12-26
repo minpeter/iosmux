@@ -2,7 +2,8 @@
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
@@ -393,6 +394,46 @@ pub fn parse_smaps_rollup_total_mem_mb(raw: &str) -> Option<u64> {
     Some(pss_kb.unwrap_or(0).saturating_add(swap_pss_kb.unwrap_or(0)) / 1024)
 }
 
+/// TTL for the coalesced `/proc` `darlingserver` memory snapshot shared across all
+/// `x86sim` devices during concurrent `health_check` / `/api/overview` waves.
+const DARLING_PROC_SNAPSHOT_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone)]
+struct DarlingProcSnapshot {
+    pid: u32,
+    cmdline: Vec<u8>,
+    mem_mb: u64,
+}
+
+struct DarlingProcCacheEntry {
+    captured_at: Instant,
+    snapshots: Vec<DarlingProcSnapshot>,
+}
+
+static DARLING_PROC_CACHE: OnceLock<Mutex<Option<DarlingProcCacheEntry>>> = OnceLock::new();
+
+fn darling_proc_cache() -> &'static Mutex<Option<DarlingProcCacheEntry>> {
+    DARLING_PROC_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Invalidate the shared `/proc` `darlingserver` memory snapshot (called after `stop`/`force_stop`).
+pub(crate) fn invalidate_darlingserver_mem_cache() {
+    if let Ok(mut guard) = darling_proc_cache().lock() {
+        *guard = None;
+    }
+}
+
+fn cmdline_arg0_is_darlingserver(cmdline_bytes: &[u8]) -> bool {
+    let Some(arg0_bytes) = cmdline_bytes.split(|&b| b == 0).find(|s| !s.is_empty()) else {
+        return false;
+    };
+    let arg0 = String::from_utf8_lossy(arg0_bytes);
+    Path::new(arg0.as_ref())
+        .file_name()
+        .and_then(|n| n.to_str())
+        == Some("darlingserver")
+}
+
 fn cmdline_matches_darlingserver(cmdline_bytes: &[u8], device_name: &str) -> bool {
     let dev = device_name.trim();
     if dev.is_empty() || cmdline_bytes.is_empty() {
@@ -430,15 +471,11 @@ fn cmdline_matches_darlingserver(cmdline_bytes: &[u8], device_name: &str) -> boo
     })
 }
 
-/// Inspect Linux `/proc` for a running `darlingserver` matching `device_name`
-/// (`a64prefix-<device_name>` or `/<device_name>`), returning `(pid, total_mem_mb)`
-/// where `total_mem_mb = (Pss + SwapPss) / 1024` from `/proc/<pid>/smaps_rollup`.
-pub fn inspect_darlingserver_mem_mb(device_name: &str) -> Option<(u32, u64)> {
-    if device_name.trim().is_empty() {
-        return None;
-    }
-    let entries = std::fs::read_dir("/proc").ok()?;
-    let mut best: Option<(u32, u64)> = None;
+fn scan_darlingserver_procs_in(proc_root: &Path) -> Vec<DarlingProcSnapshot> {
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut snapshots = Vec::new();
     for entry in entries.flatten() {
         let fname = entry.file_name();
         let Some(pid_str) = fname.to_str() else {
@@ -448,22 +485,77 @@ pub fn inspect_darlingserver_mem_mb(device_name: &str) -> Option<(u32, u64)> {
             continue;
         };
         let proc_dir = entry.path();
+        // Fast pre-filter via `/proc/<pid>/comm` (13B "darlingserver" <= Linux 15B TASK_COMM_LEN-1):
+        // reading `comm` avoids acquiring remote `mm_struct` locks / user-page walks (`cmdline`)
+        // across 1,000+ unrelated host PIDs.
+        let Ok(comm) = std::fs::read_to_string(proc_dir.join("comm")) else {
+            continue;
+        };
+        if comm.trim_end() != "darlingserver" {
+            continue;
+        }
         let Ok(cmdline) = std::fs::read(proc_dir.join("cmdline")) else {
             continue;
         };
-        if !cmdline_matches_darlingserver(&cmdline, device_name) {
+        if !cmdline_arg0_is_darlingserver(&cmdline) {
             continue;
         }
         let Ok(smaps) = std::fs::read_to_string(proc_dir.join("smaps_rollup")) else {
             continue;
         };
-        if let Some(mem_mb) = parse_smaps_rollup_total_mem_mb(&smaps)
-            && best.is_none_or(|(_, prev_mb)| mem_mb > prev_mb)
+        if let Some(mem_mb) = parse_smaps_rollup_total_mem_mb(&smaps) {
+            snapshots.push(DarlingProcSnapshot {
+                pid,
+                cmdline,
+                mem_mb,
+            });
+        }
+    }
+    snapshots
+}
+
+fn select_darlingserver_mem_mb(
+    snapshots: &[DarlingProcSnapshot],
+    device_name: &str,
+) -> Option<(u32, u64)> {
+    let mut best: Option<(u32, u64)> = None;
+    for snap in snapshots {
+        if cmdline_matches_darlingserver(&snap.cmdline, device_name)
+            && best.is_none_or(|(_, prev_mb)| snap.mem_mb > prev_mb)
         {
-            best = Some((pid, mem_mb));
+            best = Some((snap.pid, snap.mem_mb));
         }
     }
     best
+}
+
+/// Inspect Linux `/proc` for a running `darlingserver` matching `device_name`
+/// (`a64prefix-<device_name>` or `/<device_name>`), returning `(pid, total_mem_mb)`
+/// where `total_mem_mb = (Pss + SwapPss) / 1024` from `/proc/<pid>/smaps_rollup`.
+///
+/// Uses `/proc/<pid>/comm` pre-filtering and a 3s process-wide coalesced snapshot cache
+/// so multi-device `health_check` waves scan `/proc` once instead of once per device.
+pub fn inspect_darlingserver_mem_mb(device_name: &str) -> Option<(u32, u64)> {
+    if device_name.trim().is_empty() {
+        return None;
+    }
+    let mut guard = darling_proc_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let need_refresh = match guard.as_ref() {
+        Some(entry) => entry.captured_at.elapsed() >= DARLING_PROC_SNAPSHOT_TTL,
+        None => true,
+    };
+    if need_refresh {
+        let snapshots = scan_darlingserver_procs_in(Path::new("/proc"));
+        *guard = Some(DarlingProcCacheEntry {
+            captured_at: Instant::now(),
+            snapshots,
+        });
+    }
+    guard
+        .as_ref()
+        .and_then(|entry| select_darlingserver_mem_mb(&entry.snapshots, device_name))
 }
 
 /// Summary of symlink-safe stale `x86sim-{jetsam,suspended}` PID mark pruning.
@@ -1335,6 +1427,78 @@ SwapPss:               0 kB
             cmd_shell_wrapper,
             "sim-main"
         ));
+    }
+
+    #[test]
+    fn scan_darlingserver_procs_prefilters_comm_and_selects_multiple_devices_in_one_pass() {
+        let root = std::env::temp_dir().join(format!(
+            "iosmux-x86sim-darling-proc-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Unrelated PID: non-darlingserver `comm` must be skipped without needing cmdline/smaps.
+        let pid_other = root.join("1001");
+        std::fs::create_dir_all(&pid_other).unwrap();
+        std::fs::write(pid_other.join("comm"), "rustc\n").unwrap();
+
+        // Matching darlingserver for sim-main (smaller memory) and another higher-mem PID.
+        let pid_main_small = root.join("2001");
+        std::fs::create_dir_all(&pid_main_small).unwrap();
+        std::fs::write(pid_main_small.join("comm"), "darlingserver\n").unwrap();
+        std::fs::write(
+            pid_main_small.join("cmdline"),
+            b"darlingserver\0/tmp/x86sim/a64prefix-sim-main\x000\0",
+        )
+        .unwrap();
+        std::fs::write(
+            pid_main_small.join("smaps_rollup"),
+            "Pss: 10240 kB\nSwapPss: 0 kB\n",
+        )
+        .unwrap();
+
+        let pid_main_big = root.join("2002");
+        std::fs::create_dir_all(&pid_main_big).unwrap();
+        std::fs::write(pid_main_big.join("comm"), "darlingserver\n").unwrap();
+        std::fs::write(
+            pid_main_big.join("cmdline"),
+            b"/opt/darling/darlingserver\0/tmp/x86sim/a64prefix-sim-main\0",
+        )
+        .unwrap();
+        std::fs::write(
+            pid_main_big.join("smaps_rollup"),
+            "Pss: 40960 kB\nSwapPss: 10240 kB\n",
+        )
+        .unwrap();
+
+        // Matching darlingserver for watch device.
+        let pid_watch = root.join("3001");
+        std::fs::create_dir_all(&pid_watch).unwrap();
+        std::fs::write(pid_watch.join("comm"), "darlingserver\n").unwrap();
+        std::fs::write(
+            pid_watch.join("cmdline"),
+            b"darlingserver\0/tmp/x86sim/a64prefix-watch\0",
+        )
+        .unwrap();
+        std::fs::write(
+            pid_watch.join("smaps_rollup"),
+            "Pss: 25600 kB\nSwapPss: 0 kB\n",
+        )
+        .unwrap();
+
+        let snaps = scan_darlingserver_procs_in(&root);
+        assert_eq!(snaps.len(), 3);
+        assert_eq!(
+            select_darlingserver_mem_mb(&snaps, "sim-main"),
+            Some((2002, 50))
+        );
+        assert_eq!(
+            select_darlingserver_mem_mb(&snaps, "watch"),
+            Some((3001, 25))
+        );
+        assert_eq!(select_darlingserver_mem_mb(&snaps, "vision"), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

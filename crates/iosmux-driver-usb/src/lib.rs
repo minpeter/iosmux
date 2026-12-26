@@ -3,7 +3,7 @@ mod commands;
 mod daemon;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -35,7 +35,10 @@ use commands::{
     parse_go_ios_device_list, parse_json_or_raw, scroll_duration_secs, select_device_from_list,
     unique_capture_filename, unique_screenshot_filename, zero_wda_diagnostic,
 };
-use daemon::{DaemonCallOutcome, call_daemon_rpc, classify_cli_error, probe_usbmuxd_socket};
+use daemon::{
+    DaemonCallOutcome, call_daemon_rpc, classify_cli_error, probe_usbmuxd_socket,
+    resolve_agent_iphone_socket_for_fields,
+};
 
 /// Minimum consecutive low-byte HEVC P-frames (or identical AX `rev` polls) required
 /// before declaring a live screen visually settled (`iospilot` heuristic).
@@ -47,6 +50,15 @@ const DEFAULT_AX_MAX_ELEMENTS: &str = "250";
 /// Default port for `agent-iphone serve-mirror`.
 const DEFAULT_MIRROR_PORT: u16 = 8765;
 
+/// TTL for per-driver cached `agent-iphone` daemon socket discovery.
+const DAEMON_SOCKET_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct CachedDaemonSocket {
+    path: Option<PathBuf>,
+    resolved_at: Instant,
+    verified_reachable: bool,
+}
+
 /// Physical USB / Wi-Fi CoreDevice iPhone / iPad driver backed by `agent-iphone`
 /// (Rust `idevice` / `usbmuxd` / iOS 27+ zero-WDA `com.apple.coredevice.displayservice`).
 pub struct UsbDriver {
@@ -54,6 +66,9 @@ pub struct UsbDriver {
     /// Active `(owner, session_key)` pair synchronized with `agent-iphone` `control_lock`
     /// when `bridge_control_lock = true`.
     active_lock: std::sync::RwLock<Option<(String, String)>>,
+    /// Per-driver 5s TTL cache for discovered `agent-iphone` daemon Unix socket path
+    /// (populated off-thread via `spawn_blocking` to keep Tokio worker threads non-blocking).
+    socket_cache: std::sync::Mutex<Option<CachedDaemonSocket>>,
 }
 
 impl UsbDriver {
@@ -61,6 +76,7 @@ impl UsbDriver {
         Self {
             cfg,
             active_lock: std::sync::RwLock::new(None),
+            socket_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -235,8 +251,53 @@ impl UsbDriver {
         }
     }
 
-    fn resolved_socket(&self) -> Option<PathBuf> {
-        resolve_agent_iphone_socket_for_device(&self.cfg)
+    async fn resolve_socket_uncached(&self) -> Option<PathBuf> {
+        let cfg_socket = self.cfg.agent_iphone_socket.clone();
+        let cfg_runtime_dir = self.cfg.agent_iphone_runtime_dir.clone();
+        let udid = self.cfg.udid.clone();
+        let path = tokio::task::spawn_blocking(move || {
+            resolve_agent_iphone_socket_for_fields(
+                cfg_socket.as_deref(),
+                cfg_runtime_dir.as_deref(),
+                udid.as_deref(),
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Ok(mut guard) = self.socket_cache.lock() {
+            *guard = Some(CachedDaemonSocket {
+                path: path.clone(),
+                resolved_at: Instant::now(),
+                verified_reachable: false,
+            });
+        }
+        path
+    }
+
+    async fn resolved_socket_cached(&self) -> (Option<PathBuf>, bool) {
+        if let Ok(guard) = self.socket_cache.lock()
+            && let Some(entry) = guard.as_ref()
+            && entry.resolved_at.elapsed() < DAEMON_SOCKET_CACHE_TTL
+        {
+            return (entry.path.clone(), entry.verified_reachable);
+        }
+        (self.resolve_socket_uncached().await, false)
+    }
+
+    fn mark_socket_reachable(&self, sock: &Path) {
+        if let Ok(mut guard) = self.socket_cache.lock()
+            && let Some(entry) = guard.as_mut()
+            && entry.path.as_deref() == Some(sock)
+        {
+            entry.verified_reachable = true;
+        }
+    }
+
+    fn invalidate_socket_cache(&self) {
+        if let Ok(mut guard) = self.socket_cache.lock() {
+            *guard = None;
+        }
     }
 
     async fn try_daemon_rpc_with_timeout(
@@ -248,7 +309,8 @@ impl UsbDriver {
         if !self.uses_standard_binary() {
             return None;
         }
-        let sock = self.resolved_socket()?;
+        let (sock_opt, was_verified_cache) = self.resolved_socket_cached().await;
+        let mut sock = sock_opt?;
         let bridge_enabled = self.cfg.effective_bridge_control_lock();
         if let Some(obj) = params.as_object_mut() {
             if !obj.contains_key("udid")
@@ -269,10 +331,26 @@ impl UsbDriver {
                 obj.insert("session_key".into(), Value::String(key));
             }
         }
-        match call_daemon_rpc(&sock, method, params, timeout).await {
+        let mut outcome = call_daemon_rpc(&sock, method, &params, timeout).await;
+        if matches!(outcome, DaemonCallOutcome::Unreachable) && was_verified_cache {
+            // Previously healthy daemon disappeared or rotated to a new socket path:
+            // invalidate cache and retry once if re-discovery finds a different socket.
+            self.invalidate_socket_cache();
+            if let Some(fresh_sock) = self.resolve_socket_uncached().await
+                && fresh_sock != sock
+            {
+                sock = fresh_sock;
+                outcome = call_daemon_rpc(&sock, method, &params, timeout).await;
+            }
+        }
+        match outcome {
             DaemonCallOutcome::Unreachable => None,
-            DaemonCallOutcome::Response(Ok(val)) => Some(Ok(val)),
+            DaemonCallOutcome::Response(Ok(val)) => {
+                self.mark_socket_reachable(&sock);
+                Some(Ok(val))
+            }
             DaemonCallOutcome::Response(Err(err)) => {
+                self.mark_socket_reachable(&sock);
                 let err = match err {
                     IosmuxError::PhaseViolation { detail, .. } => IosmuxError::PhaseViolation {
                         host: self.cfg.id.clone(),
@@ -626,7 +704,7 @@ impl IosDriver for UsbDriver {
     }
 
     async fn health_check(&self) -> Result<HealthReport> {
-        let resolved_sock = self.resolved_socket();
+        let (resolved_sock, _) = self.resolved_socket_cached().await;
         let usbmux_socket = probe_usbmuxd_socket(resolved_sock.as_deref()).await;
         let usbmux_exists = usbmux_socket.is_some();
         let usbmux_path_detail = usbmux_socket
@@ -3470,5 +3548,67 @@ echo '{"ok":true}'
         );
 
         server_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_socket_cache_marks_reachable_and_invalidates_on_unreachable() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = PathBuf::from("/tmp").join(format!("im-ucache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+            let id = req.get("id").cloned().unwrap_or(json!(1));
+            let resp = json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}});
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            let _ = w.write_all(out.as_bytes()).await;
+            let _ = w.flush().await;
+        });
+
+        let cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-cache-test",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "udid": "00008140-CACHE",
+            "agent_iphone_socket": sock.to_string_lossy()
+        }))
+        .unwrap();
+        let drv = UsbDriver::new(cfg);
+
+        // First RPC populates cache and marks it verified_reachable.
+        let res = drv
+            .try_daemon_rpc_with_timeout("ping", json!({}), Duration::from_secs(2))
+            .await
+            .expect("daemon should respond")
+            .expect("ping should succeed");
+        assert_eq!(res["ok"], true);
+        let (cached_path, verified) = drv.resolved_socket_cached().await;
+        assert_eq!(cached_path.as_deref(), Some(sock.as_path()));
+        assert!(verified);
+
+        server_task.await.unwrap();
+        let _ = std::fs::remove_file(&sock);
+
+        // Once the previously reachable daemon vanishes, Unreachable invalidates the verified flag.
+        let missing = drv
+            .try_daemon_rpc_with_timeout("ping", json!({}), Duration::from_secs(1))
+            .await;
+        assert!(missing.is_none());
+        let (_, verified_after) = drv.resolved_socket_cached().await;
+        assert!(!verified_after);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

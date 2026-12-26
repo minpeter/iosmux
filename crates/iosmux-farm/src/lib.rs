@@ -750,7 +750,7 @@ pub async fn pmd3_pull_crashes(
     out_dir: &Path,
 ) -> Result<FarmCommandResult> {
     let b = bin.unwrap_or("pymobiledevice3");
-    std::fs::create_dir_all(out_dir)?;
+    tokio::fs::create_dir_all(out_dir).await?;
     let mut args = vec!["crash".into(), "pull".into()];
     if let Some(u) = udid.filter(|s| !s.trim().is_empty()) {
         args.push("--udid".into());
@@ -966,9 +966,9 @@ impl WdaClient {
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
-        std::fs::write(out_path, &bytes)?;
+        tokio::fs::write(out_path, &bytes).await?;
         Ok(bytes.len())
     }
 

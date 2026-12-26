@@ -187,9 +187,10 @@ use pool::extract_phone_runtime_info;
 use pool::read_linux_inotify_max_user_instances;
 use pool::{
     PhoneRuntimeInfo, default_x86sim_scratch_dir, extract_phone_runtime_json, find_matched_phone,
-    format_binary_detail, inspect_mtlvk_state_files, is_appimage_path, is_executable_file,
-    prepend_dir_to_path, process_uptime_secs, raw_launcher_context,
-    resolve_preferred_x86sim_binary_with_data_home, resolve_x86sim_scratch_dir, xdg_data_home,
+    format_binary_detail, inspect_mtlvk_state_files, invalidate_darlingserver_mem_cache,
+    is_appimage_path, is_executable_file, prepend_dir_to_path, process_uptime_secs,
+    raw_launcher_context, resolve_preferred_x86sim_binary_with_data_home,
+    resolve_x86sim_scratch_dir, xdg_data_home,
 };
 
 /// Process-isolated adapter for Linux x86_64 VM-less `x86sim` iOS 27.x Simulators
@@ -1269,6 +1270,7 @@ impl IosDriver for X86SimDriver {
                 .is_some_and(|u| u >= self.cfg.max_uptime_secs);
         if needs_rotation && matches!(state.as_str(), "booted" | "running" | "on" | "paused") {
             let _ = self.run_cli(&["stop", phone]).await;
+            invalidate_darlingserver_mem_cache();
             state = "off".into();
         }
 
@@ -1800,6 +1802,7 @@ impl IosDriver for X86SimDriver {
                     let paused_ok = self.run_cli(&["pause", phone]).await.is_ok();
                     if !paused_ok {
                         let _ = self.run_cli(&["stop", phone]).await;
+                        invalidate_darlingserver_mem_cache();
                     }
                     let phone_owned = phone.to_string();
                     let min_age = if paused_ok {
@@ -1814,6 +1817,7 @@ impl IosDriver for X86SimDriver {
                 }
                 X86SimParkMode::Stop => {
                     let _ = self.run_cli(&["stop", phone]).await;
+                    invalidate_darlingserver_mem_cache();
                     let phone_owned = phone.to_string();
                     let _ = tokio::task::spawn_blocking(move || {
                         prune_stale_jetsam_marks_for_state(&phone_owned, Duration::ZERO, false)
@@ -1828,6 +1832,7 @@ impl IosDriver for X86SimDriver {
     async fn force_stop(&self) -> Result<()> {
         if let Some(phone) = self.phone_name() {
             self.run_cli(&["stop", phone]).await?;
+            invalidate_darlingserver_mem_cache();
             let phone_owned = phone.to_string();
             let _ = tokio::task::spawn_blocking(move || {
                 prune_stale_jetsam_marks_for_state(&phone_owned, Duration::ZERO, false)

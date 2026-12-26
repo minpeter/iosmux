@@ -226,20 +226,24 @@ pub fn resolve_agent_iphone_socket() -> Option<PathBuf> {
     pick_agent_iphone_socket(&candidates)
 }
 
-/// Resolve the `agent-iphone` daemon socket for a specific configured USB device,
+/// Resolve the `agent-iphone` daemon socket from explicit device config fields,
 /// honoring per-device `agent_iphone_socket` / `agent_iphone_runtime_dir` overrides
 /// before global env vars, UDID-matched multi-instance `$XDG_RUNTIME_DIR/agent-iphone-*`
 /// daemons, and XDG runtime/cache defaults.
-pub fn resolve_agent_iphone_socket_for_device(cfg: &DeviceConfig) -> Option<PathBuf> {
+pub(crate) fn resolve_agent_iphone_socket_for_fields(
+    cfg_socket: Option<&str>,
+    cfg_runtime_dir: Option<&str>,
+    udid: Option<&str>,
+) -> Option<PathBuf> {
     let env_socket = std::env::var("AGENT_IPHONE_SOCKET").ok();
     let env_runtime = std::env::var("AGENT_IPHONE_RUNTIME_DIR").ok();
     let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
     let xdg_cache = std::env::var("XDG_CACHE_HOME").ok();
     let home = std::env::var("HOME").ok();
     let candidates = resolve_agent_iphone_socket_candidates(
-        cfg.agent_iphone_socket.as_deref(),
-        cfg.agent_iphone_runtime_dir.as_deref(),
-        cfg.udid.as_deref(),
+        cfg_socket,
+        cfg_runtime_dir,
+        udid,
         env_socket.as_deref(),
         env_runtime.as_deref(),
         xdg_runtime.as_deref(),
@@ -247,6 +251,18 @@ pub fn resolve_agent_iphone_socket_for_device(cfg: &DeviceConfig) -> Option<Path
         home.as_deref(),
     );
     pick_agent_iphone_socket(&candidates)
+}
+
+/// Resolve the `agent-iphone` daemon socket for a specific configured USB device,
+/// honoring per-device `agent_iphone_socket` / `agent_iphone_runtime_dir` overrides
+/// before global env vars, UDID-matched multi-instance `$XDG_RUNTIME_DIR/agent-iphone-*`
+/// daemons, and XDG runtime/cache defaults.
+pub fn resolve_agent_iphone_socket_for_device(cfg: &DeviceConfig) -> Option<PathBuf> {
+    resolve_agent_iphone_socket_for_fields(
+        cfg.agent_iphone_socket.as_deref(),
+        cfg.agent_iphone_runtime_dir.as_deref(),
+        cfg.udid.as_deref(),
+    )
 }
 
 pub(crate) enum DaemonCallOutcome {
@@ -376,7 +392,7 @@ pub(crate) fn classify_cli_error(
 pub(crate) async fn call_daemon_rpc(
     sock_path: &Path,
     method: &str,
-    params: Value,
+    params: &Value,
     timeout: Duration,
 ) -> DaemonCallOutcome {
     use tokio::net::UnixStream;
@@ -471,7 +487,7 @@ pub(crate) async fn call_daemon_rpc(
 pub(crate) async fn call_daemon_rpc(
     _sock_path: &Path,
     _method: &str,
-    _params: Value,
+    _params: &Value,
     _timeout: Duration,
 ) -> DaemonCallOutcome {
     DaemonCallOutcome::Unreachable
@@ -492,7 +508,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("missing.sock");
         assert!(matches!(
-            call_daemon_rpc(&missing, "ping", json!({}), Duration::from_secs(1)).await,
+            call_daemon_rpc(&missing, "ping", &json!({}), Duration::from_secs(1)).await,
             DaemonCallOutcome::Unreachable
         ));
 
@@ -520,7 +536,14 @@ mod tests {
             }
         });
 
-        match call_daemon_rpc(&sock, "ping", json!({"udid": "U1"}), Duration::from_secs(2)).await {
+        match call_daemon_rpc(
+            &sock,
+            "ping",
+            &json!({"udid": "U1"}),
+            Duration::from_secs(2),
+        )
+        .await
+        {
             DaemonCallOutcome::Response(Ok(v)) => {
                 assert_eq!(v["pong"], true);
             }
@@ -530,7 +553,7 @@ mod tests {
             ),
         }
 
-        match call_daemon_rpc(&sock, "act", json!({}), Duration::from_secs(2)).await {
+        match call_daemon_rpc(&sock, "act", &json!({}), Duration::from_secs(2)).await {
             DaemonCallOutcome::Response(Err(IosmuxError::CommandFailed { stderr, .. })) => {
                 assert!(stderr.contains("boom"));
             }

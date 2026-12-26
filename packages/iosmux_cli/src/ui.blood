@@ -1143,6 +1143,7 @@ priv fn handle_device_screen(
 
 priv fn handle_device_ax(
     ctx: UiWorkerCtx,
+    req: iosmux.cli.ui_assets.ParsedHttpRequest,
     dev_id: str,
 ) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
     let .Some(drv) = clone_driver_by_id(ctx.drivers, dev_id) else {
@@ -1166,7 +1167,7 @@ priv fn handle_device_ax(
                 })
             }
             let payload = iosmux.cli.ui_assets.build_ax_response_json(dev_id, snap)
-            iosmux.cli.ui_assets.json_response(200u16, "OK", payload)
+            iosmux.cli.ui_assets.json_response_for_request(req, 200u16, "OK", payload)
         }
         .Err(e) => iosmux.cli.ui_assets.driver_error_response(e),
     }
@@ -1297,7 +1298,7 @@ priv fn route_http_request(
         let refresh = query_flag_true(req.query, "refresh")
         let include_eco = query_flag_default_true(req.query, "ecosystem")
         let overview = build_live_overview_value(ctx, refresh, include_eco)
-        return iosmux.cli.ui_assets.json_response(200u16, "OK", overview)
+        return iosmux.cli.ui_assets.json_response_for_request(req, 200u16, "OK", overview)
     }
     if req.method == "POST" && req.path == "/api/leases/release" {
         return handle_lease_release(req.body)
@@ -1315,7 +1316,7 @@ priv fn route_http_request(
             return handle_device_screen(ctx, dev_id)
         }
         if req.method == "GET" && action == "ax" {
-            return handle_device_ax(ctx, dev_id)
+            return handle_device_ax(ctx, req, dev_id)
         }
         if req.method == "POST" && action == "tap" {
             return handle_device_tap(ctx, dev_id, req.body)

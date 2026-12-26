@@ -826,3 +826,115 @@ test "screen singleflight coalesces concurrent captures without caching sequenti
         assert(r4 != r1)
     }
 }
+
+test "large json responses gzip compress with vary header and small payloads skip gzip" {
+    provide { iosmux.sys.Native } {
+        let devs: Vec<std.json.Value> = []
+        for i in 0u64..12u64 {
+            let db = std.json.object()
+            db.push("id", iosmux.core.json_str("sim-device-$i"))
+            db.push("status", iosmux.core.json_str("Ready"))
+            db.push(
+                "summary",
+                iosmux.core.json_str(
+                    "Booted simulator device with full runtime telemetry and ecosystem metadata",
+                ),
+            )
+            db.push(
+                "details",
+                iosmux.core.json_arr([
+                    iosmux.core.json_str("transport=ssh"),
+                    iosmux.core.json_str("runtime=iOS-26.2"),
+                    iosmux.core.json_str("control_master=warm"),
+                ]),
+            )
+            devs.push(db.finish())
+        }
+        let lb = std.json.object()
+        lb.push("version", iosmux.core.json_str("0.1.0"))
+        lb.push("devices", iosmux.core.json_arr(devs))
+        let large_payload = lb.finish()
+        let raw_encoded = std.json.Value.encode(large_payload.clone())
+        let raw_bs: [u8] = raw_encoded
+        assert(raw_bs.len >= iosmux.cli.ui_assets.JSON_GZIP_MIN_BYTES)
+
+        let .Some(gzip_req) = iosmux.cli.ui_assets.parse_http_request(
+            "GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAccept-Encoding: gzip, br\r\n\r\n",
+        ) else {
+            assert(false)
+            return
+        }
+        let gzip_resp = iosmux.cli.ui_assets.json_response_for_request(
+            gzip_req.clone(),
+            200u16,
+            "OK",
+            large_payload.clone(),
+        )
+        let sep: [u8; 4] = b"\r\n\r\n"
+        let split = std.bytes.find(gzip_resp.view_of(), 0u64, gzip_resp.len(), sep)
+        assert(split < gzip_resp.len())
+        let head = std.text.from_utf8_slice(gzip_resp.view_of()[0u64..(split + 2u64)])?
+        assert(head.contains("HTTP/1.1 200 OK\r\n"))
+        assert(head.contains("Content-Encoding: gzip\r\n"))
+        assert(head.contains("Vary: Accept-Encoding\r\n"))
+        let body_slice = gzip_resp.view_of()[(split + 4u64)..gzip_resp.len()]
+        assert(body_slice.len * 2u64 < raw_bs.len)
+        let .Some(decompressed) = iosmux.sys.gzip_decompress(body_slice) else {
+            assert(false)
+            return
+        }
+        let decoded_str = std.text.from_utf8_slice(decompressed.view_of())?
+        assert(decoded_str == raw_encoded)
+
+        // Plain request without Accept-Encoding returns raw JSON with Vary: Accept-Encoding.
+        let .Some(plain_req) = iosmux.cli.ui_assets.parse_http_request(
+            "GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n",
+        ) else {
+            assert(false)
+            return
+        }
+        let plain_resp = iosmux.cli.ui_assets.json_response_for_request(
+            plain_req,
+            200u16,
+            "OK",
+            large_payload.clone(),
+        )
+        let psplit = std.bytes.find(plain_resp.view_of(), 0u64, plain_resp.len(), sep)
+        let phead = std.text.from_utf8_slice(plain_resp.view_of()[0u64..(psplit + 2u64)])?
+        assert(!phead.contains("Content-Encoding: gzip"))
+        assert(phead.contains("Vary: Accept-Encoding\r\n"))
+        assert(plain_resp.len() - (psplit + 4u64) == raw_bs.len)
+
+        // Explicit gzip;q=0 opts out of compression.
+        let .Some(optout_req) = iosmux.cli.ui_assets.parse_http_request(
+            "GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAccept-Encoding: gzip;q=0\r\n\r\n",
+        ) else {
+            assert(false)
+            return
+        }
+        let optout_resp = iosmux.cli.ui_assets.json_response_for_request(
+            optout_req,
+            200u16,
+            "OK",
+            large_payload,
+        )
+        let osplit = std.bytes.find(optout_resp.view_of(), 0u64, optout_resp.len(), sep)
+        let ohead = std.text.from_utf8_slice(optout_resp.view_of()[0u64..(osplit + 2u64)])?
+        assert(!ohead.contains("Content-Encoding: gzip"))
+        assert(ohead.contains("Vary: Accept-Encoding\r\n"))
+
+        // Small JSON below threshold skips compression overhead even when gzip is accepted.
+        let sb = std.json.object()
+        sb.push("ok", std.json.Value.Bool { value: true })
+        let small_resp = iosmux.cli.ui_assets.json_response_for_request(
+            gzip_req,
+            200u16,
+            "OK",
+            sb.finish(),
+        )
+        let ssplit = std.bytes.find(small_resp.view_of(), 0u64, small_resp.len(), sep)
+        let shead = std.text.from_utf8_slice(small_resp.view_of()[0u64..(ssplit + 2u64)])?
+        assert(!shead.contains("Content-Encoding: gzip"))
+        assert(!shead.contains("Vary: Accept-Encoding"))
+    }
+}

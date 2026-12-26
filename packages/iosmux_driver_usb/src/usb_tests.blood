@@ -1451,3 +1451,106 @@ test "screenshot_jpeg passthrough returns verbatim jpeg and rejects non_jpeg" {
         assert(lines[0u64].contains("\"include_image\": false"))
     }
 }
+
+test "tap_target calls daemon read and act directly without ping rpc" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let pid = iosmux.sys.getpid()
+        let seq = std.sync.next_unique_id()
+        let dir = "/tmp/im-usb-tap-$pid-$seq"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+
+        let sock_path = std.path.join(dir, "daemon.sock")
+        let rec_path = std.path.join(dir, "recorded.jsonl")
+
+        let py_script = "import json, os, socket, sys\nsock_p, rec_p = sys.argv[1], sys.argv[2]\nif os.path.exists(sock_p): os.unlink(sock_p)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sock_p)\nsrv.listen(8)\nfor _ in range(2):\n    c, _ = srv.accept()\n    f = c.makefile('rwb', buffering=0)\n    line = f.readline()\n    if line:\n        req = json.loads(line.decode().strip())\n        req_id = req.get('id', 1)\n        method = req.get('method', '')\n        params = req.get('params', {})\n        with open(rec_p, 'a') as rf:\n            rf.write(json.dumps({'method': method, 'params': params}) + '\\n')\n            rf.flush()\n        if method == 'read':\n            resp = {'jsonrpc': '2.0', 'id': req_id, 'result': {'ok': True, 'screen': {'width': 393.0, 'height': 852.0}, 'elements': [{'ref': 'e1', 'role': 'Button', 'label': 'Continue', 'frame': {'x': 100.0, 'y': 400.0, 'width': 120.0, 'height': 44.0}}]}}\n        else:\n            resp = {'jsonrpc': '2.0', 'id': req_id, 'result': {'ok': True}}\n        f.write((json.dumps(resp) + '\\n').encode())\n    c.close()\nsrv.close()\n"
+
+        let srv_pid = iosmux.sys.spawn_background(
+            ["python3", "-c", py_script, sock_path.clone(), rec_path.clone()],
+            ".",
+            "/dev/null",
+            "/dev/null",
+        )
+        assert(srv_pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(srv_pid, iosmux.sys.SIGTERM) }
+
+        let ready = false
+        for _ in 0u64..200u64 {
+            if std.sys.Fs.exists(sock_path) ?? false {
+                ready = true
+                break
+            }
+            iosmux.sys.sleep_ms(50u64)
+        }
+        assert(ready)
+
+        let cfg = iosmux.core.DeviceConfig {
+            id: "usb-tap-direct",
+            driver: "usb",
+            kind: .PhysicalIphone,
+            udid: .Some("00008140-TAP"),
+            agent_iphone_runtime_dir: .Some(dir.clone()),
+        }
+        let drv = iosmux.driver.usb.UsbDriver.new(cfg)
+        drv.tap_target(iosmux.core.TapTarget.Text { query: "Continue" })?
+
+        let raw_rec = std.sys.Fs.read_text(rec_path)?
+        let lines = raw_rec.lines()
+        assert(lines.len() == 2u64)
+        assert(lines[0u64].contains("\"method\": \"read\""))
+        assert(lines[1u64].contains("\"method\": \"act\""))
+        assert(lines[1u64].contains("\"action\": \"tap\""))
+        assert(lines[1u64].contains("\"x\": 160"))
+        assert(lines[1u64].contains("\"y\": 422"))
+    }
+}
+
+test "tap_target propagates daemon read error without cli fallback" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let pid = iosmux.sys.getpid()
+        let seq = std.sync.next_unique_id()
+        let dir = "/tmp/im-usb-tap-err-$pid-$seq"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+
+        let sock_path = std.path.join(dir, "daemon.sock")
+
+        let py_script = "import json, os, socket, sys\nsock_p = sys.argv[1]\nif os.path.exists(sock_p): os.unlink(sock_p)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sock_p)\nsrv.listen(8)\nc, _ = srv.accept()\nf = c.makefile('rwb', buffering=0)\nline = f.readline()\nif line:\n    req = json.loads(line.decode().strip())\n    req_id = req.get('id', 1)\n    resp = {'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32010, 'message': 'CONTROL_LOCK_NOT_HELD: strict lock active'}}\n    f.write((json.dumps(resp) + '\\n').encode())\nc.close()\nsrv.close()\n"
+
+        let srv_pid = iosmux.sys.spawn_background(
+            ["python3", "-c", py_script, sock_path.clone()],
+            ".",
+            "/dev/null",
+            "/dev/null",
+        )
+        assert(srv_pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(srv_pid, iosmux.sys.SIGTERM) }
+
+        let ready = false
+        for _ in 0u64..200u64 {
+            if std.sys.Fs.exists(sock_path) ?? false {
+                ready = true
+                break
+            }
+            iosmux.sys.sleep_ms(50u64)
+        }
+        assert(ready)
+
+        let cfg = iosmux.core.DeviceConfig {
+            id: "usb-tap-err",
+            driver: "usb",
+            kind: .PhysicalIphone,
+            udid: .Some("00008140-ERR"),
+            agent_iphone_runtime_dir: .Some(dir.clone()),
+        }
+        let drv = iosmux.driver.usb.UsbDriver.new(cfg)
+        let got_phase_err = try {
+            drv.tap_target(iosmux.core.TapTarget.Ref { ref_id: "e1" })?
+            false
+        } catch {
+            iosmux.core.IosmuxError.PhaseViolation { .. } => true
+            _ => false
+        }
+        assert(got_phase_err)
+    }
+}

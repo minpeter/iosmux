@@ -466,9 +466,44 @@ pub fn build_http_response(status: u16, reason: str, content_type: str, body: [u
     build_http_response_with_headers(status, reason, content_type, [], body)
 }
 
+pub const JSON_GZIP_MIN_BYTES: u64 = 1024u64
+
 pub fn json_response(status: u16, reason: str, val: std.json.Value) -> Vec<u8> {
     let encoded = std.json.Value.encode(val)
     build_http_response(status, reason, "application/json; charset=utf-8", encoded)
+}
+
+pub fn json_response_for_request(
+    req: ParsedHttpRequest,
+    status: u16,
+    reason: str,
+    val: std.json.Value,
+) -> Vec<u8> needs { iosmux.sys.Native } {
+    let encoded = std.json.Value.encode(val)
+    let raw_bs: [u8] = encoded
+    if raw_bs.len >= JSON_GZIP_MIN_BYTES {
+        if accepts_gzip(req.headers) {
+            if iosmux.sys.gzip_compress(raw_bs) is .Some(gz) {
+                if gz.len() < raw_bs.len {
+                    return build_http_response_with_headers(
+                        status,
+                        reason,
+                        "application/json; charset=utf-8",
+                        [("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")],
+                        gz.view_of(),
+                    )
+                }
+            }
+        }
+        return build_http_response_with_headers(
+            status,
+            reason,
+            "application/json; charset=utf-8",
+            [("Vary", "Accept-Encoding")],
+            raw_bs,
+        )
+    }
+    build_http_response(status, reason, "application/json; charset=utf-8", raw_bs)
 }
 
 pub fn json_error_response(status: u16, reason: str, msg: str) -> Vec<u8> {

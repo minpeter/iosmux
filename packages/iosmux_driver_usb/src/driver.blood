@@ -373,19 +373,6 @@ priv fn UsbDriver.command_timeout_secs(d: UsbDriver) -> u64 {
     if d.cfg.timeout_secs < 15u64 { 15u64 } else { d.cfg.timeout_secs }
 }
 
-priv fn UsbDriver.probe_daemon_ipc(d: UsbDriver) -> str needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
-    if !d.uses_standard_binary() {
-        return "cli_fallback"
-    }
-    let .Some(sock) = d.resolved_socket() else {
-        return "cli_fallback"
-    }
-    match iosmux.driver.usb.daemon.call_daemon_rpc(sock, "ping", iosmux.core.json_obj([]), 500u64) {
-        .Ok { .. } => "connected",
-        .Unreachable | .Err { .. } => "cli_fallback",
-    }
-}
-
 priv fn UsbDriver.try_daemon_rpc_with_timeout(
     d: UsbDriver,
     method: str,
@@ -694,15 +681,44 @@ priv fn UsbDriver.build_status_health_report(
     }
 }
 
-priv fn UsbDriver.resolve_target_point_with_guard(
+priv fn UsbDriver.snapshot_ax_via_daemon(
     d: UsbDriver,
+) -> Option<Result<iosmux.core.AxSnapshot, iosmux.core.IosmuxError>> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let source = if d.cfg.prefer_zero_wda_ios27 {
+        iosmux.core.AxSource.CoreDeviceZeroWda
+    } else {
+        iosmux.core.AxSource.Wda
+    }
+    let sz = d.default_point_size()
+    let read_params = iosmux.core.json_obj([
+        ("app_only", std.json.Value.Bool { value: false }),
+        ("include_offscreen", std.json.Value.Bool { value: false }),
+        ("full", std.json.Value.Bool { value: false }),
+        ("raw", std.json.Value.Bool { value: false }),
+    ])
+    let .Some(res) = d.try_daemon_rpc("read", read_params) else {
+        return .None
+    }
+    match res {
+        .Ok(val) => {
+            let raw = val.encode()
+            let parsed: Result<iosmux.core.AxSnapshot, iosmux.core.IosmuxError> = try {
+                .Ok(iosmux.driver.usb.ax.parse_agent_iphone_ax(raw, source, sz.0, sz.1)?)
+            } catch {
+                e => .Err(e)
+            }
+            .Some(parsed)
+        }
+        .Err(e) => .Some(.Err(e)),
+    }
+}
+
+priv fn UsbDriver.resolve_target_point_in_snapshot(
+    d: UsbDriver,
+    snap: iosmux.core.AxSnapshot,
     target: iosmux.core.TapTarget,
     op_name: str,
-) -> (f32, f32) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    if target is .Point { x, y } {
-        return (x, y)
-    }
-    let snap = d.snapshot_ax()?
+) -> (f32, f32) fails { iosmux.core.IosmuxError } {
     let .Some(node) = snap.resolve_target(target) else {
         fail iosmux.core.IosmuxError.CommandFailed {
             cmd: "${d.cfg.id}:$op_name",
@@ -722,11 +738,24 @@ priv fn UsbDriver.resolve_target_point_with_guard(
     node.tap_point()
 }
 
-priv fn UsbDriver.tap_via_ax_with_occlusion_guard(
+priv fn UsbDriver.resolve_target_point_with_guard(
     d: UsbDriver,
     target: iosmux.core.TapTarget,
+    op_name: str,
+) -> (f32, f32) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if target is .Point { x, y } {
+        return (x, y)
+    }
+    let snap = d.snapshot_ax()?
+    d.resolve_target_point_in_snapshot(snap, target, op_name)?
+}
+
+priv fn UsbDriver.tap_via_ax_snapshot(
+    d: UsbDriver,
+    snap: iosmux.core.AxSnapshot,
+    target: iosmux.core.TapTarget,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    let pt = d.resolve_target_point_with_guard(target, "tap_target")?
+    let pt = d.resolve_target_point_in_snapshot(snap, target, "tap_target")?
     d.tap(pt.0, pt.1)?
 }
 
@@ -1246,26 +1275,18 @@ pub fn UsbDriver.terminate(
 pub fn UsbDriver.snapshot_ax(
     d: UsbDriver,
 ) -> iosmux.core.AxSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if d.snapshot_ax_via_daemon() is .Some(res) {
+        match res {
+            .Ok(snap) => return snap,
+            .Err(e) => fail e,
+        }
+    }
     let source = if d.cfg.prefer_zero_wda_ios27 {
         iosmux.core.AxSource.CoreDeviceZeroWda
     } else {
         iosmux.core.AxSource.Wda
     }
     let sz = d.default_point_size()
-    let read_params = iosmux.core.json_obj([
-        ("app_only", std.json.Value.Bool { value: false }),
-        ("include_offscreen", std.json.Value.Bool { value: false }),
-        ("full", std.json.Value.Bool { value: false }),
-        ("raw", std.json.Value.Bool { value: false }),
-    ])
-    if d.try_daemon_rpc("read", read_params) is .Some(res) {
-        let val = match res {
-            .Ok(v) => v,
-            .Err(e) => fail e,
-        }
-        let raw = val.encode()
-        return iosmux.driver.usb.ax.parse_agent_iphone_ax(raw, source, sz.0, sz.1)?
-    }
     let raw = d.run_cli_ro(["ax", "--max-elements", DEFAULT_AX_MAX_ELEMENTS])?
     iosmux.driver.usb.ax.parse_agent_iphone_ax(raw, source, sz.0, sz.1)?
 }
@@ -1538,8 +1559,16 @@ pub fn UsbDriver.tap_target(
     match target {
         .Point { x, y } => d.tap(x, y)?,
         .Ref { .. } | .Text { .. } => {
-            if d.probe_daemon_ipc() == "connected" {
-                d.tap_via_ax_with_occlusion_guard(target)?
+            // Fast-path: call daemon `read` directly without a redundant preceding `ping`
+            // RTT. `snapshot_ax_via_daemon()` returns `.None` only when the daemon socket is
+            // absent/unreachable (or a custom binary is configured), preserving CLI
+            // `tap --ref/--text` precedence when no daemon is running.
+            if d.snapshot_ax_via_daemon() is .Some(snap_res) {
+                let snap = match snap_res {
+                    .Ok(s) => s,
+                    .Err(e) => fail e,
+                }
+                d.tap_via_ax_snapshot(snap, target)?
                 return
             }
             let subcmd = iosmux.driver.usb.commands.build_tap_target_subcmd(target)
@@ -1553,7 +1582,8 @@ pub fn UsbDriver.tap_target(
             if ok {
                 return
             }
-            d.tap_via_ax_with_occlusion_guard(target)?
+            let snap = d.snapshot_ax()?
+            d.tap_via_ax_snapshot(snap, target)?
         }
     }
 }

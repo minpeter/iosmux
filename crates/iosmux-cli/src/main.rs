@@ -14,19 +14,28 @@ use iosmux_core::HostPhaseManager;
 use crate::cli::{Cli, Commands};
 use crate::drivers::load_config;
 
+const WORKER_THREADS_CURRENT_THREAD: usize = 1;
 const WORKER_THREADS_LIGHT: usize = 2;
 const WORKER_THREADS_SERVER: usize = 4;
 const MAX_BLOCKING_THREADS_LIGHT: usize = 16;
 const MAX_BLOCKING_THREADS_SERVER: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeFlavor {
+    CurrentThread,
+    MultiThread,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RuntimeProfile {
+    flavor: RuntimeFlavor,
     worker_cap: usize,
     max_blocking_threads: usize,
 }
 
-/// Select a right-sized Tokio worker pool per subcommand so long-lived stdio MCP
-/// servers and single-shot CLI commands do not spawn `num_cpus` idle OS threads.
+/// Select a right-sized Tokio runtime flavor & worker pool per subcommand so long-lived
+/// stdio MCP servers stay single-threaded (cutting idle OS thread / PSS overhead) while
+/// HTTP/UI/multi-device orchestration commands retain bounded multi-threaded pools.
 fn runtime_profile_for(cmd: &Commands) -> RuntimeProfile {
     match cmd {
         Commands::Ui { .. }
@@ -41,14 +50,22 @@ fn runtime_profile_for(cmd: &Commands) -> RuntimeProfile {
         | Commands::Dev(_)
         | Commands::Shrink(_)
         | Commands::Ecosystem => RuntimeProfile {
+            flavor: RuntimeFlavor::MultiThread,
             worker_cap: WORKER_THREADS_SERVER,
             max_blocking_threads: MAX_BLOCKING_THREADS_SERVER,
         },
         Commands::Mcp(args) if args.http.is_some() => RuntimeProfile {
+            flavor: RuntimeFlavor::MultiThread,
             worker_cap: WORKER_THREADS_SERVER,
             max_blocking_threads: MAX_BLOCKING_THREADS_SERVER,
         },
+        Commands::Mcp(_) => RuntimeProfile {
+            flavor: RuntimeFlavor::CurrentThread,
+            worker_cap: WORKER_THREADS_CURRENT_THREAD,
+            max_blocking_threads: MAX_BLOCKING_THREADS_LIGHT,
+        },
         _ => RuntimeProfile {
+            flavor: RuntimeFlavor::MultiThread,
             worker_cap: WORKER_THREADS_LIGHT,
             max_blocking_threads: MAX_BLOCKING_THREADS_LIGHT,
         },
@@ -67,6 +84,19 @@ fn resolve_worker_threads(
         return parsed;
     }
     default_cap.min(avail_cpus.max(1)).max(1)
+}
+
+fn resolve_runtime_plan(
+    profile: RuntimeProfile,
+    env_override: Option<&str>,
+    avail_cpus: usize,
+) -> (RuntimeFlavor, usize) {
+    let workers = resolve_worker_threads(profile.worker_cap, env_override, avail_cpus);
+    let flavor = match profile.flavor {
+        RuntimeFlavor::CurrentThread if workers == 1 => RuntimeFlavor::CurrentThread,
+        _ => RuntimeFlavor::MultiThread,
+    };
+    (flavor, workers)
 }
 
 fn main() -> Result<()> {
@@ -120,15 +150,22 @@ fn main() -> Result<()> {
         .map(|n| n.get())
         .unwrap_or(1);
     let env_workers = std::env::var("TOKIO_WORKER_THREADS").ok();
-    let worker_threads =
-        resolve_worker_threads(profile.worker_cap, env_workers.as_deref(), avail_cpus);
+    let (flavor, worker_threads) =
+        resolve_runtime_plan(profile, env_workers.as_deref(), avail_cpus);
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(worker_threads)
-        .max_blocking_threads(profile.max_blocking_threads)
-        .thread_keep_alive(Duration::from_secs(10))
-        .enable_all()
-        .build()?;
+    let rt = match flavor {
+        RuntimeFlavor::CurrentThread => tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(profile.max_blocking_threads)
+            .thread_keep_alive(Duration::from_secs(10))
+            .enable_all()
+            .build()?,
+        RuntimeFlavor::MultiThread => tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads)
+            .max_blocking_threads(profile.max_blocking_threads)
+            .thread_keep_alive(Duration::from_secs(10))
+            .enable_all()
+            .build()?,
+    };
 
     rt.block_on(run_async(cli))
 }
@@ -506,18 +543,33 @@ mod tests {
     #[test]
     fn runtime_profile_caps_worker_threads_by_subcommand_and_honors_env_override() {
         let stdio_mcp = Cli::try_parse_from(["iosmux", "mcp"]).unwrap();
+        let stdio_profile = runtime_profile_for(&stdio_mcp.command);
         assert_eq!(
-            runtime_profile_for(&stdio_mcp.command),
+            stdio_profile,
             RuntimeProfile {
-                worker_cap: WORKER_THREADS_LIGHT,
+                flavor: RuntimeFlavor::CurrentThread,
+                worker_cap: WORKER_THREADS_CURRENT_THREAD,
                 max_blocking_threads: MAX_BLOCKING_THREADS_LIGHT,
             }
+        );
+        assert_eq!(
+            resolve_runtime_plan(stdio_profile, None, 24),
+            (RuntimeFlavor::CurrentThread, 1)
+        );
+        assert_eq!(
+            resolve_runtime_plan(stdio_profile, Some("1"), 24),
+            (RuntimeFlavor::CurrentThread, 1)
+        );
+        assert_eq!(
+            resolve_runtime_plan(stdio_profile, Some("4"), 24),
+            (RuntimeFlavor::MultiThread, 4)
         );
 
         let http_mcp = Cli::try_parse_from(["iosmux", "mcp", "--http", "127.0.0.1:7788"]).unwrap();
         assert_eq!(
             runtime_profile_for(&http_mcp.command),
             RuntimeProfile {
+                flavor: RuntimeFlavor::MultiThread,
                 worker_cap: WORKER_THREADS_SERVER,
                 max_blocking_threads: MAX_BLOCKING_THREADS_SERVER,
             }
@@ -527,6 +579,7 @@ mod tests {
         assert_eq!(
             runtime_profile_for(&ui_cmd.command),
             RuntimeProfile {
+                flavor: RuntimeFlavor::MultiThread,
                 worker_cap: WORKER_THREADS_SERVER,
                 max_blocking_threads: MAX_BLOCKING_THREADS_SERVER,
             }

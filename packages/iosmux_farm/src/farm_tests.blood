@@ -1,0 +1,447 @@
+namespace iosmux.farm
+
+test "parses wda endpoint netmuxd go-ios maestro and reloc args" {
+    let c1 = WdaClient.from_endpoint("http://127.0.0.1:8100/")?
+    assert(c1.host == "127.0.0.1")
+    assert(c1.port == 8100u16)
+
+    let c2 = WdaClient.from_endpoint("100.64.0.42")?
+    assert(c2.host == "100.64.0.42")
+    assert(c2.port == 8100u16)
+
+    let args = netmuxd_command("0.0.0.0", 27015u16, true)
+    assert(args == ["--host", "0.0.0.0", "--port", "27015", "--disable-unix"])
+
+    assert(go_ios_tunnel_command(.None) == ["ios", "tunnel", "start"])
+    assert(
+        maestro_runner_args("./flows/smoke.yaml", .Some("UDID-9"), .Some("ios"))
+            == ["--platform", "ios", "--device", "UDID-9", "test", "./flows/smoke.yaml"]
+    )
+    assert(
+        reloc_url_scheme("start", .Some(37.5665), .Some(126.978))
+            == "reloc://start?lat=37.5665&lon=126.978"
+    )
+    assert(reloc_url_scheme("stop", .None, .None) == "reloc://stop")
+    assert(reloc_url_scheme("route", .None, .None) == "reloc://route")
+    assert(reloc_url_scheme("favorite", .None, .None) == "reloc://favorite")
+}
+
+test "rejects invalid usbip busids and wda endpoints" {
+    validate_busid("1-2.3")?
+
+    let bad_busid = try {
+        validate_busid("1-2; rm -rf /")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_busid)
+
+    let bad_port = try {
+        let _ = WdaClient.from_endpoint("http://127.0.0.1:99999/")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_port)
+
+    let empty_host = try {
+        let _ = WdaClient.from_endpoint("http://:8100/")?
+        false
+    } catch {
+        _ => true
+    }
+    assert(empty_host)
+}
+
+test "pmd3 tunneld federated builder and validation" {
+    let upstreams: Vec<str> = [
+        "http://100.64.0.10:49151",
+        "https://lab-mac.ts.net:49151",
+    ]
+    let cmd = pmd3_tunneld_federated_command("0.0.0.0", 49151u16, upstreams)?
+    assert(
+        cmd == [
+            "pymobiledevice3",
+            "remote",
+            "tunneld",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "49151",
+            "--upstream",
+            "http://100.64.0.10:49151",
+            "--upstream",
+            "https://lab-mac.ts.net:49151",
+        ]
+    )
+
+    let standalone = pmd3_tunneld_federated_command("127.0.0.1", 49151u16, [])?
+    assert(
+        standalone == [
+            "pymobiledevice3",
+            "remote",
+            "tunneld",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "49151",
+        ]
+    )
+
+    let bad_empty_host = try { let _ = pmd3_tunneld_federated_command("", 49151u16, [])?; false } catch { _ => true }
+    assert(bad_empty_host)
+    let bad_flag_host = try { let _ = pmd3_tunneld_federated_command("--evil", 49151u16, [])?; false } catch { _ => true }
+    assert(bad_flag_host)
+    let bad_zero_port = try { let _ = pmd3_tunneld_federated_command("127.0.0.1", 0u16, [])?; false } catch { _ => true }
+    assert(bad_zero_port)
+    let bad_upstream_cmd = try { let _ = pmd3_tunneld_federated_command("127.0.0.1", 49151u16, ["http://lab-1:49151; rm -rf /"])?; false } catch { _ => true }
+    assert(bad_upstream_cmd)
+    let bad_upstream_flag = try { let _ = pmd3_tunneld_federated_command("127.0.0.1", 49151u16, ["--flag"])?; false } catch { _ => true }
+    assert(bad_upstream_flag)
+}
+
+test "pmd3 mount ddi and remotepairing host builders" {
+    assert(
+        pmd3_mount_ddi_with_options(.Some("00008140-001234567890ABCD"), true)?
+            == [
+                "pymobiledevice3",
+                "mounter",
+                "auto-mount",
+                "--udid",
+                "00008140-001234567890ABCD",
+                "--replace",
+            ]
+    )
+    assert(
+        pmd3_mount_ddi_with_options(.None, false)?
+            == ["pymobiledevice3", "mounter", "auto-mount"]
+    )
+    assert(
+        pmd3_mount_ddi_with_options(.Some("   "), true)?
+            == ["pymobiledevice3", "mounter", "auto-mount", "--replace"]
+    )
+    let bad_udid_flag = try { let _ = pmd3_mount_ddi_with_options(.Some("--bad-udid"), true)?; false } catch { _ => true }
+    assert(bad_udid_flag)
+    let bad_udid_semi = try { let _ = pmd3_mount_ddi_with_options(.Some("abc;whoami"), false)?; false } catch { _ => true }
+    assert(bad_udid_semi)
+
+    assert(
+        pmd3_remotepairing_host_args("100.64.0.22:49151")?
+            == ["--remotepairing-host", "100.64.0.22:49151"]
+    )
+    assert(
+        pmd3_remotepairing_host_args("100.64.0.22")?
+            == ["--remotepairing-host", "100.64.0.22"]
+    )
+    assert(
+        pmd3_remotepairing_host_args("[fd7a:115c:a1e0::1]:49151")?
+            == ["--remotepairing-host", "[fd7a:115c:a1e0::1]:49151"]
+    )
+    assert(
+        pmd3_remotepairing_host_args("[::1]")?
+            == ["--remotepairing-host", "[::1]"]
+    )
+    let bad_rp_empty = try { let _ = pmd3_remotepairing_host_args("")?; false } catch { _ => true }
+    assert(bad_rp_empty)
+    let bad_rp_flag = try { let _ = pmd3_remotepairing_host_args("-evil")?; false } catch { _ => true }
+    assert(bad_rp_flag)
+    let bad_rp_zero = try { let _ = pmd3_remotepairing_host_args("100.64.0.22:0")?; false } catch { _ => true }
+    assert(bad_rp_zero)
+    let bad_rp_overflow = try { let _ = pmd3_remotepairing_host_args("100.64.0.22:99999")?; false } catch { _ => true }
+    assert(bad_rp_overflow)
+    let bad_rp_semi = try { let _ = pmd3_remotepairing_host_args("100.64.0.22; id")?; false } catch { _ => true }
+    assert(bad_rp_semi)
+}
+
+test "pmd3 screen record cleanup thermal standby and cdp" {
+    let rec = pmd3_screen_record_command(
+        .Some("UDID-1"),
+        "/tmp/my recording.mp4",
+        .Some(15u64),
+        .Some("h264"),
+    )?
+    assert(
+        rec == [
+            "pymobiledevice3",
+            "developer",
+            "core-device",
+            "screen-capture",
+            "record",
+            "/tmp/my recording.mp4",
+            "--udid",
+            "UDID-1",
+            "--duration",
+            "15",
+            "--codec",
+            "h264",
+        ]
+    )
+    // Shell-safe quoting preserves spaces without splitting or injection
+    let quoted = format_shell_command(rec)
+    assert(quoted.contains("'/tmp/my recording.mp4'"))
+
+    let bad_rec_empty = try { let _ = pmd3_screen_record_command(.None, "", .None, .None)?; false } catch { _ => true }
+    assert(bad_rec_empty)
+    let bad_rec_flag = try { let _ = pmd3_screen_record_command(.None, "-out.mp4", .None, .None)?; false } catch { _ => true }
+    assert(bad_rec_flag)
+    let bad_rec_dur = try { let _ = pmd3_screen_record_command(.None, "out.mp4", .Some(0u64), .None)?; false } catch { _ => true }
+    assert(bad_rec_dur)
+    let bad_rec_codec = try { let _ = pmd3_screen_record_command(.None, "out.mp4", .None, .Some("h264;id"))?; false } catch { _ => true }
+    assert(bad_rec_codec)
+
+    assert(
+        pmd3_cleanup_screen_record_command(.Some("UDID-1"))?
+            == [
+                "pymobiledevice3",
+                "developer",
+                "dvt",
+                "pkill",
+                "--udid",
+                "UDID-1",
+                "dtscreencaptured",
+            ]
+    )
+    assert(
+        pmd3_cleanup_screen_record_command(.None)?
+            == [
+                "pymobiledevice3",
+                "developer",
+                "dvt",
+                "pkill",
+                "dtscreencaptured",
+            ]
+    )
+
+    let thermal = pmd3_thermal_standby_commands(.Some("UDID-2"))?
+    assert(
+        thermal.battery_temperature == [
+            "pymobiledevice3",
+            "diagnostics",
+            "battery",
+            "single",
+            "--udid",
+            "UDID-2",
+        ]
+    )
+    assert(
+        thermal.battery_monitor == [
+            "pymobiledevice3",
+            "diagnostics",
+            "battery",
+            "monitor",
+            "--udid",
+            "UDID-2",
+        ]
+    )
+    assert(
+        thermal.monitor_standby_state == [
+            "pymobiledevice3",
+            "developer",
+            "core-device",
+            "monitor-standby-state",
+            "--udid",
+            "UDID-2",
+        ]
+    )
+
+    let cdp = pmd3_webinspector_cdp_command(.Some("UDID-2"), .Some("127.0.0.1"), .Some(9222u16))?
+    assert(
+        cdp == [
+            "pymobiledevice3",
+            "webinspector",
+            "cdp",
+            "--udid",
+            "UDID-2",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "9222",
+        ]
+    )
+    let bad_cdp_port = try { let _ = pmd3_webinspector_cdp_command(.None, .None, .Some(0u16))?; false } catch { _ => true }
+    assert(bad_cdp_port)
+    let bad_cdp_host = try { let _ = pmd3_webinspector_cdp_command(.None, .Some("--bad"), .None)?; false } catch { _ => true }
+    assert(bad_cdp_host)
+}
+
+test "virtual gps prioritizes dvt and geoport over discontinued reloc" {
+    let backends = virtual_gps_backends()
+    assert(backends[0u64].backend == .AgentIphoneEnvSim)
+    assert(backends[1u64].backend == .GoIosSetLocation)
+    assert(backends[2u64].backend == .Pmd3SimulateLocation)
+    assert(backends[3u64].backend == .GeoPort)
+    assert(backends[4u64].backend == .Reloc)
+    assert(backends[3u64].active)
+    assert(!backends[4u64].active)
+    assert(iosmux.core.ascii_lower(backends[4u64].diagnostic).contains("discontinued"))
+    assert(backends[4u64].diagnostic.contains("27.4"))
+    assert(iosmux.core.ascii_lower(virtual_gps_diagnostic(.Reloc)).contains("27.4"))
+
+    assert(
+        geoport_url_scheme("set", .Some(37.5665), .Some(126.978))?
+            == "geoport://set?lat=37.5665&lon=126.978"
+    )
+    assert(geoport_url_scheme("stop", .None, .None)? == "geoport://stop")
+    assert(geoport_url_scheme("clear", .None, .None)? == "geoport://stop")
+    assert(geoport_url_scheme("route", .None, .None)? == "geoport://route")
+    let bad_gp_lat = try { let _ = geoport_url_scheme("set", .Some(95.0), .Some(0.0))?; false } catch { _ => true }
+    assert(bad_gp_lat)
+    let bad_gp_missing_lon = try { let _ = geoport_url_scheme("set", .Some(37.0), .None)?; false } catch { _ => true }
+    assert(bad_gp_missing_lon)
+    let bad_gp_action = try { let _ = geoport_url_scheme("unknown-op", .None, .None)?; false } catch { _ => true }
+    assert(bad_gp_action)
+
+    // Negative latitude/longitude must be preceded by `--` so click does not parse them as flags
+    assert(
+        pmd3_simulate_location_command(.Some("UDID-9"), -33.8688, -151.2093)?
+            == [
+                "pymobiledevice3",
+                "developer",
+                "dvt",
+                "simulate-location",
+                "set",
+                "--udid",
+                "UDID-9",
+                "--",
+                "-33.8688",
+                "-151.2093",
+            ]
+    )
+    let nan_f64 = 0.0 / 0.0
+    let bad_sim_nan = try { let _ = pmd3_simulate_location_command(.None, nan_f64, 0.0)?; false } catch { _ => true }
+    assert(bad_sim_nan)
+    let bad_sim_lon = try { let _ = pmd3_simulate_location_command(.None, 0.0, 181.0)?; false } catch { _ => true }
+    assert(bad_sim_lon)
+    assert(
+        pmd3_clear_location_command(.Some("UDID-9"))?
+            == [
+                "pymobiledevice3",
+                "developer",
+                "dvt",
+                "simulate-location",
+                "clear",
+                "--udid",
+                "UDID-9",
+            ]
+    )
+}
+
+test "maestro runner command with env places global flags before test and validates" {
+    let env: Vec<(str, str)> = [
+        ("API_URL", "https://staging.example.com/v1?a=1&b=2"),
+        ("FEATURE_FLAGS", "alpha,beta=true"),
+    ]
+    let cmd = maestro_runner_command_with_env(
+        .None,
+        "./flows/login smoke.yaml",
+        .Some("UDID-9"),
+        .Some("ios"),
+        env,
+    )?
+    assert(
+        cmd == [
+            "maestro-runner",
+            "--platform",
+            "ios",
+            "--device",
+            "UDID-9",
+            "--launch-env",
+            "API_URL=https://staging.example.com/v1?a=1&b=2",
+            "--launch-env",
+            "FEATURE_FLAGS=alpha,beta=true",
+            "test",
+            "./flows/login smoke.yaml",
+        ]
+    )
+
+    let quoted = format_shell_command(cmd)
+    assert(quoted.contains("'API_URL=https://staging.example.com/v1?a=1&b=2'"))
+    assert(quoted.contains("'./flows/login smoke.yaml'"))
+
+    let bad_env_dash = try {
+        let _ = maestro_runner_command_with_env(.None, "./flow.yaml", .None, .None, [("BAD-NAME", "1")])?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_env_dash)
+
+    let bad_env_digit = try {
+        let _ = maestro_runner_command_with_env(.None, "./flow.yaml", .None, .None, [("1STARTS_DIGIT", "1")])?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_env_digit)
+
+    let bad_env_newline = try {
+        let _ = maestro_runner_command_with_env(.None, "./flow.yaml", .None, .None, [("OK", "line1\nline2")])?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_env_newline)
+
+    let bad_flow_flag = try {
+        let _ = maestro_runner_command_with_env(.None, "--evil", .None, .None, [])?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_flow_flag)
+}
+
+test "wda client round trips status tap and screenshot" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let td = std.r#test.TempDir.with_prefix("iosmux-farm-wda-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let port_file = td.join("port.txt")?
+        let out_png = td.join("shot.png")?
+
+        let png_bytes: Vec<u8> = [
+            0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+            0x44u8, 0x45u8, 0x4du8, 0x4fu8,
+        ]
+        let png_b64 = iosmux.core.base64.encode(png_bytes.view_of())
+
+        let py_script = "import http.server, json, sys\nport_path, b64 = sys.argv[1], sys.argv[2]\nclass H(http.server.BaseHTTPRequestHandler):\n    def log_message(self, *a): pass\n    def _send(self, obj):\n        raw = json.dumps(obj).encode()\n        self.send_response(200)\n        self.send_header('Content-Type', 'application/json')\n        self.send_header('Content-Length', str(len(raw)))\n        self.end_headers()\n        self.wfile.write(raw)\n    def do_GET(self):\n        if self.path == '/status': self._send({'sessionId': 'sess-1', 'value': {'ready': True}})\n        elif self.path == '/screenshot': self._send({'value': b64})\n        else: self._send({'value': None})\n    def do_POST(self):\n        n = int(self.headers.get('Content-Length', '0'))\n        if n > 0: self.rfile.read(n)\n        self._send({'value': None})\nsrv = http.server.HTTPServer(('127.0.0.1', 0), H)\nwith open(port_path, 'w') as f: f.write(str(srv.server_address[1]))\nfor _ in range(4): srv.handle_request()\n"
+
+        let pid = iosmux.sys.spawn_background(
+            ["python3", "-c", py_script, port_file.clone(), png_b64],
+            ".",
+            "/dev/null",
+            "/dev/null",
+        )
+        assert(pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(pid, iosmux.sys.SIGTERM) }
+
+        let port_str: str = ""
+        for _ in 0u64..60u64 {
+            if std.sys.Fs.exists(port_file) ?? false {
+                let raw = try { std.sys.Fs.read_text(port_file)? } catch {
+                    std.sys.IoError { .. } => ""
+                    std.Malformed { .. } => ""
+                }
+                let trimmed = raw.trim()
+                if !trimmed.is_empty() {
+                    port_str = trimmed
+                    break
+                }
+            }
+            iosmux.sys.sleep_ms(50u64)
+        }
+        assert(!port_str.is_empty())
+        let port = std.num.parse_u64(port_str)?.to_u16()
+
+        let client = WdaClient.new("127.0.0.1", port)
+        let st = client.status()?
+        assert(iosmux.core.json_get_str(st, "sessionId") == .Some("sess-1"))
+
+        let tap = client.tap(120.0f32, 240.0f32)?
+        assert(tap.get_view("value") is .Some(_))
+
+        let written = client.screenshot_png(out_png)?
+        assert(written == 12u64)
+    }
+}

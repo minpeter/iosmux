@@ -1,4 +1,6 @@
 /target
+.blood/
+target-blood/
 **/*.rs.bk
 *.swp
 .DS_Store

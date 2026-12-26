@@ -1,0 +1,25 @@
+/// `iosmux_mcp`: Model Context Protocol (MCP) server over stdio JSON-RPC 2.0 and
+/// Streamable HTTP transport (49 full tools / 15 agent core tools, schema validator,
+/// session registry, prompts, resources, trajectory recording).
+Package {
+    name: "iosmux_mcp"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "iosmux_sys", caps: [.Fs, .Net, .Process, .Env, .Clock, .Random], allow_ffi: true }
+        Dep { name: "iosmux_core", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_host", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_farm", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_qa", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_driver_sim", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_driver_x86sim", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_driver_usb", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_driver_vphone", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_driver_fleet", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_drivers", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

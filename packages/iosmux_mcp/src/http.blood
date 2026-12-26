@@ -1,0 +1,2105 @@
+namespace iosmux.mcp
+
+/// Maximum HTTP request body size for `/mcp` (4 MiB).
+pub const MAX_HTTP_BODY_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+/// Maximum raw HTTP request head (request line + headers) size (64 KiB).
+pub const MAX_HTTP_HEADER_BYTES: u64 = 64u64 * 1024u64
+
+/// Maximum number of HTTP headers accepted per request.
+pub const MAX_HTTP_HEADERS: u64 = 128u64
+
+/// Canonical MCP Streamable HTTP session header name.
+pub const HEADER_SESSION_ID: str = "Mcp-Session-Id"
+
+/// Canonical MCP Streamable HTTP protocol version header name (`2026-07-28`).
+pub const HEADER_PROTOCOL_VERSION: str = "Mcp-Protocol-Version"
+
+/// Default HTTP session idle timeout (seconds).
+pub const DEFAULT_SESSION_IDLE_TIMEOUT_SECS: u64 = 1800u64
+
+/// Configuration options for the MCP Streamable HTTP server (`iosmux mcp --http`).
+pub struct HttpMcpOptions {
+    pub bind: str = "127.0.0.1:8931",
+    pub bearer_token: Option<str> = .None,
+    pub allow_insecure_remote: bool = false,
+    pub session_idle_timeout_secs: u64 = 1800u64,
+}
+
+/// Structured HTTP response produced by `handle_http_request` and serialized onto the wire.
+pub struct HttpMcpResponse {
+    pub status: u16,
+    pub reason: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+pub fn HttpMcpResponse.header_value(r: HttpMcpResponse, name: str) -> Option<str> {
+    for h in r.headers {
+        if iosmux.core.eq_ignore_ascii_case(h.0, name) {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn HttpMcpResponse.body_str(r: HttpMcpResponse) -> str {
+    let b = std.bytes.Bytes.with_capacity(r.body.len())
+    let bs: [u8] = r.body
+    b.push_bytes(bs)
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn HttpMcpResponse.encode_wire(r: HttpMcpResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64 + r.body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(r.status.to_u64())
+    out.push_str(" ")
+    out.push_str(r.reason)
+    out.push_str("\r\n")
+
+    let has_cache_ctrl = false
+    let has_nosniff = false
+    let has_conn = false
+    let has_content_len = false
+
+    for h in r.headers {
+        if iosmux.core.eq_ignore_ascii_case(h.0, "cache-control") { has_cache_ctrl = true }
+        if iosmux.core.eq_ignore_ascii_case(h.0, "x-content-type-options") { has_nosniff = true }
+        if iosmux.core.eq_ignore_ascii_case(h.0, "connection") { has_conn = true }
+        if iosmux.core.eq_ignore_ascii_case(h.0, "content-length") { has_content_len = true }
+        out.push_str(h.0)
+        out.push_str(": ")
+        out.push_str(h.1)
+        out.push_str("\r\n")
+    }
+
+    if !has_content_len && r.status != 204u16 {
+        out.push_str("Content-Length: ")
+        out.push_u64(r.body.len())
+        out.push_str("\r\n")
+    }
+    if !has_cache_ctrl {
+        out.push_str("Cache-Control: no-store\r\n")
+    }
+    if !has_nosniff {
+        out.push_str("X-Content-Type-Options: nosniff\r\n")
+    }
+    if !has_conn {
+        out.push_str("Connection: close\r\n")
+    }
+    out.push_str("\r\n")
+    let bs: [u8] = r.body
+    out.push_bytes(bs)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_raw_json_response(
+    status: u16,
+    reason: str,
+    encoded: str,
+    extra_headers: Vec<(str, str)>,
+) -> HttpMcpResponse {
+    let body: Vec<u8> = Vec.with_capacity<u8>(encoded.len())
+    body.push_str(encoded)
+    let hdrs: Vec<(str, str)> = [("Content-Type", "application/json")]
+    for h in extra_headers {
+        hdrs.push((h.0.clone(), h.1.clone()))
+    }
+    HttpMcpResponse {
+        status,
+        reason: reason.clone(),
+        headers: move hdrs,
+        body: move body,
+    }
+}
+
+priv fn make_json_response(
+    status: u16,
+    reason: str,
+    val: std.json.Value,
+    extra_headers: Vec<(str, str)>,
+) -> HttpMcpResponse {
+    make_raw_json_response(status, reason, val.encode(), extra_headers)
+}
+
+priv fn make_error_response(
+    status: u16,
+    reason: str,
+    msg: str,
+    extra_headers: Vec<(str, str)>,
+) -> HttpMcpResponse {
+    let b = std.json.object()
+    b.push("error", iosmux.core.json_str(msg))
+    make_json_response(status, reason, b.finish(), extra_headers)
+}
+
+priv fn make_empty_response(
+    status: u16,
+    reason: str,
+    extra_headers: Vec<(str, str)>,
+) -> HttpMcpResponse {
+    HttpMcpResponse {
+        status,
+        reason: reason.clone(),
+        headers: extra_headers.clone(),
+        body: [],
+    }
+}
+
+// =============================================================================
+// Bind address parsing & non-loopback fail-closed validation
+// =============================================================================
+
+/// Parse an HTTP bind specification (`127.0.0.1:8931`, `localhost:8931`, `[::1]:8931`, `0.0.0.0:8931`)
+/// into `(SocketAddr, is_loopback)`.
+pub fn parse_bind_addr(bind: str) -> (std.sys.SocketAddr, bool) fails { iosmux.core.IosmuxError } {
+    let trimmed = bind.trim()
+    if trimmed.is_empty() {
+        fail iosmux.core.IosmuxError.Config { msg: "HTTP bind address must not be empty" }
+    }
+
+    let host: str = ""
+    let port_str: str = ""
+
+    if iosmux.core.strip_prefix_str(trimmed, "[") is .Some(rest) {
+        let .Some(pair) = iosmux.core.split_once_str(rest, "]:") else {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid IPv6 bind address `$trimmed` (expected `[addr]:port`)",
+            }
+        }
+        host = pair.0
+        port_str = pair.1
+    } else {
+        let .Some(pair) = iosmux.core.rsplit_once_byte(trimmed, 58u8) else {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid HTTP bind address `$trimmed` (expected `host:port`)",
+            }
+        }
+        host = pair.0
+        port_str = pair.1
+    }
+
+    let port_u64 = try { std.num.parse_u64(port_str)? } catch {
+        _ => fail iosmux.core.IosmuxError.Config {
+            msg: "invalid port in HTTP bind address `$trimmed`",
+        }
+    }
+    if port_u64 > 65535u64 {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "port out of range in HTTP bind address `$trimmed`",
+        }
+    }
+    let port = port_u64.to_u16()
+    let is_loopback = iosmux.core.http_util.is_loopback_host(host)
+
+    let eff_host = if iosmux.core.eq_ignore_ascii_case(host, "localhost") {
+        "127.0.0.1"
+    } else {
+        host.clone()
+    }
+
+    let v4_opt: Option<std.sys.SocketAddr> = try {
+        let ip4 = std.sys.Ipv4Addr.parse(eff_host)?
+        .Some(std.sys.SocketAddr.V4 { ip: ip4, port })
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if v4_opt is .Some(addr) {
+        return (addr, is_loopback)
+    }
+
+    let v6_opt: Option<std.sys.SocketAddr> = try {
+        let ip6 = std.sys.Ipv6Addr.parse(eff_host)?
+        .Some(std.sys.SocketAddr.V6 { ip: ip6, port })
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if v6_opt is .Some(addr) {
+        return (addr, is_loopback)
+    }
+
+    fail iosmux.core.IosmuxError.Config {
+        msg: "cannot resolve HTTP bind host `$host` (use an IP literal or `localhost`)",
+    }
+}
+
+/// Fail-closed validation for HTTP MCP server bind configuration:
+/// refuses non-loopback binds unless a non-empty `bearer_token` or `allow_insecure_remote` is set.
+pub fn validate_http_bind(opts: HttpMcpOptions) -> (std.sys.SocketAddr, bool) fails { iosmux.core.IosmuxError } {
+    let (addr, is_loopback) = parse_bind_addr(opts.bind)?
+    let has_token = match opts.bearer_token {
+        .Some(t) => !t.trim().is_empty(),
+        .None => false,
+    }
+    if !is_loopback && !has_token && !opts.allow_insecure_remote {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "refusing to bind MCP HTTP server to non-loopback address `${opts.bind}` without `--token` (`IOSMUX_MCP_TOKEN`) or `--allow-insecure-remote`",
+        }
+    }
+    (addr, is_loopback)
+}
+
+// =============================================================================
+// Pure, deterministic HTTP request handler (directly unit-testable)
+// =============================================================================
+
+priv fn load_allowed_hosts_from_env() -> Vec<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("IOSMUX_MCP_ALLOWED_HOSTS") else { return [] }
+    let parts = raw.split(",")
+    iosmux.core.http_util.normalize_allowed_hosts(parts)
+}
+
+priv fn evict_idle_http_sessions(
+    mut srv: McpServer,
+    idle_timeout_secs: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    if idle_timeout_secs == 0u64 { return }
+    let timeout_ns = idle_timeout_secs * 1_000_000_000u64
+    let expired_ids = srv.sessions.collect_idle_evictable_sessions(timeout_ns)
+    for sid in expired_ids {
+        let _ = srv.release_session(sid)
+    }
+}
+
+priv fn is_json_content_type(ct_raw: str) -> bool {
+    let media = match iosmux.core.split_once_str(ct_raw, ";") {
+        .Some(pair) => pair.0.trim(),
+        .None => ct_raw.trim(),
+    }
+    iosmux.core.eq_ignore_ascii_case(media, "application/json")
+}
+
+priv fn has_mismatched_body_session_override(req: std.json.Value, expected_sid: str) -> bool {
+    let .Some(params) = json_get_val(req, "params") else { return false }
+    if json_get_str(params, "_session_id") is .Some(s) {
+        if s.trim() != expected_sid { return true }
+    }
+    if json_get_val(params, "_meta") is .Some(meta) {
+        if json_get_str(meta, "session_id") is .Some(s) {
+            if s.trim() != expected_sid { return true }
+        }
+    }
+    if json_get_val(params, "arguments") is .Some(args) {
+        if json_get_str(args, "_session_id") is .Some(s) {
+            if s.trim() != expected_sid { return true }
+        }
+    }
+    false
+}
+
+priv fn is_valid_initialize_request_shape(req: std.json.Value) -> bool {
+    let jrpc_ok = match json_get_str(req, "jsonrpc") {
+        .Some(v) => v == "2.0",
+        .None => false,
+    }
+    if !jrpc_ok { return false }
+    match json_get_val(req, "id") {
+        .Some(id) => match id {
+            .Str { .. } | .Number { .. } => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn strip_query_string(path: str) -> str {
+    match iosmux.core.split_once_str(path, "?") {
+        .Some(pair) => pair.0,
+        .None => path.clone(),
+    }
+}
+
+/// Pure, deterministic HTTP handler for `/health` and Streamable HTTP `/mcp`.
+/// Enforces Host (DNS-rebinding), Origin (CSRF), bearer token auth, body size (413),
+/// Content-Type (415), session lifecycle (200/202/204/400/404/405/503), and cross-session guards.
+pub fn handle_http_request(
+    mut srv: McpServer,
+    opts: HttpMcpOptions,
+    method: str,
+    path: str,
+    headers: Map<str, str>,
+    body: [u8],
+) -> HttpMcpResponse needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    // Normalize header keys to lowercase for case-insensitive RFC 9110 matching.
+    let hdrs: Map<str, str> = Map.new<str, str>()
+    for kv in headers.entries() {
+        hdrs.insert(iosmux.core.ascii_lower(kv.0.trim()), kv.1.trim())
+    }
+
+    let loopback_bind = try {
+        let parsed = parse_bind_addr(opts.bind)?
+        parsed.1
+    } catch {
+        _ => iosmux.core.http_util.is_loopback_host(opts.bind)
+    }
+
+    let allowed_hosts = load_allowed_hosts_from_env()
+
+    // 1. Host header DNS-rebinding defense (required and allowlisted on loopback binds).
+    let host_opt: Option<str> = match hdrs.lookup("host") {
+        .Some(h) if !h.is_empty() => .Some(h),
+        _ => .None,
+    }
+    if loopback_bind {
+        let .Some(hval) = host_opt else {
+            return make_error_response(400u16, "Bad Request", "missing Host header", [])
+        }
+        if !iosmux.core.http_util.is_allowed_host_header_with_allowlist(hval, loopback_bind, allowed_hosts) {
+            return make_error_response(403u16, "Forbidden", "forbidden Host header", [])
+        }
+    } else if host_opt is .Some(hval) {
+        if !iosmux.core.http_util.is_allowed_host_header_with_allowlist(hval, loopback_bind, allowed_hosts) {
+            return make_error_response(403u16, "Forbidden", "forbidden Host header", [])
+        }
+    }
+
+    // 2. Origin header CSRF defense.
+    if hdrs.get_view("origin") is .Some(origin) {
+        if !iosmux.core.http_util.is_allowed_origin_with_allowlist(origin, host_opt, loopback_bind, allowed_hosts) {
+            return make_error_response(403u16, "Forbidden", "forbidden Origin header", [])
+        }
+    }
+
+    // 3. Payload size guard (4 MiB ceiling).
+    if body.len > MAX_HTTP_BODY_BYTES {
+        return make_error_response(413u16, "Payload Too Large", "request body exceeds 4 MiB limit", [])
+    }
+
+    let clean_path = strip_query_string(path)
+    let meth = iosmux.core.ascii_lower(method.trim())
+
+    // 4. `/health` and `/healthz` liveness endpoints (unauthenticated so local probes work cleanly).
+    if clean_path == "/health" || clean_path == "/healthz" {
+        if meth != "get" {
+            return make_error_response(405u16, "Method Not Allowed", "method not allowed; use GET", [("Allow", "GET")])
+        }
+        let b = std.json.object()
+        b.push("ok", std.json.Value.Bool { value: true })
+        b.push("service", iosmux.core.json_str("iosmux-mcp"))
+        b.push("version", iosmux.core.json_str(MCP_SERVER_VERSION))
+        let count_s: str = ""
+        std.text.push_u64(mut count_s, srv.sessions.active_session_count())
+        b.push("active_sessions", std.json.Value.Number { value: std.json.Number { text: count_s } })
+        return make_json_response(200u16, "OK", b.finish(), [])
+    }
+
+    // 5. Only `/mcp` is served beyond `/health`.
+    if clean_path != "/mcp" {
+        return make_error_response(404u16, "Not Found", "not found", [])
+    }
+
+    // 6. Idle session eviction sweep.
+    evict_idle_http_sessions(mut srv, opts.session_idle_timeout_secs)
+
+    // 7. Constant-time Bearer token auth when configured.
+    if opts.bearer_token is .Some(tok) {
+        let trimmed_tok = tok.trim()
+        if !trimmed_tok.is_empty() && !iosmux.core.http_util.check_bearer_auth(hdrs, trimmed_tok) {
+            return make_error_response(
+                401u16,
+                "Unauthorized",
+                "unauthorized",
+                [("WWW-Authenticate", "Bearer")],
+            )
+        }
+    }
+
+    // 8. DELETE /mcp -> explicit session teardown & lease release.
+    if meth == "delete" {
+        let raw_sid = match hdrs.lookup("mcp-session-id") {
+            .Some(s) if !s.is_empty() => s,
+            _ => return make_error_response(400u16, "Bad Request", "missing Mcp-Session-Id header", []),
+        }
+        let .Some(sid) = iosmux.mcp.session.sanitize_session_id(raw_sid) else {
+            return make_error_response(400u16, "Bad Request", "invalid Mcp-Session-Id header", [])
+        }
+        if !srv.sessions.has_session(sid) {
+            return make_error_response(404u16, "Not Found", "unknown or expired MCP session", [])
+        }
+        let _ = srv.release_session(sid)
+        return make_empty_response(204u16, "No Content", [])
+    }
+
+    // 9. Only POST and DELETE are supported on `/mcp`.
+    if meth != "post" {
+        return make_error_response(
+            405u16,
+            "Method Not Allowed",
+            "method not allowed; use POST or DELETE",
+            [("Allow", "POST, DELETE")],
+        )
+    }
+
+    // 10. Content-Type validation on POST `/mcp`.
+    if hdrs.get_view("content-type") is .Some(ct) {
+        if !ct.is_empty() && !is_json_content_type(ct) {
+            return make_error_response(
+                415u16,
+                "Unsupported Media Type",
+                "Content-Type must be application/json",
+                [],
+            )
+        }
+    }
+
+    // 11. Parse JSON-RPC body.
+    let body_buf = std.bytes.Bytes.with_capacity(body.len)
+    body_buf.push_bytes(body)
+    let body_text = try { body_buf.to_str()? } catch {
+        std.Malformed { .. } => {
+            let err = jsonrpc_error_response(std.json.Value.Null, -32700i64, "Parse error: body is not valid UTF-8")
+            return make_json_response(400u16, "Bad Request", err, [])
+        }
+    }
+    let .Some(req) = iosmux.core.json_parse_opt(body_text) else {
+        let err = jsonrpc_error_response(std.json.Value.Null, -32700i64, "Parse error: invalid JSON")
+        return make_json_response(400u16, "Bad Request", err, [])
+    }
+    if !req.is_object() {
+        let err = jsonrpc_error_response(std.json.Value.Null, -32600i64, "Invalid Request: expected JSON object")
+        return make_json_response(400u16, "Bad Request", err, [])
+    }
+
+    let req_method = match json_get_str(req, "method") {
+        .Some(m) => m,
+        .None => "",
+    }
+    let hdr_sid_opt: Option<str> = match hdrs.lookup("mcp-session-id") {
+        .Some(s) if !s.is_empty() => .Some(s),
+        _ => .None,
+    }
+    let header_proto: Option<str> = match hdrs.lookup("mcp-protocol-version") {
+        .Some(s) if !s.is_empty() => .Some(s),
+        _ => .None,
+    }
+
+    // 12a. Zero-handshake `server/discover` requires no session and mints no `Mcp-Session-Id`.
+    if req_method == "server/discover" {
+        let (ok, resp) = srv.handle_discover_request(req)
+        return if ok {
+            make_json_response(200u16, "OK", resp, [])
+        } else {
+            make_json_response(400u16, "Bad Request", resp, [])
+        }
+    }
+
+    // 12b. `initialize` mints a fresh CSPRNG `Mcp-Session-Id`.
+    if req_method == "initialize" {
+        if hdr_sid_opt is .Some(_) {
+            return make_error_response(
+                400u16,
+                "Bad Request",
+                "initialize request must not include Mcp-Session-Id header",
+                [],
+            )
+        }
+        if !is_valid_initialize_request_shape(req) {
+            let err = jsonrpc_error_response(
+                std.json.Value.Null,
+                -32600i64,
+                "Invalid Request: initialize requires jsonrpc \"2.0\" and string/number id",
+            )
+            return make_json_response(400u16, "Bad Request", err, [])
+        }
+        let .Some(new_sid) = srv.sessions.try_create_http_session(iosmux.mcp.session.MAX_SESSIONS) else {
+            return make_error_response(503u16, "Service Unavailable", "too many active MCP sessions", [])
+        }
+        let resp_opt = srv.handle_jsonrpc_value_with_protocol(new_sid, req, header_proto)
+        match resp_opt {
+            .Some(resp_val) => make_json_response(
+                200u16,
+                "OK",
+                resp_val,
+                [(HEADER_SESSION_ID, new_sid)],
+            ),
+            .None => make_empty_response(202u16, "Accepted", [(HEADER_SESSION_ID, new_sid)]),
+        }
+    } else {
+        // 12c. Non-initialize requests: either stateful with `Mcp-Session-Id` or MCP 2026-07-28 stateless.
+        let .Some(raw_sid) = hdr_sid_opt else {
+            // MCP 2026-07-28 stateless per-request execution without Mcp-Session-Id:
+            // permitted ONLY when `_meta["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"`
+            // OR header `Mcp-Protocol-Version: 2026-07-28` is set (and not overridden downward by `_meta`).
+            let meta_proto: Option<str> = match json_get_val(req, "params") {
+                .Some(p) => match json_get_val(p, "_meta") {
+                    .Some(m) => match json_get_str(m, "io.modelcontextprotocol/protocolVersion") {
+                        .Some(s) => {
+                            let t = s.trim()
+                            if t.is_empty() { .None } else { .Some(t) }
+                        }
+                        .None => .None,
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let effective_hint: Option<str> = match meta_proto {
+                .Some(mp) => .Some(mp),
+                .None => header_proto.clone(),
+            }
+            if effective_hint == .Some(MCP_PROTOCOL_VERSION_2026_07_28) {
+                let .Some(ephemeral_sid) = srv.sessions.try_create_http_session(iosmux.mcp.session.MAX_SESSIONS) else {
+                    let req_id = match json_get_val(req, "id") {
+                        .Some(v) => v,
+                        .None => std.json.Value.Null,
+                    }
+                    let max_s = iosmux.mcp.session.MAX_SESSIONS
+                    let err = jsonrpc_error_response(
+                        req_id,
+                        -32000i64,
+                        "maximum active MCP sessions ($max_s) reached",
+                    )
+                    return make_json_response(503u16, "Service Unavailable", err, [])
+                }
+                srv.sessions.set_ephemeral_stateless(
+                    ephemeral_sid,
+                    MCP_PROTOCOL_VERSION_2026_07_28,
+                    true,
+                )
+                let enter = srv.sessions.try_enter_or_create_session(ephemeral_sid, false)
+                if !(enter is .Entered) {
+                    let _ = srv.release_session(ephemeral_sid)
+                    return make_error_response(
+                        500u16,
+                        "Internal Server Error",
+                        "failed to initialize ephemeral stateless session",
+                        [],
+                    )
+                }
+                let resp_opt = srv.handle_jsonrpc_encoded_with_protocol(
+                    ephemeral_sid,
+                    req,
+                    .Some(MCP_PROTOCOL_VERSION_2026_07_28),
+                )
+                srv.sessions.finish_request(ephemeral_sid)
+                if !srv.tasks.has_active_task_for_session(ephemeral_sid) {
+                    let _ = srv.release_session(ephemeral_sid)
+                }
+                return match resp_opt {
+                    .Some(resp_str) => make_raw_json_response(
+                        200u16,
+                        "OK",
+                        resp_str,
+                        [(HEADER_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_2026_07_28)],
+                    ),
+                    .None => make_empty_response(
+                        202u16,
+                        "Accepted",
+                        [(HEADER_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_2026_07_28)],
+                    ),
+                }
+            }
+            return make_error_response(400u16, "Bad Request", "missing Mcp-Session-Id header", [])
+        }
+        let .Some(sid) = iosmux.mcp.session.sanitize_session_id(raw_sid) else {
+            return make_error_response(400u16, "Bad Request", "invalid Mcp-Session-Id header", [])
+        }
+        if !srv.sessions.has_active_session(sid) {
+            return make_error_response(404u16, "Not Found", "unknown or expired MCP session", [])
+        }
+        if has_mismatched_body_session_override(req, sid) {
+            return make_error_response(
+                400u16,
+                "Bad Request",
+                "request body session_id does not match Mcp-Session-Id header",
+                [],
+            )
+        }
+        let enter = srv.sessions.try_enter_or_create_session(sid, false)
+        if !(enter is .Entered) {
+            return make_error_response(404u16, "Not Found", "unknown or expired MCP session", [])
+        }
+        let resp_opt = srv.handle_jsonrpc_encoded_with_protocol(sid, req, header_proto)
+        srv.sessions.finish_request(sid)
+
+        match resp_opt {
+            .Some(resp_str) => make_raw_json_response(
+                200u16,
+                "OK",
+                resp_str,
+                [(HEADER_SESSION_ID, sid)],
+            ),
+            .None => make_empty_response(202u16, "Accepted", [(HEADER_SESSION_ID, sid)]),
+        }
+    }
+}
+
+// =============================================================================
+// HTTP/1.1 wire parser & TCP server (`std.sys.Net`)
+// =============================================================================
+
+pub struct ParsedHttpRequest {
+    pub method: str,
+    pub path: str,
+    pub headers: Map<str, str>,
+    pub body: Vec<u8>,
+}
+
+priv enum HttpWireError {
+    BadRequest { status: u16, reason: str, msg: str },
+    Closed,
+}
+
+priv fn find_crlf_crlf(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    let limit = buf.len - 3u64
+    for i in 0u64..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_crlf_from(buf: [u8], start: u64) -> Option<u64> {
+    if start + 1u64 >= buf.len { return .None }
+    let limit = buf.len - 1u64
+    for i in start..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_singleton_security_header(lower_name: str) -> bool {
+    lower_name == "host"
+        || lower_name == "authorization"
+        || lower_name == "origin"
+        || lower_name == "content-length"
+        || lower_name == "transfer-encoding"
+        || lower_name == "mcp-session-id"
+        || lower_name == "mcp-protocol-version"
+        || lower_name == "content-type"
+}
+
+priv fn parse_hex_u64(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    let hex_part = match iosmux.core.split_once_str(trimmed, ";") {
+        .Some(pair) => pair.0.trim(),
+        .None => trimmed,
+    }
+    if hex_part.is_empty() || hex_part.len() > 16u64 { return .None }
+    let acc: u64 = 0u64
+    let bs: [u8] = hex_part
+    for b in bs {
+        let .Some(nib) = iosmux.core.hex_nibble(b) else { return .None }
+        acc = (acc << 4u64) | nib.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn decode_chunked_bytes(raw: [u8]) -> Result<Option<Vec<u8>>, HttpWireError> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    while true {
+        let .Some(line_end) = find_crlf_from(raw, pos) else {
+            return .Ok(.None)
+        }
+        let lb = std.bytes.Bytes.with_capacity(line_end - pos)
+        lb.push_bytes(raw[pos..line_end])
+        let size_line = try { lb.to_str()? } catch {
+            std.Malformed { .. } => return .Err(.BadRequest {
+                status: 400u16,
+                reason: "Bad Request",
+                msg: "invalid chunk size encoding",
+            })
+        }
+        let .Some(chunk_len) = parse_hex_u64(size_line) else {
+            return .Err(.BadRequest {
+                status: 400u16,
+                reason: "Bad Request",
+                msg: "invalid chunk size",
+            })
+        }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            // Expect final CRLF (or trailer section ending in CRLFCRLF).
+            if pos + 2u64 <= raw.len && raw[pos] == 13u8 && raw[pos + 1u64] == 10u8 {
+                return .Ok(.Some(move out))
+            }
+            if find_crlf_crlf(raw[pos..raw.len]) is .Some(_) {
+                return .Ok(.Some(move out))
+            }
+            return .Ok(.None)
+        }
+        if out.len() + chunk_len > MAX_HTTP_BODY_BYTES {
+            return .Err(.BadRequest {
+                status: 413u16,
+                reason: "Payload Too Large",
+                msg: "chunked request body exceeds 4 MiB limit",
+            })
+        }
+        if pos + chunk_len + 2u64 > raw.len {
+            return .Ok(.None)
+        }
+        for i in pos..(pos + chunk_len) {
+            out.push(raw[i])
+        }
+        pos = pos + chunk_len
+        if raw[pos] != 13u8 || raw[pos + 1u64] != 10u8 {
+            return .Err(.BadRequest {
+                status: 400u16,
+                reason: "Bad Request",
+                msg: "malformed chunk terminator",
+            })
+        }
+        pos = pos + 2u64
+    }
+    .Ok(.None)
+}
+
+priv fn read_http_request_from_fd(
+    conn: std.os.Fd,
+) -> ParsedHttpRequest needs { std.sys.Net } fails { HttpWireError } {
+    let raw: Vec<u8> = []
+    let tmp = std.bytes.Bytes.with_capacity(8192u64)
+    let head_end: Option<u64> = .None
+
+    while head_end is .None {
+        if raw.len() > MAX_HTTP_HEADER_BYTES {
+            fail HttpWireError.BadRequest {
+                status: 431u16,
+                reason: "Request Header Fields Too Large",
+                msg: "HTTP request headers exceed 64 KiB limit",
+            }
+        }
+        tmp.clear()
+        let n = try { std.sys.Net.recv_upto(conn, mut tmp, 8192u64)? } catch {
+            std.sys.IoError { .. } => fail HttpWireError.Closed
+        }
+        if n == 0u64 {
+            if raw.is_empty() {
+                fail HttpWireError.Closed
+            }
+            fail HttpWireError.BadRequest {
+                status: 400u16,
+                reason: "Bad Request",
+                msg: "incomplete HTTP request headers",
+            }
+        }
+        let chunk_v = std.bytes.Bytes.into_vec(move tmp)
+        tmp = std.bytes.Bytes.with_capacity(8192u64)
+        for b in chunk_v {
+            raw.push(b)
+        }
+        head_end = find_crlf_crlf(raw)
+    }
+
+    let .Some(hend) = head_end else {
+        fail HttpWireError.BadRequest { status: 400u16, reason: "Bad Request", msg: "missing header terminator" }
+    }
+    if hend > MAX_HTTP_HEADER_BYTES {
+        fail HttpWireError.BadRequest {
+            status: 431u16,
+            reason: "Request Header Fields Too Large",
+            msg: "HTTP request headers exceed 64 KiB limit",
+        }
+    }
+
+    let head_bytes = std.bytes.Bytes.with_capacity(hend)
+    let raw_slice: [u8] = raw
+    head_bytes.push_bytes(raw_slice[0u64..hend])
+    let head_str = try { head_bytes.to_str()? } catch {
+        std.Malformed { .. } => fail HttpWireError.BadRequest {
+            status: 400u16,
+            reason: "Bad Request",
+            msg: "HTTP request headers are not valid UTF-8",
+        }
+    }
+
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() {
+        fail HttpWireError.BadRequest { status: 400u16, reason: "Bad Request", msg: "empty HTTP request" }
+    }
+    let req_parts = iosmux.core.split_whitespace(lines[0u64])
+    if req_parts.len() != 3u64 {
+        fail HttpWireError.BadRequest { status: 400u16, reason: "Bad Request", msg: "malformed HTTP request line" }
+    }
+    let method = req_parts[0u64].clone()
+    let path = req_parts[1u64].clone()
+    let version = req_parts[2u64].clone()
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        fail HttpWireError.BadRequest {
+            status: 505u16,
+            reason: "HTTP Version Not Supported",
+            msg: "unsupported HTTP version `$version`",
+        }
+    }
+
+    if lines.len() > MAX_HTTP_HEADERS + 1u64 {
+        fail HttpWireError.BadRequest {
+            status: 431u16,
+            reason: "Request Header Fields Too Large",
+            msg: "too many HTTP headers",
+        }
+    }
+
+    let headers: Map<str, str> = Map.new<str, str>()
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let .Some(pair) = iosmux.core.split_once_str(line, ":") else {
+            fail HttpWireError.BadRequest { status: 400u16, reason: "Bad Request", msg: "malformed HTTP header line" }
+        }
+        let k = iosmux.core.ascii_lower(pair.0.trim())
+        let v = pair.1.trim()
+        if k.is_empty() {
+            fail HttpWireError.BadRequest { status: 400u16, reason: "Bad Request", msg: "empty HTTP header name" }
+        }
+        if headers.contains(k) && is_singleton_security_header(k) {
+            fail HttpWireError.BadRequest {
+                status: 400u16,
+                reason: "Bad Request",
+                msg: "duplicate `$k` header is forbidden",
+            }
+        }
+        headers.insert(k, v)
+    }
+
+    let has_cl = headers.contains("content-length")
+    let has_te = headers.contains("transfer-encoding")
+    if has_cl && has_te {
+        fail HttpWireError.BadRequest {
+            status: 400u16,
+            reason: "Bad Request",
+            msg: "cannot send both Content-Length and Transfer-Encoding",
+        }
+    }
+
+    let body_start = hend + 4u64
+    let body_raw: Vec<u8> = []
+    for i in body_start..raw.len() {
+        body_raw.push(raw[i])
+    }
+
+    if has_te {
+        let te_raw = match headers.lookup("transfer-encoding") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let te_val = iosmux.core.ascii_lower(te_raw)
+        if !te_val.contains("chunked") {
+            fail HttpWireError.BadRequest {
+                status: 501u16,
+                reason: "Not Implemented",
+                msg: "unsupported Transfer-Encoding `$te_val`",
+            }
+        }
+        while true {
+            match decode_chunked_bytes(body_raw) {
+                .Ok(.Some(decoded)) => {
+                    return ParsedHttpRequest { method, path, headers, body: move decoded }
+                }
+                .Err(e) => fail e,
+                .Ok(.None) => {}
+            }
+            if body_raw.len() > MAX_HTTP_BODY_BYTES + 65536u64 {
+                fail HttpWireError.BadRequest {
+                    status: 413u16,
+                    reason: "Payload Too Large",
+                    msg: "chunked request body exceeds 4 MiB limit",
+                }
+            }
+            tmp.clear()
+            let n = try { std.sys.Net.recv_upto(conn, mut tmp, 16384u64)? } catch {
+                std.sys.IoError { .. } => fail HttpWireError.BadRequest {
+                    status: 400u16,
+                    reason: "Bad Request",
+                    msg: "connection closed mid-chunked body",
+                }
+            }
+            if n == 0u64 {
+                fail HttpWireError.BadRequest {
+                    status: 400u16,
+                    reason: "Bad Request",
+                    msg: "unexpected EOF in chunked body",
+                }
+            }
+            let chunk_v = std.bytes.Bytes.into_vec(move tmp)
+            tmp = std.bytes.Bytes.with_capacity(8192u64)
+            for b in chunk_v {
+                body_raw.push(b)
+            }
+        }
+    }
+
+    let expected_len: u64 = if has_cl {
+        let cl_str = match headers.lookup("content-length") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let parsed = try { std.num.parse_u64(cl_str)? } catch {
+            _ => fail HttpWireError.BadRequest {
+                status: 400u16,
+                reason: "Bad Request",
+                msg: "invalid Content-Length header",
+            }
+        }
+        if parsed > MAX_HTTP_BODY_BYTES {
+            fail HttpWireError.BadRequest {
+                status: 413u16,
+                reason: "Payload Too Large",
+                msg: "request body exceeds 4 MiB limit",
+            }
+        }
+        parsed
+    } else {
+        0u64
+    }
+
+    while body_raw.len() < expected_len {
+        let remaining = expected_len - body_raw.len()
+        let to_read = if remaining < 16384u64 { remaining } else { 16384u64 }
+        tmp.clear()
+        let n = try { std.sys.Net.recv_upto(conn, mut tmp, to_read)? } catch {
+            std.sys.IoError { .. } => fail HttpWireError.BadRequest {
+                status: 400u16,
+                reason: "Bad Request",
+                msg: "connection closed mid-body",
+            }
+        }
+        if n == 0u64 {
+            fail HttpWireError.BadRequest {
+                status: 400u16,
+                reason: "Bad Request",
+                msg: "unexpected EOF reading request body",
+            }
+        }
+        let chunk_v = std.bytes.Bytes.into_vec(move tmp)
+        tmp = std.bytes.Bytes.with_capacity(8192u64)
+        for b in chunk_v {
+            body_raw.push(b)
+        }
+    }
+
+    let final_body: Vec<u8> = if body_raw.len() > expected_len {
+        let trimmed_b: Vec<u8> = Vec.with_capacity<u8>(expected_len)
+        for i in 0u64..expected_len {
+            trimmed_b.push(body_raw[i])
+        }
+        trimmed_b
+    } else {
+        body_raw
+    }
+
+    ParsedHttpRequest {
+        method,
+        path,
+        headers,
+        body: move final_body,
+    }
+}
+
+/// Serve a single accepted TCP connection, writing the HTTP/1.1 response and closing the socket.
+pub fn handle_http_connection(
+    mut srv: McpServer,
+    opts: HttpMcpOptions,
+    move conn: std.os.Fd,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let parsed_res: Result<ParsedHttpRequest, HttpWireError> = try {
+        .Ok(read_http_request_from_fd(conn)?)
+    } catch {
+        e => .Err(e)
+    }
+
+    let resp_opt: Option<HttpMcpResponse> = match parsed_res {
+        .Ok(req) => {
+            let body_slice: [u8] = req.body
+            .Some(handle_http_request(mut srv, opts, req.method, req.path, req.headers, body_slice))
+        }
+        .Err(werr) => match werr {
+            .Closed => .None,
+            .BadRequest { status, reason, msg } => .Some(make_error_response(status, reason, msg, [])),
+        },
+    }
+
+    if resp_opt is .Some(resp) {
+        let wire = resp.encode_wire()
+        let _ = try { std.sys.Net.send(conn, wire)? } catch { _ => () }
+    }
+    let _ = try { std.sys.Net.shutdown_write(conn)? } catch { _ => () }
+    std.sys.Net.close_quiet(move conn)
+}
+
+// =============================================================================
+// Concurrent PoolTasks MCP Streamable HTTP Server
+// =============================================================================
+
+/// Number of concurrent HTTP connection worker threads in `run_http_server`.
+priv const MCP_HTTP_WORKER_COUNT: u64 = 32u64
+
+/// Maximum concurrent in-flight HTTP connections accepted before returning 503.
+priv const MCP_HTTP_MAX_CONCURRENT_CONNS: u64 = 128u64
+
+/// Number of background worker threads executing MCP `2026-07-28` async tasks.
+priv const MCP_ASYNC_TASK_WORKERS: u64 = 4u64
+
+/// Shared mutable MCP server state protected by a short-hold mutex.
+/// Slow tool execution (`tools/call`) and `resources/read` ALWAYS run outside this mutex.
+priv struct HttpMcpSharedState {
+    pub server: McpServer,
+}
+
+/// Asynchronous MCP `2026-07-28` tool job dispatched to background task workers.
+priv struct AsyncTaskJob {
+    pub task_id: str,
+    pub session_id: str,
+    pub tool_name: str,
+    pub args: std.json.Value,
+    pub meta_ctx: RequestMetaContext,
+    pub is_ephemeral_stateless: bool,
+    pub worker_srv: McpServer,
+}
+
+/// Per-worker context passed into `PoolTasks` HTTP and async-task workers.
+priv struct McpHttpWorkerCtx {
+    pub opts: HttpMcpOptions,
+    pub shared: std.sync.Shared<std.sync.Mutex<HttpMcpSharedState>>,
+    pub conn_slots: std.sync.Shared<std.sync.Semaphore>,
+    pub task_sink: std.sync.Sink<AsyncTaskJob>,
+}
+
+/// Pre-dispatch plan returned by the short-lock phase of `handle_http_request_concurrent`.
+priv enum ConcurrentHttpPlan {
+    /// Request fully handled under the short lock (or rejected before dispatch).
+    Immediate {
+        resp: HttpMcpResponse,
+        release_io: Vec<(McpServer, iosmux.mcp.session.SessionReleaseReport)>,
+    },
+    /// Execute a validated synchronous `tools/call` completely unlocked on the worker thread.
+    RunToolSync {
+        id: std.json.Value,
+        sid: str,
+        tool_name: str,
+        args: std.json.Value,
+        meta_ctx: RequestMetaContext,
+        is_2026: bool,
+        is_ephemeral_stateless: bool,
+        resp_headers: Vec<(str, str)>,
+        worker_srv: McpServer,
+        release_io: Vec<(McpServer, iosmux.mcp.session.SessionReleaseReport)>,
+    },
+    /// Execute `resources/read` completely unlocked on the worker thread.
+    RunResourceRead {
+        id: std.json.Value,
+        sid: str,
+        uri: str,
+        is_ephemeral_stateless: bool,
+        resp_headers: Vec<(str, str)>,
+        worker_srv: McpServer,
+        release_io: Vec<(McpServer, iosmux.mcp.session.SessionReleaseReport)>,
+    },
+    /// Enqueue a validated MCP `2026-07-28` async task job onto the background worker channel.
+    EnqueueAsyncTask {
+        job: AsyncTaskJob,
+        resp: HttpMcpResponse,
+        release_io: Vec<(McpServer, iosmux.mcp.session.SessionReleaseReport)>,
+    },
+}
+
+priv fn mcp_try_acquire_sem(sem_shared: std.sync.Shared<std.sync.Semaphore>) -> bool {
+    std.sync.Shared.with(sem_shared, { s => std.sync.Semaphore.try_acquire_one(s) })
+}
+
+priv fn mcp_release_sem(sem_shared: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with(sem_shared, { s => std.sync.Semaphore.release(s, 1u64) })
+}
+
+priv fn run_release_io_list(
+    list: Vec<(McpServer, iosmux.mcp.session.SessionReleaseReport)>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    for item in list {
+        let srv_copy = item.0.clone()
+        srv_copy.finalize_session_release_io(item.1)
+    }
+}
+
+priv fn collect_idle_eviction_reports_locked(
+    mut srv: McpServer,
+    idle_timeout_secs: u64,
+) -> Vec<(McpServer, iosmux.mcp.session.SessionReleaseReport)> needs { std.sys.Env, iosmux.sys.Native } {
+    let out: Vec<(McpServer, iosmux.mcp.session.SessionReleaseReport)> = []
+    if idle_timeout_secs == 0u64 { return out }
+    let timeout_ns = idle_timeout_secs * 1_000_000_000u64
+    let expired_ids = srv.sessions.collect_idle_evictable_sessions(timeout_ns)
+    for sid in expired_ids {
+        let rep = srv.sessions.release_session(sid)
+        if !rep.released_devices.is_empty() {
+            let io_srv = srv.clone_for_worker(sid, .None)
+            out.push((move io_srv, move rep))
+        }
+    }
+    out
+}
+
+priv fn plan_http_request_under_lock(
+    mut srv: McpServer,
+    opts: HttpMcpOptions,
+    meth: str,
+    clean_path: str,
+    hdrs: Map<str, str>,
+    body: [u8],
+) -> ConcurrentHttpPlan needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    // 4. `/health` and `/healthz` liveness endpoints (unauthenticated fast path).
+    if clean_path == "/health" || clean_path == "/healthz" {
+        if meth != "get" {
+            return .Immediate {
+                resp: make_error_response(405u16, "Method Not Allowed", "method not allowed; use GET", [("Allow", "GET")]),
+                release_io: [],
+            }
+        }
+        let b = std.json.object()
+        b.push("ok", std.json.Value.Bool { value: true })
+        b.push("service", iosmux.core.json_str("iosmux-mcp"))
+        b.push("version", iosmux.core.json_str(MCP_SERVER_VERSION))
+        let count_s: str = ""
+        std.text.push_u64(mut count_s, srv.sessions.active_session_count())
+        b.push("active_sessions", std.json.Value.Number { value: std.json.Number { text: count_s } })
+        return .Immediate {
+            resp: make_json_response(200u16, "OK", b.finish(), []),
+            release_io: [],
+        }
+    }
+
+    // 5. Only `/mcp` is served beyond `/health`/`/healthz`.
+    if clean_path != "/mcp" {
+        return .Immediate {
+            resp: make_error_response(404u16, "Not Found", "not found", []),
+            release_io: [],
+        }
+    }
+
+    // 6. Idle session eviction sweep (in-memory only; lease I/O deferred outside lock).
+    let release_io = collect_idle_eviction_reports_locked(mut srv, opts.session_idle_timeout_secs)
+
+    // 7. Constant-time Bearer token auth when configured.
+    if opts.bearer_token is .Some(tok) {
+        let trimmed_tok = tok.trim()
+        if !trimmed_tok.is_empty() && !iosmux.core.http_util.check_bearer_auth(hdrs, trimmed_tok) {
+            return .Immediate {
+                resp: make_error_response(
+                    401u16,
+                    "Unauthorized",
+                    "unauthorized",
+                    [("WWW-Authenticate", "Bearer")],
+                ),
+                release_io: move release_io,
+            }
+        }
+    }
+
+    // 8. DELETE /mcp -> explicit session teardown & deferred lease release.
+    if meth == "delete" {
+        let raw_sid = match hdrs.lookup("mcp-session-id") {
+            .Some(s) if !s.is_empty() => s,
+            _ => return .Immediate {
+                resp: make_error_response(400u16, "Bad Request", "missing Mcp-Session-Id header", []),
+                release_io: move release_io,
+            },
+        }
+        let .Some(sid) = iosmux.mcp.session.sanitize_session_id(raw_sid) else {
+            return .Immediate {
+                resp: make_error_response(400u16, "Bad Request", "invalid Mcp-Session-Id header", []),
+                release_io: move release_io,
+            }
+        }
+        if !srv.sessions.has_session(sid) {
+            return .Immediate {
+                resp: make_error_response(404u16, "Not Found", "unknown or expired MCP session", []),
+                release_io: move release_io,
+            }
+        }
+        let rep = srv.sessions.release_session(sid)
+        if !rep.released_devices.is_empty() {
+            let io_srv = srv.clone_for_worker(sid, .None)
+            release_io.push((move io_srv, move rep))
+        }
+        return .Immediate {
+            resp: make_empty_response(204u16, "No Content", []),
+            release_io: move release_io,
+        }
+    }
+
+    // 9. Only POST and DELETE are supported on `/mcp`.
+    if meth != "post" {
+        return .Immediate {
+            resp: make_error_response(
+                405u16,
+                "Method Not Allowed",
+                "method not allowed; use POST or DELETE",
+                [("Allow", "POST, DELETE")],
+            ),
+            release_io: move release_io,
+        }
+    }
+
+    // 10. Content-Type validation on POST `/mcp`.
+    if hdrs.get_view("content-type") is .Some(ct) {
+        if !ct.is_empty() && !is_json_content_type(ct) {
+            return .Immediate {
+                resp: make_error_response(
+                    415u16,
+                    "Unsupported Media Type",
+                    "Content-Type must be application/json",
+                    [],
+                ),
+                release_io: move release_io,
+            }
+        }
+    }
+
+    // 11. Parse JSON-RPC body.
+    let body_buf = std.bytes.Bytes.with_capacity(body.len)
+    body_buf.push_bytes(body)
+    let body_text = try { body_buf.to_str()? } catch {
+        std.Malformed { .. } => {
+            let err = jsonrpc_error_response(std.json.Value.Null, -32700i64, "Parse error: body is not valid UTF-8")
+            return .Immediate {
+                resp: make_json_response(400u16, "Bad Request", err, []),
+                release_io: move release_io,
+            }
+        }
+    }
+    let .Some(req) = iosmux.core.json_parse_opt(body_text) else {
+        let err = jsonrpc_error_response(std.json.Value.Null, -32700i64, "Parse error: invalid JSON")
+        return .Immediate {
+            resp: make_json_response(400u16, "Bad Request", err, []),
+            release_io: move release_io,
+        }
+    }
+    if !req.is_object() {
+        let err = jsonrpc_error_response(std.json.Value.Null, -32600i64, "Invalid Request: expected JSON object")
+        return .Immediate {
+            resp: make_json_response(400u16, "Bad Request", err, []),
+            release_io: move release_io,
+        }
+    }
+
+    let req_method = match json_get_str(req, "method") {
+        .Some(m) => m,
+        .None => "",
+    }
+    let hdr_sid_opt: Option<str> = match hdrs.lookup("mcp-session-id") {
+        .Some(s) if !s.is_empty() => .Some(s),
+        _ => .None,
+    }
+    let header_proto: Option<str> = match hdrs.lookup("mcp-protocol-version") {
+        .Some(s) if !s.is_empty() => .Some(s),
+        _ => .None,
+    }
+
+    // 12a. Zero-handshake `server/discover`.
+    if req_method == "server/discover" {
+        let (ok, resp) = srv.handle_discover_request(req)
+        return .Immediate {
+            resp: if ok {
+                make_json_response(200u16, "OK", resp, [])
+            } else {
+                make_json_response(400u16, "Bad Request", resp, [])
+            },
+            release_io: move release_io,
+        }
+    }
+
+    // 12b. `initialize` mints a fresh CSPRNG `Mcp-Session-Id`.
+    if req_method == "initialize" {
+        if hdr_sid_opt is .Some(_) {
+            return .Immediate {
+                resp: make_error_response(
+                    400u16,
+                    "Bad Request",
+                    "initialize request must not include Mcp-Session-Id header",
+                    [],
+                ),
+                release_io: move release_io,
+            }
+        }
+        if !is_valid_initialize_request_shape(req) {
+            let err = jsonrpc_error_response(
+                std.json.Value.Null,
+                -32600i64,
+                "Invalid Request: initialize requires jsonrpc \"2.0\" and string/number id",
+            )
+            return .Immediate {
+                resp: make_json_response(400u16, "Bad Request", err, []),
+                release_io: move release_io,
+            }
+        }
+        let .Some(new_sid) = srv.sessions.try_create_http_session(iosmux.mcp.session.MAX_SESSIONS) else {
+            return .Immediate {
+                resp: make_error_response(503u16, "Service Unavailable", "too many active MCP sessions", []),
+                release_io: move release_io,
+            }
+        }
+        let resp_opt = srv.handle_jsonrpc_value_with_protocol(new_sid, req, header_proto)
+        let resp = match resp_opt {
+            .Some(resp_val) => make_json_response(200u16, "OK", resp_val, [(HEADER_SESSION_ID, new_sid)]),
+            .None => make_empty_response(202u16, "Accepted", [(HEADER_SESSION_ID, new_sid)]),
+        }
+        return .Immediate { resp, release_io: move release_io }
+    }
+
+    // 12c. Resolve stateful or MCP 2026-07-28 ephemeral stateless session.
+    let sid: str = ""
+    let is_ephemeral_stateless = false
+    let resp_headers: Vec<(str, str)> = []
+    let eff_header_proto = header_proto.clone()
+
+    match hdr_sid_opt {
+        .None => {
+            let meta_proto: Option<str> = match json_get_val(req, "params") {
+                .Some(p) => match json_get_val(p, "_meta") {
+                    .Some(m) => match json_get_str(m, "io.modelcontextprotocol/protocolVersion") {
+                        .Some(s) => {
+                            let t = s.trim()
+                            if t.is_empty() { .None } else { .Some(t) }
+                        }
+                        .None => .None,
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let effective_hint: Option<str> = match meta_proto {
+                .Some(mp) => .Some(mp),
+                .None => header_proto.clone(),
+            }
+            if effective_hint != .Some(MCP_PROTOCOL_VERSION_2026_07_28) {
+                return .Immediate {
+                    resp: make_error_response(400u16, "Bad Request", "missing Mcp-Session-Id header", []),
+                    release_io: move release_io,
+                }
+            }
+            let .Some(ephemeral_sid) = srv.sessions.try_create_http_session(iosmux.mcp.session.MAX_SESSIONS) else {
+                let req_id = match json_get_val(req, "id") {
+                    .Some(v) => v,
+                    .None => std.json.Value.Null,
+                }
+                let max_s = iosmux.mcp.session.MAX_SESSIONS
+                let err = jsonrpc_error_response(
+                    req_id,
+                    -32000i64,
+                    "maximum active MCP sessions ($max_s) reached",
+                )
+                return .Immediate {
+                    resp: make_json_response(503u16, "Service Unavailable", err, []),
+                    release_io: move release_io,
+                }
+            }
+            srv.sessions.set_ephemeral_stateless(
+                ephemeral_sid,
+                MCP_PROTOCOL_VERSION_2026_07_28,
+                true,
+            )
+            let enter = srv.sessions.try_enter_or_create_session(ephemeral_sid, false)
+            if !(enter is .Entered) {
+                let _ = srv.sessions.release_session(ephemeral_sid)
+                return .Immediate {
+                    resp: make_error_response(
+                        500u16,
+                        "Internal Server Error",
+                        "failed to initialize ephemeral stateless session",
+                        [],
+                    ),
+                    release_io: move release_io,
+                }
+            }
+            sid = ephemeral_sid
+            is_ephemeral_stateless = true
+            eff_header_proto = .Some(MCP_PROTOCOL_VERSION_2026_07_28)
+            resp_headers = [(HEADER_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_2026_07_28)]
+        }
+        .Some(raw_sid) => {
+            let .Some(clean_sid) = iosmux.mcp.session.sanitize_session_id(raw_sid) else {
+                return .Immediate {
+                    resp: make_error_response(400u16, "Bad Request", "invalid Mcp-Session-Id header", []),
+                    release_io: move release_io,
+                }
+            }
+            if !srv.sessions.has_active_session(clean_sid) {
+                return .Immediate {
+                    resp: make_error_response(404u16, "Not Found", "unknown or expired MCP session", []),
+                    release_io: move release_io,
+                }
+            }
+            if has_mismatched_body_session_override(req, clean_sid) {
+                return .Immediate {
+                    resp: make_error_response(
+                        400u16,
+                        "Bad Request",
+                        "request body session_id does not match Mcp-Session-Id header",
+                        [],
+                    ),
+                    release_io: move release_io,
+                }
+            }
+            let enter = srv.sessions.try_enter_or_create_session(clean_sid, false)
+            if !(enter is .Entered) {
+                return .Immediate {
+                    resp: make_error_response(404u16, "Not Found", "unknown or expired MCP session", []),
+                    release_io: move release_io,
+                }
+            }
+            sid = clean_sid
+            resp_headers = [(HEADER_SESSION_ID, sid.clone())]
+        }
+    }
+
+    // 13. Unlock slow methods (`tools/call` and `resources/read`) so they execute concurrently
+    // on the worker thread (or background task pool) without holding the shared state mutex.
+    if (req_method == "tools/call" || req_method == "resources/read")
+        && json_get_str(req, "jsonrpc") == .Some("2.0")
+    {
+        if json_get_val(req, "id") is .Some(id) && is_valid_jsonrpc_id(id) {
+            let params = match json_get_val(req, "params") {
+                .Some(p) => p,
+                .None => std.json.object().finish(),
+            }
+            match parse_request_meta_context(params) {
+                .Err(err_msg) => {
+                    srv.sessions.finish_request(sid)
+                    if is_ephemeral_stateless && !srv.tasks.has_active_task_for_session(sid) {
+                        let _ = srv.sessions.release_session(sid)
+                    }
+                    return .Immediate {
+                        resp: make_json_response(200u16, "OK", jsonrpc_error_response(id, -32602i64, err_msg), resp_headers),
+                        release_io: move release_io,
+                    }
+                }
+                .Ok(meta_ctx) => {
+                    let (session_proto, ephem_flag) = srv.sessions.apply_request_meta(
+                        sid,
+                        meta_ctx.client_capabilities.clone(),
+                        meta_ctx.log_level.clone(),
+                    )
+                    let eff_proto: str = match meta_ctx.protocol_version {
+                        .Some(pv) => pv.clone(),
+                        .None => match eff_header_proto {
+                            .Some(hpv) => {
+                                let t = hpv.trim()
+                                if t.is_empty() { session_proto.clone() } else { t }
+                            }
+                            .None => session_proto.clone(),
+                        },
+                    }
+                    let is_2026 = eff_proto == MCP_PROTOCOL_VERSION_2026_07_28
+
+                    if req_method == "tools/call" {
+                        if !params.is_object() {
+                            srv.sessions.finish_request(sid)
+                            if is_ephemeral_stateless && !srv.tasks.has_active_task_for_session(sid) {
+                                let _ = srv.sessions.release_session(sid)
+                            }
+                            return .Immediate {
+                                resp: make_json_response(200u16, "OK", jsonrpc_error_response(id, -32602i64, "Invalid params: expected object"), resp_headers),
+                                release_io: move release_io,
+                            }
+                        }
+                        let .Some(tool_name) = json_get_str(params, "name") else {
+                            srv.sessions.finish_request(sid)
+                            if is_ephemeral_stateless && !srv.tasks.has_active_task_for_session(sid) {
+                                let _ = srv.sessions.release_session(sid)
+                            }
+                            return .Immediate {
+                                resp: make_json_response(200u16, "OK", jsonrpc_error_response(id, -32602i64, "Invalid params: missing string `name`"), resp_headers),
+                                release_io: move release_io,
+                            }
+                        }
+                        if tool_name.trim().is_empty() {
+                            srv.sessions.finish_request(sid)
+                            if is_ephemeral_stateless && !srv.tasks.has_active_task_for_session(sid) {
+                                let _ = srv.sessions.release_session(sid)
+                            }
+                            return .Immediate {
+                                resp: make_json_response(200u16, "OK", jsonrpc_error_response(id, -32602i64, "Invalid params: empty tool `name`"), resp_headers),
+                                release_io: move release_io,
+                            }
+                        }
+                        let args = match json_get_val(params, "arguments") {
+                            .Some(a) => a,
+                            .None => std.json.object().finish(),
+                        }
+
+                        // Validate using pre-warmed schema cache under the short lock.
+                        let val_err: Option<iosmux.mcp.validator.ToolError> = try {
+                            srv.validate_tool_call(tool_name, args)?
+                            .None
+                        } catch {
+                            e => .Some(e)
+                        }
+                        if val_err is .Some(ve) {
+                            let err_json = ve.to_mcp_json_string()
+                            srv.record_tool_invocation(sid, tool_name, args, false, .Some(err_json.clone()), 0u64)
+                            srv.sessions.finish_request(sid)
+                            if is_ephemeral_stateless && !srv.tasks.has_active_task_for_session(sid) {
+                                let _ = srv.sessions.release_session(sid)
+                            }
+                            let env = tool_error_result_envelope(err_json, is_2026)
+                            return .Immediate {
+                                resp: make_json_response(200u16, "OK", jsonrpc_ok_response(id, env), resp_headers),
+                                release_io: move release_io,
+                            }
+                        }
+
+                        let st_snap = srv.sessions.get_session(sid)
+                        let worker_srv = srv.clone_for_worker(sid, st_snap)
+
+                        if meta_ctx.task_requested && iosmux.mcp.tasks.is_async_task_tool(tool_name) {
+                            let created = srv.tasks.create_task(
+                                tool_name,
+                                sid,
+                                ephem_flag,
+                                meta_ctx.task_ttl_ms,
+                            )
+                            let (task_id, task_summary) = match created {
+                                .Ok(pair) => pair,
+                                .Err(err) => {
+                                    srv.sessions.finish_request(sid)
+                                    if is_ephemeral_stateless && !srv.tasks.has_active_task_for_session(sid) {
+                                        let _ = srv.sessions.release_session(sid)
+                                    }
+                                    return .Immediate {
+                                        resp: make_json_response(
+                                            200u16,
+                                            "OK",
+                                            jsonrpc_error_response(id, err.jsonrpc_code(), err.message()),
+                                            resp_headers,
+                                        ),
+                                        release_io: move release_io,
+                                    }
+                                }
+                            }
+                            let task_res = std.json.object()
+                            if is_2026 {
+                                task_res.push("resultType", iosmux.core.json_str("task"))
+                            }
+                            task_res.push("task", task_summary)
+                            let resp = make_json_response(
+                                200u16,
+                                "OK",
+                                jsonrpc_ok_response(id, task_res.finish()),
+                                resp_headers,
+                            )
+                            return .EnqueueAsyncTask {
+                                job: AsyncTaskJob {
+                                    task_id,
+                                    session_id: sid,
+                                    tool_name,
+                                    args,
+                                    meta_ctx,
+                                    is_ephemeral_stateless: ephem_flag,
+                                    worker_srv: move worker_srv,
+                                },
+                                resp,
+                                release_io: move release_io,
+                            }
+                        }
+
+                        return .RunToolSync {
+                            id,
+                            sid,
+                            tool_name,
+                            args,
+                            meta_ctx,
+                            is_2026,
+                            is_ephemeral_stateless,
+                            resp_headers,
+                            worker_srv: move worker_srv,
+                            release_io: move release_io,
+                        }
+                    } else {
+                        // `resources/read`
+                        if !params.is_object() {
+                            srv.sessions.finish_request(sid)
+                            if is_ephemeral_stateless && !srv.tasks.has_active_task_for_session(sid) {
+                                let _ = srv.sessions.release_session(sid)
+                            }
+                            return .Immediate {
+                                resp: make_json_response(200u16, "OK", jsonrpc_error_response(id, -32602i64, "Invalid params: expected object"), resp_headers),
+                                release_io: move release_io,
+                            }
+                        }
+                        let .Some(uri) = json_get_str(params, "uri") else {
+                            srv.sessions.finish_request(sid)
+                            if is_ephemeral_stateless && !srv.tasks.has_active_task_for_session(sid) {
+                                let _ = srv.sessions.release_session(sid)
+                            }
+                            return .Immediate {
+                                resp: make_json_response(200u16, "OK", jsonrpc_error_response(id, -32602i64, "Invalid params: missing string `uri`"), resp_headers),
+                                release_io: move release_io,
+                            }
+                        }
+                        let trimmed_uri = uri.trim()
+                        if trimmed_uri.is_empty() {
+                            srv.sessions.finish_request(sid)
+                            if is_ephemeral_stateless && !srv.tasks.has_active_task_for_session(sid) {
+                                let _ = srv.sessions.release_session(sid)
+                            }
+                            return .Immediate {
+                                resp: make_json_response(200u16, "OK", jsonrpc_error_response(id, -32602i64, "Invalid params: empty resource `uri`"), resp_headers),
+                                release_io: move release_io,
+                            }
+                        }
+                        let st_snap = srv.sessions.get_session(sid)
+                        let worker_srv = srv.clone_for_worker(sid, st_snap)
+                        return .RunResourceRead {
+                            id,
+                            sid,
+                            uri: trimmed_uri,
+                            is_ephemeral_stateless,
+                            resp_headers,
+                            worker_srv: move worker_srv,
+                            release_io: move release_io,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 14. All fast in-memory methods (`ping`, `tools/list`, `tasks/*`, `resources/list`,
+    // `prompts/*`, notifications, malformed requests) execute directly under the short lock.
+    let resp_opt = srv.handle_jsonrpc_encoded_with_protocol(sid, req, eff_header_proto)
+    srv.sessions.finish_request(sid)
+    if is_ephemeral_stateless && !srv.tasks.has_active_task_for_session(sid) {
+        let rep = srv.sessions.release_session(sid)
+        if !rep.released_devices.is_empty() {
+            let io_srv = srv.clone_for_worker(sid, .None)
+            release_io.push((move io_srv, move rep))
+        }
+    }
+
+    let resp = match resp_opt {
+        .Some(resp_str) => make_raw_json_response(200u16, "OK", resp_str, resp_headers),
+        .None => make_empty_response(202u16, "Accepted", resp_headers),
+    }
+    .Immediate { resp, release_io: move release_io }
+}
+
+priv fn finalize_worker_session_locked(
+    mut srv: McpServer,
+    sid: str,
+    worker_st_opt: Option<iosmux.mcp.session.SessionState>,
+    is_ephemeral_stateless: bool,
+) -> Option<(McpServer, iosmux.mcp.session.SessionReleaseReport)> needs { std.sys.Env, iosmux.sys.Native } {
+    if worker_st_opt is .Some(wst) {
+        srv.sessions.merge_worker_session(wst)
+    }
+    srv.sessions.finish_request(sid)
+    if is_ephemeral_stateless && !srv.tasks.has_active_task_for_session(sid) {
+        let rep = srv.sessions.release_session(sid)
+        if !rep.released_devices.is_empty() {
+            let io_srv = srv.clone_for_worker(sid, .None)
+            return .Some((move io_srv, move rep))
+        }
+    }
+    .None
+}
+
+priv fn execute_async_task_job(
+    shared: std.sync.Shared<std.sync.Mutex<HttpMcpSharedState>>,
+    move job: AsyncTaskJob,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let worker_srv = job.worker_srv
+    worker_srv.current_request_meta = .Some(job.meta_ctx)
+    let outcome = worker_srv.execute_validated_tool_call(job.session_id, job.tool_name, job.args)
+    worker_srv.current_request_meta = .None
+    let worker_st_opt = worker_srv.sessions.get_session(job.session_id)
+
+    let post_io: Option<(McpServer, iosmux.mcp.session.SessionReleaseReport)> =
+        std.sync.Shared.with_mutex(shared, { st =>
+            match outcome {
+                .Ok { out } => {
+                    let final_val = build_tool_call_result(out.content, false, false)
+                    st.server.tasks.complete_task(job.task_id, final_val)
+                }
+                .Err { msg } => {
+                    let err_json = iosmux.mcp.validator.classify_runtime_error(job.tool_name, msg).to_mcp_json_string()
+                    st.server.tasks.fail_task(job.task_id, err_json)
+                }
+            }
+            finalize_worker_session_locked(
+                mut st.server,
+                job.session_id,
+                worker_st_opt,
+                job.is_ephemeral_stateless,
+            )
+        })
+
+    if post_io is .Some(item) {
+        let io_srv = item.0.clone()
+        io_srv.finalize_session_release_io(item.1)
+    }
+}
+
+priv fn mcp_async_task_worker_loop(
+    move rx: std.sync.Receiver<AsyncTaskJob>,
+    move shared: std.sync.Shared<std.sync.Mutex<HttpMcpSharedState>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    defer std.sync.Receiver.release(move rx)
+    defer std.sync.Shared.release_mutex(move shared)
+    while true {
+        let got: Option<AsyncTaskJob> = try {
+            .Some(std.sync.Receiver.recv(rx)?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None
+        }
+        match move got {
+            .Some(job) => execute_async_task_job(shared, move job),
+            .None => break,
+        }
+    }
+}
+
+priv fn handle_http_request_concurrent(
+    ctx: McpHttpWorkerCtx,
+    method: str,
+    path: str,
+    headers: Map<str, str>,
+    body: [u8],
+) -> HttpMcpResponse needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    // Normalize headers and enforce Host, Origin, and body size checks completely lock-free.
+    let hdrs: Map<str, str> = Map.new<str, str>()
+    for kv in headers.entries() {
+        hdrs.insert(iosmux.core.ascii_lower(kv.0.trim()), kv.1.trim())
+    }
+
+    let loopback_bind = try {
+        let parsed = parse_bind_addr(ctx.opts.bind)?
+        parsed.1
+    } catch {
+        _ => iosmux.core.http_util.is_loopback_host(ctx.opts.bind)
+    }
+
+    let allowed_hosts = load_allowed_hosts_from_env()
+
+    let host_opt: Option<str> = match hdrs.lookup("host") {
+        .Some(h) if !h.is_empty() => .Some(h),
+        _ => .None,
+    }
+    if loopback_bind {
+        let .Some(hval) = host_opt else {
+            return make_error_response(400u16, "Bad Request", "missing Host header", [])
+        }
+        if !iosmux.core.http_util.is_allowed_host_header_with_allowlist(hval, loopback_bind, allowed_hosts) {
+            return make_error_response(403u16, "Forbidden", "forbidden Host header", [])
+        }
+    } else if host_opt is .Some(hval) {
+        if !iosmux.core.http_util.is_allowed_host_header_with_allowlist(hval, loopback_bind, allowed_hosts) {
+            return make_error_response(403u16, "Forbidden", "forbidden Host header", [])
+        }
+    }
+
+    if hdrs.get_view("origin") is .Some(origin) {
+        if !iosmux.core.http_util.is_allowed_origin_with_allowlist(origin, host_opt, loopback_bind, allowed_hosts) {
+            return make_error_response(403u16, "Forbidden", "forbidden Origin header", [])
+        }
+    }
+
+    if body.len > MAX_HTTP_BODY_BYTES {
+        return make_error_response(413u16, "Payload Too Large", "request body exceeds 4 MiB limit", [])
+    }
+
+    let clean_path = strip_query_string(path)
+    let meth = iosmux.core.ascii_lower(method.trim())
+
+    let plan = std.sync.Shared.with_mutex(ctx.shared, { st =>
+        plan_http_request_under_lock(mut st.server, ctx.opts, meth, clean_path, hdrs, body)
+    })
+
+    match move plan {
+        .Immediate { resp, release_io } => {
+            run_release_io_list(release_io)
+            resp
+        }
+        .EnqueueAsyncTask { job, resp, release_io } => {
+            run_release_io_list(release_io)
+            match std.sync.Sink.try_send(ctx.task_sink, move job) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => execute_async_task_job(ctx.shared, move item),
+                .Err(.Closed { item }) => execute_async_task_job(ctx.shared, move item),
+            }
+            resp
+        }
+        .RunToolSync {
+            id,
+            sid,
+            tool_name,
+            args,
+            meta_ctx,
+            is_2026,
+            is_ephemeral_stateless,
+            resp_headers,
+            worker_srv,
+            release_io,
+        } => {
+            run_release_io_list(release_io)
+            let wsrv = move worker_srv
+            wsrv.current_request_meta = .Some(meta_ctx)
+            let outcome = wsrv.execute_validated_tool_call(sid, tool_name, args)
+            wsrv.current_request_meta = .None
+            let worker_st_opt = wsrv.sessions.get_session(sid)
+
+            let post_io: Option<(McpServer, iosmux.mcp.session.SessionReleaseReport)> =
+                std.sync.Shared.with_mutex(ctx.shared, { st =>
+                    finalize_worker_session_locked(
+                        mut st.server,
+                        sid,
+                        worker_st_opt,
+                        is_ephemeral_stateless,
+                    )
+                })
+            if post_io is .Some(item) {
+                let io_srv = item.0.clone()
+                io_srv.finalize_session_release_io(item.1)
+            }
+
+            let env = match outcome {
+                .Ok { out } => tool_ok_result_envelope(out, is_2026),
+                .Err { msg } => {
+                    let err = iosmux.mcp.validator.classify_runtime_error(tool_name, msg)
+                    tool_error_result_envelope(err.to_mcp_json_string(), is_2026)
+                }
+            }
+            make_json_response(200u16, "OK", jsonrpc_ok_response(id, env), resp_headers)
+        }
+        .RunResourceRead {
+            id,
+            sid,
+            uri,
+            is_ephemeral_stateless,
+            resp_headers,
+            worker_srv,
+            release_io,
+        } => {
+            run_release_io_list(release_io)
+            let wsrv = move worker_srv
+            let read_res: Result<Vec<std.json.Value>, ResourceReadError> = try {
+                .Ok(wsrv.read_resource(sid, uri)?)
+            } catch {
+                e => .Err(e)
+            }
+            let worker_st_opt = wsrv.sessions.get_session(sid)
+
+            let post_io: Option<(McpServer, iosmux.mcp.session.SessionReleaseReport)> =
+                std.sync.Shared.with_mutex(ctx.shared, { st =>
+                    finalize_worker_session_locked(
+                        mut st.server,
+                        sid,
+                        worker_st_opt,
+                        is_ephemeral_stateless,
+                    )
+                })
+            if post_io is .Some(item) {
+                let io_srv = item.0.clone()
+                io_srv.finalize_session_release_io(item.1)
+            }
+
+            let jresp = match read_res {
+                .Ok(contents) => {
+                    let res = std.json.object()
+                    res.push("contents", iosmux.core.json_arr(contents))
+                    jsonrpc_ok_response(id, res.finish())
+                }
+                .Err(rerr) => match rerr {
+                    .NotFound { msg } => jsonrpc_error_response(id, -32002i64, msg),
+                    .Internal { msg } => jsonrpc_error_response(id, -32603i64, msg),
+                },
+            }
+            make_json_response(200u16, "OK", jresp, resp_headers)
+        }
+    }
+}
+
+priv fn handle_http_connection_concurrent(
+    ctx: McpHttpWorkerCtx,
+    move conn: std.os.Fd,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    defer mcp_release_sem(ctx.conn_slots)
+    let parsed_res: Result<ParsedHttpRequest, HttpWireError> = try {
+        .Ok(read_http_request_from_fd(conn)?)
+    } catch {
+        e => .Err(e)
+    }
+
+    let resp_opt: Option<HttpMcpResponse> = match parsed_res {
+        .Ok(req) => {
+            let body_slice: [u8] = req.body
+            .Some(handle_http_request_concurrent(ctx, req.method, req.path, req.headers, body_slice))
+        }
+        .Err(werr) => match werr {
+            .Closed => .None,
+            .BadRequest { status, reason, msg } => .Some(make_error_response(status, reason, msg, [])),
+        },
+    }
+
+    if resp_opt is .Some(resp) {
+        let wire = resp.encode_wire()
+        let _ = try { std.sys.Net.send(conn, wire)? } catch { _ => () }
+    }
+    let _ = try { std.sys.Net.shutdown_write(conn)? } catch { _ => () }
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn mcp_http_conn_worker_loop(
+    move rx: std.sync.Receiver<i32>,
+    move ctx: McpHttpWorkerCtx,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    defer std.sync.Receiver.release(move rx)
+    defer std.sync.Sink.release(move ctx.task_sink)
+    defer std.sync.Shared.release(move ctx.conn_slots)
+    defer std.sync.Shared.release_mutex(move ctx.shared)
+    while true {
+        let got: Option<i32> = try {
+            .Some(std.sync.Receiver.recv(rx)?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None
+        }
+        match got {
+            .Some(raw_fd) => {
+                let conn = std.os.from_raw(raw_fd)
+                handle_http_connection_concurrent(ctx, move conn)
+            }
+            .None => break,
+        }
+    }
+}
+
+priv fn run_http_accept_pool(
+    listener: std.os.Fd,
+    opts: HttpMcpOptions,
+    shared: std.sync.Shared<std.sync.Mutex<HttpMcpSharedState>>,
+    conn_slots: std.sync.Shared<std.sync.Semaphore>,
+    conn_ch: std.sync.Channel<i32>,
+    task_ch: std.sync.Channel<AsyncTaskJob>,
+    conn_rx: std.sync.Receiver<i32>,
+    task_rx: std.sync.Receiver<AsyncTaskJob>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } {
+    scope {
+        // 1. Background async MCP task workers (`MCP_ASYNC_TASK_WORKERS = 4`).
+        let task_workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _tw in 0u64..MCP_ASYNC_TASK_WORKERS {
+            let tt = fork {
+                mcp_async_task_worker_loop(
+                    std.sync.Receiver.share(task_rx),
+                    std.sync.Shared.share(shared),
+                )
+            }
+            task_workers.push_linear(move tt)
+        }
+
+        // 2. Concurrent HTTP connection workers (`MCP_HTTP_WORKER_COUNT = 32`).
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _w in 0u64..MCP_HTTP_WORKER_COUNT {
+            let wt = fork {
+                let w_ctx = McpHttpWorkerCtx {
+                    opts: opts.clone(),
+                    shared: std.sync.Shared.share(shared),
+                    conn_slots: std.sync.Shared.share(conn_slots),
+                    task_sink: std.sync.Channel.sink(task_ch),
+                }
+                mcp_http_conn_worker_loop(std.sync.Receiver.share(conn_rx), move w_ctx)
+            }
+            workers.push_linear(move wt)
+        }
+
+        // 3. Non-blocking accept loop fanning connections out to workers.
+        while true {
+            let conn_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept(listener)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match move conn_opt {
+                .None => iosmux.sys.sleep_ms(20u64),
+                .Some(conn) => {
+                    if !mcp_try_acquire_sem(conn_slots) {
+                        let resp = make_error_response(
+                            503u16,
+                            "Service Unavailable",
+                            "too many concurrent MCP HTTP connections",
+                            [],
+                        )
+                        let wire = resp.encode_wire()
+                        let _ = try { std.sys.Net.send(conn, wire)? } catch { _ => () }
+                        let _ = try { std.sys.Net.shutdown_write(conn)? } catch { _ => () }
+                        std.sys.Net.close_quiet(move conn)
+                        continue
+                    }
+                    let raw_fd = std.os.into_raw(move conn)
+                    if std.sync.Channel.try_send(conn_ch, raw_fd) is .Err(_) {
+                        mcp_release_sem(conn_slots)
+                        let busy = std.os.from_raw(raw_fd)
+                        let resp = make_error_response(
+                            503u16,
+                            "Service Unavailable",
+                            "too many concurrent MCP HTTP connections",
+                            [],
+                        )
+                        let wire = resp.encode_wire()
+                        let _ = try { std.sys.Net.send(busy, wire)? } catch { _ => () }
+                        let _ = try { std.sys.Net.shutdown_write(busy)? } catch { _ => () }
+                        std.sys.Net.close_quiet(move busy)
+                    }
+                }
+            }
+        }
+
+        std.sync.Channel.close(conn_ch)
+        std.sync.Channel.close(task_ch)
+        workers.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+        task_workers.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+    }
+}
+
+/// Run the MCP Streamable HTTP server on `opts.bind` using a multi-threaded `PoolTasks` worker
+/// pool with lock-free tool execution and background async task workers.
+pub fn run_http_server(
+    mut srv: McpServer,
+    opts: HttpMcpOptions,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } fails { iosmux.core.IosmuxError } {
+    let (addr, _) = validate_http_bind(opts)?
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+            msg: "failed to bind MCP HTTP server on `${opts.bind}`: $kind",
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+    std.sys.Stdio.eprintln("iosmux MCP Streamable HTTP listening on ${opts.bind} (port $bound_port)")
+
+    // Pre-warm immutable tool schema & tools/list JSON caches before spawning workers.
+    srv.ensure_all_tool_defs_cached()
+    let _ = srv.cached_tools_list_result_encoded()
+
+    let shared = std.sync.Shared.new_mutex<HttpMcpSharedState>(HttpMcpSharedState { server: srv.clone() })
+    let conn_slots = std.sync.Shared.new<std.sync.Semaphore>(
+        std.sync.Semaphore.new(MCP_HTTP_MAX_CONCURRENT_CONNS),
+    )
+    let conn_ch = std.sync.Channel.new<i32>(MCP_HTTP_MAX_CONCURRENT_CONNS)
+    let task_ch = std.sync.Channel.new<AsyncTaskJob>(iosmux.mcp.tasks.MAX_RETAINED_TASKS)
+
+    defer std.sync.Channel.release(move task_ch)
+    defer std.sync.Channel.release(move conn_ch)
+    defer std.sync.Shared.release(move conn_slots)
+    defer std.sync.Shared.release_mutex(move shared)
+
+    std.sync.Channel.with_receiver(conn_ch, { conn_rx =>
+        std.sync.Channel.with_receiver(task_ch, { task_rx =>
+            run_http_accept_pool(
+                listener,
+                opts,
+                shared,
+                conn_slots,
+                conn_ch,
+                task_ch,
+                conn_rx,
+                task_rx,
+            )
+        })
+    })
+}

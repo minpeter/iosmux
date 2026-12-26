@@ -1,0 +1,1323 @@
+namespace iosmux.core.phase_lock
+
+pub const DEFAULT_LOCAL_LOCK_METADATA_TTL_SECS: u64 = 900u64
+pub const INITIAL_POLL_BACKOFF_MS: u64 = 10u64
+pub const MAX_POLL_BACKOFF_MS: u64 = 200u64
+
+/// Structured lock holder metadata stored as JSON inside exclusive lock files.
+@derive(std.Eq, std.Json)
+pub struct LockHolderInfo {
+    pub pid: u32,
+    pub host: str,
+    pub op: str,
+    pub phase: str,
+    @std.Json(omit_empty: true)
+    pub slot: Option<u64> = .None,
+    pub acquired_at: str,
+    pub expires_at: str,
+}
+
+pub fn LockHolderInfo.for_current_process(
+    op: str,
+    phase: str,
+    slot: Option<u64>,
+    ttl_secs: u64,
+) -> LockHolderInfo needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let now_ns = iosmux.sys.now_realtime_ns()
+    let eff_ttl = if ttl_secs < 1u64 { 1u64 } else { ttl_secs }
+    let exp_ns = now_ns + eff_ttl.to_i64() * 1_000_000_000i64
+    let pid = iosmux.sys.getpid()
+    let pid_u = if pid < 0i32 { 0u32 } else { pid.to_u32() }
+    LockHolderInfo {
+        pid: pid_u,
+        host: iosmux.core.sessions.local_hostname(),
+        op: op.clone(),
+        phase: phase.clone(),
+        slot,
+        acquired_at: std.time.format_rfc3339(std.time.Timestamp { ns: now_ns }),
+        expires_at: std.time.format_rfc3339(std.time.Timestamp { ns: exp_ns }),
+    }
+}
+
+pub fn LockHolderInfo.is_expired(h: LockHolderInfo, now_ns: i64) -> bool {
+    let exp_ns = try {
+        let ts = std.time.parse_rfc3339(h.expires_at)?
+        ts.ns
+    } catch {
+        std.Malformed { .. } => 0i64
+    }
+    exp_ns <= now_ns
+}
+
+pub fn LockHolderInfo.is_dead_local_pid(h: LockHolderInfo) -> bool needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    if h.pid <= 1u32 { return false }
+    h.host == iosmux.core.sessions.local_hostname() && !iosmux.core.sessions.is_local_pid_alive(h.pid)
+}
+
+pub fn LockHolderInfo.is_stale(h: LockHolderInfo, now_ns: i64) -> bool needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    h.is_expired(now_ns) || h.is_dead_local_pid()
+}
+
+pub fn LockHolderInfo.summary(h: LockHolderInfo) -> str {
+    let slot_part = match h.slot {
+        .Some(s) => " slot=$s",
+        .None => "",
+    }
+    "pid=${h.pid} host=${h.host} op=${h.op} phase=${h.phase}$slot_part acquired_at=${h.acquired_at} expires_at=${h.expires_at}"
+}
+
+/// Diagnostic snapshot of a single local lock file under the lock directory.
+@derive(std.Eq, std.Json)
+pub struct HostLockFileStatus {
+    pub lock_name: str,
+    pub path: str,
+    pub active_flock: bool,
+    @std.Json(omit_empty: true)
+    pub holder: Option<LockHolderInfo> = .None,
+    pub stale: bool,
+}
+
+/// Full local lock inspection report for a configured host.
+@derive(std.Eq, std.Json)
+pub struct HostLockInspection {
+    pub host: str,
+    pub phase_state: str,
+    pub cold_boot_state: str,
+    pub upload_state: str,
+    pub active_crawl_slots: Vec<u64>,
+    pub locks: Vec<HostLockFileStatus>,
+}
+
+/// Report returned by `break_stale_locks` / `HostPhaseManager.break_stale_locks`.
+@derive(std.Eq, std.Json)
+pub struct StaleLockCleanupReport {
+    pub host: str,
+    pub cleared_files: Vec<str> = [],
+    pub skipped_active_files: Vec<str> = [],
+}
+
+/// Snapshot of a host's current cross-process phase lock state (used by `iosmux watch`/`doctor`).
+@derive(std.Eq, std.Json)
+pub struct HostLockProbe {
+    pub host: str,
+    pub state: str,
+}
+
+/// Default lock directory (`$XDG_RUNTIME_DIR/iosmux/locks` or `<temp_dir>/iosmux/locks`).
+pub fn default_lock_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(d) if !d.trim().is_empty() => d.trim(),
+        _ => match std.sys.Env.var("TMPDIR") {
+            .Some(t) if !t.trim().is_empty() => t.trim(),
+            _ => "/tmp",
+        },
+    }
+    std.path.join(std.path.join(base, "iosmux"), "locks")
+}
+
+pub fn lock_path_in_dir(dir: str, host: str, suffix: str) -> str {
+    let safe = iosmux.core.remote_lock.sanitize_lock_segment(host)
+    std.path.join(dir, "$safe.$suffix.lock")
+}
+
+priv fn read_holder_metadata_from_path(path: str) -> Option<LockHolderInfo> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    try { .Some(std.json.decode<LockHolderInfo>(trimmed)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn format_holders_for_timeout(
+    dir: str,
+    host: str,
+    suffix: str,
+    max_slots: u64,
+) -> str needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    let main_path = lock_path_in_dir(dir, host, suffix)
+    if read_holder_metadata_from_path(main_path) is .Some(info) {
+        parts.push("$suffix: ${info.summary()}")
+    }
+    if suffix == "phase" {
+        let cap = if max_slots < 1u64 { 1u64 } else { max_slots }
+        for slot in 0u64..cap {
+            let sp = lock_path_in_dir(dir, host, "slot-$slot")
+            if read_holder_metadata_from_path(sp) is .Some(info) {
+                parts.push("slot-$slot: ${info.summary()}")
+            }
+        }
+    }
+    if parts.is_empty() {
+        "no holder metadata recorded"
+    } else {
+        std.text.join(parts, "; ")
+    }
+}
+
+priv fn fmt_timeout_secs_1(timeout_ms: u64) -> str {
+    let tenths = (timeout_ms + 50u64) / 100u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac"
+}
+
+priv fn truncate_and_write_same_inode(path: str, content: str) needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    // Open existing inode with O_RDWR | O_TRUNC without unlinking, preserving any active LOCK_EX fd on it.
+    let wfd = iosmux.sys.open_raw(path, iosmux.sys.OPEN_RDWR | iosmux.sys.OPEN_TRUNC, 0o600u32)
+    if wfd < 0i32 {
+        fail iosmux.core.IosmuxError.Io { msg: "failed to truncate lock metadata `$path` (errno ${0i32 - wfd})" }
+    }
+    defer { let _ = iosmux.sys.close_raw(wfd) }
+    if !content.is_empty() {
+        let bs: [u8] = content
+        let written = iosmux.sys.fd_write_all(wfd, bs)
+        if written < 0i64 {
+            fail iosmux.core.IosmuxError.Io { msg: "failed to write lock metadata `$path` (errno ${0i64 - written})" }
+        }
+    }
+}
+
+/// Cross-process advisory `flock` guard (Unix). Fail-closed on OS/filesystem errors.
+/// Call `FileFlockGuard.release(move g)` when done (Blood has no `Drop`).
+pub struct FileFlockGuard {
+    pub fd: i32,
+    pub path: str,
+    pub clear_on_drop: bool = false,
+}
+
+/// Fail-closed non-blocking `flock` acquisition.
+/// - `Ok(.Some(guard))`: lock acquired.
+/// - `Ok(.None)`: lock is held by another open file description (`EWOULDBLOCK`/`EAGAIN`).
+/// - Fails with `IosmuxError.Io` on real OS/filesystem errors (e.g. `dir` is a regular file).
+pub fn FileFlockGuard.acquire_kind(
+    dir: str,
+    host: str,
+    suffix: str,
+    exclusive: bool,
+) -> Option<FileFlockGuard> needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "failed to create lock dir `$dir`: $kind" }
+    }
+    let _ = iosmux.sys.chmod_path(dir, 0o700u32)
+    let path = lock_path_in_dir(dir, host, suffix)
+    // CRITICAL: omit OPEN_TRUNC so opening never wipes an active holder's metadata before lock acquisition.
+    let fd = iosmux.sys.open_raw(path, iosmux.sys.OPEN_RDWR | iosmux.sys.OPEN_CREAT, 0o600u32)
+    if fd < 0i32 {
+        fail iosmux.core.IosmuxError.Io { msg: "failed to open lock file `$path` (errno ${0i32 - fd})" }
+    }
+    let op = if exclusive {
+        iosmux.sys.FLOCK_EX | iosmux.sys.FLOCK_NB
+    } else {
+        iosmux.sys.FLOCK_SH | iosmux.sys.FLOCK_NB
+    }
+    let rc = iosmux.sys.flock_raw(fd, op)
+    if rc == 0i32 {
+        return .Some(FileFlockGuard { fd, path, clear_on_drop: false })
+    }
+    let _ = iosmux.sys.close_raw(fd)
+    if rc == -11i32 {
+        return .None
+    }
+    fail iosmux.core.IosmuxError.Io { msg: "flock failed on `$path` (errno ${0i32 - rc})" }
+}
+
+/// Write JSON holder metadata into an exclusively locked file without prior truncation on open.
+pub fn FileFlockGuard.write_metadata(
+    mut g: FileFlockGuard,
+    info: LockHolderInfo,
+) needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let compact = std.json.encode<LockHolderInfo>(info)
+    let pretty = try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+    truncate_and_write_same_inode(g.path, pretty)?
+    g.clear_on_drop = true
+}
+
+/// Release the advisory flock (clearing metadata first if `clear_on_drop` is true) and close the fd.
+pub fn FileFlockGuard.release(move g: FileFlockGuard) needs { iosmux.sys.Native } {
+    if g.fd < 0i32 { return }
+    if g.clear_on_drop {
+        let _ = try { truncate_and_write_same_inode(g.path, "")? } catch { _ => () }
+    }
+    let _ = iosmux.sys.flock_raw(g.fd, iosmux.sys.FLOCK_UN)
+    let _ = iosmux.sys.close_raw(g.fd)
+}
+
+priv fn acquire_flock_with_deadline(
+    dir: str,
+    host: str,
+    suffix: str,
+    exclusive: bool,
+    max_slots_for_diag: u64,
+    timeout_ms: u64,
+    deadline_ns: i64,
+    metadata: Option<LockHolderInfo>,
+) -> FileFlockGuard needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let backoff_ms = INITIAL_POLL_BACKOFF_MS
+    loop {
+        if FileFlockGuard.acquire_kind(dir, host, suffix, exclusive)? is .Some(guard) {
+            if exclusive {
+                if metadata is .Some(info) {
+                    guard.write_metadata(info)?
+                }
+            }
+            return guard
+        }
+        let now_ns = iosmux.sys.now_monotonic_ns()
+        if now_ns >= deadline_ns {
+            let holders = format_holders_for_timeout(dir, host, suffix, max_slots_for_diag)
+            let mode = if exclusive { "exclusive" } else { "shared" }
+            let t_str = fmt_timeout_secs_1(timeout_ms)
+            fail iosmux.core.IosmuxError.PhaseViolation {
+                host: host.clone(),
+                detail: "timed out after ${t_str}s acquiring $mode `$suffix` lock | holders: [$holders]",
+            }
+        }
+        let rem_ms = ((deadline_ns - now_ns) / 1_000_000i64).to_u64()
+        let sleep_for = if backoff_ms < rem_ms { backoff_ms } else { rem_ms }
+        if sleep_for > 0u64 {
+            iosmux.sys.sleep_ms(sleep_for)
+        }
+        let doubled = backoff_ms * 2u64
+        backoff_ms = if doubled > MAX_POLL_BACKOFF_MS { MAX_POLL_BACKOFF_MS } else { doubled }
+    }
+}
+
+/// Exclusive per-host cold-boot guard serializing concurrent simulator boots.
+pub struct ColdBootPermit {
+    pub host: str,
+    pub holder: LockHolderInfo,
+    pub remote: Option<iosmux.core.remote_lock.RemoteLockLease> = .None,
+    pub flock: FileFlockGuard,
+}
+
+pub fn ColdBootPermit.holder(p: ColdBootPermit) -> LockHolderInfo { p.holder.clone() }
+pub fn ColdBootPermit.remote_lease(p: ColdBootPermit) -> Option<iosmux.core.remote_lock.RemoteLockLease> { p.remote.clone() }
+pub fn ColdBootPermit.is_remote_lock_lost(p: ColdBootPermit) -> bool {
+    match p.remote {
+        .Some(r) => r.is_lost(),
+        .None => false,
+    }
+}
+
+pub fn ColdBootPermit.release(move p: ColdBootPermit) needs { iosmux.sys.Native } {
+    FileFlockGuard.release(move p.flock)
+}
+
+pub fn ColdBootPermit.release_with_remote(
+    move p: ColdBootPermit,
+    mut remote_lock: iosmux.core.remote_lock.RemoteHostLock,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let flock = p.flock
+    let remote = p.remote
+    defer FileFlockGuard.release(move flock)
+    if remote is .Some(lease) {
+        let l_mut = lease.clone()
+        let _ = remote_lock.release_lease(mut l_mut)?
+    }
+}
+
+/// Exclusive Phase A permit (`xcodebuild`, `archive`, `codesign`).
+pub struct BuildPermit {
+    pub host: str,
+    pub holder: LockHolderInfo,
+    pub remote: Option<iosmux.core.remote_lock.RemoteLockLease> = .None,
+    pub flock: FileFlockGuard,
+}
+
+pub fn BuildPermit.holder(p: BuildPermit) -> LockHolderInfo { p.holder.clone() }
+pub fn BuildPermit.remote_lease(p: BuildPermit) -> Option<iosmux.core.remote_lock.RemoteLockLease> { p.remote.clone() }
+pub fn BuildPermit.is_remote_lock_lost(p: BuildPermit) -> bool {
+    match p.remote {
+        .Some(r) => r.is_lost(),
+        .None => false,
+    }
+}
+
+pub fn BuildPermit.release(move p: BuildPermit) needs { iosmux.sys.Native } {
+    FileFlockGuard.release(move p.flock)
+}
+
+pub fn BuildPermit.release_with_remote(
+    move p: BuildPermit,
+    mut remote_lock: iosmux.core.remote_lock.RemoteHostLock,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let flock = p.flock
+    let remote = p.remote
+    defer FileFlockGuard.release(move flock)
+    if remote is .Some(lease) {
+        let l_mut = lease.clone()
+        let _ = remote_lock.release_lease(mut l_mut)?
+    }
+}
+
+/// Shared Phase B simulator crawl permit holding a cross-process slot (`0..max_concurrent_sims-1`).
+pub struct CrawlPermit {
+    pub host: str,
+    pub slot_index: u64,
+    pub holder: LockHolderInfo,
+    pub remote: Option<iosmux.core.remote_lock.RemoteLockLease> = .None,
+    pub slot_flock: FileFlockGuard,
+    pub phase_flock: FileFlockGuard,
+}
+
+pub fn CrawlPermit.slot(p: CrawlPermit) -> u64 { p.slot_index }
+pub fn CrawlPermit.holder(p: CrawlPermit) -> LockHolderInfo { p.holder.clone() }
+pub fn CrawlPermit.remote_lease(p: CrawlPermit) -> Option<iosmux.core.remote_lock.RemoteLockLease> { p.remote.clone() }
+pub fn CrawlPermit.is_remote_lock_lost(p: CrawlPermit) -> bool {
+    match p.remote {
+        .Some(r) => r.is_lost(),
+        .None => false,
+    }
+}
+
+pub fn CrawlPermit.release(move p: CrawlPermit) needs { iosmux.sys.Native } {
+    FileFlockGuard.release(move p.slot_flock)
+    FileFlockGuard.release(move p.phase_flock)
+}
+
+pub fn CrawlPermit.release_with_remote(
+    move p: CrawlPermit,
+    mut remote_lock: iosmux.core.remote_lock.RemoteHostLock,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let slot_flock = p.slot_flock
+    let phase_flock = p.phase_flock
+    let remote = p.remote
+    defer {
+        FileFlockGuard.release(move slot_flock)
+        FileFlockGuard.release(move phase_flock)
+    }
+    if remote is .Some(lease) {
+        let l_mut = lease.clone()
+        let _ = remote_lock.release_lease(mut l_mut)?
+    }
+}
+
+/// Exclusive TestFlight / App Store Connect upload permit (`<host>.upload.lock`).
+/// Serializes uploads cleanly without shutting down or blocking Phase B simulator sessions.
+pub struct UploadPermit {
+    pub host: str,
+    pub holder: LockHolderInfo,
+    pub remote: Option<iosmux.core.remote_lock.RemoteLockLease> = .None,
+    pub flock: FileFlockGuard,
+}
+
+pub fn UploadPermit.holder(p: UploadPermit) -> LockHolderInfo { p.holder.clone() }
+pub fn UploadPermit.remote_lease(p: UploadPermit) -> Option<iosmux.core.remote_lock.RemoteLockLease> { p.remote.clone() }
+pub fn UploadPermit.is_remote_lock_lost(p: UploadPermit) -> bool {
+    match p.remote {
+        .Some(r) => r.is_lost(),
+        .None => false,
+    }
+}
+
+pub fn UploadPermit.release(move p: UploadPermit) needs { iosmux.sys.Native } {
+    FileFlockGuard.release(move p.flock)
+}
+
+pub fn UploadPermit.release_with_remote(
+    move p: UploadPermit,
+    mut remote_lock: iosmux.core.remote_lock.RemoteHostLock,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let flock = p.flock
+    let remote = p.remote
+    defer FileFlockGuard.release(move flock)
+    if remote is .Some(lease) {
+        let l_mut = lease.clone()
+        let _ = remote_lock.release_lease(mut l_mut)?
+    }
+}
+
+/// Per-host concurrency guard backed by fail-closed POSIX `flock` and optional `RemoteHostLock`.
+pub struct HostPhaseGuard {
+    pub host: str,
+    pub lock_dir: str,
+    pub max_concurrent_sims: u64,
+    pub default_timeout_ms: u64,
+    pub metadata_ttl_secs: u64,
+    pub remote_lock: Option<iosmux.core.remote_lock.RemoteHostLock> = .None,
+    pub config_error: Option<str> = .None,
+}
+
+pub fn HostPhaseGuard.host(g: HostPhaseGuard) -> str { g.host.clone() }
+pub fn HostPhaseGuard.max_concurrent_sims(g: HostPhaseGuard) -> u64 { g.max_concurrent_sims }
+pub fn HostPhaseGuard.default_timeout_ms(g: HostPhaseGuard) -> u64 { g.default_timeout_ms }
+pub fn HostPhaseGuard.has_remote_lock(g: HostPhaseGuard) -> bool { g.remote_lock.is_some() }
+pub fn HostPhaseGuard.remote_lock_key(g: HostPhaseGuard) -> Option<str> {
+    match g.remote_lock {
+        .Some(rl) => .Some(rl.host_key()),
+        .None => .None,
+    }
+}
+
+priv fn HostPhaseGuard.check_config(g: HostPhaseGuard) fails { iosmux.core.IosmuxError } {
+    if g.config_error is .Some(msg) {
+        fail iosmux.core.IosmuxError.Config { msg: msg.clone() }
+    }
+}
+
+/// Acquire Phase A exclusive build permit using the host's configured timeout.
+pub fn HostPhaseGuard.acquire_build(
+    mut g: HostPhaseGuard,
+) -> BuildPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.acquire_build_for_op("build", g.default_timeout_ms)?
+}
+
+/// Acquire Phase A exclusive build permit with an explicit wait deadline (ms).
+pub fn HostPhaseGuard.acquire_build_with_timeout(
+    mut g: HostPhaseGuard,
+    timeout_ms: u64,
+) -> BuildPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.acquire_build_for_op("build", timeout_ms)?
+}
+
+/// Acquire Phase A exclusive build permit recording a specific operation label (`xcodebuild`, `archive`, `codesign`).
+pub fn HostPhaseGuard.acquire_build_for_op(
+    mut g: HostPhaseGuard,
+    op: str,
+    timeout_ms: u64,
+) -> BuildPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.check_config()?
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let deadline_ns = start_ns + timeout_ms.to_i64() * 1_000_000i64
+    let holder = LockHolderInfo.for_current_process(op, "build", .None, g.metadata_ttl_secs)
+    let flock = acquire_flock_with_deadline(
+        g.lock_dir,
+        g.host,
+        "phase",
+        true,
+        g.max_concurrent_sims,
+        timeout_ms,
+        deadline_ns,
+        .Some(holder.clone()),
+    )?
+
+    let rl_opt: Option<iosmux.core.remote_lock.RemoteHostLock> = match g.remote_lock {
+        .Some(rl) => .Some(rl.clone()),
+        .None => .None,
+    }
+    let remote: Option<iosmux.core.remote_lock.RemoteLockLease> = if rl_opt is .Some(rl) {
+        let now_ns = iosmux.sys.now_monotonic_ns()
+        let rem_ms = if now_ns >= deadline_ns { 0u64 } else { ((deadline_ns - now_ns) / 1_000_000i64).to_u64() }
+        let rl_mut = rl.clone()
+        let acq: Result<iosmux.core.remote_lock.RemoteLockLease, iosmux.core.IosmuxError> = try {
+            .Ok(rl_mut.acquire(.Build, g.max_concurrent_sims, op, rem_ms)?)
+        } catch {
+            e => .Err(e)
+        }
+        g.remote_lock = .Some(rl_mut)
+        match acq {
+            .Ok(lease) => .Some(lease),
+            .Err(e) => {
+                FileFlockGuard.release(move flock)
+                fail e
+            }
+        }
+    } else {
+        .None
+    }
+
+    BuildPermit {
+        host: g.host.clone(),
+        holder,
+        remote,
+        flock,
+    }
+}
+
+/// Non-blocking local attempt to acquire Phase A build permit.
+/// Fails closed if `remote_lock` is enabled or on OS errors.
+pub fn HostPhaseGuard.try_acquire_build(
+    g: HostPhaseGuard,
+) -> Option<BuildPermit> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.check_config()?
+    if g.remote_lock.is_some() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "host `${g.host}` uses remote_lock; use `acquire_build()` instead of synchronous `try_acquire_build()`",
+        }
+    }
+    let .Some(flock) = FileFlockGuard.acquire_kind(g.lock_dir, g.host, "phase", true)? else {
+        return .None
+    }
+    let holder = LockHolderInfo.for_current_process("build", "build", .None, g.metadata_ttl_secs)
+    flock.write_metadata(holder.clone())?
+    .Some(BuildPermit {
+        host: g.host.clone(),
+        holder,
+        remote: .None,
+        flock,
+    })
+}
+
+/// Acquire Phase B simulator crawl permit (enforcing cross-process `max_concurrent_sims` slot cap).
+pub fn HostPhaseGuard.acquire_crawl(
+    mut g: HostPhaseGuard,
+) -> CrawlPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.acquire_crawl_for_op("crawl", g.default_timeout_ms)?
+}
+
+/// Acquire Phase B simulator crawl permit with an explicit wait deadline (ms).
+pub fn HostPhaseGuard.acquire_crawl_with_timeout(
+    mut g: HostPhaseGuard,
+    timeout_ms: u64,
+) -> CrawlPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.acquire_crawl_for_op("crawl", timeout_ms)?
+}
+
+/// Acquire Phase B simulator crawl permit recording a custom operation name.
+pub fn HostPhaseGuard.acquire_crawl_for_op(
+    mut g: HostPhaseGuard,
+    op: str,
+    timeout_ms: u64,
+) -> CrawlPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.check_config()?
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let deadline_ns = start_ns + timeout_ms.to_i64() * 1_000_000i64
+    let backoff_ms = INITIAL_POLL_BACKOFF_MS
+
+    loop {
+        let blocked_reason: str = ""
+        if FileFlockGuard.acquire_kind(g.lock_dir, g.host, "phase", false)? is .Some(phase_flock) {
+            let acquired_slot = false
+            for candidate in 0u64..g.max_concurrent_sims {
+                let suffix = "slot-$candidate"
+                if FileFlockGuard.acquire_kind(g.lock_dir, g.host, suffix, true)? is .Some(slot_flock) {
+                    let holder = LockHolderInfo.for_current_process(
+                        op,
+                        "crawl",
+                        .Some(candidate),
+                        g.metadata_ttl_secs,
+                    )
+                    slot_flock.write_metadata(holder.clone())?
+                    let rl_opt: Option<iosmux.core.remote_lock.RemoteHostLock> = match g.remote_lock {
+                        .Some(rl) => .Some(rl.clone()),
+                        .None => .None,
+                    }
+                    let remote: Option<iosmux.core.remote_lock.RemoteLockLease> = if rl_opt is .Some(rl) {
+                        let now_ns = iosmux.sys.now_monotonic_ns()
+                        let rem_ms = if now_ns >= deadline_ns { 0u64 } else { ((deadline_ns - now_ns) / 1_000_000i64).to_u64() }
+                        let rl_mut = rl.clone()
+                        let acq: Result<iosmux.core.remote_lock.RemoteLockLease, iosmux.core.IosmuxError> = try {
+                            .Ok(rl_mut.acquire(.Crawl, g.max_concurrent_sims, op, rem_ms)?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        g.remote_lock = .Some(rl_mut)
+                        match acq {
+                            .Ok(lease) => .Some(lease),
+                            .Err(e) => {
+                                FileFlockGuard.release(move slot_flock)
+                                FileFlockGuard.release(move phase_flock)
+                                fail e
+                            }
+                        }
+                    } else {
+                        .None
+                    }
+                    return CrawlPermit {
+                        host: g.host.clone(),
+                        slot_index: candidate,
+                        holder,
+                        remote,
+                        slot_flock,
+                        phase_flock,
+                    }
+                }
+            }
+            if !acquired_slot {
+                // Release phase_flock before sleeping so pending Phase A builds aren't starved.
+                FileFlockGuard.release(move phase_flock)
+                blocked_reason = "all ${g.max_concurrent_sims} cross-process simulator slot(s) busy"
+            }
+        } else {
+            blocked_reason = "Phase A build lock active"
+        }
+
+        let now_ns = iosmux.sys.now_monotonic_ns()
+        if now_ns >= deadline_ns {
+            let holders = format_holders_for_timeout(g.lock_dir, g.host, "phase", g.max_concurrent_sims)
+            let t_str = fmt_timeout_secs_1(timeout_ms)
+            fail iosmux.core.IosmuxError.PhaseViolation {
+                host: g.host.clone(),
+                detail: "timed out after ${t_str}s acquiring Phase B crawl lock (op=$op): $blocked_reason | holders: [$holders]",
+            }
+        }
+        let rem_ms = ((deadline_ns - now_ns) / 1_000_000i64).to_u64()
+        let sleep_for = if backoff_ms < rem_ms { backoff_ms } else { rem_ms }
+        if sleep_for > 0u64 {
+            iosmux.sys.sleep_ms(sleep_for)
+        }
+        let doubled = backoff_ms * 2u64
+        backoff_ms = if doubled > MAX_POLL_BACKOFF_MS { MAX_POLL_BACKOFF_MS } else { doubled }
+    }
+}
+
+/// Non-blocking local attempt to acquire Phase B simulator crawl permit + slot.
+pub fn HostPhaseGuard.try_acquire_crawl(
+    g: HostPhaseGuard,
+) -> Option<CrawlPermit> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.check_config()?
+    if g.remote_lock.is_some() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "host `${g.host}` uses remote_lock; use `acquire_crawl()` instead of synchronous `try_acquire_crawl()`",
+        }
+    }
+    let .Some(phase_flock) = FileFlockGuard.acquire_kind(g.lock_dir, g.host, "phase", false)? else {
+        return .None
+    }
+    for candidate in 0u64..g.max_concurrent_sims {
+        let suffix = "slot-$candidate"
+        if FileFlockGuard.acquire_kind(g.lock_dir, g.host, suffix, true)? is .Some(slot_flock) {
+            let holder = LockHolderInfo.for_current_process(
+                "crawl",
+                "crawl",
+                .Some(candidate),
+                g.metadata_ttl_secs,
+            )
+            slot_flock.write_metadata(holder.clone())?
+            return .Some(CrawlPermit {
+                host: g.host.clone(),
+                slot_index: candidate,
+                holder,
+                remote: .None,
+                slot_flock,
+                phase_flock,
+            })
+        }
+    }
+    FileFlockGuard.release(move phase_flock)
+    .None
+}
+
+/// Acquire an exclusive Upload permit (`<host>.upload.lock`) for TestFlight/App Store Connect uploads.
+pub fn HostPhaseGuard.acquire_upload(
+    mut g: HostPhaseGuard,
+) -> UploadPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.acquire_upload_for_op("upload", g.default_timeout_ms)?
+}
+
+/// Acquire an exclusive Upload permit with an explicit wait deadline (ms).
+pub fn HostPhaseGuard.acquire_upload_with_timeout(
+    mut g: HostPhaseGuard,
+    timeout_ms: u64,
+) -> UploadPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.acquire_upload_for_op("upload", timeout_ms)?
+}
+
+/// Acquire an exclusive Upload permit with a custom operation label.
+pub fn HostPhaseGuard.acquire_upload_for_op(
+    mut g: HostPhaseGuard,
+    op: str,
+    timeout_ms: u64,
+) -> UploadPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.check_config()?
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let deadline_ns = start_ns + timeout_ms.to_i64() * 1_000_000i64
+    let holder = LockHolderInfo.for_current_process(op, "upload", .None, g.metadata_ttl_secs)
+    let flock = acquire_flock_with_deadline(
+        g.lock_dir,
+        g.host,
+        "upload",
+        true,
+        1u64,
+        timeout_ms,
+        deadline_ns,
+        .Some(holder.clone()),
+    )?
+
+    let rl_opt: Option<iosmux.core.remote_lock.RemoteHostLock> = match g.remote_lock {
+        .Some(rl) => .Some(rl.clone()),
+        .None => .None,
+    }
+    let remote: Option<iosmux.core.remote_lock.RemoteLockLease> = if rl_opt is .Some(rl) {
+        let now_ns = iosmux.sys.now_monotonic_ns()
+        let rem_ms = if now_ns >= deadline_ns { 0u64 } else { ((deadline_ns - now_ns) / 1_000_000i64).to_u64() }
+        let rl_mut = rl.clone()
+        let acq: Result<iosmux.core.remote_lock.RemoteLockLease, iosmux.core.IosmuxError> = try {
+            .Ok(rl_mut.acquire(.Upload, g.max_concurrent_sims, op, rem_ms)?)
+        } catch {
+            e => .Err(e)
+        }
+        g.remote_lock = .Some(rl_mut)
+        match acq {
+            .Ok(lease) => .Some(lease),
+            .Err(e) => {
+                FileFlockGuard.release(move flock)
+                fail e
+            }
+        }
+    } else {
+        .None
+    }
+
+    UploadPermit {
+        host: g.host.clone(),
+        holder,
+        remote,
+        flock,
+    }
+}
+
+/// Non-blocking local attempt to acquire an exclusive Upload permit.
+pub fn HostPhaseGuard.try_acquire_upload(
+    g: HostPhaseGuard,
+) -> Option<UploadPermit> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.check_config()?
+    if g.remote_lock.is_some() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "host `${g.host}` uses remote_lock; use `acquire_upload()` instead of synchronous `try_acquire_upload()`",
+        }
+    }
+    let .Some(flock) = FileFlockGuard.acquire_kind(g.lock_dir, g.host, "upload", true)? else {
+        return .None
+    }
+    let holder = LockHolderInfo.for_current_process("upload", "upload", .None, g.metadata_ttl_secs)
+    flock.write_metadata(holder.clone())?
+    .Some(UploadPermit {
+        host: g.host.clone(),
+        holder,
+        remote: .None,
+        flock,
+    })
+}
+
+/// Acquire an exclusive cold-boot permit using this host's configured timeout and optional remote lock.
+pub fn HostPhaseGuard.acquire_cold_boot(
+    mut g: HostPhaseGuard,
+) -> ColdBootPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.acquire_cold_boot_with_timeout(g.default_timeout_ms)?
+}
+
+/// Acquire an exclusive cold-boot permit with an explicit deadline (ms).
+pub fn HostPhaseGuard.acquire_cold_boot_with_timeout(
+    mut g: HostPhaseGuard,
+    timeout_ms: u64,
+) -> ColdBootPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.check_config()?
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let deadline_ns = start_ns + timeout_ms.to_i64() * 1_000_000i64
+    let holder = LockHolderInfo.for_current_process("cold_boot", "cold_boot", .None, g.metadata_ttl_secs)
+    let flock = acquire_flock_with_deadline(
+        g.lock_dir,
+        g.host,
+        "coldboot",
+        true,
+        1u64,
+        timeout_ms,
+        deadline_ns,
+        .Some(holder.clone()),
+    )?
+
+    let rl_opt: Option<iosmux.core.remote_lock.RemoteHostLock> = match g.remote_lock {
+        .Some(rl) => .Some(rl.clone()),
+        .None => .None,
+    }
+    let remote: Option<iosmux.core.remote_lock.RemoteLockLease> = if rl_opt is .Some(rl) {
+        let now_ns = iosmux.sys.now_monotonic_ns()
+        let rem_ms = if now_ns >= deadline_ns { 0u64 } else { ((deadline_ns - now_ns) / 1_000_000i64).to_u64() }
+        let rl_mut = rl.clone()
+        let acq: Result<iosmux.core.remote_lock.RemoteLockLease, iosmux.core.IosmuxError> = try {
+            .Ok(rl_mut.acquire(.ColdBoot, 1u64, "cold_boot", rem_ms)?)
+        } catch {
+            e => .Err(e)
+        }
+        g.remote_lock = .Some(rl_mut)
+        match acq {
+            .Ok(lease) => .Some(lease),
+            .Err(e) => {
+                FileFlockGuard.release(move flock)
+                fail e
+            }
+        }
+    } else {
+        .None
+    }
+
+    ColdBootPermit {
+        host: g.host.clone(),
+        holder,
+        remote,
+        flock,
+    }
+}
+
+/// Non-blocking local attempt to acquire a cold-boot permit on this guard.
+pub fn HostPhaseGuard.try_acquire_cold_boot(
+    g: HostPhaseGuard,
+) -> Option<ColdBootPermit> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    g.check_config()?
+    if g.remote_lock.is_some() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "host `${g.host}` uses remote_lock; use `acquire_cold_boot()` instead of synchronous `try_acquire_cold_boot()`",
+        }
+    }
+    let .Some(flock) = FileFlockGuard.acquire_kind(g.lock_dir, g.host, "coldboot", true)? else {
+        return .None
+    }
+    let holder = LockHolderInfo.for_current_process("cold_boot", "cold_boot", .None, g.metadata_ttl_secs)
+    flock.write_metadata(holder.clone())?
+    .Some(ColdBootPermit {
+        host: g.host.clone(),
+        holder,
+        remote: .None,
+        flock,
+    })
+}
+
+/// Strict 2-Phase + Upload + Cold-Boot host concurrency manager.
+pub struct HostPhaseManager {
+    pub lock_dir: str,
+    pub hosts: Map<str, HostPhaseGuard> = Map.new<str, HostPhaseGuard>(),
+}
+
+pub fn HostPhaseManager.new() -> HostPhaseManager needs { std.sys.Env } {
+    HostPhaseManager.with_lock_dir(default_lock_dir())
+}
+
+pub fn HostPhaseManager.with_lock_dir(lock_dir: str) -> HostPhaseManager {
+    HostPhaseManager {
+        lock_dir: lock_dir.clone(),
+        hosts: Map.new<str, HostPhaseGuard>(),
+    }
+}
+
+/// Build a `HostPhaseManager` pre-configured for every host in `IosmuxConfig`.
+pub fn HostPhaseManager.from_config(
+    cfg: iosmux.core.IosmuxConfig,
+) -> HostPhaseManager needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let mgr = HostPhaseManager.new()
+    for kv in cfg.hosts.entries() {
+        mgr.configure_host(kv.0, kv.1)
+    }
+    mgr
+}
+
+pub fn HostPhaseManager.lock_dir(m: HostPhaseManager) -> str {
+    m.lock_dir.clone()
+}
+
+priv fn build_guard(
+    lock_dir: str,
+    host: str,
+    max_concurrent_sims: u64,
+    default_timeout_ms: u64,
+    metadata_ttl_secs: u64,
+    remote_lock: Option<iosmux.core.remote_lock.RemoteHostLock>,
+    config_error: Option<str>,
+) -> HostPhaseGuard {
+    HostPhaseGuard {
+        host: host.clone(),
+        lock_dir: lock_dir.clone(),
+        max_concurrent_sims: if max_concurrent_sims < 1u64 { 1u64 } else { max_concurrent_sims },
+        default_timeout_ms: if default_timeout_ms < 1u64 { 1u64 } else { default_timeout_ms },
+        metadata_ttl_secs: if metadata_ttl_secs < 60u64 { 60u64 } else { metadata_ttl_secs },
+        remote_lock: remote_lock.clone(),
+        config_error: config_error.clone(),
+    }
+}
+
+/// Register a host with a `max_concurrent_sims` cap if not already present.
+pub fn HostPhaseManager.register_host(
+    mut m: HostPhaseManager,
+    host: str,
+    max_concurrent_sims: u64,
+) {
+    if m.hosts.contains(host) { return }
+    let g = build_guard(
+        m.lock_dir,
+        host,
+        max_concurrent_sims,
+        iosmux.core.DEFAULT_LOCK_TIMEOUT_SECS * 1000u64,
+        DEFAULT_LOCAL_LOCK_METADATA_TTL_SECS,
+        .None,
+        .None,
+    )
+    m.hosts.insert(host.clone(), move g)
+}
+
+/// Register a host's concurrency configuration from `HostConfig` if not already present,
+/// automatically enabling `RemoteHostLock` when `config.uses_remote_lock()` is true.
+pub fn HostPhaseManager.configure_host(
+    mut m: HostPhaseManager,
+    host: str,
+    config: iosmux.core.HostConfig,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    if m.hosts.contains(host) { return }
+    let remote_lock: Option<iosmux.core.remote_lock.RemoteHostLock> = .None
+    let config_error: Option<str> = .None
+    if config.uses_remote_lock() {
+        let ssh_opt: Option<str> = match config.ssh_target {
+            .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+            _ => .None,
+        }
+        match ssh_opt {
+            .Some(ssh) => remote_lock = .Some(iosmux.core.remote_lock.RemoteHostLock.for_ssh(host, ssh)),
+            .None => config_error = .Some("host `$host` has `remote_lock` enabled without `ssh_target`"),
+        }
+    }
+    let timeout_ms = config.effective_lock_timeout_secs() * 1000u64
+    let build_ttl = config.effective_build_timeout_secs()
+    let metadata_ttl = if build_ttl > DEFAULT_LOCAL_LOCK_METADATA_TTL_SECS {
+        build_ttl
+    } else {
+        DEFAULT_LOCAL_LOCK_METADATA_TTL_SECS
+    }
+    let g = build_guard(
+        m.lock_dir,
+        host,
+        config.max_concurrent_sims,
+        timeout_ms,
+        metadata_ttl,
+        remote_lock,
+        config_error,
+    )
+    m.hosts.insert(host.clone(), move g)
+}
+
+/// Configure a host from `HostConfig` ONLY if it is not already registered in this manager.
+pub fn HostPhaseManager.ensure_host_configured(
+    mut m: HostPhaseManager,
+    host: str,
+    config: iosmux.core.HostConfig,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    m.configure_host(host, config)
+}
+
+/// Configure a host with an explicit `RemoteHostLock` (replaces any prior entry; useful for tests).
+pub fn HostPhaseManager.configure_host_with_remote_lock(
+    mut m: HostPhaseManager,
+    host: str,
+    max_concurrent_sims: u64,
+    default_timeout_ms: u64,
+    remote_lock: Option<iosmux.core.remote_lock.RemoteHostLock>,
+) {
+    let g = build_guard(
+        m.lock_dir,
+        host,
+        max_concurrent_sims,
+        default_timeout_ms,
+        DEFAULT_LOCAL_LOCK_METADATA_TTL_SECS,
+        remote_lock,
+        .None,
+    )
+    m.hosts.insert(host.clone(), move g)
+}
+
+pub fn HostPhaseManager.guard_for(mut m: HostPhaseManager, host: str) -> HostPhaseGuard {
+    if m.hosts.lookup(host) is .Some(g) {
+        return g
+    }
+    let g = build_guard(
+        m.lock_dir,
+        host,
+        2u64,
+        iosmux.core.DEFAULT_LOCK_TIMEOUT_SECS * 1000u64,
+        DEFAULT_LOCAL_LOCK_METADATA_TTL_SECS,
+        .None,
+        .None,
+    )
+    m.hosts.insert(host.clone(), g.clone())
+    g
+}
+
+pub fn HostPhaseManager.inspect_host_locks(
+    m: HostPhaseManager,
+    host: str,
+) -> HostLockInspection needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    inspect_host_locks_in_dir(m.lock_dir, host)?
+}
+
+pub fn HostPhaseManager.break_stale_locks(
+    m: HostPhaseManager,
+    host: str,
+) -> StaleLockCleanupReport needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    break_stale_locks_in_dir(m.lock_dir, host)?
+}
+
+pub fn HostPhaseManager.probe_host_lock_local(
+    m: HostPhaseManager,
+    host: str,
+) -> HostLockProbe needs { std.sys.Fs, iosmux.sys.Native } {
+    probe_host_lock_in_dir(m.lock_dir, host)
+}
+
+pub fn HostPhaseManager.probe_upload_lock_local(
+    m: HostPhaseManager,
+    host: str,
+) -> HostLockProbe needs { std.sys.Fs, iosmux.sys.Native } {
+    probe_upload_lock_in_dir(m.lock_dir, host)
+}
+
+pub fn HostPhaseManager.probe_cold_boot_lock_local(
+    m: HostPhaseManager,
+    host: str,
+) -> HostLockProbe needs { std.sys.Fs, iosmux.sys.Native } {
+    probe_cold_boot_lock_in_dir(m.lock_dir, host)
+}
+
+/// Acquire an exclusive per-host serialized cold-boot permit (fail-closed, default 300s timeout).
+pub fn HostPhaseManager.acquire_cold_boot_lock(
+    host: str,
+) -> ColdBootPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    HostPhaseManager.acquire_cold_boot_lock_with_timeout(
+        host,
+        iosmux.core.DEFAULT_LOCK_TIMEOUT_SECS * 1000u64,
+    )?
+}
+
+/// Acquire an exclusive per-host serialized cold-boot permit with explicit deadline (ms).
+pub fn HostPhaseManager.acquire_cold_boot_lock_with_timeout(
+    host: str,
+    timeout_ms: u64,
+) -> ColdBootPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let g = build_guard(
+        default_lock_dir(),
+        host,
+        1u64,
+        timeout_ms,
+        DEFAULT_LOCAL_LOCK_METADATA_TTL_SECS,
+        .None,
+        .None,
+    )
+    g.acquire_cold_boot_with_timeout(timeout_ms)?
+}
+
+/// Acquire an exclusive per-host serialized cold-boot permit configured from `HostConfig`.
+pub fn HostPhaseManager.acquire_cold_boot_lock_for_host(
+    host_name: str,
+    host_cfg: iosmux.core.HostConfig,
+) -> ColdBootPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let mgr = HostPhaseManager.new()
+    mgr.configure_host(host_name, host_cfg)
+    let g = mgr.guard_for(host_name)
+    g.acquire_cold_boot()?
+}
+
+/// Acquire a cold-boot permit through this manager, applying `host_cfg` if `host_name` is not yet registered.
+pub fn HostPhaseManager.acquire_cold_boot_for_host(
+    mut m: HostPhaseManager,
+    host_name: str,
+    host_cfg: iosmux.core.HostConfig,
+) -> ColdBootPermit needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    m.ensure_host_configured(host_name, host_cfg)
+    let g = m.guard_for(host_name)
+    g.acquire_cold_boot()?
+}
+
+/// Non-blocking attempt to acquire the per-host serialized cold-boot permit.
+pub fn HostPhaseManager.try_acquire_cold_boot_lock(
+    host: str,
+) -> Option<ColdBootPermit> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let g = build_guard(
+        default_lock_dir(),
+        host,
+        1u64,
+        iosmux.core.DEFAULT_LOCK_TIMEOUT_SECS * 1000u64,
+        DEFAULT_LOCAL_LOCK_METADATA_TTL_SECS,
+        .None,
+        .None,
+    )
+    g.try_acquire_cold_boot()?
+}
+
+/// Non-blocking probe of the per-host cold-boot lock state (`idle` | `cold_booting`).
+pub fn HostPhaseManager.probe_cold_boot_lock(
+    host: str,
+) -> HostLockProbe needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    probe_cold_boot_lock_in_dir(default_lock_dir(), host)
+}
+
+/// Non-blocking probe of cross-process `flock` state for a host (`idle` | `phase_b_crawl` | `phase_a_build`).
+pub fn HostPhaseManager.probe_host_lock(
+    host: str,
+) -> HostLockProbe needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    probe_host_lock_in_dir(default_lock_dir(), host)
+}
+
+/// Non-blocking probe of cross-process upload lock state for a host (`idle` | `uploading`).
+pub fn HostPhaseManager.probe_upload_lock(
+    host: str,
+) -> HostLockProbe needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    probe_upload_lock_in_dir(default_lock_dir(), host)
+}
+
+priv fn probe_lock_file_exclusive_only(path: str) -> bool needs { std.sys.Fs, iosmux.sys.Native } {
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let fd = iosmux.sys.open_raw(path, iosmux.sys.OPEN_RDWR, 0o600u32)
+    if fd < 0i32 { return false }
+    defer { let _ = iosmux.sys.close_raw(fd) }
+    let rc = iosmux.sys.flock_raw(fd, iosmux.sys.FLOCK_EX | iosmux.sys.FLOCK_NB)
+    if rc == 0i32 {
+        let _ = iosmux.sys.flock_raw(fd, iosmux.sys.FLOCK_UN)
+        false
+    } else {
+        true
+    }
+}
+
+pub fn probe_host_lock_in_dir(dir: str, host: str) -> HostLockProbe needs { std.sys.Fs, iosmux.sys.Native } {
+    let path = lock_path_in_dir(dir, host, "phase")
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return HostLockProbe { host: host.clone(), state: "idle" }
+    }
+    let fd = iosmux.sys.open_raw(path, iosmux.sys.OPEN_RDWR, 0o600u32)
+    if fd < 0i32 {
+        return HostLockProbe { host: host.clone(), state: "idle" }
+    }
+    defer { let _ = iosmux.sys.close_raw(fd) }
+    if iosmux.sys.flock_raw(fd, iosmux.sys.FLOCK_EX | iosmux.sys.FLOCK_NB) == 0i32 {
+        let _ = iosmux.sys.flock_raw(fd, iosmux.sys.FLOCK_UN)
+        return HostLockProbe { host: host.clone(), state: "idle" }
+    }
+    if iosmux.sys.flock_raw(fd, iosmux.sys.FLOCK_SH | iosmux.sys.FLOCK_NB) == 0i32 {
+        let _ = iosmux.sys.flock_raw(fd, iosmux.sys.FLOCK_UN)
+        return HostLockProbe { host: host.clone(), state: "phase_b_crawl" }
+    }
+    HostLockProbe { host: host.clone(), state: "phase_a_build" }
+}
+
+pub fn probe_cold_boot_lock_in_dir(dir: str, host: str) -> HostLockProbe needs { std.sys.Fs, iosmux.sys.Native } {
+    let path = lock_path_in_dir(dir, host, "coldboot")
+    let state = if probe_lock_file_exclusive_only(path) { "cold_booting" } else { "idle" }
+    HostLockProbe { host: host.clone(), state }
+}
+
+pub fn probe_upload_lock_in_dir(dir: str, host: str) -> HostLockProbe needs { std.sys.Fs, iosmux.sys.Native } {
+    let path = lock_path_in_dir(dir, host, "upload")
+    let state = if probe_lock_file_exclusive_only(path) { "uploading" } else { "idle" }
+    HostLockProbe { host: host.clone(), state }
+}
+
+/// Inspect all local lock files and holder metadata for `host` in the default lock directory.
+pub fn inspect_host_locks(
+    host: str,
+) -> HostLockInspection needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    inspect_host_locks_in_dir(default_lock_dir(), host)?
+}
+
+priv fn list_matching_lock_files(
+    dir: str,
+    host: str,
+) -> Vec<(str, str)> needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let is_dir = try {
+        let st = std.sys.Fs.stat(dir)?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !is_dir { return [] }
+
+    let safe = iosmux.core.remote_lock.sanitize_lock_segment(host)
+    let prefix = "$safe."
+    let dir_entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "failed to list lock dir `$dir`: $kind" }
+    }
+    let names: Vec<str> = []
+    for entry in dir_entries {
+        if iosmux.core.strip_prefix_str(entry.name, prefix) is .Some(rest) {
+            if iosmux.core.strip_suffix_str(rest, ".lock") is .Some(lock_name) {
+                names.push(lock_name)
+            }
+        }
+    }
+    names.sort()
+    let out: Vec<(str, str)> = []
+    for ln in names {
+        let p = std.path.join(dir, "$safe.$ln.lock")
+        out.push((ln.clone(), p))
+    }
+    out
+}
+
+/// Inspect all local lock files and holder metadata for `host` in a specific directory.
+pub fn inspect_host_locks_in_dir(
+    dir: str,
+    host: str,
+) -> HostLockInspection needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let now_ns = iosmux.sys.now_realtime_ns()
+    let entries = list_matching_lock_files(dir, host)?
+
+    let locks: Vec<HostLockFileStatus> = []
+    let active_crawl_slots: Vec<u64> = []
+
+    for pair in entries {
+        let lock_name = pair.0
+        let path = pair.1
+        let active_flock = probe_lock_file_exclusive_only(path)
+        let holder = read_holder_metadata_from_path(path)
+        let stale = match holder {
+            .Some(info) => !active_flock || info.is_stale(now_ns),
+            .None => false,
+        }
+        if active_flock {
+            if iosmux.core.strip_prefix_str(lock_name, "slot-") is .Some(slot_str) {
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(slot_str)?) } catch { _ => .None }
+                if parsed is .Some(slot_idx) {
+                    active_crawl_slots.push(slot_idx)
+                }
+            }
+        }
+        locks.push(HostLockFileStatus {
+            lock_name: lock_name.clone(),
+            path: path.clone(),
+            active_flock,
+            holder,
+            stale,
+        })
+    }
+
+    active_crawl_slots.sort()
+    let phase_probe = probe_host_lock_in_dir(dir, host)
+    let cold_boot_probe = probe_cold_boot_lock_in_dir(dir, host)
+    let upload_probe = probe_upload_lock_in_dir(dir, host)
+
+    HostLockInspection {
+        host: host.clone(),
+        phase_state: phase_probe.state,
+        cold_boot_state: cold_boot_probe.state,
+        upload_state: upload_probe.state,
+        active_crawl_slots,
+        locks,
+    }
+}
+
+/// Clear stale lock metadata for `host` in the default lock directory.
+pub fn break_stale_locks(
+    host: str,
+) -> StaleLockCleanupReport needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    break_stale_locks_in_dir(default_lock_dir(), host)?
+}
+
+/// Clear stale lock metadata for `host` in a specific directory without unlinking active inodes.
+pub fn break_stale_locks_in_dir(
+    dir: str,
+    host: str,
+) -> StaleLockCleanupReport needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let report = StaleLockCleanupReport {
+        host: host.clone(),
+        cleared_files: [],
+        skipped_active_files: [],
+    }
+    let entries = list_matching_lock_files(dir, host)?
+
+    for pair in entries {
+        let path = pair.1
+        let fd = iosmux.sys.open_raw(path, iosmux.sys.OPEN_RDWR, 0o600u32)
+        if fd < 0i32 { continue }
+        let rc = iosmux.sys.flock_raw(fd, iosmux.sys.FLOCK_EX | iosmux.sys.FLOCK_NB)
+        if rc != 0i32 {
+            let _ = iosmux.sys.close_raw(fd)
+            report.skipped_active_files.push(path.clone())
+            continue
+        }
+        // We hold LOCK_EX -> no live process holds a kernel flock on this lock file.
+        let raw = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+        if !raw.trim().is_empty() {
+            let _ = try { truncate_and_write_same_inode(path, "")? } catch { _ => () }
+            report.cleared_files.push(path.clone())
+        }
+        let _ = iosmux.sys.flock_raw(fd, iosmux.sys.FLOCK_UN)
+        let _ = iosmux.sys.close_raw(fd)
+    }
+
+    report
+}

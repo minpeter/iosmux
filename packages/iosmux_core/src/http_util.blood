@@ -1,0 +1,220 @@
+namespace iosmux.core.http_util
+
+/// Constant-time byte-slice comparison (prevents timing side-channels on bearer token checks).
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    let max_len = if a.len > b.len { a.len } else { b.len }
+    let diff: u8 = if a.len != b.len { 1u8 } else { 0u8 }
+    for i in 0u64..max_len {
+        let ab = if i < a.len { a[i] } else { 0u8 }
+        let bb = if i < b.len { b[i] } else { 0u8 }
+        diff = diff | (ab ^ bb)
+    }
+    diff.black_box() == 0u8
+}
+
+/// Validate an HTTP `Authorization: Bearer <token>` header in constant time.
+pub fn check_bearer_auth(headers: Map<str, str>, expected_token: str) -> bool {
+    let .Some(raw) = headers.get_view("authorization") else { return false }
+    let trimmed = raw.trim()
+    let .Some(pair) = iosmux.core.split_once_str(trimmed, " ") else { return false }
+    if !iosmux.core.eq_ignore_ascii_case(pair.0, "bearer") { return false }
+    let tok = pair.1.trim()
+    let tb: [u8] = tok
+    let eb: [u8] = expected_token
+    constant_time_eq(tb, eb)
+}
+
+/// Extract host (without port or brackets) from an HTTP authority string
+/// (`host`, `host:port`, `[::1]`, `[::1]:port`).
+pub fn extract_authority_host(authority: str) -> Option<str> {
+    if authority.is_empty()
+        || authority.contains("@")
+        || authority.contains("/")
+        || authority.contains("?")
+        || authority.contains("#")
+    {
+        return .None
+    }
+    let bs: [u8] = authority
+    for b in bs {
+        if iosmux.core.is_ascii_ws(b) { return .None }
+    }
+    if iosmux.core.strip_prefix_str(authority, "[") is .Some(rest) {
+        let close = try { rest.find("]")? } catch { std.NotFound { .. } => return .None }
+        let host_v: view str = rest[0u64..close]
+        if host_v.len() == 0u64 { return .None }
+        let after_v: view str = rest[(close + 1u64)..rest.len()]
+        let after: str = ""
+        after.push(after_v)
+        if !after.is_empty() {
+            let .Some(port_str) = iosmux.core.strip_prefix_str(after, ":") else { return .None }
+            if port_str.is_empty() { return .None }
+            let pb: [u8] = port_str
+            for c in pb {
+                if !iosmux.core.is_ascii_digit(c) { return .None }
+            }
+        }
+        let host: str = ""
+        host.push(host_v)
+        return .Some(host)
+    }
+    if iosmux.core.rsplit_once_byte(authority, 58u8) is .Some(pair) {
+        let host = pair.0
+        let port_str = pair.1
+        if host.contains(":") { return .None }
+        if host.is_empty() || port_str.is_empty() { return .None }
+        let pb: [u8] = port_str
+        for c in pb {
+            if !iosmux.core.is_ascii_digit(c) { return .None }
+        }
+        return .Some(host)
+    }
+    .Some(authority.clone())
+}
+
+/// Check if a string is an IPv4 loopback address (`127.0.0.0/8`).
+priv fn is_ipv4_loopback(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4u64 { return false }
+    let first_ok = false
+    for i in 0u64..4u64 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3u64 { return false }
+        let val = try { std.num.parse_u64(p)? } catch { _ => return false }
+        if val > 255u64 { return false }
+        if i == 0u64 {
+            first_ok = val == 127u64
+        }
+    }
+    first_ok
+}
+
+/// Check if a string is an IPv6 loopback address (`::1`, `0:0:0:0:0:0:0:1`, etc.).
+priv fn is_ipv6_loopback(s: str) -> bool {
+    let low = iosmux.core.ascii_lower(s)
+    if low == "::1" || low == "0:0:0:0:0:0:0:1" || low == "0000:0000:0000:0000:0000:0000:0000:0001" {
+        return true
+    }
+    if iosmux.core.strip_prefix_str(low, "::ffff:") is .Some(v4) {
+        return is_ipv4_loopback(v4)
+    }
+    false
+}
+
+/// Returns `true` if `host_or_authority` refers to a loopback address (`localhost`, `127.0.0.0/8`, `::1`).
+pub fn is_loopback_host(host_or_authority: str) -> bool {
+    let trimmed = host_or_authority.trim()
+    if trimmed.is_empty() { return false }
+    if is_ipv4_loopback(trimmed) || is_ipv6_loopback(trimmed) { return true }
+    let .Some(host) = extract_authority_host(trimmed) else { return false }
+    iosmux.core.eq_ignore_ascii_case(host, "localhost")
+        || is_ipv4_loopback(host)
+        || is_ipv6_loopback(host)
+}
+
+/// Normalize reverse-proxy host allowlist entries into bare lowercase hostnames.
+pub fn normalize_allowed_hosts(entries: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in entries {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        let no_scheme = if iosmux.core.strip_prefix_ci(trimmed, "https://") is .Some(r) {
+            r
+        } else if iosmux.core.strip_prefix_ci(trimmed, "http://") is .Some(r) {
+            r
+        } else {
+            trimmed
+        }
+        let cleaned = iosmux.core.trim_end_byte(no_scheme, 47u8)
+        if extract_authority_host(cleaned) is .Some(h) {
+            out.push(iosmux.core.ascii_lower(h))
+        }
+    }
+    out
+}
+
+pub fn is_allowed_origin(origin: str, host_header: Option<str>, loopback_bind: bool) -> bool {
+    is_allowed_origin_with_allowlist(origin, host_header, loopback_bind, [])
+}
+
+pub fn is_allowed_origin_with_allowlist(
+    origin: str,
+    host_header: Option<str>,
+    loopback_bind: bool,
+    allowed_hosts: Vec<str>,
+) -> bool {
+    let trimmed = origin.trim()
+    if trimmed.is_empty() || iosmux.core.eq_ignore_ascii_case(trimmed, "null") {
+        return false
+    }
+    let authority = if iosmux.core.strip_prefix_ci(trimmed, "http://") is .Some(r) {
+        r
+    } else if iosmux.core.strip_prefix_ci(trimmed, "https://") is .Some(r) {
+        r
+    } else {
+        return false
+    }
+    let .Some(origin_host) = extract_authority_host(authority) else { return false }
+    let req_host: Option<str> = match host_header {
+        .Some(hh) => extract_authority_host(hh.trim()),
+        .None => .None,
+    }
+    if loopback_bind {
+        if is_loopback_host(origin_host) { return true }
+        let in_allow = false
+        for a in allowed_hosts {
+            if iosmux.core.eq_ignore_ascii_case(origin_host, a) {
+                in_allow = true
+                break
+            }
+        }
+        if !in_allow { return false }
+        return match req_host {
+            .Some(rh) => iosmux.core.eq_ignore_ascii_case(origin_host, rh),
+            .None => false,
+        }
+    }
+    match req_host {
+        .Some(rh) => iosmux.core.eq_ignore_ascii_case(origin_host, rh),
+        .None => false,
+    }
+}
+
+pub fn is_allowed_host_header(host_header: str, loopback_bind: bool) -> bool {
+    is_allowed_host_header_with_allowlist(host_header, loopback_bind, [])
+}
+
+pub fn is_allowed_host_header_with_allowlist(
+    host_header: str,
+    loopback_bind: bool,
+    allowed_hosts: Vec<str>,
+) -> bool {
+    if !loopback_bind { return true }
+    let .Some(host) = extract_authority_host(host_header.trim()) else { return false }
+    if is_loopback_host(host) { return true }
+    for a in allowed_hosts {
+        if iosmux.core.eq_ignore_ascii_case(host, a) { return true }
+    }
+    false
+}
+
+/// Percent-decode a URL path or query component (`%XX` hex escapes -> UTF-8).
+pub fn percent_decode(input: str) -> str {
+    let bs: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == 37u8 && i + 2u64 < bs.len {
+            if iosmux.core.hex_nibble(bs[i + 1u64]) is .Some(hi) {
+                if iosmux.core.hex_nibble(bs[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i = i + 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(bs[i])
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => input.clone() }
+}

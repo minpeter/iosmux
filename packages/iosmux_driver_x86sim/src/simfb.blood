@@ -1,0 +1,699 @@
+/// Zero-copy `SIMFB` v1/v2/v3 shared-memory framebuffer reader.
+///
+/// Reads the out-of-process `x86sim` framebuffer ring file directly via `iosmux.sys`
+/// `mmap(2)` + atomic acquire/release loads + `futex(2)` without spawning a subprocess.
+namespace iosmux.driver.x86sim.simfb
+
+pub const HEADER_SIZE: u64 = 4096u64
+/// `"SFBR"` little-endian (`0x52424653`).
+pub const MAGIC_LE: u32 = 0x52424653u32
+/// `"SFBR"` big-endian (`0x53464252`).
+pub const MAGIC_BE: u32 = 0x53464252u32
+
+pub const OFF_MAGIC: u64 = 0u64
+pub const OFF_VERSION: u64 = 4u64
+pub const OFF_NSLOTS: u64 = 8u64
+pub const OFF_SLOT_BYTES_U32: u64 = 12u64
+pub const OFF_SLOT_BYTES_U64: u64 = 16u64
+pub const OFF_FUTEX_LOW_U32: u64 = 32u64
+pub const OFF_LATEST: u64 = 40u64
+pub const OFF_WANT_NS: u64 = 48u64
+pub const OFF_HELD: u64 = 56u64
+pub const OFF_SLOTS_BASE: u64 = 64u64
+pub const SLOT_HDR_SIZE: u64 = 32u64
+
+const MAX_NSLOTS: u32 = 4u32
+const MAX_DIMENSION: u32 = 16384u32
+const WANT_HORIZON_NS: u64 = 3_000_000_000u64
+const HELD_WAIT_MAX_MS: u64 = 250u64
+const MAX_SNAPSHOT_RETRIES: u64 = 3u64
+
+@derive(std.Eq, Copy)
+pub struct RingHeader {
+    pub version: u32,
+    pub nslots: u32,
+    pub slot_bytes: u64,
+}
+
+priv struct SlotMeta {
+    seq: u64,
+    time_ns: u64,
+    age_us: u32,
+}
+
+priv struct BodyFingerprint {
+    seq: u64,
+    luma: Vec<u8>,
+    dhash: u64,
+}
+
+/// Acquire-load a little-endian `u64` from SHM using `iosmux.sys.shm_read_u32_acq`.
+priv fn shm_read_u64_acq(addr: u64, off: u64) -> u64 needs { iosmux.sys.Native } {
+    let lo = iosmux.sys.shm_read_u32_acq(addr, off).to_u64()
+    let hi = iosmux.sys.shm_read_u32_acq(addr, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+/// Write a little-endian `u64` into writable SHM only when `target` is greater than the current value.
+priv fn shm_fetch_max_u64_rel(addr: u64, off: u64, target: u64) needs { iosmux.sys.Native } {
+    let cur = shm_read_u64_acq(addr, off)
+    if target <= cur { return }
+    let lo = (target & 0xffff_ffffu64).to_u32()
+    let hi = ((target >> 32u64) & 0xffff_ffffu64).to_u32()
+    iosmux.sys.shm_write_u32_rel(addr, off + 4u64, hi)
+    iosmux.sys.shm_write_u32_rel(addr, off, lo)
+}
+
+/// Convert packed BGRA8 rows (with optional row stride) to tightly packed RGB24 bytes.
+pub fn bgra_to_rgb24(bgra: [u8], width: u32, height: u32, stride: u32) -> Option<Vec<u8>> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let s = stride.to_u64()
+    if w == 0u64 || h == 0u64 || s < w * 4u64 { return .None }
+    if bgra.len < h * s { return .None }
+    let rgb = Vec.with_capacity<u8>(w * h * 3u64)
+    for y in 0u64..h {
+        let row_off = y * s
+        for x in 0u64..w {
+            let off = row_off + x * 4u64
+            rgb.push(bgra[off + 2u64])
+            rgb.push(bgra[off + 1u64])
+            rgb.push(bgra[off])
+        }
+    }
+    .Some(move rgb)
+}
+
+/// Convert packed RGBA8 rows (with optional row stride) to tightly packed RGB24 bytes.
+pub fn rgba_to_rgb24(rgba: [u8], width: u32, height: u32, stride: u32) -> Option<Vec<u8>> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let s = stride.to_u64()
+    if w == 0u64 || h == 0u64 || s < w * 4u64 { return .None }
+    if rgba.len < h * s { return .None }
+    let rgb = Vec.with_capacity<u8>(w * h * 3u64)
+    for y in 0u64..h {
+        let row_off = y * s
+        for x in 0u64..w {
+            let off = row_off + x * 4u64
+            rgb.push(rgba[off])
+            rgb.push(rgba[off + 1u64])
+            rgb.push(rgba[off + 2u64])
+        }
+    }
+    .Some(move rgb)
+}
+
+/// Locate the `SIMFB` ring file for a phone name (or default phone when empty / `"default"`).
+pub fn locate_ring_file(phone: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let trimmed = phone.trim()
+    if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") {
+        return .None
+    }
+    let bs: [u8] = trimmed
+    for b in bs {
+        if iosmux.core.is_ascii_control(b) {
+            return .None
+        }
+    }
+
+    let names: Vec<str> = if trimmed.is_empty() || iosmux.core.eq_ignore_ascii_case(trimmed, "default") {
+        ["x86sim-a64-simfb.ring", "x86sim-a64-default-simfb.ring"]
+    } else {
+        ["x86sim-a64-$trimmed-simfb.ring"]
+    }
+
+    let dirs: Vec<str> = ["/dev/shm"]
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) {
+        let xt = xdg.trim()
+        if !xt.is_empty() && !dirs.contains(xt) {
+            dirs.push(xt)
+        }
+    }
+    let uid = iosmux.sys.geteuid()
+    let run_user = "/run/user/$uid"
+    if !dirs.contains(run_user) {
+        dirs.push(run_user)
+    }
+
+    for dir in dirs {
+        for name in names {
+            let candidate = std.path.join(dir, name)
+            let is_file = try {
+                let st = std.sys.Fs.stat(candidate)?
+                st.kind is std.sys.FileKind.File
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if is_file {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+priv struct OpenedRing {
+    fd: i32,
+    addr: u64,
+    len: u64,
+    writable: bool,
+    hdr: RingHeader,
+}
+
+priv fn open_ring(ring_path: str) -> Option<OpenedRing> needs { std.sys.Fs, iosmux.sys.Native } {
+    let st = try { std.sys.Fs.stat(ring_path)? } catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is std.sys.FileKind.File) { return .None }
+    let file_len = st.len
+    if file_len < HEADER_SIZE { return .None }
+
+    let fd = iosmux.sys.open_raw(ring_path, iosmux.sys.OPEN_RDWR, 0u32)
+    let writable = fd >= 0i32
+    if !writable {
+        fd = iosmux.sys.open_raw(ring_path, 0i32, 0u32)
+    }
+    if fd < 0i32 { return .None }
+
+    let addr = iosmux.sys.shm_mmap(fd, file_len, writable)
+    if addr == 0u64 {
+        let _ = iosmux.sys.close_raw(fd)
+        return .None
+    }
+
+    let .Some(hdr) = validate_header(addr, file_len) else {
+        let _ = iosmux.sys.shm_munmap(addr, file_len)
+        let _ = iosmux.sys.close_raw(fd)
+        return .None
+    }
+
+    .Some(OpenedRing { fd, addr, len: file_len, writable, hdr })
+}
+
+priv fn close_ring(r: OpenedRing) needs { iosmux.sys.Native } {
+    let _ = iosmux.sys.shm_munmap(r.addr, r.len)
+    let _ = iosmux.sys.close_raw(r.fd)
+}
+
+pub fn validate_header(addr: u64, file_len: u64) -> Option<RingHeader> needs { iosmux.sys.Native } {
+    if file_len < HEADER_SIZE { return .None }
+
+    let magic = iosmux.sys.shm_read_u32_acq(addr, OFF_MAGIC)
+    if magic != MAGIC_LE && magic != MAGIC_BE { return .None }
+
+    let version = iosmux.sys.shm_read_u32_acq(addr, OFF_VERSION)
+    if version < 1u32 || version > 3u32 { return .None }
+
+    let nslots = iosmux.sys.shm_read_u32_acq(addr, OFF_NSLOTS)
+    if nslots < 1u32 || nslots > MAX_NSLOTS { return .None }
+
+    let sb32 = iosmux.sys.shm_read_u32_acq(addr, OFF_SLOT_BYTES_U32)
+    let slot_bytes: u64 = if sb32 > 0u32 {
+        sb32.to_u64()
+    } else {
+        let sb64 = shm_read_u64_acq(addr, OFF_SLOT_BYTES_U64)
+        if sb64 == 0u64 { return .None }
+        sb64
+    }
+
+    let nslots_u64 = nslots.to_u64()
+    if slot_bytes > (std.u64.MAX - HEADER_SIZE) / nslots_u64 {
+        return .None
+    }
+    let required_len = HEADER_SIZE + nslots_u64 * slot_bytes
+    if required_len > file_len { return .None }
+
+    .Some(RingHeader { version, nslots, slot_bytes })
+}
+
+priv fn realtime_now_ns_u64() -> u64 needs { iosmux.sys.Native } {
+    let ns = iosmux.sys.now_realtime_ns()
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() }
+}
+
+priv fn monotonic_now_ns_u64() -> u64 needs { iosmux.sys.Native } {
+    let ns = iosmux.sys.now_monotonic_ns()
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() }
+}
+
+priv fn bump_want_ns(r: OpenedRing, horizon_ns: u64) needs { iosmux.sys.Native } {
+    if !r.writable { return }
+    let now = realtime_now_ns_u64()
+    let target = if now > std.u64.MAX - horizon_ns { std.u64.MAX } else { now + horizon_ns }
+    shm_fetch_max_u64_rel(r.addr, OFF_WANT_NS, target)
+}
+
+priv fn wait_if_held(r: OpenedRing) needs { iosmux.sys.Native } {
+    if shm_read_u64_acq(r.addr, OFF_HELD) != 1u64 { return }
+    let initial = iosmux.sys.shm_read_u32_acq(r.addr, OFF_FUTEX_LOW_U32)
+    let start_ns = monotonic_now_ns_u64()
+    let deadline_ns = start_ns + HELD_WAIT_MAX_MS * 1_000_000u64
+
+    while shm_read_u64_acq(r.addr, OFF_HELD) == 1u64
+        && iosmux.sys.shm_read_u32_acq(r.addr, OFF_FUTEX_LOW_U32) == initial
+    {
+        let now_ns = monotonic_now_ns_u64()
+        if now_ns >= deadline_ns { break }
+        let rem_ms = (deadline_ns - now_ns + 999_999u64) / 1_000_000u64
+        if rem_ms == 0u64 { break }
+        if r.hdr.version >= 2u32 {
+            let slice_ms = if rem_ms < 50u64 { rem_ms } else { 50u64 }
+            let _ = iosmux.sys.futex_wait_u32(r.addr, OFF_FUTEX_LOW_U32, initial, slice_ms)
+        } else {
+            let slice_ms = if rem_ms < 5u64 { rem_ms } else { 5u64 }
+            iosmux.sys.sleep_ms(slice_ms)
+        }
+    }
+}
+
+priv fn snapshot_latest_slot(addr: u64, hdr: RingHeader) -> Option<iosmux.core.RgbFrame> needs { iosmux.sys.Native } {
+    for _ in 0u64..MAX_SNAPSHOT_RETRIES {
+        let latest_raw = shm_read_u64_acq(addr, OFF_LATEST)
+        if latest_raw == std.u64.MAX { return .None }
+        let slot_idx = latest_raw % hdr.nslots.to_u64()
+        let slot_hdr_off = OFF_SLOTS_BASE + slot_idx * SLOT_HDR_SIZE
+
+        let seq_before = shm_read_u64_acq(addr, slot_hdr_off)
+        if seq_before == 0u64 { continue }
+
+        let width = iosmux.sys.shm_read_u32_acq(addr, slot_hdr_off + 16u64)
+        let height = iosmux.sys.shm_read_u32_acq(addr, slot_hdr_off + 20u64)
+        let stride = iosmux.sys.shm_read_u32_acq(addr, slot_hdr_off + 24u64)
+
+        if width == 0u32 || height == 0u32 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+            continue
+        }
+        let w = width.to_u64()
+        let h = height.to_u64()
+        let row_bytes = w * 4u64
+        let stride_bytes = stride.to_u64()
+        if stride_bytes < row_bytes { continue }
+        if stride_bytes > hdr.slot_bytes / h { continue }
+        let needed_bytes = h * stride_bytes
+        if needed_bytes > hdr.slot_bytes { continue }
+
+        let data_off = HEADER_SIZE + slot_idx * hdr.slot_bytes
+        let raw_buf = iosmux.sys.zero_bytes(needed_bytes)
+        let copied = iosmux.sys.shm_copy_out(addr, data_off, mut raw_buf)
+        if copied != needed_bytes { continue }
+
+        let seq_after = shm_read_u64_acq(addr, slot_hdr_off)
+        if seq_after != seq_before { continue }
+
+        let .Some(rgb) = bgra_to_rgb24(raw_buf.view_of(), width, height, stride) else {
+            continue
+        }
+        return .Some(iosmux.core.RgbFrame { width, height, rgb: move rgb })
+    }
+    .None
+}
+
+priv fn read_latest_slot_meta(addr: u64, hdr: RingHeader) -> Option<SlotMeta> needs { iosmux.sys.Native } {
+    for _ in 0u64..MAX_SNAPSHOT_RETRIES {
+        let latest_raw = shm_read_u64_acq(addr, OFF_LATEST)
+        if latest_raw == std.u64.MAX { return .None }
+        let slot_idx = latest_raw % hdr.nslots.to_u64()
+        let slot_hdr_off = OFF_SLOTS_BASE + slot_idx * SLOT_HDR_SIZE
+
+        let seq_before = shm_read_u64_acq(addr, slot_hdr_off)
+        if seq_before == 0u64 { continue }
+
+        let time_ns = shm_read_u64_acq(addr, slot_hdr_off + 8u64)
+        let age_us = iosmux.sys.shm_read_u32_acq(addr, slot_hdr_off + 28u64)
+
+        if shm_read_u64_acq(addr, slot_hdr_off) == seq_before {
+            return .Some(SlotMeta { seq: seq_before, time_ns, age_us })
+        }
+    }
+    .None
+}
+
+/// Sample a 32x64 body fingerprint (below the 6% status bar) directly from SHM,
+/// computing both grayscale luma and `iosmux.core.vision.dhash64` for visual settle.
+priv fn snapshot_body_fingerprint(addr: u64, hdr: RingHeader) -> Option<BodyFingerprint> needs { iosmux.sys.Native } {
+    let sample_w: u64 = 32u64
+    let sample_h: u64 = 64u64
+
+    for _ in 0u64..MAX_SNAPSHOT_RETRIES {
+        let latest_raw = shm_read_u64_acq(addr, OFF_LATEST)
+        if latest_raw == std.u64.MAX { return .None }
+        let slot_idx = latest_raw % hdr.nslots.to_u64()
+        let slot_hdr_off = OFF_SLOTS_BASE + slot_idx * SLOT_HDR_SIZE
+
+        let seq_before = shm_read_u64_acq(addr, slot_hdr_off)
+        if seq_before == 0u64 { continue }
+
+        let width = iosmux.sys.shm_read_u32_acq(addr, slot_hdr_off + 16u64).to_u64()
+        let height = iosmux.sys.shm_read_u32_acq(addr, slot_hdr_off + 20u64).to_u64()
+        let stride = iosmux.sys.shm_read_u32_acq(addr, slot_hdr_off + 24u64).to_u64()
+
+        if width == 0u64 || height == 0u64 || width > MAX_DIMENSION.to_u64() || height > MAX_DIMENSION.to_u64() {
+            continue
+        }
+        if stride < width * 4u64 || stride > hdr.slot_bytes / height {
+            continue
+        }
+
+        let data_off = HEADER_SIZE + slot_idx * hdr.slot_bytes
+        let y_start = (height * 6u64) / 100u64
+        let raw_body_h = if height > y_start { height - y_start } else { 0u64 }
+        let body_h = if raw_body_h < 1u64 { 1u64 } else { raw_body_h }
+
+        let luma = Vec.with_capacity<u8>(sample_w * sample_h)
+        let rgb_small = Vec.with_capacity<u8>(sample_w * sample_h * 3u64)
+        let px_buf = iosmux.sys.zero_bytes(4u64)
+
+        for sy in 0u64..sample_h {
+            let y = y_start + (sy * body_h) / sample_h
+            let row_off = data_off + y * stride
+            for sx in 0u64..sample_w {
+                let x = (sx * width) / sample_w
+                let off = row_off + x * 4u64
+                let _ = iosmux.sys.shm_copy_out(addr, off, mut px_buf)
+                let b = px_buf[0u64]
+                let g = px_buf[1u64]
+                let r = px_buf[2u64]
+                rgb_small.push(r)
+                rgb_small.push(g)
+                rgb_small.push(b)
+                let l = ((77u32 * r.to_u32() + 150u32 * g.to_u32() + 29u32 * b.to_u32()) >> 8u32).to_u8()
+                luma.push(l)
+            }
+        }
+
+        if shm_read_u64_acq(addr, slot_hdr_off) == seq_before {
+            let dhash = iosmux.core.vision.dhash64(
+                sample_w.to_u32(),
+                sample_h.to_u32(),
+                rgb_small.view_of(),
+                false,
+            )
+            return .Some(BodyFingerprint {
+                seq: seq_before,
+                luma: move luma,
+                dhash,
+            })
+        }
+    }
+    .None
+}
+
+/// Fast zero-subprocess in-memory RGB24 frame capture directly from the `SIMFB` SHM ring.
+pub fn capture_rgb(phone: str) -> Option<iosmux.core.RgbFrame> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let .Some(ring_path) = locate_ring_file(phone) else { return .None }
+    capture_rgb_from_path(ring_path)
+}
+
+/// Capture an in-memory RGB24 frame directly from a specific `SIMFB` ring file path.
+pub fn capture_rgb_from_path(ring_path: str) -> Option<iosmux.core.RgbFrame> needs { std.sys.Fs, iosmux.sys.Native } {
+    let .Some(r) = open_ring(ring_path) else { return .None }
+    defer close_ring(r)
+    bump_want_ns(r, WANT_HORIZON_NS)
+    wait_if_held(r)
+    snapshot_latest_slot(r.addr, r.hdr)
+}
+
+/// Zero-subprocess visual settle detector reading directly from the `SIMFB` SHM ring.
+/// Waits via `FUTEX_WAIT` until the body area (below the 6% status bar) stays visually
+/// quiet for `250 ms`, checking both body luma mean-L1 and `iosmux.core.vision.dhash64`.
+pub fn wait_still_shm(phone: str, timeout_secs: u32) -> Option<iosmux.core.SettleResult> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let .Some(ring_path) = locate_ring_file(phone) else { return .None }
+    wait_still_from_path(ring_path, timeout_secs)
+}
+
+pub fn wait_still_from_path(ring_path: str, timeout_secs: u32) -> Option<iosmux.core.SettleResult> needs { std.sys.Fs, iosmux.sys.Native } {
+    let .Some(r) = open_ring(ring_path) else { return .None }
+    defer close_ring(r)
+
+    let start_ns = monotonic_now_ns_u64()
+    let eff_secs = if timeout_secs < 1u32 { 1u64 } else { timeout_secs.to_u64() }
+    let deadline_ns = start_ns + eff_secs * 1_000_000_000u64
+    let quiet_ns: u64 = 250_000_000u64
+
+    bump_want_ns(r, WANT_HORIZON_NS)
+    wait_if_held(r)
+
+    let .Some(prev_fp) = snapshot_body_fingerprint(r.addr, r.hdr) else { return .None }
+    let last_seq = prev_fp.seq
+    let last_change_ns = monotonic_now_ns_u64()
+    let moved = false
+
+    while true {
+        let now_ns = monotonic_now_ns_u64()
+        let since_change = if now_ns > last_change_ns { now_ns - last_change_ns } else { 0u64 }
+        if since_change >= quiet_ns {
+            let elapsed_ms = if now_ns > start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+            return .Some(iosmux.core.SettleResult {
+                moved,
+                settled: true,
+                elapsed_ms,
+                detail: "simfb_shm_quiet (seq=$last_seq)",
+            })
+        }
+        if now_ns >= deadline_ns {
+            let elapsed_ms = if now_ns > start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+            return .Some(iosmux.core.SettleResult {
+                moved,
+                settled: false,
+                elapsed_ms,
+                detail: "simfb_shm_timeout (seq=$last_seq)",
+            })
+        }
+
+        bump_want_ns(r, WANT_HORIZON_NS)
+        let fw_val = iosmux.sys.shm_read_u32_acq(r.addr, OFF_FUTEX_LOW_U32)
+        let rem_ms = (deadline_ns - now_ns + 999_999u64) / 1_000_000u64
+        let until_quiet_ms = (quiet_ns - since_change + 999_999u64) / 1_000_000u64
+        let wait_ms = if rem_ms < until_quiet_ms { rem_ms } else { until_quiet_ms }
+        let slice_ms = if wait_ms < 60u64 { wait_ms } else { 60u64 }
+        if slice_ms > 0u64 {
+            if r.hdr.version >= 2u32 {
+                let _ = iosmux.sys.futex_wait_u32(r.addr, OFF_FUTEX_LOW_U32, fw_val, slice_ms)
+            } else {
+                let s = if slice_ms < 10u64 { slice_ms } else { 10u64 }
+                iosmux.sys.sleep_ms(s)
+            }
+        }
+
+        if snapshot_body_fingerprint(r.addr, r.hdr) is .Some(cur_fp) {
+            if cur_fp.seq != last_seq {
+                last_seq = cur_fp.seq
+                let changed = if prev_fp.luma.len() == cur_fp.luma.len() && cur_fp.luma.len() > 0u64 {
+                    let sum: u64 = 0u64
+                    for i in 0u64..cur_fp.luma.len() {
+                        let a = prev_fp.luma[i]
+                        let b = cur_fp.luma[i]
+                        let diff = if a >= b { a - b } else { b - a }
+                        sum = sum + diff.to_u64()
+                    }
+                    let mean_l1 = sum.to_f64() / cur_fp.luma.len().to_f64()
+                    let hd = iosmux.core.vision.hamming_distance(prev_fp.dhash, cur_fp.dhash)
+                    mean_l1 > 1.2 || hd > 4u32
+                } else {
+                    true
+                }
+                if changed {
+                    moved = true
+                    last_change_ns = monotonic_now_ns_u64()
+                    prev_fp = cur_fp
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sort_f64s(mut arr: Vec<f64>) {
+    let n = arr.len()
+    if n < 2u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && arr[j - 1u64] > arr[j] {
+            arr.swap(j - 1u64, j)
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn percentile_f64(sorted: Vec<f64>, p: f64) -> f64 {
+    if sorted.is_empty() { return 0.0 }
+    let last = sorted.len() - 1u64
+    let idx = std.f64.round(last.to_f64() * p).to_u64()
+    if idx > last { sorted[last] } else { sorted[idx] }
+}
+
+/// Real-time zero-copy frame-pacing, FPS, and GPU jank (>33ms) profiler over `SIMFB` SHM.
+pub fn profile_fps_shm(phone: str, duration_secs: f64) -> Option<iosmux.core.FpsProfileReport> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let .Some(ring_path) = locate_ring_file(phone) else { return .None }
+    profile_fps_from_path(ring_path, duration_secs)
+}
+
+pub fn profile_fps_from_path(ring_path: str, duration_secs: f64) -> Option<iosmux.core.FpsProfileReport> needs { std.sys.Fs, iosmux.sys.Native } {
+    let .Some(r) = open_ring(ring_path) else { return .None }
+    defer close_ring(r)
+
+    let clamped_secs = if std.f64.is_finite(duration_secs) {
+        std.f64.clamp(duration_secs, 0.2, 60.0)
+    } else {
+        3.0
+    }
+    let target_ns = (clamped_secs * 1_000_000_000.0).to_u64()
+    let start_ns = monotonic_now_ns_u64()
+    let deadline_ns = start_ns + target_ns
+
+    bump_want_ns(r, ((clamped_secs + 3.0) * 1_000_000_000.0).to_u64())
+    wait_if_held(r)
+
+    let last_seq: u64 = match read_latest_slot_meta(r.addr, r.hdr) {
+        .Some(m) => m.seq,
+        .None => 0u64,
+    }
+    let last_time_ns: Option<u64> = .None
+    let gaps_ms: Vec<f64> = []
+    let age_ms_samples: Vec<f64> = []
+    let frames_delivered: u64 = 0u64
+
+    while true {
+        let now_ns = monotonic_now_ns_u64()
+        if now_ns >= deadline_ns { break }
+        let rem_ms = (deadline_ns - now_ns + 999_999u64) / 1_000_000u64
+        if rem_ms == 0u64 { break }
+
+        let fw_val = iosmux.sys.shm_read_u32_acq(r.addr, OFF_FUTEX_LOW_U32)
+        let slice_ms = if rem_ms < 50u64 { rem_ms } else { 50u64 }
+        if r.hdr.version >= 2u32 {
+            let _ = iosmux.sys.futex_wait_u32(r.addr, OFF_FUTEX_LOW_U32, fw_val, slice_ms)
+        } else {
+            let s = if slice_ms < 5u64 { slice_ms } else { 5u64 }
+            iosmux.sys.sleep_ms(s)
+        }
+
+        if read_latest_slot_meta(r.addr, r.hdr) is .Some(meta) {
+            if meta.seq > last_seq {
+                let delta_frames = meta.seq - last_seq
+                frames_delivered = frames_delivered + delta_frames
+                last_seq = meta.seq
+                if last_time_ns is .Some(prev_t) {
+                    if meta.time_ns > prev_t {
+                        let gap = (meta.time_ns - prev_t).to_f64() / 1_000_000.0
+                        gaps_ms.push(gap)
+                    }
+                }
+                if meta.time_ns > 0u64 {
+                    last_time_ns = .Some(meta.time_ns)
+                }
+                if meta.age_us > 0u32 {
+                    age_ms_samples.push(meta.age_us.to_f64() / 1000.0)
+                }
+            }
+        }
+    }
+
+    let end_ns = monotonic_now_ns_u64()
+    let raw_ms = if end_ns > start_ns { (end_ns - start_ns) / 1_000_000u64 } else { 1u64 }
+    let elapsed_ms = if raw_ms < 1u64 { 1u64 } else { raw_ms }
+    let delivered_fps = frames_delivered.to_f64() * 1000.0 / elapsed_ms.to_f64()
+
+    sort_f64s(mut gaps_ms)
+    let jank_frames_over_33ms: u64 = 0u64
+    for g in gaps_ms {
+        if g > 33.4 {
+            jank_frames_over_33ms = jank_frames_over_33ms + 1u64
+        }
+    }
+    let gap_max_ms = if gaps_ms.is_empty() { 0.0 } else { gaps_ms[gaps_ms.len() - 1u64] }
+
+    let gpu_age_sum: f64 = 0.0
+    let gpu_age_max_ms: f64 = 0.0
+    for a in age_ms_samples {
+        gpu_age_sum = gpu_age_sum + a
+        if a > gpu_age_max_ms { gpu_age_max_ms = a }
+    }
+    let gpu_age_avg_ms = if age_ms_samples.is_empty() {
+        0.0
+    } else {
+        gpu_age_sum / age_ms_samples.len().to_f64()
+    }
+
+    .Some(iosmux.core.FpsProfileReport {
+        duration_ms: elapsed_ms,
+        frames_delivered,
+        delivered_fps,
+        gap_p50_ms: percentile_f64(gaps_ms, 0.50),
+        gap_p90_ms: percentile_f64(gaps_ms, 0.90),
+        gap_p99_ms: percentile_f64(gaps_ms, 0.99),
+        gap_max_ms,
+        jank_frames_over_33ms,
+        gpu_age_avg_ms,
+        gpu_age_max_ms,
+        source: "simfb_shm",
+    })
+}
+
+/// Fast zero-subprocess PNG screenshot directly from the `SIMFB` shared-memory ring.
+pub fn capture_png(phone: str, out_path: str) -> Option<iosmux.core.FrameMeta> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let .Some(ring_path) = locate_ring_file(phone) else { return .None }
+    capture_png_from_path(ring_path, out_path)
+}
+
+/// Capture a PNG directly from a specific `SIMFB` ring file path.
+pub fn capture_png_from_path(ring_path: str, out_path: str) -> Option<iosmux.core.FrameMeta> needs { std.sys.Fs, iosmux.sys.Native } {
+    let .Some(frame) = capture_rgb_from_path(ring_path) else { return .None }
+    if !write_rgb_png(out_path, frame.width, frame.height, frame.rgb.view_of()) {
+        return .None
+    }
+    let st = try { std.sys.Fs.stat(out_path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(iosmux.core.FrameMeta {
+        path: out_path.clone(),
+        width: frame.width,
+        height: frame.height,
+        bytes: st.len,
+        captured_at: iosmux.core.now_rfc3339_utc(),
+    })
+}
+
+/// Encode an RGB24 frame as PNG (via Blood `image.png_encode` over opaque RGBA8) and write atomically.
+pub fn write_rgb_png(out_path: str, width: u32, height: u32, rgb: [u8]) -> bool needs { std.sys.Fs } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0u64 || h == 0u64 || rgb.len < w * h * 3u64 {
+        return false
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(out_path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            let mk_ok = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !mk_ok { return false }
+        }
+    }
+
+    let npx = w * h
+    let rgba = Vec.with_capacity<u8>(npx * 4u64)
+    for i in 0u64..npx {
+        let off = i * 3u64
+        rgba.push(rgb[off])
+        rgba.push(rgb[off + 1u64])
+        rgba.push(rgb[off + 2u64])
+        rgba.push(255u8)
+    }
+
+    let img = image.Image { w: width, h: height, pixels: move rgba }
+    let png_bytes = try {
+        image.png_encode(img)?
+    } catch {
+        _ => return false
+    }
+
+    try {
+        std.sys.Fs.write_atomic(out_path, png_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

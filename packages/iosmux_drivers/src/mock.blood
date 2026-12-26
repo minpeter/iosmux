@@ -1,0 +1,1062 @@
+namespace iosmux.drivers.mock
+
+/// Scriptable, non-linear mock iOS driver implementing the full `IosDriver` surface
+/// for deterministic unit tests and MCP/CLI integration tests without real devices.
+pub struct MockDriver {
+    pub id: str,
+    pub kind: iosmux.core.DeviceKind = .X86Sim,
+    pub host: Option<str> = .None,
+    pub caps: iosmux.core.DriverCapabilities = iosmux.core.DriverCapabilities {},
+    pub health: iosmux.core.HealthReport,
+    pub ax_queue: Vec<iosmux.core.AxSnapshot> = [],
+    pub ax_cursor: u64 = 0u64,
+    pub last_ax: Option<iosmux.core.AxSnapshot> = .None,
+    pub frame_meta: iosmux.core.FrameMeta,
+    pub screenshot_raw_bytes: Option<Vec<u8>> = .None,
+    pub jpeg_frame: Option<Vec<u8>> = .None,
+    pub rgb_frame: Option<iosmux.core.RgbFrame> = .None,
+    pub rgb_queue: Vec<iosmux.core.RgbFrame> = [],
+    pub rgb_cursor: u64 = 0u64,
+    pub installed_apps: Vec<iosmux.core.InstalledApp> = [],
+    pub logs_text: str = "",
+    pub clipboard: str = "",
+    pub app_state_val: Option<std.json.Value> = .None,
+    pub crashes_val: Option<std.json.Value> = .None,
+    pub network_val: Option<std.json.Value> = .None,
+    pub fps_report: Option<iosmux.core.FpsProfileReport> = .None,
+    pub alert_val: Option<std.json.Value> = .None,
+    pub defaults_store: Map<str, str> = Map.new<str, str>(),
+    pub recover_ok: bool = true,
+    pub fail_ops: Map<str, str> = Map.new<str, str>(),
+    pub fail_counts: Map<str, u64> = Map.new<str, u64>(),
+    pub recorded_ops: Vec<str> = [],
+}
+
+pub fn MockDriver.new(id: str, kind: iosmux.core.DeviceKind) -> MockDriver {
+    let caps = iosmux.core.DriverCapabilities {
+        supports_source_build: kind.is_simulator(),
+        supports_arm64_ipa: kind.is_x86sim() || kind is .Vphone | .PhysicalIphone | .PhysicalIpad | .MacCatalystIpa,
+        supports_simulator_app: kind.is_simulator(),
+        native_ax_tree: true,
+        instant_appearance: true,
+        deterministic_status_bar: kind.is_simulator(),
+        fast_resume: true,
+        split_view: kind.is_ipad() || kind.is_duo(),
+        zero_wda: true,
+    }
+    let health = iosmux.core.HealthReport {
+        device_id: id.clone(),
+        kind,
+        status: .Ready,
+        summary: "mock driver ready",
+        details: [],
+        checked_at: "1970-01-01T00:00:00Z",
+    }
+    let frame_meta = iosmux.core.FrameMeta {
+        path: "",
+        width: 393u32,
+        height: 852u32,
+        bytes: 0u64,
+        captured_at: "1970-01-01T00:00:00Z",
+    }
+    MockDriver {
+        id: id.clone(),
+        kind,
+        host: .None,
+        caps,
+        health,
+        ax_queue: [],
+        ax_cursor: 0u64,
+        last_ax: .None,
+        frame_meta,
+        jpeg_frame: .None,
+        rgb_frame: .None,
+        rgb_queue: [],
+        rgb_cursor: 0u64,
+        installed_apps: [],
+        logs_text: "",
+        clipboard: "",
+        app_state_val: .None,
+        crashes_val: .None,
+        network_val: .None,
+        fps_report: .None,
+        alert_val: .None,
+        defaults_store: Map.new<str, str>(),
+        recover_ok: true,
+        fail_ops: Map.new<str, str>(),
+        fail_counts: Map.new<str, u64>(),
+        recorded_ops: [],
+    }
+}
+
+/// Queue an `AxSnapshot` to be served by subsequent `snapshot_ax` calls.
+pub fn MockDriver.push_ax(mut d: MockDriver, snap: iosmux.core.AxSnapshot) {
+    d.ax_queue.push(snap.clone().finalize())
+}
+
+/// Queue an `RgbFrame` to be served by subsequent `screenshot_rgb` calls.
+pub fn MockDriver.push_rgb(mut d: MockDriver, frame: iosmux.core.RgbFrame) {
+    d.rgb_queue.push(frame.clone())
+}
+
+/// Configure `op` to fail unconditionally with `spec`.
+///
+/// Recognized prefixes in `spec`:
+/// - `"timeout:<detail>"` -> `IosmuxError.Timeout` (transient)
+/// - `"io:<detail>"` -> `IosmuxError.Io` (transient unless permission/not-found)
+/// - `"unsupported:<detail>"` -> `IosmuxError.Unsupported` (non-transient)
+/// - `"config:<detail>"` -> `IosmuxError.Config` (non-transient)
+/// - anything else -> `IosmuxError.CommandFailed { cmd: "<id>:<op>", stderr: spec }`
+pub fn MockDriver.set_fail(mut d: MockDriver, op: str, spec: str) {
+    d.fail_ops.insert(op.clone(), spec.clone())
+    let _ = d.fail_counts.remove(op)
+}
+
+/// Configure `op` to fail `count` times with `spec`, then succeed on subsequent calls.
+pub fn MockDriver.set_transient_fail(mut d: MockDriver, op: str, spec: str, count: u64) {
+    if count == 0u64 {
+        let _ = d.fail_ops.remove(op)
+        let _ = d.fail_counts.remove(op)
+        return
+    }
+    d.fail_ops.insert(op.clone(), spec.clone())
+    d.fail_counts.insert(op.clone(), count)
+}
+
+/// Clear any scripted failure for `op`.
+pub fn MockDriver.clear_fail(mut d: MockDriver, op: str) {
+    let _ = d.fail_ops.remove(op)
+    let _ = d.fail_counts.remove(op)
+}
+
+/// Clear the recorded operation log.
+pub fn MockDriver.clear_recorded_ops(mut d: MockDriver) {
+    d.recorded_ops = []
+}
+
+priv fn build_scripted_error(driver_id: str, op: str, spec: str) -> iosmux.core.IosmuxError {
+    if iosmux.core.strip_prefix_str(spec, "phase:") is .Some(detail) {
+        return iosmux.core.IosmuxError.PhaseViolation {
+            host: driver_id.clone(),
+            detail,
+        }
+    }
+    if iosmux.core.strip_prefix_str(spec, "timeout:") is .Some(detail) {
+        return iosmux.core.IosmuxError.Timeout {
+            cmd: "$driver_id:$op ($detail)",
+            timeout_secs: 5u64,
+        }
+    }
+    if iosmux.core.strip_prefix_str(spec, "io:") is .Some(detail) {
+        return iosmux.core.IosmuxError.Io { msg: detail }
+    }
+    if iosmux.core.strip_prefix_str(spec, "unsupported:") is .Some(_) {
+        return iosmux.core.IosmuxError.Unsupported {
+            driver: driver_id.clone(),
+            op: op.clone(),
+        }
+    }
+    if iosmux.core.strip_prefix_str(spec, "config:") is .Some(detail) {
+        return iosmux.core.IosmuxError.Config { msg: detail }
+    }
+    iosmux.core.IosmuxError.CommandFailed {
+        cmd: "$driver_id:$op",
+        stderr: spec.clone(),
+    }
+}
+
+priv fn MockDriver.check_op(
+    mut d: MockDriver,
+    op: str,
+    record_entry: str,
+) fails { iosmux.core.IosmuxError } {
+    d.recorded_ops.push(record_entry.clone())
+    let fail_spec_opt: Option<str> = match d.fail_ops.get_view(op) {
+        .Some(s) => .Some(s.to_owned()),
+        .None => .None,
+    }
+    if fail_spec_opt is .Some(spec) {
+        let count_opt: Option<u64> = d.fail_counts.lookup(op)
+        if count_opt is .Some(rem) {
+            if rem <= 1u64 {
+                let _ = d.fail_ops.remove(op)
+                let _ = d.fail_counts.remove(op)
+            } else {
+                d.fail_counts.insert(op.clone(), rem - 1u64)
+            }
+        }
+        fail build_scripted_error(d.id, op, spec)
+    }
+}
+
+priv fn MockDriver.current_ax(d: MockDriver) -> Option<iosmux.core.AxSnapshot> {
+    if d.last_ax is .Some(snap) {
+        return .Some(snap.clone())
+    }
+    if !d.ax_queue.is_empty() {
+        let idx = if d.ax_cursor < d.ax_queue.len() {
+            d.ax_cursor
+        } else {
+            d.ax_queue.len() - 1u64
+        }
+        return .Some(d.ax_queue[idx].clone())
+    }
+    .None
+}
+
+priv fn MockDriver.peek_rgb(d: MockDriver) -> Option<iosmux.core.RgbFrame> {
+    if !d.rgb_queue.is_empty() {
+        let idx = if d.rgb_cursor < d.rgb_queue.len() {
+            d.rgb_cursor
+        } else {
+            d.rgb_queue.len() - 1u64
+        }
+        return .Some(d.rgb_queue[idx].clone())
+    }
+    match d.rgb_frame {
+        .Some(f) => .Some(f.clone()),
+        .None => .None,
+    }
+}
+
+priv fn write_png_from_rgb(
+    out_path: str,
+    width: u32,
+    height: u32,
+    rgb: [u8],
+) -> u64 needs { std.sys.Fs } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if out_path.is_empty() || w == 0u64 || h == 0u64 || rgb.len < w * h * 3u64 {
+        return 0u64
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(out_path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+    let npx = w * h
+    let rgba = Vec.with_capacity<u8>(npx * 4u64)
+    for i in 0u64..npx {
+        let off = i * 3u64
+        rgba.push(rgb[off])
+        rgba.push(rgb[off + 1u64])
+        rgba.push(rgb[off + 2u64])
+        rgba.push(255u8)
+    }
+    let img = image.Image { w: width, h: height, pixels: move rgba }
+    let png_bytes = try { image.png_encode(img)? } catch { _ => return 0u64 }
+    let byte_len = png_bytes.len()
+    let wrote = try {
+        std.sys.Fs.write_atomic(out_path, png_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if wrote { byte_len } else { 0u64 }
+}
+
+// =============================================================================
+// Pure metadata getters
+// =============================================================================
+
+pub fn MockDriver.id(d: MockDriver) -> str {
+    d.id.clone()
+}
+
+pub fn MockDriver.kind(d: MockDriver) -> iosmux.core.DeviceKind {
+    d.kind
+}
+
+pub fn MockDriver.host_name(d: MockDriver) -> Option<str> {
+    d.host.clone()
+}
+
+pub fn MockDriver.capabilities(d: MockDriver) -> iosmux.core.DriverCapabilities {
+    d.caps
+}
+
+// =============================================================================
+// Full IosDriver surface
+// =============================================================================
+
+pub fn MockDriver.health_check(
+    mut d: MockDriver,
+) -> iosmux.core.HealthReport fails { iosmux.core.IosmuxError } {
+    d.check_op("health_check", "health_check")?
+    d.health.clone()
+}
+
+pub fn MockDriver.prepare(mut d: MockDriver) fails { iosmux.core.IosmuxError } {
+    d.check_op("prepare", "prepare")?
+}
+
+pub fn MockDriver.install(
+    mut d: MockDriver,
+    artifact: iosmux.core.AppArtifact,
+) -> str fails { iosmux.core.IosmuxError } {
+    let desc = artifact.describe()
+    d.check_op("install", "install:$desc")?
+    match artifact {
+        .BundleId { id } => id.clone(),
+        .AppBundle { path } => path.clone(),
+        .IpaFile { path } => path.clone(),
+        .SourceRepo { url_or_path, .. } => url_or_path.clone(),
+    }
+}
+
+pub fn MockDriver.open(
+    mut d: MockDriver,
+    bundle_id: str,
+) fails { iosmux.core.IosmuxError } {
+    d.check_op("open", "open:$bundle_id")?
+}
+
+pub fn MockDriver.terminate(
+    mut d: MockDriver,
+    bundle_id: str,
+) fails { iosmux.core.IosmuxError } {
+    d.check_op("terminate", "terminate:$bundle_id")?
+}
+
+pub fn MockDriver.snapshot_ax(
+    mut d: MockDriver,
+) -> iosmux.core.AxSnapshot fails { iosmux.core.IosmuxError } {
+    d.check_op("snapshot_ax", "snapshot_ax")?
+    if d.ax_queue.is_empty() {
+        let empty = iosmux.core.AxSnapshot {
+            source: .X86Sim,
+            point_width: 393.0f32,
+            point_height: 852.0f32,
+            front_bundle_id: .None,
+            nodes: [],
+        }.finalize()
+        d.last_ax = .Some(empty.clone())
+        return empty
+    }
+    let idx = if d.ax_cursor < d.ax_queue.len() {
+        d.ax_cursor
+    } else {
+        d.ax_queue.len() - 1u64
+    }
+    if d.ax_cursor + 1u64 < d.ax_queue.len() {
+        d.ax_cursor += 1u64
+    }
+    let snap = d.ax_queue[idx].clone()
+    d.last_ax = .Some(snap.clone())
+    snap
+}
+
+pub fn MockDriver.screenshot(
+    mut d: MockDriver,
+    out_path: str,
+) -> iosmux.core.FrameMeta needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    d.check_op("screenshot", "screenshot:$out_path")?
+    let meta = d.frame_meta.clone()
+    if !out_path.is_empty() {
+        meta.path = out_path.clone()
+        if d.screenshot_raw_bytes is .Some(raw_bytes) {
+            let parent_opt: Option<str> = try { .Some(std.path.parent(out_path)?) } catch { std.NotFound { .. } => .None }
+            if parent_opt is .Some(parent) {
+                if !parent.is_empty() {
+                    let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
+                }
+            }
+            let _ = try { std.sys.Fs.write(out_path, raw_bytes)? } catch { std.sys.IoError { .. } => () }
+            meta.width = 0u32
+            meta.height = 0u32
+            meta.bytes = raw_bytes.len()
+        } else if d.peek_rgb() is .Some(frame) {
+            let written = write_png_from_rgb(out_path, frame.width, frame.height, frame.rgb)
+            if written > 0u64 {
+                meta.width = frame.width
+                meta.height = frame.height
+                meta.bytes = written
+            }
+        } else {
+            // Write a minimal 2x2 valid PNG so downstream HTML/image pipelines succeed.
+            let tiny: Vec<u8> = [
+                32u8, 40u8, 56u8, 220u8, 224u8, 232u8,
+                220u8, 224u8, 232u8, 32u8, 40u8, 56u8,
+            ]
+            let written = write_png_from_rgb(out_path, 2u32, 2u32, tiny)
+            if written > 0u64 {
+                meta.bytes = written
+            }
+        }
+    }
+    meta
+}
+
+pub fn MockDriver.screenshot_jpeg(
+    mut d: MockDriver,
+    max_dim: u32,
+    quality: u8,
+) -> Option<Vec<u8>> fails { iosmux.core.IosmuxError } {
+    d.check_op("screenshot_jpeg", "screenshot_jpeg:$max_dim:$quality")?
+    match d.jpeg_frame {
+        .Some(bs) => .Some(bs.clone()),
+        .None => .None,
+    }
+}
+
+pub fn MockDriver.screenshot_rgb(
+    mut d: MockDriver,
+) -> Option<iosmux.core.RgbFrame> fails { iosmux.core.IosmuxError } {
+    d.check_op("screenshot_rgb", "screenshot_rgb")?
+    if !d.rgb_queue.is_empty() {
+        let idx = if d.rgb_cursor < d.rgb_queue.len() {
+            d.rgb_cursor
+        } else {
+            d.rgb_queue.len() - 1u64
+        }
+        if d.rgb_cursor + 1u64 < d.rgb_queue.len() {
+            d.rgb_cursor += 1u64
+        }
+        return .Some(d.rgb_queue[idx].clone())
+    }
+    match d.rgb_frame {
+        .Some(f) => .Some(f.clone()),
+        .None => .None,
+    }
+}
+
+pub fn MockDriver.tap(
+    mut d: MockDriver,
+    x: f32,
+    y: f32,
+) fails { iosmux.core.IosmuxError } {
+    let sx = iosmux.core.fmt_f64_0(x.to_f64())
+    let sy = iosmux.core.fmt_f64_0(y.to_f64())
+    d.check_op("tap", "tap:$sx,$sy")?
+}
+
+pub fn MockDriver.tap_target(
+    mut d: MockDriver,
+    target: iosmux.core.TapTarget,
+) fails { iosmux.core.IosmuxError } {
+    let desc = match target {
+        .Point { x, y } => {
+            let sx = iosmux.core.fmt_f64_0(x.to_f64())
+            let sy = iosmux.core.fmt_f64_0(y.to_f64())
+            "point:$sx,$sy"
+        }
+        .Ref { ref_id } => "ref:$ref_id",
+        .Text { query } => "text:$query",
+    }
+    d.check_op("tap_target", "tap_target:$desc")?
+    if !(target is .Point { .. }) {
+        if d.current_ax() is .Some(snap) {
+            match snap.resolve_target(target) {
+                .Some(node) => {
+                    if node.occluded {
+                        let under = match node.under { .Some(u) => u.clone(), .None => "overlay" }
+                        fail iosmux.core.IosmuxError.CommandFailed {
+                            cmd: "${d.id}:tap_target",
+                            stderr: "target `$desc` is occluded by `$under`",
+                        }
+                    }
+                }
+                .None => {
+                    fail iosmux.core.IosmuxError.CommandFailed {
+                        cmd: "${d.id}:tap_target",
+                        stderr: "target `$desc` not found in AX snapshot",
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn MockDriver.scroll(
+    mut d: MockDriver,
+    dir: iosmux.core.ScrollDir,
+    distance_ratio: f32,
+) fails { iosmux.core.IosmuxError } {
+    let ds = dir.as_str()
+    let pct = iosmux.core.fmt_f64_0((distance_ratio * 100.0f32).to_f64())
+    d.check_op("scroll", "scroll:$ds:$pct")?
+}
+
+pub fn MockDriver.set_appearance(
+    mut d: MockDriver,
+    mode: iosmux.core.Appearance,
+) fails { iosmux.core.IosmuxError } {
+    let m = mode.as_str()
+    d.check_op("set_appearance", "set_appearance:$m")?
+}
+
+pub fn MockDriver.park(mut d: MockDriver) fails { iosmux.core.IosmuxError } {
+    d.check_op("park", "park")?
+}
+
+pub fn MockDriver.force_stop(mut d: MockDriver) fails { iosmux.core.IosmuxError } {
+    d.check_op("force_stop", "force_stop")?
+}
+
+pub fn MockDriver.on_lease_acquired(
+    mut d: MockDriver,
+    owner: str,
+    ttl_secs: u64,
+    reason: str,
+) fails { iosmux.core.IosmuxError } {
+    d.check_op("on_lease_acquired", "on_lease_acquired:$owner:$ttl_secs:$reason")?
+}
+
+pub fn MockDriver.on_lease_renewed(
+    mut d: MockDriver,
+    owner: str,
+    ttl_secs: u64,
+) fails { iosmux.core.IosmuxError } {
+    d.check_op("on_lease_renewed", "on_lease_renewed:$owner:$ttl_secs")?
+}
+
+pub fn MockDriver.on_lease_released(
+    mut d: MockDriver,
+    owner: str,
+) fails { iosmux.core.IosmuxError } {
+    d.check_op("on_lease_released", "on_lease_released:$owner")?
+}
+
+pub fn MockDriver.type_text(
+    mut d: MockDriver,
+    text: str,
+    secret: bool,
+) fails { iosmux.core.IosmuxError } {
+    let logged = if secret { "[REDACTED]" } else { text.clone() }
+    d.check_op("type_text", "type_text:$logged")?
+}
+
+pub fn MockDriver.press_key(
+    mut d: MockDriver,
+    key: iosmux.core.KeyAction,
+) fails { iosmux.core.IosmuxError } {
+    let ks = key.as_str()
+    d.check_op("press_key", "press_key:$ks")?
+}
+
+pub fn MockDriver.open_url(
+    mut d: MockDriver,
+    url: str,
+) fails { iosmux.core.IosmuxError } {
+    d.check_op("open_url", "open_url:$url")?
+}
+
+pub fn MockDriver.wait_still(
+    mut d: MockDriver,
+    timeout_secs: u32,
+) -> iosmux.core.SettleResult fails { iosmux.core.IosmuxError } {
+    d.check_op("wait_still", "wait_still:$timeout_secs")?
+    iosmux.core.SettleResult {
+        moved: false,
+        settled: true,
+        elapsed_ms: 1u64,
+        detail: "mock settled",
+    }
+}
+
+pub fn MockDriver.logs(
+    mut d: MockDriver,
+    bundle_id: Option<str>,
+    lines: u64,
+) -> str fails { iosmux.core.IosmuxError } {
+    let bid = match bundle_id { .Some(b) => b.clone(), .None => "*" }
+    d.check_op("logs", "logs:$bid:$lines")?
+    d.logs_text.clone()
+}
+
+pub fn MockDriver.recover(
+    mut d: MockDriver,
+) -> iosmux.core.RecoverResult fails { iosmux.core.IosmuxError } {
+    d.check_op("recover", "recover")?
+    iosmux.core.RecoverResult {
+        recovered: d.recover_ok,
+        method: "mock_recover",
+        elapsed_ms: 1u64,
+        detail: if d.recover_ok { "mock recovered" } else { "mock recovery failed" },
+    }
+}
+
+pub fn MockDriver.stream_command(
+    d: MockDriver,
+    port: Option<u16>,
+) -> Vec<str> fails { iosmux.core.IosmuxError } {
+    if d.fail_ops.lookup("stream_command") is .Some(spec) {
+        fail build_scripted_error(d.id, "stream_command", spec)
+    }
+    let p = match port { .Some(v) => v, .None => 8080u16 }
+    ["mock-stream", "--device", d.id.clone(), "--port", "$p"]
+}
+
+pub fn MockDriver.long_press(
+    mut d: MockDriver,
+    target: iosmux.core.TapTarget,
+    duration_ms: u64,
+) fails { iosmux.core.IosmuxError } {
+    let desc = match target {
+        .Point { x, y } => "${iosmux.core.fmt_f64_0(x.to_f64())},${iosmux.core.fmt_f64_0(y.to_f64())}",
+        .Ref { ref_id } => ref_id.clone(),
+        .Text { query } => query.clone(),
+    }
+    d.check_op("long_press", "long_press:$desc:$duration_ms")?
+}
+
+pub fn MockDriver.drag(
+    mut d: MockDriver,
+    from: iosmux.core.TapTarget,
+    to: iosmux.core.TapTarget,
+    hold_ms: u64,
+    duration_ms: u64,
+) fails { iosmux.core.IosmuxError } {
+    let _ = from
+    let _ = to
+    d.check_op("drag", "drag:$hold_ms:$duration_ms")?
+}
+
+pub fn MockDriver.pinch(
+    mut d: MockDriver,
+    cx: f32,
+    cy: f32,
+    r1: f32,
+    r2: f32,
+    duration_ms: u64,
+) fails { iosmux.core.IosmuxError } {
+    let _ = cx
+    let _ = cy
+    let _ = r1
+    let _ = r2
+    d.check_op("pinch", "pinch:$duration_ms")?
+}
+
+pub fn MockDriver.set_value(
+    mut d: MockDriver,
+    target: iosmux.core.TapTarget,
+    value: str,
+) fails { iosmux.core.IosmuxError } {
+    let _ = target
+    d.check_op("set_value", "set_value:$value")?
+}
+
+pub fn MockDriver.fill_form(
+    mut d: MockDriver,
+    fields: Vec<(str, str)>,
+    submit: bool,
+) fails { iosmux.core.IosmuxError } {
+    let count = fields.len()
+    d.check_op("fill_form", "fill_form:$count:submit=$submit")?
+}
+
+pub fn MockDriver.set_orientation(
+    mut d: MockDriver,
+    orientation: iosmux.core.DeviceOrientation,
+) fails { iosmux.core.IosmuxError } {
+    let o = orientation.as_sim_arg()
+    d.check_op("set_orientation", "set_orientation:$o")?
+}
+
+pub fn MockDriver.hardware_action(
+    mut d: MockDriver,
+    action: iosmux.core.HardwareAction,
+) fails { iosmux.core.IosmuxError } {
+    let _ = action
+    d.check_op("hardware_action", "hardware_action")?
+}
+
+pub fn MockDriver.set_content_size(
+    mut d: MockDriver,
+    size: iosmux.core.DynamicTypeSize,
+) fails { iosmux.core.IosmuxError } {
+    let s = size.as_simctl_arg()
+    d.check_op("set_content_size", "set_content_size:$s")?
+}
+
+pub fn MockDriver.set_a11y_settings(
+    mut d: MockDriver,
+    settings: iosmux.core.A11ySettings,
+) fails { iosmux.core.IosmuxError } {
+    let _ = settings
+    d.check_op("set_a11y_settings", "set_a11y_settings")?
+}
+
+pub fn MockDriver.set_locale(
+    mut d: MockDriver,
+    language: Option<str>,
+    locale: Option<str>,
+    timezone: Option<str>,
+) fails { iosmux.core.IosmuxError } {
+    let l = match language { .Some(v) => v.clone(), .None => "-" }
+    let loc = match locale { .Some(v) => v.clone(), .None => "-" }
+    let tz = match timezone { .Some(v) => v.clone(), .None => "-" }
+    d.check_op("set_locale", "set_locale:$l:$loc:$tz")?
+}
+
+pub fn MockDriver.set_status_bar(
+    mut d: MockDriver,
+    spec: iosmux.core.StatusBarSpec,
+) fails { iosmux.core.IosmuxError } {
+    let mode = if spec.clear { "clear" } else { "override" }
+    d.check_op("set_status_bar", "set_status_bar:$mode")?
+}
+
+pub fn MockDriver.privacy(
+    mut d: MockDriver,
+    action: iosmux.core.PrivacyAction,
+    service: str,
+    bundle_id: Option<str>,
+) fails { iosmux.core.IosmuxError } {
+    let a = action.as_str()
+    let bid = match bundle_id { .Some(b) => b.clone(), .None => "*" }
+    d.check_op("privacy", "privacy:$a:$service:$bid")?
+}
+
+pub fn MockDriver.biometric(
+    mut d: MockDriver,
+    action: iosmux.core.BiometricAction,
+    kind: iosmux.core.BiometricKind,
+) fails { iosmux.core.IosmuxError } {
+    let a = action.as_str()
+    let k = kind.as_str()
+    d.check_op("biometric", "biometric:$a:$k")?
+}
+
+pub fn MockDriver.push_notification(
+    mut d: MockDriver,
+    bundle_id: str,
+    payload: std.json.Value,
+) fails { iosmux.core.IosmuxError } {
+    let _ = payload
+    d.check_op("push_notification", "push_notification:$bundle_id")?
+}
+
+pub fn MockDriver.keychain_reset(mut d: MockDriver) fails { iosmux.core.IosmuxError } {
+    d.check_op("keychain_reset", "keychain_reset")?
+}
+
+pub fn MockDriver.set_location(
+    mut d: MockDriver,
+    spec: iosmux.core.LocationSpec,
+) fails { iosmux.core.IosmuxError } {
+    let tag = match spec {
+        .Point { .. } => "point",
+        .Clear => "clear",
+        .Scenario { name } => "scenario:$name",
+        .Route { .. } => "route",
+    }
+    d.check_op("set_location", "set_location:$tag")?
+}
+
+pub fn MockDriver.clipboard_set(
+    mut d: MockDriver,
+    text: str,
+) fails { iosmux.core.IosmuxError } {
+    d.check_op("clipboard_set", "clipboard_set")?
+    d.clipboard = text.clone()
+}
+
+pub fn MockDriver.clipboard_get(
+    mut d: MockDriver,
+) -> str fails { iosmux.core.IosmuxError } {
+    d.check_op("clipboard_get", "clipboard_get")?
+    d.clipboard.clone()
+}
+
+pub fn MockDriver.add_media(
+    mut d: MockDriver,
+    paths: Vec<str>,
+) fails { iosmux.core.IosmuxError } {
+    let n = paths.len()
+    d.check_op("add_media", "add_media:$n")?
+}
+
+pub fn MockDriver.file_push(
+    mut d: MockDriver,
+    local: str,
+    remote: str,
+) fails { iosmux.core.IosmuxError } {
+    d.check_op("file_push", "file_push:$local->$remote")?
+}
+
+pub fn MockDriver.file_pull(
+    mut d: MockDriver,
+    remote: str,
+    local: str,
+) fails { iosmux.core.IosmuxError } {
+    d.check_op("file_pull", "file_pull:$remote->$local")?
+}
+
+pub fn MockDriver.uninstall(
+    mut d: MockDriver,
+    bundle_id: str,
+) fails { iosmux.core.IosmuxError } {
+    d.check_op("uninstall", "uninstall:$bundle_id")?
+}
+
+pub fn MockDriver.list_apps(
+    mut d: MockDriver,
+) -> Vec<iosmux.core.InstalledApp> fails { iosmux.core.IosmuxError } {
+    d.check_op("list_apps", "list_apps")?
+    d.installed_apps.clone()
+}
+
+pub fn MockDriver.app_state(
+    mut d: MockDriver,
+    bundle_id: Option<str>,
+) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    let bid = match bundle_id { .Some(b) => b.clone(), .None => "*" }
+    d.check_op("app_state", "app_state:$bid")?
+    match d.app_state_val {
+        .Some(v) => v.clone(),
+        .None => iosmux.core.json_obj([
+            ("bundle_id", iosmux.core.json_str(bid)),
+            ("running", std.json.Value.Bool { value: true }),
+            ("state", iosmux.core.json_str("foreground")),
+        ]),
+    }
+}
+
+pub fn MockDriver.launch_app(
+    mut d: MockDriver,
+    bundle_id: str,
+    opts: iosmux.core.LaunchOptions,
+) fails { iosmux.core.IosmuxError } {
+    let _ = opts
+    d.check_op("launch_app", "launch_app:$bundle_id")?
+}
+
+pub fn MockDriver.crashes(
+    mut d: MockDriver,
+    process_or_bundle: Option<str>,
+    limit: u64,
+) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    let target = match process_or_bundle { .Some(p) => p.clone(), .None => "*" }
+    d.check_op("crashes", "crashes:$target:$limit")?
+    match d.crashes_val {
+        .Some(v) => v.clone(),
+        .None => iosmux.core.json_obj([("crashes", iosmux.core.json_arr([]))]),
+    }
+}
+
+pub fn MockDriver.ax_audit(
+    mut d: MockDriver,
+    dynamic_type: bool,
+) -> iosmux.core.audit.AxAuditReport fails { iosmux.core.IosmuxError } {
+    d.check_op("ax_audit", "ax_audit:dt=$dynamic_type")?
+    let snap = match d.current_ax() {
+        .Some(s) => s,
+        .None => iosmux.core.AxSnapshot {
+            source: .X86Sim,
+            point_width: 393.0f32,
+            point_height: 852.0f32,
+            nodes: [],
+        }.finalize(),
+    }
+    iosmux.core.audit.audit_ax_snapshot(snap)
+}
+
+pub fn MockDriver.record_video(
+    mut d: MockDriver,
+    action: iosmux.core.RecordAction,
+) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    let tag = match action {
+        .Start { .. } => "start",
+        .Stop => "stop",
+        .Status => "status",
+        .Clip { .. } => "clip",
+    }
+    d.check_op("record_video", "record_video:$tag")?
+    iosmux.core.json_obj([
+        ("ok", std.json.Value.Bool { value: true }),
+        ("action", iosmux.core.json_str(tag)),
+    ])
+}
+
+pub fn MockDriver.profile_fps(
+    mut d: MockDriver,
+    duration_secs: f64,
+) -> iosmux.core.FpsProfileReport fails { iosmux.core.IosmuxError } {
+    let ds = iosmux.core.fmt_f64_0(duration_secs)
+    d.check_op("profile_fps", "profile_fps:$ds")?
+    match d.fps_report {
+        .Some(rep) => rep.clone(),
+        .None => iosmux.core.FpsProfileReport {
+            duration_ms: (duration_secs * 1000.0).to_u64(),
+            frames_delivered: 60u64,
+            delivered_fps: 60.0,
+            gap_p50_ms: 16.6,
+            gap_p90_ms: 17.2,
+            gap_p99_ms: 18.0,
+            gap_max_ms: 19.5,
+            jank_frames_over_33ms: 0u64,
+            gpu_age_avg_ms: 4.0,
+            gpu_age_max_ms: 8.0,
+            source: "mock",
+        },
+    }
+}
+
+pub fn MockDriver.network_ctl(
+    mut d: MockDriver,
+    action: iosmux.core.NetworkAction,
+) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    let tag = match action {
+        .Capture { .. } => "capture",
+        .Log { .. } => "log",
+        .Clear => "clear",
+        .MockAdd { .. } => "mock_add",
+        .MockList => "mock_list",
+        .MockRemove { .. } => "mock_remove",
+        .MockClear => "mock_clear",
+    }
+    d.check_op("network_ctl", "network_ctl:$tag")?
+    match d.network_val {
+        .Some(v) => v.clone(),
+        .None => iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("entries", iosmux.core.json_arr([])),
+        ]),
+    }
+}
+
+pub fn MockDriver.sensor_ctl(
+    mut d: MockDriver,
+    action: iosmux.core.SensorAction,
+) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    let tag = match action {
+        .Camera { .. } => "camera",
+        .Motion { .. } => "motion",
+        .Nfc { .. } => "nfc",
+        .Bluetooth { .. } => "bluetooth",
+        .BgTask { .. } => "bg_task",
+        .AudioRecord { .. } => "audio_record",
+        .Haptics { .. } => "haptics",
+    }
+    d.check_op("sensor_ctl", "sensor_ctl:$tag")?
+    iosmux.core.json_obj([
+        ("ok", std.json.Value.Bool { value: true }),
+        ("sensor", iosmux.core.json_str(tag)),
+    ])
+}
+
+pub fn MockDriver.clone_device(
+    mut d: MockDriver,
+    new_name: str,
+) -> str fails { iosmux.core.IosmuxError } {
+    d.check_op("clone_device", "clone_device:$new_name")?
+    "mock-clone-$new_name"
+}
+
+pub fn MockDriver.erase_device(mut d: MockDriver) fails { iosmux.core.IosmuxError } {
+    d.check_op("erase_device", "erase_device")?
+}
+
+pub fn MockDriver.defaults_read(
+    mut d: MockDriver,
+    bundle_id: str,
+    key: Option<str>,
+) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    let ks = match key { .Some(k) => k.clone(), .None => "*" }
+    d.check_op("defaults_read", "defaults_read:$bundle_id:$ks")?
+    if key is .Some(k) {
+        let full_k = "$bundle_id:$k"
+        match d.defaults_store.get_view(full_k) {
+            .Some(val) => iosmux.core.json_str(val.to_owned()),
+            .None => std.json.Value.Null,
+        }
+    } else {
+        let pairs: Vec<(str, std.json.Value)> = []
+        let prefix = "$bundle_id:"
+        for kv in d.defaults_store.entries() {
+            if iosmux.core.strip_prefix_str(kv.0, prefix) is .Some(sub_k) {
+                pairs.push((sub_k, iosmux.core.json_str(kv.1.clone())))
+            }
+        }
+        iosmux.core.json_obj(pairs)
+    }
+}
+
+pub fn MockDriver.defaults_write(
+    mut d: MockDriver,
+    bundle_id: str,
+    key: str,
+    value: str,
+    value_type: Option<str>,
+) fails { iosmux.core.IosmuxError } {
+    let _ = value_type
+    d.check_op("defaults_write", "defaults_write:$bundle_id:$key=$value")?
+    d.defaults_store.insert("$bundle_id:$key", value.clone())
+}
+
+pub fn MockDriver.defaults_delete(
+    mut d: MockDriver,
+    bundle_id: str,
+    key: str,
+) fails { iosmux.core.IosmuxError } {
+    d.check_op("defaults_delete", "defaults_delete:$bundle_id:$key")?
+    let _ = d.defaults_store.remove("$bundle_id:$key")
+}
+
+pub fn MockDriver.trust_cert(
+    mut d: MockDriver,
+    cert_path: str,
+) fails { iosmux.core.IosmuxError } {
+    d.check_op("trust_cert", "trust_cert:$cert_path")?
+}
+
+pub fn MockDriver.set_condition(
+    mut d: MockDriver,
+    cond: iosmux.core.DeviceCondition,
+) fails { iosmux.core.IosmuxError } {
+    let cs = cond.as_str()
+    d.check_op("set_condition", "set_condition:$cs")?
+}
+
+pub fn MockDriver.edge_swipe(
+    mut d: MockDriver,
+    edge: iosmux.core.EdgeSwipeKind,
+) fails { iosmux.core.IosmuxError } {
+    let es = edge.as_str()
+    d.check_op("edge_swipe", "edge_swipe:$es")?
+}
+
+pub fn MockDriver.key_combo(
+    mut d: MockDriver,
+    keys: Vec<str>,
+) fails { iosmux.core.IosmuxError } {
+    let joined: str = ""
+    for i in 0u64..keys.len() {
+        if i > 0u64 { joined.push("+") }
+        joined.push(keys[i])
+    }
+    d.check_op("key_combo", "key_combo:$joined")?
+}
+
+pub fn MockDriver.handle_alert(
+    mut d: MockDriver,
+    action: str,
+    label: Option<str>,
+    confirm_risky: bool,
+) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    let lbl = match label { .Some(l) => l.clone(), .None => "-" }
+    d.check_op("handle_alert", "handle_alert:$action:$lbl:risky=$confirm_risky")?
+    match d.alert_val {
+        .Some(v) => v.clone(),
+        .None => iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("action", iosmux.core.json_str(action)),
+        ]),
+    }
+}
+
+pub fn MockDriver.ax_action(
+    mut d: MockDriver,
+    target: iosmux.core.TapTarget,
+    action: str,
+) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    let _ = target
+    d.check_op("ax_action", "ax_action:$action")?
+    iosmux.core.json_obj([
+        ("ok", std.json.Value.Bool { value: true }),
+        ("action", iosmux.core.json_str(action)),
+    ])
+}

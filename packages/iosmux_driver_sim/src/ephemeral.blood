@@ -1,0 +1,2322 @@
+/// Ephemeral `xcrun simctl clone` per-agent macOS Simulator pool.
+///
+/// Each agent can check out its own APFS Copy-on-Write cloned simulator
+/// (`xcrun simctl clone <template_udid> iosmux-ephemeral-<host_seg>-<short_id>`),
+/// receive a ready `DeviceConfig`, and return it on `checkin` — with automatic
+/// TTL expiry and dead-PID garbage collection so crashed agents never leak simulators.
+namespace iosmux.driver.sim.ephemeral
+
+/// Canonical prefix for simulator names owned by the ephemeral pool.
+pub const EPHEMERAL_NAME_PREFIX: str = "iosmux-ephemeral-"
+/// Default maximum number of concurrent ephemeral simulator clones per host.
+pub const DEFAULT_MAX_CLONES: u64 = 4u64
+/// Default lease TTL for checked-out ephemeral simulators (30 minutes).
+pub const DEFAULT_EPHEMERAL_TTL_SECS: u64 = 1800u64
+/// Portable shell snippet to probe available host RAM on either Linux (`/proc/meminfo`)
+/// or macOS (`sysctl -n hw.memsize` + `vm_stat`).
+pub const HOST_MEMORY_PROBE_SHELL: str = "if [ -r /proc/meminfo ]; then cat /proc/meminfo; else sysctl -n hw.memsize 2>/dev/null || true; vm_stat 2>/dev/null || true; fi"
+
+priv const MIN_EPHEMERAL_TTL_SECS: u64 = 1u64
+priv const MAX_EPHEMERAL_TTL_SECS: u64 = 86_400u64
+priv const MIN_BOOT_TIMEOUT_SECS: u64 = 30u64
+priv const MAX_BOOT_TIMEOUT_SECS: u64 = 600u64
+priv const PENDING_RESERVATION_TTL_SECS: i64 = 150i64
+priv const MAX_UDID_LEN: u64 = 64u64
+priv const MAX_OWNER_LEN: u64 = 256u64
+
+/// Lifecycle state of an ephemeral simulator slot in the pool registry.
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum EphemeralSlotState {
+    /// Actively checked out to an agent.
+    CheckedOut,
+    /// Returned to the warm pool and retained until `warm_until` for instant reuse.
+    WarmIdle,
+}
+
+/// Persistent registry entry tracking a single cloned ephemeral simulator.
+@derive(std.Eq, std.Json)
+pub struct EphemeralSimRecord {
+    pub clone_udid: str,
+    pub name: str,
+    pub host_name: str,
+    pub template_udid: str,
+    pub owner: str,
+    @std.Json(omit_empty: true)
+    pub pid: Option<u32> = .None,
+    @std.Json(omit_empty: true)
+    pub proc_start_ticks: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub host_machine: Option<str> = .None,
+    pub created_at: str,
+    pub expires_at: str,
+    pub state: EphemeralSlotState = .CheckedOut,
+    @std.Json(omit_empty: true)
+    pub warm_until: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub installed_apps: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub warm_idle_secs: Option<u64> = .None,
+}
+
+priv fn now_utc_ns() -> i64 needs { iosmux.sys.Native } {
+    iosmux.sys.now_realtime_ns()
+}
+
+pub fn format_utc_rfc3339(ns: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+pub fn parse_utc_rfc3339_ns(s: str) -> Option<i64> {
+    try { .Some(std.time.parse_rfc3339(s)?.ns) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn add_secs_ns(ns: i64, secs: i64) -> i64 {
+    ns + secs * 1_000_000_000i64
+}
+
+/// Returns `true` when this slot is parked in the warm idle pool awaiting reuse.
+pub fn EphemeralSimRecord.is_warm_idle(r: EphemeralSimRecord) -> bool {
+    r.state == EphemeralSlotState.WarmIdle
+}
+
+/// Returns `true` if this is a `WarmIdle` slot whose idle TTL (`warm_until`) has elapsed.
+pub fn EphemeralSimRecord.is_warm_expired(r: EphemeralSimRecord, now_ns: i64) -> bool {
+    if !r.is_warm_idle() {
+        return false
+    }
+    match r.warm_until {
+        .Some(wu) => match parse_utc_rfc3339_ns(wu) {
+            .Some(wu_ns) => wu_ns <= now_ns,
+            .None => true,
+        },
+        .None => true,
+    }
+}
+
+/// Returns `true` if `bundle_id` is recorded as already installed on this clone
+/// (case-insensitive match after trimming).
+pub fn EphemeralSimRecord.has_installed_app(r: EphemeralSimRecord, bundle_id: str) -> bool {
+    let needle = bundle_id.trim()
+    if needle.is_empty() {
+        return false
+    }
+    for app in r.installed_apps {
+        if iosmux.core.eq_ignore_ascii_case(app.trim(), needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `expires_at <= now` (or `warm_until <= now` for `WarmIdle` slots).
+pub fn EphemeralSimRecord.is_expired(r: EphemeralSimRecord, now_ns: i64) -> bool {
+    if r.is_warm_idle() {
+        return r.is_warm_expired(now_ns)
+    }
+    match parse_utc_rfc3339_ns(r.expires_at) {
+        .Some(exp_ns) => exp_ns <= now_ns,
+        .None => true,
+    }
+}
+
+/// Returns `true` if this record is actively checked out with a local process PID on the
+/// current host machine that is no longer alive (dead, zombie, or PID reused).
+/// `WarmIdle` records have already been checked in and are governed by `warm_until` instead.
+pub fn EphemeralSimRecord.is_dead_local_pid(r: EphemeralSimRecord) -> bool needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    if r.is_warm_idle() {
+        return false
+    }
+    is_dead_recorded_local_pid(r.pid, r.proc_start_ticks, r.host_machine)
+}
+
+pub fn EphemeralSimRecord.is_stale(r: EphemeralSimRecord, now_ns: i64) -> bool needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    r.is_expired(now_ns) || r.is_dead_local_pid()
+}
+
+/// Remaining seconds before expiry (`warm_until` for `WarmIdle`, `expires_at` otherwise).
+pub fn EphemeralSimRecord.remaining_secs(r: EphemeralSimRecord, now_ns: i64) -> i64 {
+    let deadline_str: str = if r.is_warm_idle() {
+        match r.warm_until {
+            .Some(wu) => wu.clone(),
+            .None => r.expires_at.clone(),
+        }
+    } else {
+        r.expires_at.clone()
+    }
+    match parse_utc_rfc3339_ns(deadline_str) {
+        .Some(exp_ns) => {
+            let diff = (exp_ns - now_ns) / 1_000_000_000i64
+            if diff < 0i64 { 0i64 } else { diff }
+        }
+        .None => 0i64,
+    }
+}
+
+/// Short-lived in-flight reservation recorded before `xcrun simctl clone` so
+/// concurrent `reconcile_orphans` and capacity checks never delete or race an
+/// in-progress clone before its UDID is committed.
+@derive(std.Eq, std.Json)
+pub struct PendingEphemeralReservation {
+    pub name: str,
+    pub host_name: str,
+    pub template_udid: str,
+    pub owner: str,
+    @std.Json(omit_empty: true)
+    pub pid: Option<u32> = .None,
+    @std.Json(omit_empty: true)
+    pub proc_start_ticks: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub host_machine: Option<str> = .None,
+    pub created_at: str,
+    pub expires_at: str,
+}
+
+pub fn PendingEphemeralReservation.is_expired(p: PendingEphemeralReservation, now_ns: i64) -> bool {
+    match parse_utc_rfc3339_ns(p.expires_at) {
+        .Some(exp_ns) => exp_ns <= now_ns,
+        .None => true,
+    }
+}
+
+pub fn PendingEphemeralReservation.is_dead_local_pid(p: PendingEphemeralReservation) -> bool needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    is_dead_recorded_local_pid(p.pid, p.proc_start_ticks, p.host_machine)
+}
+
+pub fn PendingEphemeralReservation.is_stale(p: PendingEphemeralReservation, now_ns: i64) -> bool needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    p.is_expired(now_ns) || p.is_dead_local_pid()
+}
+
+/// JSON file payload persisted in `ephemeral-sims.json`.
+@derive(std.Eq, std.Json)
+pub struct EphemeralSimRegistry {
+    pub records: Vec<EphemeralSimRecord> = [],
+    @std.Json(omit_empty: true)
+    pub pending: Vec<PendingEphemeralReservation> = [],
+}
+
+/// Parameters controlling `EphemeralSimPool.checkout`.
+@derive(std.Eq, std.Json)
+pub struct EphemeralCheckoutSpec {
+    pub template_udid: str = "",
+    pub owner: str = "",
+    pub ttl_secs: u64 = DEFAULT_EPHEMERAL_TTL_SECS,
+    pub max_clones: u64 = DEFAULT_MAX_CLONES,
+    pub boot: bool = false,
+    pub kind: iosmux.core.DeviceKind = .IphoneSim,
+    pub sim_backend: iosmux.core.SimBackend = .Auto,
+    pub pid: Option<u32> = .None,
+    pub proc_start_ticks: Option<u64> = .None,
+    pub host_machine: Option<str> = .None,
+    pub reconcile_orphans: bool = false,
+    /// Optional bundle identifier preferred when reusing a `WarmIdle` clone.
+    @std.Json(omit_empty: true)
+    pub app_affinity: Option<str> = .None,
+    /// Optional per-checkout warm idle retention TTL override (seconds) applied on checkin.
+    @std.Json(omit_empty: true)
+    pub warm_idle_secs: Option<u64> = .None,
+}
+
+/// Parameters controlling warm-idle pool eviction (`EphemeralSimPool.evict_warm`).
+@derive(std.Eq, std.Json)
+pub struct EphemeralEvictWarmSpec {
+    pub host_name: str = "",
+    @std.Json(omit_empty: true)
+    pub max_evict: Option<u64> = .None,
+}
+
+pub fn EphemeralCheckoutSpec.new(
+    template_udid: str,
+    owner: str,
+) -> EphemeralCheckoutSpec needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    EphemeralCheckoutSpec {
+        template_udid: template_udid.clone(),
+        owner: owner.clone(),
+        pid: .Some(iosmux.sys.getpid().to_u32()),
+        host_machine: .Some(iosmux.core.sessions.local_hostname()),
+    }
+}
+
+/// Summary returned by `EphemeralSimPool.gc_stale` and `EphemeralSimPool.reconcile_orphans`.
+@derive(std.Eq, std.Json)
+pub struct EphemeralGcReport {
+    pub host_name: str = "",
+    pub reaped_expired: Vec<str> = [],
+    pub reaped_dead_pid: Vec<str> = [],
+    pub reaped_orphans: Vec<str> = [],
+    pub delete_errors: Vec<str> = [],
+    pub remaining_active: u64 = 0u64,
+}
+
+pub fn EphemeralGcReport.total_reaped(r: EphemeralGcReport) -> u64 {
+    r.reaped_expired.len() + r.reaped_dead_pid.len() + r.reaped_orphans.len()
+}
+
+/// Optional scripted test hook executed when `SimctlRunner.Mock` receives a `clone` or `boot` command.
+pub enum MockSimctlHook {
+    None,
+    CreateDirOnClone { target_path: str },
+    InsertRecordOnClone { pool_dir: str, record: EphemeralSimRecord },
+    ReentrantReconcile {
+        pool_dir: str,
+        host_name: str,
+        host: iosmux.core.HostConfig,
+        in_flight_udid: str,
+        clone_orphan_udid: str,
+        boot_orphan_udid: str,
+        user_sim_udid: str,
+        template_udid: str,
+    },
+}
+
+/// Scripted mock runner state for deterministic unit testing of `EphemeralSimPool`.
+pub struct MockSimctlState {
+    pub scripts: Vec<str> = [],
+    pub responses: Vec<Result<str, iosmux.core.IosmuxError>> = [],
+    pub next_idx: u64 = 0u64,
+    pub list_devices_json: Option<str> = .None,
+    pub hook: MockSimctlHook = .None,
+    pub clone_reconcile_report: Option<EphemeralGcReport> = .None,
+    pub boot_reconcile_report: Option<EphemeralGcReport> = .None,
+    pub concurrent_cap_rejected: bool = false,
+    pub reentrant_deleted: Vec<str> = [],
+    pub observed_clone_name: Option<str> = .None,
+}
+
+pub fn MockSimctlState.new() -> MockSimctlState {
+    MockSimctlState {}
+}
+
+pub fn MockSimctlState.push_ok(mut m: MockSimctlState, out: str) {
+    m.responses.push(.Ok(out.clone()))
+}
+
+pub fn MockSimctlState.push_err(mut m: MockSimctlState, stderr: str) {
+    m.responses.push(.Err(iosmux.core.IosmuxError.CommandFailed {
+        cmd: "mock-simctl",
+        stderr: stderr.clone(),
+    }))
+}
+
+/// Concrete command runner replacing `Arc<dyn SimctlRunner>` in Blood.
+pub struct SimctlRunner {
+    pub is_mock: bool = false,
+    pub mock: MockSimctlState = MockSimctlState {},
+}
+
+pub fn SimctlRunner.host() -> SimctlRunner {
+    SimctlRunner { is_mock: false, mock: MockSimctlState {} }
+}
+
+pub fn SimctlRunner.mock(move state: MockSimctlState) -> SimctlRunner {
+    SimctlRunner { is_mock: true, mock: move state }
+}
+
+priv fn run_simctl(
+    mut runner: SimctlRunner,
+    host: iosmux.core.HostConfig,
+    script: str,
+    timeout_secs: u64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if runner.is_mock {
+        run_mock_simctl(mut runner.mock, script)?
+    } else {
+        iosmux.driver.sim.commands.run_host_shell_with_timeout_secs(host, script, timeout_secs)?
+    }
+}
+
+priv fn make_reentrant_list_json(
+    user_sim_udid: str,
+    template_udid: str,
+    in_flight_udid: str,
+    in_flight_name: str,
+    orphan_udid: str,
+    orphan_name: str,
+) -> str {
+    let devs = iosmux.core.json_arr([
+        iosmux.core.json_obj([("udid", iosmux.core.json_str(user_sim_udid)), ("name", iosmux.core.json_str("iPhone 17 Pro"))]),
+        iosmux.core.json_obj([("udid", iosmux.core.json_str(template_udid)), ("name", iosmux.core.json_str("Template Sim"))]),
+        iosmux.core.json_obj([("udid", iosmux.core.json_str(in_flight_udid)), ("name", iosmux.core.json_str(in_flight_name))]),
+        iosmux.core.json_obj([("udid", iosmux.core.json_str(orphan_udid)), ("name", iosmux.core.json_str(orphan_name))]),
+    ])
+    iosmux.core.json_obj([
+        ("devices", iosmux.core.json_obj([("com.apple.CoreSimulator.SimRuntime.iOS-18-5", devs)])),
+    ]).encode()
+}
+
+priv fn run_mock_simctl(
+    mut state: MockSimctlState,
+    script: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    state.scripts.push(script.clone())
+
+    match state.hook {
+        .CreateDirOnClone { target_path } => {
+            if script.contains("simctl clone ") {
+                let _ = try { std.sys.Fs.remove(target_path)? } catch { _ => () }
+                let _ = try { std.sys.Fs.make_dir_all(target_path)? } catch { _ => () }
+            }
+        }
+        .InsertRecordOnClone { pool_dir, record } => {
+            if script.contains("simctl clone ") {
+                let other = EphemeralSimPool.at_dir(pool_dir)
+                let reg = other.read_registry_locked()?
+                reg.records.push(record.clone())
+                other.write_registry_locked(reg)?
+            }
+        }
+        .ReentrantReconcile {
+            pool_dir,
+            host_name,
+            host,
+            in_flight_udid,
+            clone_orphan_udid,
+            boot_orphan_udid,
+            user_sim_udid,
+            template_udid,
+        } => {
+            if script.contains("simctl clone ") {
+                let cname = match iosmux.core.split_once_str(script, "xcrun simctl clone ") {
+                    .Some(pair) => {
+                        let toks = iosmux.core.split_whitespace(pair.1)
+                        if toks.len() >= 2u64 {
+                            iosmux.core.trim_end_byte(toks[1u64], 59u8)
+                        } else {
+                            "iosmux-ephemeral-unknown"
+                        }
+                    }
+                    .None => "iosmux-ephemeral-unknown",
+                }
+                state.observed_clone_name = .Some(cname.clone())
+                let local_prefix = local_ephemeral_name_prefix()
+                let list_json = make_reentrant_list_json(
+                    user_sim_udid,
+                    template_udid,
+                    in_flight_udid,
+                    cname,
+                    clone_orphan_udid,
+                    "${local_prefix}deadbeef",
+                )
+                let peer_pool = EphemeralSimPool.at_dir(pool_dir)
+                let peer_runner = SimctlRunner.mock(MockSimctlState { list_devices_json: .Some(list_json) })
+                let rep = peer_pool.reconcile_orphans_with(host_name, host, mut peer_runner)?
+                state.clone_reconcile_report = .Some(rep)
+                for s in peer_runner.mock.scripts {
+                    if iosmux.core.split_once_str(s, "simctl delete ") is .Some(pair) {
+                        state.reentrant_deleted.push(pair.1.trim())
+                    }
+                }
+                // Concurrent checkout with max_clones=1 must be rejected by the pending slot.
+                let peer_spec = EphemeralCheckoutSpec {
+                    template_udid: template_udid.clone(),
+                    owner: "agent-concurrent",
+                    max_clones: 1u64,
+                    boot: false,
+                    pid: .Some(iosmux.sys.getpid().to_u32()),
+                    host_machine: .Some(iosmux.core.sessions.local_hostname()),
+                }
+                let cap_runner = SimctlRunner.mock(MockSimctlState.new())
+                let rejected = try {
+                    let _ = peer_pool.checkout_with(host_name, host, peer_spec, mut cap_runner)?
+                    false
+                } catch {
+                    iosmux.core.IosmuxError.PhaseViolation { .. } => true
+                    _ => false
+                }
+                if rejected {
+                    state.concurrent_cap_rejected = true
+                }
+                return "$in_flight_udid\n"
+            } else if script.starts_with("xcrun simctl boot ") {
+                let cname = match state.observed_clone_name {
+                    .Some(c) => c.clone(),
+                    .None => "iosmux-ephemeral-unknown",
+                }
+                let local_prefix = local_ephemeral_name_prefix()
+                let list_json = make_reentrant_list_json(
+                    user_sim_udid,
+                    template_udid,
+                    in_flight_udid,
+                    cname,
+                    boot_orphan_udid,
+                    "${local_prefix}cafebabe",
+                )
+                let peer_pool = EphemeralSimPool.at_dir(pool_dir)
+                let peer_runner = SimctlRunner.mock(MockSimctlState { list_devices_json: .Some(list_json) })
+                let rep = peer_pool.reconcile_orphans_with(host_name, host, mut peer_runner)?
+                state.boot_reconcile_report = .Some(rep)
+                for s in peer_runner.mock.scripts {
+                    if iosmux.core.split_once_str(s, "simctl delete ") is .Some(pair) {
+                        state.reentrant_deleted.push(pair.1.trim())
+                    }
+                }
+                return ""
+            }
+        }
+        .None => {}
+    }
+
+    if state.next_idx < state.responses.len() {
+        let idx = state.next_idx
+        state.next_idx = idx + 1u64
+        match state.responses[idx] {
+            .Ok(s) => return s.clone(),
+            .Err(e) => fail e.clone(),
+        }
+    }
+    if script == "xcrun simctl list devices -j" {
+        if state.list_devices_json is .Some(j) {
+            return j.clone()
+        }
+    }
+    ""
+}
+
+/// Cross-process locked manager for APFS Copy-on-Write ephemeral macOS simulators.
+@derive(std.Eq)
+pub struct EphemeralSimPool {
+    pub state_path: str,
+    pub lock_path: str,
+}
+
+pub fn resolve_registry_dir(xdg_runtime_dir: Option<str>, home: Option<str>) -> str {
+    if xdg_runtime_dir is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() {
+            return std.path.join(t, "iosmux")
+        }
+    }
+    if home is .Some(h) {
+        let t = h.trim()
+        if !t.is_empty() {
+            return std.path.join(std.path.join(t, ".cache"), "iosmux")
+        }
+    }
+    "/tmp/iosmux"
+}
+
+pub fn EphemeralSimPool.default_registry_dir() -> str needs { std.sys.Env } {
+    resolve_registry_dir(std.sys.Env.var("XDG_RUNTIME_DIR"), std.sys.Env.var("HOME"))
+}
+
+pub fn EphemeralSimPool.default_registry_path() -> str needs { std.sys.Env } {
+    std.path.join(EphemeralSimPool.default_registry_dir(), "ephemeral-sims.json")
+}
+
+pub fn EphemeralSimPool.new() -> EphemeralSimPool needs { std.sys.Env } {
+    EphemeralSimPool.at_dir(EphemeralSimPool.default_registry_dir())
+}
+
+pub fn EphemeralSimPool.default_store() -> EphemeralSimPool needs { std.sys.Env } {
+    EphemeralSimPool.new()
+}
+
+pub fn EphemeralSimPool.at_dir(dir: str) -> EphemeralSimPool {
+    EphemeralSimPool {
+        state_path: std.path.join(dir, "ephemeral-sims.json"),
+        lock_path: std.path.join(dir, "ephemeral-sims.lock"),
+    }
+}
+
+pub fn EphemeralSimPool.with_paths(state_path: str, lock_path: str) -> EphemeralSimPool {
+    EphemeralSimPool {
+        state_path: state_path.clone(),
+        lock_path: lock_path.clone(),
+    }
+}
+
+priv struct PoolLockGuard {
+    pub fd: i32,
+}
+
+priv fn ensure_private_dir(dir: str) needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail iosmux.core.IosmuxError.Io {
+            msg: "failed to create private dir `$dir`: $e",
+        }
+    }
+    let _ = iosmux.sys.chmod_path(dir, 0o700u32)
+}
+
+priv fn acquire_pool_lock(pool: EphemeralSimPool) -> PoolLockGuard needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let sp_parent: Option<str> = try { .Some(std.path.parent(pool.state_path)?) } catch { std.NotFound { .. } => .None }
+    if sp_parent is .Some(parent) {
+        if !parent.is_empty() {
+            ensure_private_dir(parent)?
+        }
+    }
+    let lp_parent: Option<str> = try { .Some(std.path.parent(pool.lock_path)?) } catch { std.NotFound { .. } => .None }
+    if lp_parent is .Some(lparent) {
+        if !lparent.is_empty() {
+            ensure_private_dir(lparent)?
+        }
+    }
+    let fd = iosmux.sys.open_raw(pool.lock_path, iosmux.sys.OPEN_RDWR | iosmux.sys.OPEN_CREAT, 0o600u32)
+    if fd < 0i32 {
+        fail iosmux.core.IosmuxError.Io {
+            msg: "failed to open ephemeral lock `${pool.lock_path}` (errno ${0i32 - fd})",
+        }
+    }
+    let _ = iosmux.sys.chmod_path(pool.lock_path, 0o600u32)
+    let rc = iosmux.sys.flock_raw(fd, iosmux.sys.FLOCK_EX)
+    if rc != 0i32 {
+        let _ = iosmux.sys.close_raw(fd)
+        fail iosmux.core.IosmuxError.Io {
+            msg: "failed to flock `${pool.lock_path}` (errno ${0i32 - rc})",
+        }
+    }
+    PoolLockGuard { fd }
+}
+
+priv fn release_pool_lock(move g: PoolLockGuard) needs { iosmux.sys.Native } {
+    if g.fd >= 0i32 {
+        let _ = iosmux.sys.flock_raw(g.fd, iosmux.sys.FLOCK_UN)
+        let _ = iosmux.sys.close_raw(g.fd)
+    }
+}
+
+priv fn read_registry_unlocked(pool: EphemeralSimPool) -> EphemeralSimRegistry needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    if !(std.sys.Fs.exists(pool.state_path) ?? false) {
+        return EphemeralSimRegistry {}
+    }
+    let raw = try { std.sys.Fs.read_text(pool.state_path)? } catch {
+        std.sys.IoError { .. } => fail iosmux.core.IosmuxError.Io {
+            msg: "failed to read `${pool.state_path}`",
+        }
+        std.Malformed { .. } => fail iosmux.core.IosmuxError.Parse {
+            context: pool.state_path.clone(),
+            detail: "invalid utf-8 in ephemeral registry",
+        }
+    }
+    if raw.trim().is_empty() {
+        return EphemeralSimRegistry {}
+    }
+    try { std.json.decode<EphemeralSimRegistry>(raw)? } catch {
+        std.json.Bad { .. } => fail iosmux.core.IosmuxError.Parse {
+            context: pool.state_path.clone(),
+            detail: "failed to decode ephemeral registry JSON",
+        }
+    }
+}
+
+priv fn write_registry_unlocked(
+    pool: EphemeralSimPool,
+    registry: EphemeralSimRegistry,
+) needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let fname = try { std.path.file_name(pool.state_path)? } catch { std.NotFound { .. } => "ephemeral-sims.json" }
+    let pid = iosmux.sys.getpid()
+    let nanos = iosmux.driver.sim.commands.unique_nanos()
+    let tmp_name = "$fname.tmp.$pid.$nanos"
+    let parent_opt: Option<str> = try { .Some(std.path.parent(pool.state_path)?) } catch { std.NotFound { .. } => .None }
+    let tmp_path: str = match parent_opt {
+        .Some(parent) => if !parent.is_empty() { std.path.join(parent, tmp_name) } else { tmp_name.clone() },
+        .None => tmp_name.clone(),
+    }
+
+    let compact = std.json.encode<EphemeralSimRegistry>(registry)
+    let pretty = try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+    let content = "$pretty\n"
+
+    let write_res: Result<(), str> = try {
+        std.sys.write_text(tmp_path, content)?
+        let _ = iosmux.sys.chmod_path(tmp_path, 0o600u32)
+        .Ok(())
+    } catch {
+        e => .Err("failed to write temp registry `$tmp_path`: $e")
+    }
+    if write_res is .Err(msg) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        fail iosmux.core.IosmuxError.Io { msg: msg.clone() }
+    }
+
+    let rename_res: Result<(), str> = try {
+        std.sys.Fs.rename(tmp_path, pool.state_path)?
+        .Ok(())
+    } catch {
+        e => .Err("failed to rename `$tmp_path` -> `${pool.state_path}`: $e")
+    }
+    if rename_res is .Err(msg) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { _ => () }
+        fail iosmux.core.IosmuxError.Io { msg: msg.clone() }
+    }
+    let _ = iosmux.sys.chmod_path(pool.state_path, 0o600u32)
+}
+
+/// Read the registry under an exclusive cross-process flock.
+pub fn EphemeralSimPool.read_registry_locked(
+    pool: EphemeralSimPool,
+) -> EphemeralSimRegistry needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let guard = acquire_pool_lock(pool)?
+    let res: Result<EphemeralSimRegistry, iosmux.core.IosmuxError> = try {
+        .Ok(read_registry_unlocked(pool)?)
+    } catch {
+        e => .Err(e)
+    }
+    release_pool_lock(move guard)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+/// Overwrite the registry under an exclusive cross-process flock (used in tests and migrations).
+pub fn EphemeralSimPool.write_registry_locked(
+    pool: EphemeralSimPool,
+    registry: EphemeralSimRegistry,
+) needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let guard = acquire_pool_lock(pool)?
+    let res: Result<(), iosmux.core.IosmuxError> = try {
+        write_registry_unlocked(pool, registry)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    release_pool_lock(move guard)
+    if res is .Err(e) { fail e }
+}
+
+priv fn shutdown_and_delete_sim(
+    mut runner: SimctlRunner,
+    host: iosmux.core.HostConfig,
+    udid: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let valid = validate_udid(udid)?
+    let u = iosmux.core.shell.shell_escape(valid)
+    let script = "xcrun simctl shutdown $u 2>/dev/null || true; xcrun simctl delete $u"
+    let res: Result<str, iosmux.core.IosmuxError> = try {
+        .Ok(run_simctl(mut runner, host, script, iosmux.driver.sim.commands.DEFAULT_HOST_SHELL_TIMEOUT_SECS)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(_) => ()
+        .Err(err) => {
+            if !is_already_deleted_error(err) {
+                fail err
+            }
+        }
+    }
+}
+
+priv fn remove_pending_best_effort(
+    pool: EphemeralSimPool,
+    host_name: str,
+    clone_name: str,
+) needs { std.sys.Fs, iosmux.sys.Native } {
+    let _ = try {
+        let guard = acquire_pool_lock(pool)?
+        let res: Result<(), iosmux.core.IosmuxError> = try {
+            let reg = read_registry_unlocked(pool)?
+            let kept: Vec<PendingEphemeralReservation> = []
+            for p in reg.pending {
+                if !(p.host_name == host_name && p.name == clone_name) {
+                    kept.push(p.clone())
+                }
+            }
+            reg.pending = move kept
+            write_registry_unlocked(pool, reg)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        release_pool_lock(move guard)
+        let _ = res
+    } catch { _ => () }
+}
+
+priv fn remove_record_best_effort(
+    pool: EphemeralSimPool,
+    clone_udid: str,
+) needs { std.sys.Fs, iosmux.sys.Native } {
+    let _ = try {
+        let guard = acquire_pool_lock(pool)?
+        let res: Result<(), iosmux.core.IosmuxError> = try {
+            let reg = read_registry_unlocked(pool)?
+            let kept: Vec<EphemeralSimRecord> = []
+            for r in reg.records {
+                if r.clone_udid != clone_udid {
+                    kept.push(r.clone())
+                }
+            }
+            reg.records = move kept
+            write_registry_unlocked(pool, reg)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        release_pool_lock(move guard)
+        let _ = res
+    } catch { _ => () }
+}
+
+/// Provision a new APFS CoW cloned simulator for an agent on `host_name`.
+pub fn EphemeralSimPool.checkout(
+    pool: EphemeralSimPool,
+    host_name: str,
+    host: iosmux.core.HostConfig,
+    spec: EphemeralCheckoutSpec,
+) -> (EphemeralSimRecord, iosmux.core.DeviceConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let runner = SimctlRunner.host()
+    pool.checkout_with(host_name, host, spec, mut runner)?
+}
+
+priv fn opt_rfc3339_order_key(ts: Option<str>) -> (bool, i64) {
+    match ts {
+        .Some(s) => match parse_utc_rfc3339_ns(s) {
+            .Some(ns) => (true, ns),
+            .None => (false, 0i64),
+        },
+        .None => (false, 0i64),
+    }
+}
+
+priv fn cmp_opt_ts(a: Option<str>, b: Option<str>) -> i32 {
+    let ka = opt_rfc3339_order_key(a)
+    let kb = opt_rfc3339_order_key(b)
+    if ka.0 != kb.0 {
+        if ka.0 { 1i32 } else { -1i32 }
+    } else if ka.1 < kb.1 {
+        -1i32
+    } else if ka.1 > kb.1 {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn cmp_ts(a: str, b: str) -> i32 {
+    cmp_opt_ts(.Some(a.clone()), .Some(b.clone()))
+}
+
+priv fn is_better_warm_candidate(
+    cand: EphemeralSimRecord,
+    best: EphemeralSimRecord,
+    app_affinity: Option<str>,
+) -> bool {
+    let c_match = match app_affinity {
+        .Some(app) => cand.has_installed_app(app),
+        .None => false,
+    }
+    let b_match = match app_affinity {
+        .Some(app) => best.has_installed_app(app),
+        .None => false,
+    }
+    if c_match != b_match {
+        return c_match
+    }
+    let w_cmp = cmp_opt_ts(cand.warm_until, best.warm_until)
+    if w_cmp != 0i32 {
+        return w_cmp > 0i32
+    }
+    cmp_ts(cand.created_at, best.created_at) >= 0i32
+}
+
+priv fn is_older_warm_slot(a: EphemeralSimRecord, b: EphemeralSimRecord) -> bool {
+    let w_cmp = cmp_opt_ts(a.warm_until, b.warm_until)
+    if w_cmp != 0i32 {
+        return w_cmp < 0i32
+    }
+    cmp_ts(a.created_at, b.created_at) < 0i32
+}
+
+/// Provision a new APFS CoW cloned simulator using an explicit `SimctlRunner`.
+pub fn EphemeralSimPool.checkout_with(
+    pool: EphemeralSimPool,
+    host_name: str,
+    host: iosmux.core.HostConfig,
+    spec: EphemeralCheckoutSpec,
+    mut runner: SimctlRunner,
+) -> (EphemeralSimRecord, iosmux.core.DeviceConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let valid_host = validate_host_name(host_name)?
+    let template_udid = validate_udid(spec.template_udid)?
+    let owner = validate_owner(spec.owner)?
+    if spec.max_clones == 0u64 {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "ephemeral pool `max_clones` must be at least 1",
+        }
+    }
+    if !is_apple_sim_kind(spec.kind) {
+        let kstr = spec.kind.as_str()
+        fail iosmux.core.IosmuxError.Config {
+            msg: "ephemeral sim pool requires an Apple Simulator DeviceKind, got `$kstr`",
+        }
+    }
+
+    // Reclaim expired and dead-PID clones before checking warm reuse or capacity.
+    let _ = pool.gc_stale_with_options_runner(valid_host, host, spec.reconcile_orphans, mut runner)?
+
+    let resolved_host_machine: Option<str> = match spec.host_machine {
+        .Some(hm) => .Some(hm.clone()),
+        .None => .Some(iosmux.core.sessions.local_hostname()),
+    }
+    let ttl_u64 = if spec.ttl_secs < MIN_EPHEMERAL_TTL_SECS {
+        MIN_EPHEMERAL_TTL_SECS
+    } else if spec.ttl_secs > MAX_EPHEMERAL_TTL_SECS {
+        MAX_EPHEMERAL_TTL_SECS
+    } else {
+        spec.ttl_secs
+    }
+    let ttl = ttl_u64.to_i64()
+    let local_hn = iosmux.core.sessions.local_hostname()
+    let is_local_record = match resolved_host_machine {
+        .Some(h) => h == local_hn,
+        .None => true,
+    }
+    let proc_start_ticks: Option<u64> = match spec.proc_start_ticks {
+        .Some(t) => .Some(t),
+        .None => if is_local_record {
+            match spec.pid {
+                .Some(p) => iosmux.core.sessions.read_local_process_start_ticks(p),
+                .None => .None,
+            }
+        } else {
+            .None
+        },
+    }
+
+    // Fast path: reuse an unexpired `WarmIdle` clone on the same `(host_name, template_udid)`
+    // before creating a new clone (preferring `--app` affinity, else freshest `warm_until`).
+    let promoted_warm: Option<EphemeralSimRecord> = {
+        let guard = acquire_pool_lock(pool)?
+        let inner: Result<Option<EphemeralSimRecord>, iosmux.core.IosmuxError> = try {
+            let now_ns = now_utc_ns()
+            let reg = read_registry_unlocked(pool)?
+            let best_idx: Option<u64> = .None
+            for i in 0u64..reg.records.len() {
+                let r = reg.records[i]
+                if r.host_name == valid_host
+                    && r.template_udid == template_udid
+                    && r.is_warm_idle()
+                    && !r.is_warm_expired(now_ns)
+                {
+                    match best_idx {
+                        .None => {
+                            best_idx = .Some(i)
+                        }
+                        .Some(prev_i) => {
+                            if is_better_warm_candidate(r, reg.records[prev_i], spec.app_affinity) {
+                                best_idx = .Some(i)
+                            }
+                        }
+                    }
+                }
+            }
+            if best_idx is .Some(idx) {
+                reg.records[idx].state = EphemeralSlotState.CheckedOut
+                reg.records[idx].owner = owner.clone()
+                reg.records[idx].pid = spec.pid
+                reg.records[idx].proc_start_ticks = proc_start_ticks
+                reg.records[idx].host_machine = resolved_host_machine.clone()
+                reg.records[idx].expires_at = format_utc_rfc3339(add_secs_ns(now_ns, ttl))
+                reg.records[idx].warm_until = .None
+                reg.records[idx].warm_idle_secs = spec.warm_idle_secs
+                let promoted = reg.records[idx].clone()
+                write_registry_unlocked(pool, reg)?
+                .Ok(.Some(promoted))
+            } else {
+                .Ok(.None)
+            }
+        } catch {
+            e => .Err(e)
+        }
+        release_pool_lock(move guard)
+        match inner {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    if promoted_warm is .Some(warm_rec) {
+        let dev_id = ephemeral_device_id_from_name(warm_rec.name)
+        let dev_cfg = build_ephemeral_device_config(
+            dev_id,
+            valid_host,
+            warm_rec.clone_udid,
+            spec.kind,
+            spec.sim_backend,
+        )
+        return (warm_rec.clone(), dev_cfg)
+    }
+
+    // If the host is at capacity because of `WarmIdle` clones (e.g. for another template),
+    // evict oldest warm idle slot(s) first so fresh checkouts can proceed cleanly.
+    let warm_slots_to_evict: u64 = {
+        let guard = acquire_pool_lock(pool)?
+        let inner: Result<u64, iosmux.core.IosmuxError> = try {
+            let now_ns = now_utc_ns()
+            let reg = read_registry_unlocked(pool)?
+            let active_records: u64 = 0u64
+            let warm_count: u64 = 0u64
+            for r in reg.records {
+                if r.host_name == valid_host && !r.is_stale(now_ns) {
+                    active_records = active_records + 1u64
+                }
+                if r.host_name == valid_host && r.is_warm_idle() && !r.is_warm_expired(now_ns) {
+                    warm_count = warm_count + 1u64
+                }
+            }
+            let active_pending: u64 = 0u64
+            for p in reg.pending {
+                if p.host_name == valid_host && !p.is_stale(now_ns) {
+                    active_pending = active_pending + 1u64
+                }
+            }
+            let total = active_records + active_pending
+            if total >= spec.max_clones && warm_count > 0u64 {
+                let needed = (total - spec.max_clones) + 1u64
+                .Ok(if needed < warm_count { needed } else { warm_count })
+            } else {
+                .Ok(0u64)
+            }
+        } catch {
+            e => .Err(e)
+        }
+        release_pool_lock(move guard)
+        match inner {
+            .Ok(n) => n,
+            .Err(e) => fail e,
+        }
+    }
+    if warm_slots_to_evict > 0u64 {
+        let _ = pool.evict_warm_idle_with(valid_host, host, .Some(warm_slots_to_evict), mut runner)?
+    }
+
+    // Pre-boot RAM headroom admission gate (`min_free_ram_pct` > 0).
+    // When free RAM is below threshold, attempt soft eviction of oldest `WarmIdle` clones
+    // on this host and re-check before rejecting.
+    if spec.boot && host.min_free_ram_pct > 0u8 {
+        pool.enforce_boot_ram_gate(valid_host, host, mut runner)?
+    }
+
+    let clone_host_prefix = match resolved_host_machine {
+        .Some(hm) => {
+            let t = hm.trim()
+            if !t.is_empty() { ephemeral_name_prefix_for_host(t) } else { local_ephemeral_name_prefix() }
+        }
+        .None => local_ephemeral_name_prefix(),
+    }
+    let short_id = generate_short_id(valid_host, template_udid, owner)
+    let clone_name = "$clone_host_prefix$short_id"
+    let _ = validate_clone_name(clone_name)?
+
+    // Build and validate clone command (including `host.simslim_profile`) before reserving slot.
+    let clone_script = build_ephemeral_clone_cmd(host, template_udid, clone_name)?
+
+    // Atomically verify capacity and reserve `clone_name` BEFORE `simctl clone` starts.
+    let proc_pid = iosmux.sys.getpid().to_u32()
+    let proc_ticks = iosmux.core.sessions.read_local_process_start_ticks(proc_pid)
+    let proc_machine = iosmux.core.sessions.local_hostname()
+    {
+        let guard = acquire_pool_lock(pool)?
+        let res: Result<(), iosmux.core.IosmuxError> = try {
+            let now_ns = now_utc_ns()
+            let reg = read_registry_unlocked(pool)?
+            let fresh_pending: Vec<PendingEphemeralReservation> = []
+            for p in reg.pending {
+                if !(p.host_name == valid_host && p.is_stale(now_ns)) {
+                    fresh_pending.push(p.clone())
+                }
+            }
+            reg.pending = move fresh_pending
+            check_host_capacity(reg, valid_host, spec.max_clones, now_ns)?
+            reg.pending.push(PendingEphemeralReservation {
+                name: clone_name.clone(),
+                host_name: valid_host.clone(),
+                template_udid: template_udid.clone(),
+                owner: owner.clone(),
+                pid: .Some(proc_pid),
+                proc_start_ticks: proc_ticks,
+                host_machine: .Some(proc_machine),
+                created_at: format_utc_rfc3339(now_ns),
+                expires_at: format_utc_rfc3339(add_secs_ns(now_ns, PENDING_RESERVATION_TTL_SECS)),
+            })
+            write_registry_unlocked(pool, reg)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        release_pool_lock(move guard)
+        if res is .Err(e) { fail e }
+    }
+
+    let clone_res: Result<str, iosmux.core.IosmuxError> = try {
+        let out = run_simctl(mut runner, host, clone_script, iosmux.driver.sim.commands.DEFAULT_HOST_SHELL_TIMEOUT_SECS)?
+        .Ok(parse_cloned_udid(out, template_udid)?)
+    } catch {
+        e => .Err(e)
+    }
+    let clone_udid = match clone_res {
+        .Ok(u) => u,
+        .Err(err) => {
+            remove_pending_best_effort(pool, valid_host, clone_name)
+            fail err
+        }
+    }
+
+    let now_ns = now_utc_ns()
+    let boot_timeout = if host.boot_timeout_secs < MIN_BOOT_TIMEOUT_SECS {
+        MIN_BOOT_TIMEOUT_SECS
+    } else if host.boot_timeout_secs > MAX_BOOT_TIMEOUT_SECS {
+        MAX_BOOT_TIMEOUT_SECS
+    } else {
+        host.boot_timeout_secs
+    }
+    let short_ttl_during_boot = spec.boot && ttl_u64 < boot_timeout
+    let initial_ttl = if short_ttl_during_boot { boot_timeout.to_i64() } else { ttl }
+
+    let record = EphemeralSimRecord {
+        clone_udid: clone_udid.clone(),
+        name: clone_name.clone(),
+        host_name: valid_host.clone(),
+        template_udid: template_udid.clone(),
+        owner: owner.clone(),
+        pid: spec.pid,
+        proc_start_ticks,
+        host_machine: resolved_host_machine,
+        created_at: format_utc_rfc3339(now_ns),
+        expires_at: format_utc_rfc3339(add_secs_ns(now_ns, initial_ttl)),
+        state: EphemeralSlotState.CheckedOut,
+        warm_until: .None,
+        installed_apps: [],
+        warm_idle_secs: spec.warm_idle_secs,
+    }
+
+    // Promote pending reservation -> committed record IMMEDIATELY after `simctl clone`,
+    // BEFORE optional `simctl boot`, so concurrent `reconcile_orphans` sees the UDID.
+    let persist_res: Result<(), iosmux.core.IosmuxError> = {
+        let guard = acquire_pool_lock(pool)?
+        let inner: Result<(), iosmux.core.IosmuxError> = try {
+            let lock_now = now_utc_ns()
+            let reg = read_registry_unlocked(pool)?
+            let kept_pending: Vec<PendingEphemeralReservation> = []
+            for p in reg.pending {
+                if !(p.host_name == valid_host && (p.name == clone_name || p.is_stale(lock_now))) {
+                    kept_pending.push(p.clone())
+                }
+            }
+            reg.pending = move kept_pending
+            check_host_capacity(reg, valid_host, spec.max_clones, lock_now)?
+            for existing in reg.records {
+                if existing.clone_udid == clone_udid {
+                    fail iosmux.core.IosmuxError.PhaseViolation {
+                        host: valid_host.clone(),
+                        detail: "ephemeral simulator `$clone_udid` is already registered",
+                    }
+                }
+            }
+            reg.records.push(record.clone())
+            write_registry_unlocked(pool, reg)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        release_pool_lock(move guard)
+        inner
+    }
+
+    if persist_res is .Err(persist_err) {
+        remove_pending_best_effort(pool, valid_host, clone_name)
+        let _ = try { shutdown_and_delete_sim(mut runner, host, clone_udid)? } catch { _ => () }
+        fail persist_err
+    }
+
+    if spec.boot {
+        let cb_guard: Option<iosmux.core.phase_lock.ColdBootPermit> = if host.serialize_cold_boots {
+            let lock_res: Result<iosmux.core.phase_lock.ColdBootPermit, iosmux.core.IosmuxError> = try {
+                .Ok(iosmux.driver.sim.commands.acquire_cold_boot_lock(valid_host, host)?)
+            } catch {
+                e => .Err(e)
+            }
+            match lock_res {
+                .Ok(g) => .Some(g),
+                .Err(lock_err) => {
+                    let _ = try { shutdown_and_delete_sim(mut runner, host, clone_udid)? } catch { _ => () }
+                    remove_record_best_effort(pool, clone_udid)
+                    fail lock_err
+                }
+            }
+        } else {
+            .None
+        }
+
+        let boot_script = "xcrun simctl boot ${iosmux.core.shell.shell_escape(clone_udid)}"
+        let boot_res: Result<str, iosmux.core.IosmuxError> = try {
+            .Ok(run_simctl(mut runner, host, boot_script, boot_timeout)?)
+        } catch {
+            e => .Err(e)
+        }
+
+        iosmux.driver.sim.commands.release_cold_boot_lock_opt(move cb_guard)
+
+        if boot_res is .Err(boot_err) {
+            let _ = try { shutdown_and_delete_sim(mut runner, host, clone_udid)? } catch { _ => () }
+            remove_record_best_effort(pool, clone_udid)
+            fail boot_err
+        }
+
+        if short_ttl_during_boot {
+            let updated_exp = format_utc_rfc3339(add_secs_ns(now_utc_ns(), ttl))
+            let _ = try {
+                let guard = acquire_pool_lock(pool)?
+                let inner: Result<(), iosmux.core.IosmuxError> = try {
+                    let reg = read_registry_unlocked(pool)?
+                    for i in 0u64..reg.records.len() {
+                        if reg.records[i].clone_udid == clone_udid {
+                            reg.records[i].expires_at = updated_exp.clone()
+                            record = reg.records[i].clone()
+                            break
+                        }
+                    }
+                    write_registry_unlocked(pool, reg)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e)
+                }
+                release_pool_lock(move guard)
+                let _ = inner
+            } catch { _ => () }
+        }
+    }
+
+    let dev_cfg = build_ephemeral_device_config(
+        "ephemeral-$short_id",
+        valid_host,
+        clone_udid,
+        spec.kind,
+        spec.sim_backend,
+    )
+    (record, dev_cfg)
+}
+
+@derive(std.Eq, Copy)
+priv enum CheckinAction {
+    NotFound,
+    AlreadyWarm,
+    TransitionedWarm,
+    DeleteNow,
+}
+
+/// Check in an ephemeral simulator clone.
+///
+/// When `host.warm_idle_secs` (or the clone's checkout `warm_idle_secs`) is configured (> 0)
+/// and the record is active, transitions the clone to `EphemeralSlotState.WarmIdle` for
+/// instant reuse instead of deleting it. Otherwise shuts down and deletes the simulator and
+/// removes it from the registry.
+pub fn EphemeralSimPool.checkin(
+    pool: EphemeralSimPool,
+    host: iosmux.core.HostConfig,
+    clone_udid: str,
+    owner: Option<str>,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    pool.checkin_with_options(host, clone_udid, owner, [], .None)?
+}
+
+pub fn EphemeralSimPool.checkin_with(
+    pool: EphemeralSimPool,
+    host: iosmux.core.HostConfig,
+    clone_udid: str,
+    owner: Option<str>,
+    mut runner: SimctlRunner,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    pool.checkin_with_options_runner(host, clone_udid, owner, [], .None, mut runner)?
+}
+
+/// Check in an ephemeral simulator clone with optional installed-app affinity metadata and
+/// warm-idle TTL override.
+///
+/// Effective warm TTL is resolved as:
+/// `warm_idle_override ?? record.warm_idle_secs ?? host.warm_idle_secs` (only if `> 0`).
+/// Passing `warm_idle_override = .Some(0u64)` forces immediate shutdown and deletion even when
+/// `host.warm_idle_secs` is configured.
+pub fn EphemeralSimPool.checkin_with_options(
+    pool: EphemeralSimPool,
+    host: iosmux.core.HostConfig,
+    clone_udid: str,
+    owner: Option<str>,
+    installed_apps: Vec<str>,
+    warm_idle_override: Option<u64>,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let runner = SimctlRunner.host()
+    pool.checkin_with_options_runner(
+        host,
+        clone_udid,
+        owner,
+        installed_apps,
+        warm_idle_override,
+        mut runner,
+    )?
+}
+
+pub fn EphemeralSimPool.checkin_with_options_runner(
+    pool: EphemeralSimPool,
+    host: iosmux.core.HostConfig,
+    clone_udid: str,
+    owner: Option<str>,
+    installed_apps: Vec<str>,
+    warm_idle_override: Option<u64>,
+    mut runner: SimctlRunner,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let udid = validate_udid(clone_udid)?
+    let expected_owner: Option<str> = match owner {
+        .Some(o) => .Some(validate_owner(o)?),
+        .None => .None,
+    }
+    let clean_apps: Vec<str> = []
+    for a in installed_apps {
+        let t = a.trim()
+        if !t.is_empty() {
+            clean_apps.push(t)
+        }
+    }
+
+    let action: CheckinAction = {
+        let guard = acquire_pool_lock(pool)?
+        let inner: Result<CheckinAction, iosmux.core.IosmuxError> = try {
+            let now_ns = now_utc_ns()
+            let reg = read_registry_unlocked(pool)?
+            let found_idx: Option<u64> = .None
+            for i in 0u64..reg.records.len() {
+                if reg.records[i].clone_udid == udid {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            match found_idx {
+                .None => .Ok(.NotFound),
+                .Some(idx) => {
+                    if expected_owner is .Some(exp) {
+                        if reg.records[idx].owner != exp {
+                            fail iosmux.core.IosmuxError.PhaseViolation {
+                                host: reg.records[idx].host_name.clone(),
+                                detail: "ephemeral simulator `$udid` is owned by `${reg.records[idx].owner}`, cannot check in as `$exp`",
+                            }
+                        }
+                    }
+                    if reg.records[idx].is_warm_idle() {
+                        if warm_idle_override == .Some(0u64) || expected_owner.is_none() {
+                            .Ok(.DeleteNow)
+                        } else {
+                            .Ok(.AlreadyWarm)
+                        }
+                    } else {
+                        let chosen_warm: Option<u64> = match warm_idle_override {
+                            .Some(v) => .Some(v),
+                            .None => match reg.records[idx].warm_idle_secs {
+                                .Some(v) => .Some(v),
+                                .None => host.warm_idle_secs,
+                            },
+                        }
+                        let effective_warm_secs: Option<u64> = match chosen_warm {
+                            .Some(s) if s > 0u64 => .Some(s),
+                            _ => .None,
+                        }
+                        if effective_warm_secs is .Some(warm_secs) {
+                            if !reg.records[idx].is_stale(now_ns) {
+                                let clamped = if warm_secs < MIN_EPHEMERAL_TTL_SECS {
+                                    MIN_EPHEMERAL_TTL_SECS
+                                } else if warm_secs > MAX_EPHEMERAL_TTL_SECS {
+                                    MAX_EPHEMERAL_TTL_SECS
+                                } else {
+                                    warm_secs
+                                }
+                                let deadline = format_utc_rfc3339(add_secs_ns(now_ns, clamped.to_i64()))
+                                reg.records[idx].state = EphemeralSlotState.WarmIdle
+                                reg.records[idx].warm_until = .Some(deadline.clone())
+                                reg.records[idx].expires_at = deadline
+                                reg.records[idx].pid = .None
+                                reg.records[idx].proc_start_ticks = .None
+                                for app in clean_apps {
+                                    if !reg.records[idx].has_installed_app(app) {
+                                        reg.records[idx].installed_apps.push(app.clone())
+                                    }
+                                }
+                                write_registry_unlocked(pool, reg)?
+                                .Ok(.TransitionedWarm)
+                            } else {
+                                .Ok(.DeleteNow)
+                            }
+                        } else {
+                            .Ok(.DeleteNow)
+                        }
+                    }
+                }
+            }
+        } catch {
+            e => .Err(e)
+        }
+        release_pool_lock(move guard)
+        match inner {
+            .Ok(a) => a,
+            .Err(e) => fail e,
+        }
+    }
+
+    match action {
+        .NotFound | .AlreadyWarm => return false,
+        .TransitionedWarm => return true,
+        .DeleteNow => {}
+    }
+
+    shutdown_and_delete_sim(mut runner, host, udid)?
+
+    let guard = acquire_pool_lock(pool)?
+    let inner: Result<bool, iosmux.core.IosmuxError> = try {
+        let reg = read_registry_unlocked(pool)?
+        let removed = false
+        let kept: Vec<EphemeralSimRecord> = []
+        for rec in reg.records {
+            if rec.clone_udid == udid {
+                if expected_owner is .Some(exp) {
+                    if rec.owner != exp {
+                        fail iosmux.core.IosmuxError.PhaseViolation {
+                            host: rec.host_name.clone(),
+                            detail: "ephemeral simulator `$udid` ownership changed to `${rec.owner}` during checkin",
+                        }
+                    }
+                }
+                removed = true
+            } else {
+                kept.push(rec.clone())
+            }
+        }
+        reg.records = move kept
+        write_registry_unlocked(pool, reg)?
+        .Ok(removed)
+    } catch {
+        e => .Err(e)
+    }
+    release_pool_lock(move guard)
+    match inner {
+        .Ok(b) => b,
+        .Err(e) => fail e,
+    }
+}
+
+/// Evict `WarmIdle` clones on `host_name` (oldest `warm_until` first) to reclaim RAM or
+/// explicitly drain the warm pool.
+///
+/// When `max_evict` is `.Some(n)`, evicts at most `n` clones; when `.None`, drains all
+/// `WarmIdle` clones on `host_name`. Returns the evicted clone UDIDs.
+pub fn EphemeralSimPool.evict_warm_idle(
+    pool: EphemeralSimPool,
+    host_name: str,
+    host: iosmux.core.HostConfig,
+    max_evict: Option<u64>,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let runner = SimctlRunner.host()
+    pool.evict_warm_idle_with(host_name, host, max_evict, mut runner)?
+}
+
+pub fn EphemeralSimPool.evict_warm(
+    pool: EphemeralSimPool,
+    host: iosmux.core.HostConfig,
+    spec: EphemeralEvictWarmSpec,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    pool.evict_warm_idle(spec.host_name, host, spec.max_evict)?
+}
+
+pub fn EphemeralSimPool.evict_warm_with(
+    pool: EphemeralSimPool,
+    host: iosmux.core.HostConfig,
+    spec: EphemeralEvictWarmSpec,
+    mut runner: SimctlRunner,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    pool.evict_warm_idle_with(spec.host_name, host, spec.max_evict, mut runner)?
+}
+
+pub fn EphemeralSimPool.evict_warm_idle_with(
+    pool: EphemeralSimPool,
+    host_name: str,
+    host: iosmux.core.HostConfig,
+    max_evict: Option<u64>,
+    mut runner: SimctlRunner,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let valid_host = validate_host_name(host_name)?
+    if max_evict == .Some(0u64) {
+        return []
+    }
+    let limit = match max_evict {
+        .Some(n) => n,
+        .None => std.u64.MAX,
+    }
+
+    // Atomically claim/remove candidate `WarmIdle` records before deleting so concurrent
+    // `checkout()` calls cannot promote a clone that is being shut down and deleted.
+    let claimed: Vec<EphemeralSimRecord> = {
+        let guard = acquire_pool_lock(pool)?
+        let inner: Result<Vec<EphemeralSimRecord>, iosmux.core.IosmuxError> = try {
+            let reg = read_registry_unlocked(pool)?
+            let cand_indices: Vec<u64> = []
+            for i in 0u64..reg.records.len() {
+                if reg.records[i].host_name == valid_host && reg.records[i].is_warm_idle() {
+                    cand_indices.push(i)
+                }
+            }
+            // Insertion sort candidate indices ascending by (warm_until, created_at).
+            let ci_len = cand_indices.len()
+            if ci_len >= 2u64 {
+                let k: u64 = 1u64
+                while k < ci_len {
+                    let j = k
+                    while j > 0u64 && is_older_warm_slot(reg.records[cand_indices[j]], reg.records[cand_indices[j - 1u64]]) {
+                        cand_indices.swap(j - 1u64, j)
+                        j = j - 1u64
+                    }
+                    k = k + 1u64
+                }
+            }
+            let take_n = if cand_indices.len() < limit { cand_indices.len() } else { limit }
+            let chosen_set = Set.new<u64>()
+            let removed: Vec<EphemeralSimRecord> = Vec.with_capacity<EphemeralSimRecord>(take_n)
+            for idx_pos in 0u64..take_n {
+                let rec_idx = cand_indices[idx_pos]
+                let _ = chosen_set.insert(rec_idx)
+                removed.push(reg.records[rec_idx].clone())
+            }
+            if !removed.is_empty() {
+                let kept: Vec<EphemeralSimRecord> = []
+                for i in 0u64..reg.records.len() {
+                    if !chosen_set.contains(i) {
+                        kept.push(reg.records[i].clone())
+                    }
+                }
+                reg.records = move kept
+                write_registry_unlocked(pool, reg)?
+            }
+            .Ok(removed)
+        } catch {
+            e => .Err(e)
+        }
+        release_pool_lock(move guard)
+        match inner {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    let evicted: Vec<str> = []
+    let failed_restore: Vec<EphemeralSimRecord> = []
+    for rec in claimed {
+        let valid_ok = try {
+            let _ = validate_udid(rec.clone_udid)?
+            true
+        } catch {
+            _ => false
+        }
+        if !valid_ok {
+            continue
+        }
+        let del_res: Result<(), iosmux.core.IosmuxError> = try {
+            shutdown_and_delete_sim(mut runner, host, rec.clone_udid)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        match del_res {
+            .Ok(_) => evicted.push(rec.clone_udid.clone()),
+            .Err(_) => failed_restore.push(rec.clone()),
+        }
+    }
+
+    if !failed_restore.is_empty() {
+        let _ = try {
+            let guard = acquire_pool_lock(pool)?
+            let inner: Result<(), iosmux.core.IosmuxError> = try {
+                let reg = read_registry_unlocked(pool)?
+                for rec in failed_restore {
+                    let exists = false
+                    for existing in reg.records {
+                        if existing.clone_udid == rec.clone_udid {
+                            exists = true
+                            break
+                        }
+                    }
+                    if !exists {
+                        reg.records.push(rec.clone())
+                    }
+                }
+                write_registry_unlocked(pool, reg)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            release_pool_lock(move guard)
+            let _ = inner
+        } catch { _ => () }
+    }
+
+    evicted
+}
+
+priv fn EphemeralSimPool.enforce_boot_ram_gate(
+    pool: EphemeralSimPool,
+    host_name: str,
+    host: iosmux.core.HostConfig,
+    mut runner: SimctlRunner,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    while true {
+        let raw_opt: Option<str> = try {
+            .Some(run_simctl(
+                mut runner,
+                host,
+                HOST_MEMORY_PROBE_SHELL,
+                iosmux.driver.sim.commands.DEFAULT_HOST_SHELL_TIMEOUT_SECS,
+            )?)
+        } catch {
+            _ => .None
+        }
+        let .Some(raw) = raw_opt else { return }
+        let .Some(snap) = parse_host_memory_probe(raw) else { return }
+        let gate = iosmux.core.sim_guard.evaluate_memory_gate(snap, host.min_free_ram_pct)
+        if gate.allowed {
+            return
+        }
+        let evicted = pool.evict_warm_idle_with(host_name, host, .Some(1u64), mut runner)?
+        if evicted.is_empty() {
+            fail iosmux.core.IosmuxError.CommandFailed {
+                cmd: "ephemeral checkout($host_name): pre-boot RAM headroom gate",
+                stderr: gate.reason,
+            }
+        }
+    }
+}
+
+/// Extend `expires_at` for an active ephemeral simulator owned by `owner`.
+pub fn EphemeralSimPool.renew(
+    pool: EphemeralSimPool,
+    clone_udid: str,
+    owner: str,
+    ttl_secs: u64,
+) -> EphemeralSimRecord needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let udid = validate_udid(clone_udid)?
+    let valid_owner = validate_owner(owner)?
+    let ttl_u64 = if ttl_secs < MIN_EPHEMERAL_TTL_SECS {
+        MIN_EPHEMERAL_TTL_SECS
+    } else if ttl_secs > MAX_EPHEMERAL_TTL_SECS {
+        MAX_EPHEMERAL_TTL_SECS
+    } else {
+        ttl_secs
+    }
+
+    let guard = acquire_pool_lock(pool)?
+    let inner: Result<EphemeralSimRecord, iosmux.core.IosmuxError> = try {
+        let now_ns = now_utc_ns()
+        let reg = read_registry_unlocked(pool)?
+        let updated: Option<EphemeralSimRecord> = .None
+        for i in 0u64..reg.records.len() {
+            if reg.records[i].clone_udid == udid {
+                if reg.records[i].is_warm_idle() {
+                    fail iosmux.core.IosmuxError.PhaseViolation {
+                        host: reg.records[i].host_name.clone(),
+                        detail: "ephemeral simulator `$udid` is parked warm-idle and not checked out",
+                    }
+                }
+                if reg.records[i].owner != valid_owner {
+                    fail iosmux.core.IosmuxError.PhaseViolation {
+                        host: reg.records[i].host_name.clone(),
+                        detail: "ephemeral simulator `$udid` is owned by `${reg.records[i].owner}`, cannot renew as `$valid_owner`",
+                    }
+                }
+                if reg.records[i].is_expired(now_ns) {
+                    fail iosmux.core.IosmuxError.PhaseViolation {
+                        host: reg.records[i].host_name.clone(),
+                        detail: "ephemeral simulator `$udid` already expired at ${reg.records[i].expires_at}",
+                    }
+                }
+                reg.records[i].expires_at = format_utc_rfc3339(add_secs_ns(now_ns, ttl_u64.to_i64()))
+                updated = .Some(reg.records[i].clone())
+                break
+            }
+        }
+        let .Some(rec) = updated else {
+            fail iosmux.core.IosmuxError.DeviceNotFound {
+                device: "no ephemeral simulator record for `$udid`",
+            }
+        }
+        write_registry_unlocked(pool, reg)?
+        .Ok(rec)
+    } catch {
+        e => .Err(e)
+    }
+    release_pool_lock(move guard)
+    match inner {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+/// List tracked ephemeral simulator records, optionally filtered by `host_name`.
+pub fn EphemeralSimPool.list(
+    pool: EphemeralSimPool,
+    host_name: Option<str>,
+) -> Vec<EphemeralSimRecord> needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let filter: Option<str> = match host_name {
+        .Some(h) => .Some(validate_host_name(h)?),
+        .None => .None,
+    }
+    let reg = pool.read_registry_locked()?
+    let out: Vec<EphemeralSimRecord> = []
+    for rec in reg.records {
+        let keep = match filter {
+            .Some(h) => rec.host_name == h,
+            .None => true,
+        }
+        if keep {
+            out.push(rec.clone())
+        }
+    }
+    out
+}
+
+pub fn EphemeralSimPool.gc_stale(
+    pool: EphemeralSimPool,
+    host_name: str,
+    host: iosmux.core.HostConfig,
+) -> EphemeralGcReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let runner = SimctlRunner.host()
+    pool.gc_stale_with_options_runner(host_name, host, false, mut runner)?
+}
+
+pub fn EphemeralSimPool.gc_stale_with(
+    pool: EphemeralSimPool,
+    host_name: str,
+    host: iosmux.core.HostConfig,
+    mut runner: SimctlRunner,
+) -> EphemeralGcReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    pool.gc_stale_with_options_runner(host_name, host, false, mut runner)?
+}
+
+pub fn EphemeralSimPool.reconcile_orphans(
+    pool: EphemeralSimPool,
+    host_name: str,
+    host: iosmux.core.HostConfig,
+) -> EphemeralGcReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let runner = SimctlRunner.host()
+    pool.gc_stale_with_options_runner(host_name, host, true, mut runner)?
+}
+
+pub fn EphemeralSimPool.reconcile_orphans_with(
+    pool: EphemeralSimPool,
+    host_name: str,
+    host: iosmux.core.HostConfig,
+    mut runner: SimctlRunner,
+) -> EphemeralGcReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    pool.gc_stale_with_options_runner(host_name, host, true, mut runner)?
+}
+
+pub fn EphemeralSimPool.gc_stale_with_options(
+    pool: EphemeralSimPool,
+    host_name: str,
+    host: iosmux.core.HostConfig,
+    reconcile_orphans: bool,
+) -> EphemeralGcReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let runner = SimctlRunner.host()
+    pool.gc_stale_with_options_runner(host_name, host, reconcile_orphans, mut runner)?
+}
+
+@derive(std.Eq, Copy)
+priv enum StaleReason {
+    Expired,
+    DeadPid,
+}
+
+pub fn EphemeralSimPool.gc_stale_with_options_runner(
+    pool: EphemeralSimPool,
+    host_name: str,
+    host: iosmux.core.HostConfig,
+    reconcile_orphans: bool,
+    mut runner: SimctlRunner,
+) -> EphemeralGcReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let valid_host = validate_host_name(host_name)?
+
+    let stale_candidates: Vec<(str, StaleReason)> = []
+    let has_stale_pending = false
+    {
+        let reg = pool.read_registry_locked()?
+        let now_ns = now_utc_ns()
+        for rec in reg.records {
+            if rec.host_name != valid_host { continue }
+            if rec.is_expired(now_ns) {
+                stale_candidates.push((rec.clone_udid.clone(), .Expired))
+            } else if rec.is_dead_local_pid() {
+                stale_candidates.push((rec.clone_udid.clone(), .DeadPid))
+            }
+        }
+        for p in reg.pending {
+            if p.host_name == valid_host && p.is_stale(now_ns) {
+                has_stale_pending = true
+                break
+            }
+        }
+    }
+
+    let report = EphemeralGcReport { host_name: valid_host.clone() }
+    let deleted_udids = Set.new<str>()
+
+    for pair in stale_candidates {
+        let udid = pair.0
+        let reason = pair.1
+        let valid_ok = try {
+            let _ = validate_udid(udid)?
+            true
+        } catch {
+            _ => false
+        }
+        if !valid_ok {
+            let _ = deleted_udids.insert(udid.clone())
+            report.delete_errors.push("skipped shell delete for invalid registry UDID `$udid`")
+            continue
+        }
+        let del_res: Result<(), iosmux.core.IosmuxError> = try {
+            shutdown_and_delete_sim(mut runner, host, udid)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        match del_res {
+            .Ok(_) => {
+                let _ = deleted_udids.insert(udid.clone())
+                match reason {
+                    .Expired => report.reaped_expired.push(udid.clone()),
+                    .DeadPid => report.reaped_dead_pid.push(udid.clone()),
+                }
+            }
+            .Err(err) => {
+                report.delete_errors.push("$udid: ${err.to_string()}")
+            }
+        }
+    }
+
+    if !deleted_udids.is_empty() || has_stale_pending {
+        let guard = acquire_pool_lock(pool)?
+        let inner: Result<(), iosmux.core.IosmuxError> = try {
+            let now_ns = now_utc_ns()
+            let reg = read_registry_unlocked(pool)?
+            let kept_recs: Vec<EphemeralSimRecord> = []
+            for r in reg.records {
+                if !(r.host_name == valid_host && deleted_udids.contains(r.clone_udid)) {
+                    kept_recs.push(r.clone())
+                }
+            }
+            reg.records = move kept_recs
+            let kept_pending: Vec<PendingEphemeralReservation> = []
+            for p in reg.pending {
+                if !(p.host_name == valid_host && p.is_stale(now_ns)) {
+                    kept_pending.push(p.clone())
+                }
+            }
+            reg.pending = move kept_pending
+            write_registry_unlocked(pool, reg)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        release_pool_lock(move guard)
+        if inner is .Err(e) { fail e }
+    }
+
+    if reconcile_orphans {
+        let list_out = run_simctl(
+            mut runner,
+            host,
+            "xcrun simctl list devices -j",
+            iosmux.driver.sim.commands.DEFAULT_HOST_SHELL_TIMEOUT_SECS,
+        )?
+        let host_ephemerals = parse_ephemeral_simctl_devices(list_out)?
+
+        let protected_udids = Set.new<str>()
+        let protected_names = Set.new<str>()
+        {
+            let reg = pool.read_registry_locked()?
+            let now_ns = now_utc_ns()
+            for rec in reg.records {
+                let _ = protected_udids.insert(rec.clone_udid.clone())
+                let _ = protected_udids.insert(rec.template_udid.clone())
+                let _ = protected_names.insert(rec.name.clone())
+            }
+            for pending in reg.pending {
+                if !pending.is_stale(now_ns) {
+                    let _ = protected_udids.insert(pending.template_udid.clone())
+                    let _ = protected_names.insert(pending.name.clone())
+                }
+            }
+        }
+
+        let local_prefix = local_ephemeral_name_prefix()
+        for pair in host_ephemerals {
+            let orphan_udid = pair.0
+            let orphan_name = pair.1
+            if protected_udids.contains(orphan_udid)
+                || protected_names.contains(orphan_name)
+                || !orphan_name.starts_with(local_prefix)
+            {
+                continue
+            }
+            let del_res: Result<(), iosmux.core.IosmuxError> = try {
+                shutdown_and_delete_sim(mut runner, host, orphan_udid)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            match del_res {
+                .Ok(_) => report.reaped_orphans.push(orphan_udid.clone()),
+                .Err(err) => report.delete_errors.push("$orphan_udid: ${err.to_string()}"),
+            }
+        }
+    }
+
+    {
+        let reg = pool.read_registry_locked()?
+        let now_ns = now_utc_ns()
+        let active: u64 = 0u64
+        for r in reg.records {
+            if r.host_name == valid_host && !r.is_stale(now_ns) {
+                active = active + 1u64
+            }
+        }
+        report.remaining_active = active
+    }
+
+    report
+}
+
+/// Build the clone command for an ephemeral simulator.
+///
+/// When `host.simslim_mode != SimslimMode.Off`, prefers `simslim clone <template_udid> <name>`
+/// (with `--profile <profile>` if `host.simslim_profile` is set) and falls back cleanly to
+/// `xcrun simctl clone <template_udid> <name>` if `simslim` is not installed on the host.
+pub fn build_ephemeral_clone_cmd(
+    host: iosmux.core.HostConfig,
+    template_udid: str,
+    clone_name: str,
+) -> str fails { iosmux.core.IosmuxError } {
+    let valid_tmpl = validate_udid(template_udid)?
+    let valid_name = validate_clone_name(clone_name)?
+    let t = iosmux.core.shell.shell_escape(valid_tmpl)
+    let n = iosmux.core.shell.shell_escape(valid_name)
+    let fallback = "xcrun simctl clone $t $n"
+    if host.simslim_mode == iosmux.core.SimslimMode.Off {
+        return fallback
+    }
+    let profile_flag: str = match host.simslim_profile {
+        .Some(raw_profile) => {
+            let valid = iosmux.driver.sim.commands.validate_simslim_profile(raw_profile)?
+            " --profile ${iosmux.core.shell.shell_escape(valid)}"
+        }
+        .None => "",
+    }
+    "if command -v simslim >/dev/null 2>&1; then simslim clone $t $n$profile_flag; else $fallback; fi"
+}
+
+/// Parse host memory probe output from either Linux (`/proc/meminfo`) or macOS (`sysctl`/`vm_stat`).
+pub fn parse_host_memory_probe(raw: str) -> Option<iosmux.core.sim_guard.HostMemorySnapshot> {
+    if raw.contains("MemTotal:") {
+        match iosmux.core.sim_guard.parse_linux_meminfo(raw) {
+            .Some(snap) => .Some(snap),
+            .None => iosmux.core.sim_guard.parse_macos_memory_probe(raw),
+        }
+    } else {
+        match iosmux.core.sim_guard.parse_macos_memory_probe(raw) {
+            .Some(snap) => .Some(snap),
+            .None => iosmux.core.sim_guard.parse_linux_meminfo(raw),
+        }
+    }
+}
+
+priv fn ephemeral_device_id_from_name(name: str) -> str {
+    let suffix = match iosmux.core.rsplit_once_byte(name, 45u8) {
+        .Some(pair) if !pair.1.is_empty() => pair.1,
+        _ => name.clone(),
+    }
+    "ephemeral-$suffix"
+}
+
+/// Validate a simulator UDID to prevent shell or CLI-flag injection.
+pub fn validate_udid(udid: str) -> str fails { iosmux.core.IosmuxError } {
+    let bs: [u8] = udid
+    if bs.len == 0u64 || bs.len > MAX_UDID_LEN {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid simulator UDID `$udid`: must be 1..=$MAX_UDID_LEN characters matching [A-Za-z0-9][A-Za-z0-9-]*",
+        }
+    }
+    if !iosmux.core.is_ascii_alnum(bs[0u64]) {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid simulator UDID `$udid`: only ASCII alphanumeric and `-` characters are allowed",
+        }
+    }
+    for i in 1u64..bs.len {
+        let b = bs[i]
+        if !iosmux.core.is_ascii_alnum(b) && b != 45u8 {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid simulator UDID `$udid`: only ASCII alphanumeric and `-` characters are allowed",
+            }
+        }
+    }
+    udid.clone()
+}
+
+@overflow(wrap)
+priv fn fnv1a_bytes(raw: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let bs: [u8] = raw
+    for b in bs {
+        h = h ^ b.to_u64()
+        h = h * 0x0100000001b3u64
+    }
+    h
+}
+
+/// Sanitize a workstation hostname into a hyphen-free `[a-z0-9_]` segment (max 24 chars)
+/// embedded in `iosmux-ephemeral-<host_seg>-<short_id>` so orphan reconciliation never
+/// collides across workstations sharing a remote Mac.
+pub fn sanitize_ephemeral_host_segment(raw: str) -> str {
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else if iosmux.core.is_ascii_alnum(b) || b == 95u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    let cleaned = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    // Trim leading and trailing '_'
+    let cb: [u8] = cleaned
+    let start: u64 = 0u64
+    while start < cb.len && cb[start] == 95u8 {
+        start = start + 1u64
+    }
+    let end: u64 = cb.len
+    while end > start && cb[end - 1u64] == 95u8 {
+        end = end - 1u64
+    }
+    if start >= end {
+        return "local"
+    }
+    let sub_v: view str = cleaned[start..end]
+    let trimmed: str = ""
+    trimmed.push(sub_v)
+    if trimmed.len() <= 24u64 {
+        return trimmed
+    }
+    let h = fnv1a_bytes(raw)
+    let hx = std.text.fmt_hex_u64(h & 0xffff_ffffu64, 8u64)
+    let pref_raw = iosmux.core.take_chars(trimmed, 15u64)
+    let pref = iosmux.core.trim_end_byte(pref_raw, 95u8)
+    if pref.is_empty() {
+        "h_$hx"
+    } else {
+        "${pref}_$hx"
+    }
+}
+
+/// Return the workstation-scoped clone name prefix (`iosmux-ephemeral-<host_seg>-`).
+pub fn ephemeral_name_prefix_for_host(host_machine: str) -> str {
+    let seg = sanitize_ephemeral_host_segment(host_machine)
+    "$EPHEMERAL_NAME_PREFIX$seg-"
+}
+
+/// Return the clone name prefix owned by the current local workstation.
+pub fn local_ephemeral_name_prefix() -> str needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    ephemeral_name_prefix_for_host(iosmux.core.sessions.local_hostname())
+}
+
+/// Validate a generated ephemeral simulator clone name.
+pub fn validate_clone_name(name: str) -> str fails { iosmux.core.IosmuxError } {
+    let bs: [u8] = name
+    let ok = name.starts_with(EPHEMERAL_NAME_PREFIX)
+        && bs.len > EPHEMERAL_NAME_PREFIX.len()
+        && bs.len <= 64u64
+    if ok {
+        for b in bs {
+            if !iosmux.core.is_ascii_alnum(b) && b != 45u8 && b != 95u8 {
+                ok = false
+                break
+            }
+        }
+    }
+    if !ok {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid ephemeral simulator clone name `$name`",
+        }
+    }
+    name.clone()
+}
+
+priv fn sort_udid_name_pairs(mut arr: Vec<(str, str)>) {
+    let n = arr.len()
+    if n < 2u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && arr[j - 1u64].0 > arr[j].0 {
+            arr.swap(j - 1u64, j)
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+/// Extract untracked/tracked `iosmux-ephemeral-*` `(udid, name)` pairs from
+/// `xcrun simctl list devices -j` stdout.
+pub fn parse_ephemeral_simctl_devices(
+    raw_json: str,
+) -> Vec<(str, str)> fails { iosmux.core.IosmuxError } {
+    let val = iosmux.driver.sim.commands.parse_sim_json_tolerant(raw_json, "simctl list devices -j")?
+    let .Some(devs_val) = iosmux.driver.sim.ax.json_get(val, "devices") else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "simctl list devices -j",
+            detail: "missing top-level `devices` object",
+        }
+    }
+    match devs_val {
+        .Object { values, .. } => {
+            let seen = Set.new<str>()
+            let results: Vec<(str, str)> = []
+            for i in 0u64..values.len() {
+                let .Some(arr) = iosmux.driver.sim.ax.json_as_array(values[i]) else { continue }
+                for dev in arr {
+                    let .Some(name) = iosmux.core.json_get_str(dev, "name") else { continue }
+                    if !name.starts_with(EPHEMERAL_NAME_PREFIX) { continue }
+                    let .Some(udid) = iosmux.core.json_get_str(dev, "udid") else { continue }
+                    let ok = try {
+                        let _ = validate_udid(udid)?
+                        true
+                    } catch { _ => false }
+                    if ok && !seen.contains(udid) {
+                        let _ = seen.insert(udid.clone())
+                        results.push((udid, name))
+                    }
+                }
+            }
+            sort_udid_name_pairs(mut results)
+            results
+        }
+        _ => fail iosmux.core.IosmuxError.Parse {
+            context: "simctl list devices -j",
+            detail: "missing top-level `devices` object",
+        },
+    }
+}
+
+priv fn validate_host_name(host_name: str) -> str fails { iosmux.core.IosmuxError } {
+    let trimmed = host_name.trim()
+    let bad = trimmed.is_empty() || trimmed != host_name
+    if !bad {
+        let bs: [u8] = trimmed
+        for b in bs {
+            if iosmux.core.is_ascii_control(b) || iosmux.core.is_ascii_ws(b) {
+                bad = true
+                break
+            }
+        }
+    }
+    if bad {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid host_name `$host_name`: must be non-empty without whitespace or control characters",
+        }
+    }
+    trimmed
+}
+
+priv fn validate_owner(owner: str) -> str fails { iosmux.core.IosmuxError } {
+    let trimmed = owner.trim()
+    let bad = trimmed.is_empty() || trimmed.len() > MAX_OWNER_LEN
+    if !bad {
+        let bs: [u8] = trimmed
+        for b in bs {
+            if iosmux.core.is_ascii_control(b) {
+                bad = true
+                break
+            }
+        }
+    }
+    if bad {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid owner `$owner`: must be 1..=$MAX_OWNER_LEN printable characters",
+        }
+    }
+    trimmed
+}
+
+priv fn is_apple_sim_kind(kind: iosmux.core.DeviceKind) -> bool {
+    kind is .IphoneSim | .IpadSim | .WatchSim | .VisionSim | .TvSim | .DuoSim
+}
+
+priv fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_canonical_uuid(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len != 36u64 { return false }
+    for idx in 0u64..36u64 {
+        let b = bs[idx]
+        if idx == 8u64 || idx == 13u64 || idx == 18u64 || idx == 23u64 {
+            if b != 45u8 { return false }
+        } else if !is_ascii_hexdigit(b) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_cloned_udid(
+    stdout: str,
+    template_udid: str,
+) -> str fails { iosmux.core.IosmuxError } {
+    let lines: Vec<str> = []
+    for line in stdout.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            lines.push(t)
+        }
+    }
+    let candidate: Option<str> = .None
+    let i = lines.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if is_canonical_uuid(lines[i]) {
+            candidate = .Some(lines[i].clone())
+            break
+        }
+    }
+    if candidate.is_none() {
+        let j = lines.len()
+        while j > 0u64 {
+            j = j - 1u64
+            let ln = lines[j]
+            let bs: [u8] = ln
+            if bs.len >= 32u64 {
+                let all_hex_dash = true
+                for b in bs {
+                    if !is_ascii_hexdigit(b) && b != 45u8 {
+                        all_hex_dash = false
+                        break
+                    }
+                }
+                if all_hex_dash {
+                    let ok = try { let _ = validate_udid(ln)?; true } catch { _ => false }
+                    if ok {
+                        candidate = .Some(ln.clone())
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let .Some(cand) = candidate else {
+        let head = iosmux.core.take_chars(stdout.trim(), 160u64)
+        fail iosmux.core.IosmuxError.Parse {
+            context: "simctl clone",
+            detail: "could not parse cloned simulator UDID from output: $head",
+        }
+    }
+    let udid = validate_udid(cand)?
+    if iosmux.core.eq_ignore_ascii_case(udid, template_udid) {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "simctl clone",
+            detail: "refusing cloned UDID `$udid` identical to template UDID `$template_udid`",
+        }
+    }
+    udid
+}
+
+priv fn is_dead_recorded_local_pid(
+    pid: Option<u32>,
+    proc_start_ticks: Option<u64>,
+    recorded_machine: Option<str>,
+) -> bool needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } {
+    let .Some(p) = pid else { return false }
+    if p <= 1u32 { return false }
+    if recorded_machine is .Some(machine) {
+        if machine != iosmux.core.sessions.local_hostname() {
+            return false
+        }
+    }
+    !iosmux.core.sessions.is_local_pid_alive_strict(p, proc_start_ticks)
+}
+
+priv fn check_host_capacity(
+    registry: EphemeralSimRegistry,
+    host_name: str,
+    max_clones: u64,
+    now_ns: i64,
+) needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let active_records: Vec<EphemeralSimRecord> = []
+    for r in registry.records {
+        if r.host_name == host_name && !r.is_stale(now_ns) {
+            active_records.push(r.clone())
+        }
+    }
+    let active_pending: Vec<PendingEphemeralReservation> = []
+    for p in registry.pending {
+        if p.host_name == host_name && !p.is_stale(now_ns) {
+            active_pending.push(p.clone())
+        }
+    }
+    let total_active = active_records.len() + active_pending.len()
+    if total_active >= max_clones {
+        let owners: Vec<str> = []
+        for r in active_records {
+            let rem = r.remaining_secs(now_ns)
+            owners.push("${r.owner} (${r.clone_udid}, ${rem}s left)")
+        }
+        for p in active_pending {
+            owners.push("${p.owner} (cloning:${p.name})")
+        }
+        let joined = std.text.join(owners, ", ")
+        fail iosmux.core.IosmuxError.PhaseViolation {
+            host: host_name.clone(),
+            detail: "ephemeral simulator pool on `$host_name` is at capacity ($total_active/$max_clones active): $joined",
+        }
+    }
+}
+
+priv fn build_ephemeral_device_config(
+    device_id: str,
+    host_name: str,
+    clone_udid: str,
+    kind: iosmux.core.DeviceKind,
+    sim_backend: iosmux.core.SimBackend,
+) -> iosmux.core.DeviceConfig {
+    iosmux.core.DeviceConfig {
+        id: device_id.clone(),
+        driver: "sim",
+        kind,
+        enabled: true,
+        host: .Some(host_name.clone()),
+        udid: .Some(clone_udid.clone()),
+        sim_backend,
+    }
+}
+
+priv fn generate_short_id(
+    host_name: str,
+    template_udid: str,
+    owner: str,
+) -> str needs { iosmux.sys.Native } {
+    let seq = std.sync.next_unique_id()
+    let nanos = iosmux.driver.sim.commands.unique_nanos()
+    let pid = iosmux.sys.getpid()
+    let seed = "$host_name:$template_udid:$owner:$nanos:$pid:$seq"
+    let h = fnv1a_bytes(seed)
+    let hex16 = iosmux.core.hex_u64_16(h)
+    iosmux.core.take_chars(hex16, 8u64)
+}
+
+priv fn is_already_deleted_error(err: iosmux.core.IosmuxError) -> bool {
+    match err {
+        .CommandFailed { stderr, .. } => {
+            let lower = iosmux.core.ascii_lower(stderr)
+            lower.contains("invalid device")
+                || lower.contains("does not exist")
+                || lower.contains("no such device")
+        }
+        _ => false,
+    }
+}

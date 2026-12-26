@@ -1,0 +1,617 @@
+namespace iosmux.driver.vphone
+
+/// Maximum time allowed for any single `vphone.sock` JSON-line request/reply exchange (ms).
+pub const VPHONE_SOCK_TIMEOUT_MS: i32 = 10000i32
+
+/// Maximum buffered line length for `vphone.sock` replies (64 MiB — accommodates base64 screenshots).
+const SOCK_MAX_LINE_BYTES: u64 = 67_108_864u64
+
+/// Fallback viewport dimensions used only when live `display.geometry` is unavailable.
+pub const DEFAULT_VIEWPORT_WIDTH: f32 = 448.0f32
+pub const DEFAULT_VIEWPORT_HEIGHT: f32 = 932.0f32
+
+/// Live display geometry returned by `Lakr233/vphone-cli` `{"t":"display.geometry"}`.
+///
+/// Eliminates hardcoded `448x932` assumptions on iPhone Duo, iPad, Apple Watch, and Vision Pro.
+@derive(std.Eq, Copy)
+pub struct DisplayGeometry {
+    pub point_width: f32 = 448.0f32,
+    pub point_height: f32 = 932.0f32,
+    pub coordinate_scale: f32 = 1.0f32,
+}
+
+pub fn DisplayGeometry.default() -> DisplayGeometry {
+    DisplayGeometry {
+        point_width: DEFAULT_VIEWPORT_WIDTH,
+        point_height: DEFAULT_VIEWPORT_HEIGHT,
+        coordinate_scale: 1.0f32,
+    }
+}
+
+/// Convert logical iOS point coordinates into the coordinate space expected by `vphone.sock`.
+pub fn DisplayGeometry.scale_point(g: DisplayGeometry, x: f32, y: f32) -> (f32, f32) {
+    let scale = if std.f32.is_finite(g.coordinate_scale) && g.coordinate_scale > 0.0f32 {
+        g.coordinate_scale
+    } else {
+        1.0f32
+    }
+    (x * scale, y * scale)
+}
+
+// -----------------------------------------------------------------------------
+// Private JSON / Socket Helpers for `sock.blood`
+// -----------------------------------------------------------------------------
+
+priv fn sock_json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn sock_json_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn sock_json_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn sock_json_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn sock_json_first_pos_f64(v: std.json.Value, keys: Vec<str>) -> Option<f64> {
+    for k in keys {
+        if sock_json_field(v, k) is .Some(fv) {
+            if sock_json_as_f64(fv) is .Some(n) {
+                if std.f64.is_finite(n) && n > 0.0 {
+                    return .Some(n)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sock_timeout_secs(timeout_ms: i32) -> u64 {
+    if timeout_ms <= 0i32 {
+        return 1u64
+    }
+    let s = (timeout_ms.to_i64().to_u64() + 999u64) / 1000u64
+    if s < 1u64 { 1u64 } else { s }
+}
+
+priv fn sock_is_timeout_errno(rc: i64) -> bool {
+    rc == -11i64 || rc == -35i64 || rc == -110i64 || rc == -60i64
+}
+
+priv fn sock_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match st {
+        .Some(s) => s.kind is std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Display Geometry, RPC Payload & Screenshot Extraction
+// -----------------------------------------------------------------------------
+
+/// Parse a `{"t":"display.geometry"}` JSON reply into `DisplayGeometry`.
+pub fn parse_display_geometry(val: std.json.Value) -> Option<DisplayGeometry> {
+    let obj = val.clone()
+    for container in ["geometry", "display", "result", "data"] {
+        if sock_json_field(val, container) is .Some(sub) {
+            if sub.is_object() {
+                obj = move sub
+                break
+            }
+        }
+    }
+
+    let scale_f64 = sock_json_first_pos_f64(
+        obj,
+        ["coordinate_scale", "coordinateScale", "scale", "backingScaleFactor"],
+    ) ?? 1.0
+    let scale = scale_f64.to_f32()
+
+    let point_width: Option<f32> = match sock_json_first_pos_f64(
+        obj,
+        ["point_width", "pointWidth", "logical_width", "width"],
+    ) {
+        .Some(w) => .Some(w.to_f32()),
+        .None => .None,
+    }
+    let point_height: Option<f32> = match sock_json_first_pos_f64(
+        obj,
+        ["point_height", "pointHeight", "logical_height", "height"],
+    ) {
+        .Some(h) => .Some(h.to_f32()),
+        .None => .None,
+    }
+
+    if point_width is .None || point_height is .None {
+        let pw_opt = sock_json_first_pos_f64(obj, ["pixel_width", "pixelWidth"])
+        let ph_opt = sock_json_first_pos_f64(obj, ["pixel_height", "pixelHeight"])
+        if pw_opt is .Some(pw) && ph_opt is .Some(ph) {
+            let div = scale.to_f64()
+            if point_width is .None {
+                point_width = .Some((pw / div).to_f32())
+            }
+            if point_height is .None {
+                point_height = .Some((ph / div).to_f32())
+            }
+        }
+    }
+
+    let .Some(w) = point_width else { return .None }
+    let .Some(h) = point_height else { return .None }
+    .Some(DisplayGeometry {
+        point_width: w,
+        point_height: h,
+        coordinate_scale: scale,
+    })
+}
+
+/// Unwrap the payload body from a `vphone.sock` / `vphone-launchpad-cli` JSON response.
+pub fn extract_rpc_payload(reply: std.json.Value) -> std.json.Value {
+    if sock_json_field(reply, "result") is .Some(r) {
+        if !r.is_null() {
+            return r
+        }
+    }
+    if sock_json_field(reply, "data") is .Some(d) {
+        if !d.is_null() {
+            return d
+        }
+    }
+    reply.clone()
+}
+
+/// Extract raw image bytes from a `{"t":"screenshot"}` JSON reply (supports base64 inline
+/// payloads as well as on-disk `path`/`file` pointers).
+pub fn extract_screenshot_bytes(
+    reply: std.json.Value,
+) -> Vec<u8> needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let payload = extract_rpc_payload(reply)
+    let containers: Vec<std.json.Value> = [payload, reply.clone()]
+    for ci in 0u64..containers.len() {
+        let container = containers[ci]
+        for key in ["data", "png", "image", "base64", "bytes"] {
+            if sock_json_field(container, key) is .Some(fv) {
+                if sock_json_as_str(fv) is .Some(raw) {
+                    let t = raw.trim()
+                    let b64 = match iosmux.core.strip_prefix_str(t, "data:image/png;base64,") {
+                        .Some(s) => s,
+                        .None => match iosmux.core.strip_prefix_str(t, "data:image/jpeg;base64,") {
+                            .Some(s) => s,
+                            .None => match iosmux.core.strip_prefix_str(t, "data:image/webp;base64,") {
+                                .Some(s) => s,
+                                .None => t.clone(),
+                            },
+                        },
+                    }
+                    if !b64.is_empty() {
+                        let decoded = try { iosmux.core.base64.decode(b64)? } catch {
+                            e => fail iosmux.core.IosmuxError.Parse {
+                                context: "vphone.sock screenshot",
+                                detail: "invalid base64 image payload: ${e.to_string()}",
+                            }
+                        }
+                        return decoded
+                    }
+                }
+            }
+        }
+        for key in ["path", "file", "filename"] {
+            if sock_json_field(container, key) is .Some(fv) {
+                if sock_json_as_str(fv) is .Some(p) {
+                    let trimmed = p.trim()
+                    if !trimmed.is_empty() && sock_is_file(trimmed) {
+                        let bytes = try { std.sys.Fs.read(trimmed)? } catch {
+                            std.sys.IoError { kind, .. } => {
+                                fail iosmux.core.IosmuxError.Io {
+                                    msg: "failed to read screenshot file `$trimmed`: $kind",
+                                }
+                            }
+                        }
+                        return bytes
+                    }
+                }
+            }
+        }
+    }
+    fail iosmux.core.IosmuxError.Parse {
+        context: "vphone.sock screenshot",
+        detail: "screenshot reply contained neither base64 image data nor readable file path",
+    }
+}
+
+/// Check a `vphone.sock` JSON reply for an application-level error envelope (`ok: false` or `error`).
+pub fn check_sock_reply_error(
+    reply: std.json.Value,
+    cmd_label: str,
+    secret: Option<str>,
+) fails { iosmux.core.IosmuxError } {
+    let ok_false = match sock_json_field(reply, "ok") {
+        .Some(v) => match sock_json_as_bool(v) {
+            .Some(b) => !b,
+            .None => false,
+        },
+        .None => false,
+    }
+    let err_field: Option<std.json.Value> = match sock_json_field(reply, "error") {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) },
+        .None => .None,
+    }
+    if ok_false || err_field is .Some(_) {
+        let detail = match err_field {
+            .Some(ev) => match ev {
+                .Str { value } => {
+                    if !value.trim().is_empty() {
+                        value.clone()
+                    } else {
+                        std.json.Value.encode(ev)
+                    }
+                }
+                _ => std.json.Value.encode(ev),
+            },
+            .None => match sock_json_field(reply, "message") {
+                .Some(mv) => match sock_json_as_str(mv) {
+                    .Some(s) => s,
+                    .None => "request returned ok=false",
+                },
+                .None => "request returned ok=false",
+            },
+        }
+        if secret is .Some(sec) {
+            detail = iosmux.core.shell.scrub_secret(detail, sec)
+        }
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: cmd_label.clone(),
+            stderr: detail,
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// VphoneSockClient (macOS `Lakr233/vphone-cli` v3.4.x JSON-line protocol)
+// -----------------------------------------------------------------------------
+
+/// Unix domain socket JSON-line client for macOS Apple Silicon `Lakr233/vphone-cli` (v3.4.x).
+///
+/// Protocol: **one JSON object per connection -> one JSON line reply**.
+pub struct VphoneSockClient {
+    pub socket_path: str,
+    pub io_timeout_ms: i32 = 10000i32,
+}
+
+pub fn VphoneSockClient.new(socket_path: str) -> VphoneSockClient {
+    VphoneSockClient {
+        socket_path: socket_path.clone(),
+        io_timeout_ms: VPHONE_SOCK_TIMEOUT_MS,
+    }
+}
+
+pub fn VphoneSockClient.with_timeout_ms(socket_path: str, io_timeout_ms: i32) -> VphoneSockClient {
+    let eff = if io_timeout_ms < 1i32 { 1i32 } else { io_timeout_ms }
+    VphoneSockClient {
+        socket_path: socket_path.clone(),
+        io_timeout_ms: eff,
+    }
+}
+
+pub fn VphoneSockClient.socket_path(c: VphoneSockClient) -> str {
+    c.socket_path.clone()
+}
+
+/// Send a single JSON control message on a fresh Unix socket connection and read one JSON line reply.
+pub fn VphoneSockClient.send(
+    c: VphoneSockClient,
+    request: std.json.Value,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    c.send_with_secret(request, .None)?
+}
+
+/// Send a single JSON control message, scrubbing `secret` from any error message on failure.
+pub fn VphoneSockClient.send_with_secret(
+    c: VphoneSockClient,
+    request: std.json.Value,
+    secret: Option<str>,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let timeout_ms = if c.io_timeout_ms < 1i32 { 1i32 } else { c.io_timeout_ms }
+    let timeout_secs = sock_timeout_secs(timeout_ms)
+
+    let msg_type = match sock_json_field(request, "t") {
+        .Some(v) => match sock_json_as_str(v) {
+            .Some(s) => s,
+            .None => "unknown",
+        },
+        .None => "unknown",
+    }
+    let cmd_label = if msg_type == "rpc" {
+        let method = match sock_json_field(request, "method") {
+            .Some(v) => match sock_json_as_str(v) {
+                .Some(s) => s,
+                .None => "unknown",
+            },
+            .None => "unknown",
+        }
+        "vphone.sock:rpc:$method"
+    } else {
+        "vphone.sock:$msg_type"
+    }
+
+    let fd = iosmux.sys.unix_connect(c.socket_path, timeout_ms)
+    if fd < 0i32 {
+        let rc = fd.to_i64()
+        if sock_is_timeout_errno(rc) {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: "$cmd_label:connect",
+                timeout_secs,
+            }
+        }
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: cmd_label,
+            stderr: "connect ${c.socket_path} failed (errno=${-rc})",
+        }
+    }
+    defer { let _ = iosmux.sys.close_raw(fd) }
+
+    let wire = "${std.json.Value.encode(request)}\n"
+    let wire_bytes: [u8] = wire
+    let written = iosmux.sys.fd_write_all(fd, wire_bytes)
+    if written < 0i64 {
+        if sock_is_timeout_errno(written) {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: "$cmd_label:write",
+                timeout_secs,
+            }
+        }
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: cmd_label,
+            stderr: "write failed (errno=${-written})",
+        }
+    }
+
+    let deadline_ns = iosmux.sys.now_monotonic_ns() + timeout_ms.to_i64() * 1_000_000i64
+    let pending: Vec<u8> = []
+    let chunk = iosmux.sys.zero_bytes(4096u64)
+    let scan_from: u64 = 0u64
+    let line_opt: Option<str> = .None
+
+    loop {
+        let nl_pos: Option<u64> = .None
+        for i in scan_from..pending.len() {
+            if pending[i] == 10u8 {
+                nl_pos = .Some(i)
+                break
+            }
+        }
+        if nl_pos is .Some(pos) {
+            let line_end = if pos > 0u64 && pending[pos - 1u64] == 13u8 {
+                pos - 1u64
+            } else {
+                pos
+            }
+            let line_bytes: Vec<u8> = Vec.with_capacity<u8>(line_end)
+            for i in 0u64..line_end {
+                line_bytes.push(pending[i])
+            }
+            line_opt = .Some(std.text.from_utf8_lossy(line_bytes.view_of()))
+            break
+        }
+        scan_from = pending.len()
+
+        if pending.len() >= SOCK_MAX_LINE_BYTES {
+            fail iosmux.core.IosmuxError.CommandFailed {
+                cmd: cmd_label,
+                stderr: "vphone.sock reply exceeded $SOCK_MAX_LINE_BYTES byte limit",
+            }
+        }
+        if iosmux.sys.now_monotonic_ns() >= deadline_ns {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: "$cmd_label:read",
+                timeout_secs,
+            }
+        }
+
+        let n = iosmux.sys.fd_read_some(fd, mut chunk)
+        if n == 0i64 {
+            if !pending.is_empty() {
+                line_opt = .Some(std.text.from_utf8_lossy(pending.view_of()))
+            }
+            break
+        }
+        if n < 0i64 {
+            if sock_is_timeout_errno(n) {
+                fail iosmux.core.IosmuxError.Timeout {
+                    cmd: "$cmd_label:read",
+                    timeout_secs,
+                }
+            }
+            fail iosmux.core.IosmuxError.CommandFailed {
+                cmd: cmd_label,
+                stderr: "read reply failed (errno=${-n})",
+            }
+        }
+        let cnt = n.to_u64()
+        for i in 0u64..cnt {
+            pending.push(chunk[i])
+        }
+    }
+
+    let .Some(raw_line) = line_opt else {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: cmd_label,
+            stderr: "EOF while waiting for vphone.sock JSON line reply",
+        }
+    }
+
+    let trimmed = raw_line.trim()
+    let reply = try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { at, expected, .. } => {
+            let raw_preview = match secret {
+                .Some(sec) => iosmux.core.shell.scrub_secret(trimmed, sec),
+                .None => trimmed.clone(),
+            }
+            let head = iosmux.core.take_chars(raw_preview, 200u64)
+            fail iosmux.core.IosmuxError.Parse {
+                context: cmd_label,
+                detail: "invalid JSON reply (at byte $at, expected $expected): $head",
+            }
+        }
+    }
+
+    check_sock_reply_error(reply, cmd_label, secret)?
+    reply
+}
+
+/// Health-check `vphone-cli` control daemon (`{"t":"ping"}`).
+pub fn VphoneSockClient.ping(
+    c: VphoneSockClient,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    c.send(iosmux.core.json_obj([("t", iosmux.core.json_str("ping"))]))?
+}
+
+/// Query live guest display geometry (`{"t":"display.geometry"}`).
+pub fn VphoneSockClient.display_geometry(
+    c: VphoneSockClient,
+) -> DisplayGeometry needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let reply = c.send(iosmux.core.json_obj([("t", iosmux.core.json_str("display.geometry"))]))?
+    let .Some(geom) = parse_display_geometry(reply) else {
+        let enc = std.json.Value.encode(reply)
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone.sock:display.geometry",
+            detail: "missing point_width/point_height in reply: $enc",
+        }
+    }
+    geom
+}
+
+/// Capture a screenshot via `{"t":"screenshot"}`.
+pub fn VphoneSockClient.screenshot(
+    c: VphoneSockClient,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    c.send(iosmux.core.json_obj([("t", iosmux.core.json_str("screenshot"))]))?
+}
+
+/// Send a touch tap (`{"t":"tap","x":...,"y":...}`).
+pub fn VphoneSockClient.tap(
+    c: VphoneSockClient,
+    x: f32,
+    y: f32,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    c.send(iosmux.core.json_obj([
+        ("t", iosmux.core.json_str("tap")),
+        ("x", std.json.Value.from_f64(x.to_f64())),
+        ("y", std.json.Value.from_f64(y.to_f64())),
+    ]))?
+}
+
+/// Send a touch swipe (`{"t":"swipe","x1":...,"y1":...,"x2":...,"y2":...}`).
+pub fn VphoneSockClient.swipe(
+    c: VphoneSockClient,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    duration_ms: Option<u64>,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let b = std.json.object()
+    b.push("t", iosmux.core.json_str("swipe"))
+    b.push("x1", std.json.Value.from_f64(x1.to_f64()))
+    b.push("y1", std.json.Value.from_f64(y1.to_f64()))
+    b.push("x2", std.json.Value.from_f64(x2.to_f64()))
+    b.push("y2", std.json.Value.from_f64(y2.to_f64()))
+    if duration_ms is .Some(dur) {
+        b.push("duration_ms", std.json.Value.from_u64(dur))
+    }
+    c.send(b.finish())?
+}
+
+/// Send a hardware/HID key event (`{"t":"key","key":...}`).
+pub fn VphoneSockClient.key(
+    c: VphoneSockClient,
+    key: str,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    c.send(iosmux.core.json_obj([
+        ("t", iosmux.core.json_str("key")),
+        ("key", iosmux.core.json_str(key)),
+    ]))?
+}
+
+/// Set guest clipboard text via `{"t":"type","text":...}`.
+///
+/// NOTE: In `Lakr233/vphone-cli` v3.x, `{"t":"type"}` ONLY writes to the guest clipboard;
+/// actual keyboard typing MUST use `rpc("input.type", {"text": ...})`.
+pub fn VphoneSockClient.set_clipboard(
+    c: VphoneSockClient,
+    text: str,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    c.send(iosmux.core.json_obj([
+        ("t", iosmux.core.json_str("type")),
+        ("text", iosmux.core.json_str(text)),
+    ]))?
+}
+
+/// Pause the Apple Silicon `Hypervisor.framework` VM (`{"t":"pause"}`).
+pub fn VphoneSockClient.pause(
+    c: VphoneSockClient,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    c.send(iosmux.core.json_obj([("t", iosmux.core.json_str("pause"))]))?
+}
+
+/// Resume the Apple Silicon `Hypervisor.framework` VM (`{"t":"resume"}`).
+pub fn VphoneSockClient.resume(
+    c: VphoneSockClient,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    c.send(iosmux.core.json_obj([("t", iosmux.core.json_str("resume"))]))?
+}
+
+/// Invoke a `vphoned` dot-RPC (`{"t":"rpc","method":"...","params":{...}}`).
+pub fn VphoneSockClient.rpc(
+    c: VphoneSockClient,
+    method: str,
+    params: std.json.Value,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    c.rpc_with_secret(method, params, .None)?
+}
+
+/// Invoke a `vphoned` dot-RPC with secret redaction on error paths.
+pub fn VphoneSockClient.rpc_with_secret(
+    c: VphoneSockClient,
+    method: str,
+    params: std.json.Value,
+    secret: Option<str>,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    c.send_with_secret(
+        iosmux.core.json_obj([
+            ("t", iosmux.core.json_str("rpc")),
+            ("method", iosmux.core.json_str(method)),
+            ("params", params.clone()),
+        ]),
+        secret,
+    )?
+}

@@ -1,0 +1,391 @@
+namespace iosmux.core
+
+/// Convert ASCII uppercase letters (`A-Z`) to lowercase (`a-z`).
+pub fn ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Case-insensitive ASCII string equality.
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len { return false }
+    for i in 0u64..ab.len {
+        let ca = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+/// Strip an exact prefix from `s`, returning the owned remainder.
+pub fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    let sub: view str = s[prefix.len()..s.len()]
+    let out: str = ""
+    out.push(sub)
+    .Some(out)
+}
+
+/// Strip a case-insensitive ASCII prefix from `s`, returning the owned remainder.
+pub fn strip_prefix_ci(s: str, prefix: str) -> Option<str> {
+    if s.len() < prefix.len() { return .None }
+    if !s.is_char_boundary(prefix.len()) { return .None }
+    let head: view str = s[0u64..prefix.len()]
+    let head_owned: str = ""
+    head_owned.push(head)
+    if !eq_ignore_ascii_case(head_owned, prefix) { return .None }
+    let tail: view str = s[prefix.len()..s.len()]
+    let out: str = ""
+    out.push(tail)
+    .Some(out)
+}
+
+/// Strip an exact suffix from `s`, returning the owned prefix.
+pub fn strip_suffix_str(s: str, suffix: str) -> Option<str> {
+    if !s.ends_with(suffix) { return .None }
+    let sub: view str = s[0u64..(s.len() - suffix.len())]
+    let out: str = ""
+    out.push(sub)
+    .Some(out)
+}
+
+/// Trim trailing occurrences of a single ASCII byte `ch`.
+pub fn trim_end_byte(s: str, ch: u8) -> str {
+    let bs: [u8] = s
+    let end = bs.len
+    while end > 0u64 && bs[end - 1u64] == ch {
+        end = end - 1u64
+    }
+    let sub: view str = s[0u64..end]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+/// Split `s` at the first occurrence of `sep`.
+pub fn split_once_str(s: str, sep: str) -> Option<(str, str)> {
+    let idx = try { s.find(sep)? } catch { std.NotFound { .. } => return .None }
+    let a: view str = s[0u64..idx]
+    let b: view str = s[(idx + sep.len())..s.len()]
+    let sa: str = ""
+    sa.push(a)
+    let sb: str = ""
+    sb.push(b)
+    .Some((sa, sb))
+}
+
+/// Split `s` at the last occurrence of ASCII byte `sep`.
+pub fn rsplit_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let bs: [u8] = s
+    let found: Option<u64> = .None
+    let i = bs.len
+    while i > 0u64 {
+        i = i - 1u64
+        if bs[i] == sep {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = found else { return .None }
+    let a: view str = s[0u64..pos]
+    let b: view str = s[(pos + 1u64)..s.len()]
+    let sa: str = ""
+    sa.push(a)
+    let sb: str = ""
+    sb.push(b)
+    .Some((sa, sb))
+}
+
+/// Split `s` on ASCII whitespace into non-empty tokens.
+pub fn split_whitespace(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < bs.len {
+        while i < bs.len && is_ascii_ws(bs[i]) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < bs.len && !is_ascii_ws(bs[i]) {
+            i = i + 1u64
+        }
+        if i > start {
+            let tok: view str = s[start..i]
+            let owned: str = ""
+            owned.push(tok)
+            out.push(move owned)
+        }
+    }
+    out
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn is_ascii_control(b: u8) -> bool {
+    b < 32u8 || b == 127u8
+}
+
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 97u8 + 10u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 65u8 + 10u8) }
+    .None
+}
+
+/// Format a `u64` as fixed 16-char lowercase hexadecimal.
+pub fn hex_u64_16(v: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _ in 0u64..16u64 {
+        let nib = (v >> shift) & 15u64
+        b.push_byte(digits[nib])
+        if shift >= 4u64 {
+            shift = shift - 4u64
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+/// Format a single byte as 2-char lowercase hex.
+pub fn hex_u8_2(v: u8) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(digits[(v.to_u64() >> 4u64) & 15u64])
+    b.push_byte(digits[v.to_u64() & 15u64])
+    try { b.to_str()? } catch { std.Malformed { .. } => "00" }
+}
+
+/// Format an `f64` rounded to integer text (matches Rust `{:.0}`).
+pub fn fmt_f64_0(v: f64) -> str {
+    let rounded: i64 = if v >= 0.0 {
+        (v + 0.5).to_i64()
+    } else {
+        (v - 0.5).to_i64()
+    }
+    let s: str = ""
+    std.text.push_i64(mut s, rounded)
+    s
+}
+
+/// Format current UTC wall clock as ISO-8601 / RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn now_rfc3339_utc() -> str needs { iosmux.sys.Native } {
+    let ns = iosmux.sys.now_realtime_ns()
+    format_epoch_secs_rfc3339(ns / 1_000_000_000i64)
+}
+
+/// Format Unix epoch seconds as RFC 3339 UTC timestamp.
+pub fn format_epoch_secs_rfc3339(secs: i64) -> str {
+    let ts = std.time.Timestamp { ns: secs * 1_000_000_000i64 }
+    let dt = std.time.utc(ts)
+    let out: str = ""
+    std.time.push_date(mut out, dt.date)
+    out.push("T")
+    std.time.push_time(mut out, dt.time)
+    out.push("Z")
+    out
+}
+
+/// Truncate UTF-8 string to at most `max_chars` Unicode scalars.
+pub fn take_chars(s: str, max_chars: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < s.len() && count < max_chars {
+        let dec = std.text.decode_char(s, pos)
+        let next = pos + dec.len
+        let bs: [u8] = s
+        out.push_bytes(bs[pos..next])
+        pos = next
+        count = count + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Parse a `str` slice into a `std.json.Value`, returning `.None` on error.
+pub fn json_parse_opt(s: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(s)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Extract string field from a `std.json.Value` object.
+pub fn json_get_str(v: std.json.Value, key: str) -> Option<str> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    match values[i] {
+                        .Str { value } => return .Some(value.clone()),
+                        _ => return .None,
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Extract bool field from a `std.json.Value` object.
+pub fn json_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    match values[i] {
+                        .Bool { value } => return .Some(value),
+                        _ => return .None,
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Extract f64 field from a `std.json.Value` object.
+pub fn json_get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    match values[i] {
+                        .Number { value } => {
+                            return try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None }
+                        }
+                        _ => return .None,
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Extract u64 field from a `std.json.Value` object.
+pub fn json_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    match values[i] {
+                        .Number { value } => {
+                            return try { .Some(std.num.parse_u64(value.text)?) } catch { _ => .None }
+                        }
+                        _ => return .None,
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Extract i64 field from a `std.json.Value` object.
+pub fn json_get_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    match values[i] {
+                        .Number { value } => {
+                            return try { .Some(std.num.parse_i64(value.text)?) } catch { _ => .None }
+                        }
+                        _ => return .None,
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Build a JSON object from `(key, value)` pairs.
+pub fn json_obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let b = std.json.object()
+    for pair in pairs {
+        b.push(pair.0, pair.1)
+    }
+    b.finish()
+}
+
+/// Build a JSON array from a `Vec<std.json.Value>`.
+pub fn json_arr(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items {
+        out.push(item.clone())
+    }
+    std.json.Value.List { items: out }
+}
+
+/// Build a JSON string value.
+pub fn json_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+/// Check if `haystack` contains substring `needle`.
+pub fn contains_str(haystack: str, needle: str) -> bool {
+    haystack.contains(needle)
+}
+
+/// Check if `s` starts with `prefix`.
+pub fn starts_with_str(s: str, prefix: str) -> bool {
+    s.starts_with(prefix)
+}
+
+/// Check if `s` ends with `suffix`.
+pub fn ends_with_str(s: str, suffix: str) -> bool {
+    s.ends_with(suffix)
+}
+
+/// Replace all occurrences of `from` with `to` in `s`.
+pub fn replace_all_str(s: str, from: str, to: str) -> str {
+    s.replace(from, to)
+}
+
+/// Owned byte-range slice `[start..end]` clamped to string length.
+pub fn slice_str(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let lo = if start > n { n } else { start }
+    let hi = if end > n { n } else if end < lo { lo } else { end }
+    let sub: view str = s[lo..hi]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+/// Find the last byte offset of `needle` in `s`.
+pub fn rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let bs: [u8] = s
+    let i = bs.len
+    while i > 0u64 {
+        i = i - 1u64
+        if bs[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}

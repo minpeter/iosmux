@@ -1,0 +1,222 @@
+namespace iosmux.core.audit
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AuditSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+@derive(std.Eq, std.Json)
+pub struct AxAuditIssue {
+    pub rule: str,
+    pub severity: AuditSeverity,
+    pub ref_id: Option<str>,
+    pub role: str,
+    pub label: str,
+    pub frame: iosmux.core.RectF32,
+    pub message: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct AxAuditReport {
+    pub screen_identity: str,
+    pub rev: str,
+    pub source: str,
+    pub total_nodes: u64,
+    pub interactive_nodes: u64,
+    pub error_count: u64,
+    pub warning_count: u64,
+    pub passed: bool,
+    pub issues: Vec<AxAuditIssue>,
+    @std.Json(omit_empty: true)
+    pub native_raw: Option<std.json.Value> = .None,
+}
+
+priv fn is_interactive_control(n: iosmux.core.AxNode) -> bool {
+    if n.clickable { return true }
+    let r = iosmux.core.ascii_lower(n.role)
+    r == "button"
+        || r == "link"
+        || r == "switch"
+        || r == "toggle"
+        || r == "slider"
+        || r == "stepper"
+        || r == "textfield"
+        || r == "text_field"
+        || r == "securetextfield"
+        || r == "searchfield"
+        || r == "tab"
+        || r == "segmentedcontrol"
+        || r == "picker"
+}
+
+/// Universal iOS accessibility audit over any `AxSnapshot`.
+pub fn audit_ax_snapshot(snap: iosmux.core.AxSnapshot) -> AxAuditReport {
+    let issues: Vec<AxAuditIssue> = []
+    let interactive_idxs: Vec<u64> = []
+    let label_groups: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    let label_keys: Vec<str> = []
+
+    for idx in 0u64..snap.nodes.len() {
+        let n = snap.nodes[idx]
+        if n.is_status_bar() { continue }
+        if !is_interactive_control(n) { continue }
+        interactive_idxs.push(idx)
+
+        let ref_str = n.display_ref(idx)
+        let trimmed_label = n.label.trim()
+        let trimmed_val = match n.value {
+            .Some(v) => {
+                let vt = v.trim()
+                if vt == "[REDACTED]" || vt.is_empty() { "" } else { vt }
+            }
+            .None => "",
+        }
+
+        if trimmed_label.is_empty() && trimmed_val.is_empty() {
+            issues.push(AxAuditIssue {
+                rule: "missing_label",
+                severity: .Error,
+                ref_id: .Some(ref_str.clone()),
+                role: n.role.clone(),
+                label: n.label.clone(),
+                frame: n.frame,
+                message: "Interactive ${n.role} ($ref_str) has no accessible label or value for VoiceOver",
+            })
+        } else if !trimmed_label.is_empty() {
+            let lk = iosmux.core.ascii_lower(trimmed_label)
+            if !label_groups.contains(lk) {
+                label_keys.push(lk.clone())
+                label_groups.insert(lk.clone(), [idx])
+            } else {
+                let existing = label_groups.get(lk) ?? []
+                existing.push(idx)
+                label_groups.insert(lk.clone(), move existing)
+            }
+        }
+
+        if n.frame.w > 0.0f32 && n.frame.h > 0.0f32 && (n.frame.w < 44.0f32 || n.frame.h < 44.0f32) {
+            let sev = if n.frame.w < 32.0f32 || n.frame.h < 32.0f32 {
+                AuditSeverity.Error
+            } else {
+                AuditSeverity.Warning
+            }
+            let fw = iosmux.core.fmt_f64_0(n.frame.w.to_f64())
+            let fh = iosmux.core.fmt_f64_0(n.frame.h.to_f64())
+            issues.push(AxAuditIssue {
+                rule: "touch_target_small",
+                severity: sev,
+                ref_id: .Some(ref_str.clone()),
+                role: n.role.clone(),
+                label: n.label.clone(),
+                frame: n.frame,
+                message: "Touch target ${fw}x${fh} pt is smaller than Apple HIG 44x44 pt minimum",
+            })
+        }
+
+        if n.occluded {
+            let under_str = match n.under {
+                .Some(u) => u.clone(),
+                .None => "an overlapping overlay",
+            }
+            issues.push(AxAuditIssue {
+                rule: "occluded_control",
+                severity: .Error,
+                ref_id: .Some(ref_str),
+                role: n.role.clone(),
+                label: n.label.clone(),
+                frame: n.frame,
+                message: "Interactive control \"${n.label}\" is occluded by $under_str",
+            })
+        }
+    }
+
+    iosmux.core.sort_strings(mut label_keys)
+    for lk in label_keys {
+        let .Some(nodes) = label_groups.get_view(lk) else { continue }
+        if nodes.len() > 1u64 {
+            let refs: str = ""
+            for k in 0u64..nodes.len() {
+                if k > 0u64 { refs.push(", ") }
+                let ni = nodes[k]
+                refs.push(snap.nodes[ni].display_ref(ni))
+            }
+            let first_idx = nodes[0u64]
+            let first_node = snap.nodes[first_idx]
+            let cnt = nodes.len()
+            issues.push(AxAuditIssue {
+                rule: "duplicate_interactive_label",
+                severity: .Warning,
+                ref_id: .Some(first_node.display_ref(first_idx)),
+                role: first_node.role.clone(),
+                label: first_node.label.clone(),
+                frame: first_node.frame,
+                message: "$cnt interactive controls share identical label \"${first_node.label}\" ($refs)",
+            })
+        }
+    }
+
+    for a in 0u64..interactive_idxs.len() {
+        let ia = interactive_idxs[a]
+        let na = snap.nodes[ia]
+        let area_a = na.frame.w * na.frame.h
+        if area_a <= 1.0f32 { continue }
+        for b in (a + 1u64)..interactive_idxs.len() {
+            let ib = interactive_idxs[b]
+            let nb = snap.nodes[ib]
+            let area_b = nb.frame.w * nb.frame.h
+            if area_b <= 1.0f32 { continue }
+            let ix0 = if na.frame.x > nb.frame.x { na.frame.x } else { nb.frame.x }
+            let iy0 = if na.frame.y > nb.frame.y { na.frame.y } else { nb.frame.y }
+            let ax1 = na.frame.x + na.frame.w
+            let bx1 = nb.frame.x + nb.frame.w
+            let ix1 = if ax1 < bx1 { ax1 } else { bx1 }
+            let ay1 = na.frame.y + na.frame.h
+            let by1 = nb.frame.y + nb.frame.h
+            let iy1 = if ay1 < by1 { ay1 } else { by1 }
+            if ix1 <= ix0 || iy1 <= iy0 { continue }
+            let inter = (ix1 - ix0) * (iy1 - iy0)
+            let min_area = if area_a < area_b { area_a } else { area_b }
+            let max_area = if area_a > area_b { area_a } else { area_b }
+            if inter / min_area > 0.95f32 && max_area / min_area > 2.0f32 {
+                continue
+            }
+            if inter / min_area >= 0.6f32 {
+                let pct = iosmux.core.fmt_f64_0(((inter / min_area) * 100.0f32).to_f64())
+                let ra = na.display_ref(ia)
+                let rb = nb.display_ref(ib)
+                issues.push(AxAuditIssue {
+                    rule: "overlapping_targets",
+                    severity: .Warning,
+                    ref_id: .Some(ra.clone()),
+                    role: na.role.clone(),
+                    label: na.label.clone(),
+                    frame: na.frame,
+                    message: "$ra (\"${na.label}\") overlaps $pct% with $rb (\"${nb.label}\")",
+                })
+            }
+        }
+    }
+
+    let error_count: u64 = 0u64
+    let warning_count: u64 = 0u64
+    for iss in issues {
+        if iss.severity is .Error { error_count = error_count + 1u64 }
+        else if iss.severity is .Warning { warning_count = warning_count + 1u64 }
+    }
+
+    AxAuditReport {
+        screen_identity: snap.screen_identity.clone(),
+        rev: snap.rev.clone(),
+        source: "iosmux-core",
+        total_nodes: snap.nodes.len(),
+        interactive_nodes: interactive_idxs.len(),
+        error_count,
+        warning_count,
+        passed: error_count == 0u64,
+        issues: move issues,
+        native_raw: .None,
+    }
+}

@@ -1,0 +1,13 @@
+/// `iosmux_qa`: Screenshot QA audit pipeline (OS popup detection, blank/spinner filtering,
+/// exact MD5 & perceptual dHash/L1 near-duplicate deduplication, dark/light cross-mode comparison).
+Package {
+    name: "iosmux_qa"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "iosmux_sys", caps: [.Fs, .Net, .Process, .Env, .Clock, .Random], allow_ffi: true }
+        Dep { name: "iosmux_core", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

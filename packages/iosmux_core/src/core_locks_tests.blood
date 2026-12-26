@@ -1,0 +1,1199 @@
+namespace iosmux.core.locks_tests
+
+// =============================================================================
+// 1. Sessions tests (`iosmux.core.sessions`)
+// =============================================================================
+
+test "sessions backend parse, as_str, default_port, and command builders" {
+    assert(iosmux.core.sessions.ServiceBackend.parse_str("serve-sim") == .Some(.ServeSim))
+    assert(iosmux.core.sessions.ServiceBackend.parse_str("servesim") == .Some(.ServeSim))
+    assert(iosmux.core.sessions.ServiceBackend.parse_str("tapflow") == .Some(.Tapflow))
+    assert(iosmux.core.sessions.ServiceBackend.parse_str("peek") == .Some(.Peek))
+    assert(iosmux.core.sessions.ServiceBackend.parse_str("webkit") == .Some(.Webkit))
+    assert(iosmux.core.sessions.ServiceBackend.parse_str("x86sim-hub") == .Some(.X86SimHub))
+    assert(iosmux.core.sessions.ServiceBackend.parse_str("hub") == .Some(.X86SimHub))
+    assert(iosmux.core.sessions.ServiceBackend.parse_str("unknown") == .None)
+
+    assert(iosmux.core.sessions.ServiceBackend.ServeSim.as_str() == "serve-sim")
+    assert(iosmux.core.sessions.ServiceBackend.Tapflow.as_str() == "tapflow")
+    assert(iosmux.core.sessions.ServiceBackend.Peek.as_str() == "peek")
+    assert(iosmux.core.sessions.ServiceBackend.Webkit.as_str() == "webkit")
+    assert(iosmux.core.sessions.ServiceBackend.X86SimHub.as_str() == "x86sim-hub")
+
+    assert(iosmux.core.sessions.ServiceBackend.ServeSim.default_port() == 3200u16)
+    assert(iosmux.core.sessions.ServiceBackend.Tapflow.default_port() == 4000u16)
+    assert(iosmux.core.sessions.ServiceBackend.Peek.default_port() == 8766u16)
+    assert(iosmux.core.sessions.ServiceBackend.Webkit.default_port() == 9221u16)
+    assert(iosmux.core.sessions.ServiceBackend.X86SimHub.default_port() == 7380u16)
+
+    // ServeSim command builder
+    let s1 = iosmux.core.sessions.ServiceStartSpec {
+        id: .Some("ss1"),
+        backend: .ServeSim,
+        udid: .Some("UDID-1"),
+        port: .Some(8420u16),
+    }
+    let b1 = iosmux.core.sessions.build_service_command_and_url(s1)
+    assert(b1.0[0u64] == "serve-sim")
+    assert(b1.0.contains("UDID-1"))
+    assert(b1.1 == 8420u16)
+    assert(b1.3 == .Some("http://127.0.0.1:8420"))
+
+    // Tapflow command builder
+    let s2 = iosmux.core.sessions.ServiceStartSpec {
+        id: .Some("tf1"),
+        backend: .Tapflow,
+        udid: .Some("UDID-2"),
+        port: .Some(8100u16),
+    }
+    let b2 = iosmux.core.sessions.build_service_command_and_url(s2)
+    assert(b2.0[0u64] == "tapflow")
+    assert(b2.0.contains("start"))
+    assert(b2.0.contains("UDID-2"))
+    assert(b2.3 == .Some("http://127.0.0.1:8100"))
+
+    // Peek command builder
+    let s3 = iosmux.core.sessions.ServiceStartSpec {
+        id: .Some("pk1"),
+        backend: .Peek,
+        project_dir: .Some("/tmp/app"),
+        port: .Some(8421u16),
+        extra_args: ["--watch"],
+    }
+    let b3 = iosmux.core.sessions.build_service_command_and_url(s3)
+    assert(b3.0[0u64] == "peek")
+    assert(b3.0.contains("dev"))
+    assert(b3.0.contains("--port"))
+    assert(b3.0.contains("8421"))
+    assert(b3.0.contains("--watch"))
+    assert(b3.3 == .Some("http://127.0.0.1:8421"))
+
+    // Webkit command builder
+    let s4 = iosmux.core.sessions.ServiceStartSpec {
+        id: .Some("wk1"),
+        backend: .Webkit,
+        udid: .Some("UDID-4"),
+        port: .Some(9222u16),
+    }
+    let b4 = iosmux.core.sessions.build_service_command_and_url(s4)
+    assert(b4.0[0u64] == "ios_webkit_debug_proxy")
+    assert(b4.0.contains("-c"))
+    assert(b4.3 == .Some("http://127.0.0.1:9222/json"))
+
+    // X86SimHub command builder
+    let s5 = iosmux.core.sessions.ServiceStartSpec {
+        id: .Some("hub1"),
+        backend: .X86SimHub,
+        port: .Some(7380u16),
+    }
+    let b5 = iosmux.core.sessions.build_service_command_and_url(s5)
+    assert(b5.0[0u64] == "x86sim")
+    assert(b5.0.contains("serve"))
+    assert(b5.3 == .Some("http://127.0.0.1:7380/"))
+}
+
+test "sessions service id validation and proc stat parsing" {
+    assert(iosmux.core.sessions.validate_service_id("svc_1-ok.a")? == "svc_1-ok.a")
+
+    let bad_empty = try {
+        let _ = iosmux.core.sessions.validate_service_id("   ")?
+        false
+    } catch { _ => true }
+    assert(bad_empty)
+
+    let bad_dotdot = try {
+        let _ = iosmux.core.sessions.validate_service_id("a..b")?
+        false
+    } catch { _ => true }
+    assert(bad_dotdot)
+
+    let bad_slash = try {
+        let _ = iosmux.core.sessions.validate_service_id("a/b")?
+        false
+    } catch { _ => true }
+    assert(bad_slash)
+
+    // Normal stat
+    let stat_ok = "1234 (iosmux) S 1 1234 1234 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 555666 10000 100"
+    let parsed = iosmux.core.sessions.parse_proc_stat(stat_ok)
+    assert(parsed == .Some((83u8, 555666u64)))
+    assert(!iosmux.core.sessions.is_proc_stat_dead_state(83u8))
+
+    // Nested parens & spaces in comm, zombie state 'Z' (90)
+    let stat_z = "42 (my (weird) proc) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 0 0"
+    let parsed_z = iosmux.core.sessions.parse_proc_stat(stat_z)
+    assert(parsed_z == .Some((90u8, 987654u64)))
+    assert(iosmux.core.sessions.is_proc_stat_dead_state(90u8))
+    assert(iosmux.core.sessions.is_proc_stat_dead_state(88u8))
+    assert(iosmux.core.sessions.is_proc_stat_dead_state(120u8))
+
+    // Malformed
+    assert(iosmux.core.sessions.parse_proc_stat("no-parens-here") == .None)
+    assert(iosmux.core.sessions.parse_proc_stat("1 (a) S 1 2 3") == .None)
+}
+
+test "sessions registry persistence, pruning, and strict pid liveness" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let tmp = std.test.TempDir.with_prefix("iosmux-sessions-test")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let reg_path = tmp.join("services.json")?
+        let cur_pid = iosmux.sys.getpid().to_u32()
+        let cur_ticks = iosmux.core.sessions.read_local_process_start_ticks(cur_pid)
+        assert(iosmux.core.sessions.is_local_pid_alive(cur_pid))
+        if cur_ticks is .Some(ticks) {
+            assert(iosmux.core.sessions.is_local_pid_alive_strict(cur_pid, .Some(ticks)))
+            assert(!iosmux.core.sessions.is_local_pid_alive_strict(cur_pid, .Some(ticks + 999u64)))
+        }
+        assert(!iosmux.core.sessions.is_local_pid_alive(4194303u32))
+
+        // Save 1 dead local service + 1 remote no-tunnel service
+        let services: Map<str, iosmux.core.sessions.ManagedService> = Map.new<str, iosmux.core.sessions.ManagedService>()
+        services.insert(
+            "dead-local",
+            iosmux.core.sessions.ManagedService {
+                id: "dead-local",
+                backend: .ServeSim,
+                pid: 4194303u32,
+                tunnel_pid: .None,
+                local_port: .Some(8420u16),
+                remote_port: .Some(8420u16),
+                url: .Some("http://127.0.0.1:8420"),
+                ssh_host: .None,
+                log_path: "/tmp/dead.log",
+                command: ["serve-sim", "--port", "8420"],
+                started_at: "2026-01-01T00:00:00Z",
+                alive: true,
+            },
+        )
+        services.insert(
+            "remote-notunnel",
+            iosmux.core.sessions.ManagedService {
+                id: "remote-notunnel",
+                backend: .X86SimHub,
+                pid: 12345u32,
+                tunnel_pid: .None,
+                local_port: .Some(7380u16),
+                remote_port: .Some(7380u16),
+                url: .Some("http://127.0.0.1:7380/"),
+                ssh_host: .Some("macbox"),
+                log_path: "macbox:/tmp/iosmux-svc-remote.log",
+                command: ["x86sim", "serve", "run", "--listen", "127.0.0.1:7380"],
+                started_at: "2026-01-01T00:00:00Z",
+                alive: true,
+            },
+        )
+        let reg = iosmux.core.sessions.ServiceRegistryFile { services }
+        iosmux.core.sessions.save_registry(reg_path, reg)?
+        let loaded = iosmux.core.sessions.load_registry(reg_path)
+        assert(loaded.services.contains("dead-local"))
+        assert(loaded.services.contains("remote-notunnel"))
+
+        // list_managed_services prunes the dead local PID and keeps the remote-notunnel entry
+        let live = iosmux.core.sessions.list_managed_services(.Some(reg_path.clone()), true)?
+        assert(live.len() == 1u64)
+        assert(live[0u64].id == "remote-notunnel")
+
+        // Rejects unsafe ssh_host on start
+        let bad_ssh_spec = iosmux.core.sessions.ServiceStartSpec {
+            id: .Some("bad-ssh"),
+            backend: .ServeSim,
+            ssh_host: .Some("-oProxyCommand=evil"),
+            port: .Some(8420u16),
+        }
+        let rejected = try {
+            let _ = iosmux.core.sessions.start_managed_service(.Some(reg_path), bad_ssh_spec)?
+            false
+        } catch { _ => true }
+        assert(rejected)
+    }
+}
+
+// =============================================================================
+// 2. SimGuard tests (`iosmux.core.sim_guard`)
+// =============================================================================
+
+test "sim_guard memory parsing and admission gate" {
+    let meminfo = "MemTotal:       16777216 kB\nMemFree:         1000000 kB\nMemAvailable:    4194304 kB\n"
+    let snap_opt = iosmux.core.sim_guard.parse_linux_meminfo(meminfo)
+    assert(snap_opt is .Some(_))
+    if snap_opt is .Some(snap) {
+        assert(snap.total_mb() == 16384u64)
+        assert(snap.available_mb() == 4096u64)
+        assert(snap.free_pct > 24.9 && snap.free_pct < 25.1)
+
+        // Pass at 15% threshold
+        let ok = iosmux.core.sim_guard.evaluate_memory_gate(snap, 15u8)
+        assert(ok.allowed)
+
+        // Block at 30% threshold
+        let blocked = iosmux.core.sim_guard.evaluate_memory_gate(snap, 30u8)
+        assert(!blocked.allowed)
+        assert(blocked.reason.contains("RAM"))
+
+        // Disabled gate (0%) always passes
+        let disabled = iosmux.core.sim_guard.evaluate_memory_gate(snap, 0u8)
+        assert(disabled.allowed)
+    }
+
+    // macOS probe parser
+    let macos_raw = "17179869184\nMach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free:                             200000.\nPages inactive:                         300000.\nPages speculative:                       50000.\nPages purgeable:                         50000.\n"
+    let mac_snap = iosmux.core.sim_guard.parse_macos_memory_probe(macos_raw)
+    assert(mac_snap is .Some(_))
+    if mac_snap is .Some(ms) {
+        assert(ms.total_mb() == 16384u64)
+        assert(ms.available_mb() > 2000u64)
+    }
+}
+
+test "sim_guard dyld shared cache probe and disabled daemon diagnosis" {
+    // Healthy shared cache
+    let healthy = iosmux.core.sim_guard.analyze_dyld_shared_cache_probe("DYLD_CACHE_FILES=present\n")
+    assert(healthy.status == .Ok)
+
+    // Missing cache
+    let missing = iosmux.core.sim_guard.analyze_dyld_shared_cache_probe("DYLD_CACHE_FILES=missing\n")
+    assert(missing.status == .MissingOrUnshared)
+
+    // Unshared warning from simslim measure
+    let warn = iosmux.core.sim_guard.analyze_dyld_shared_cache_probe("DYLD_CACHE_FILES=present\nWARNING: dyld shared cache unshared (10x RAM)\n")
+    assert(warn.status == .MissingOrUnshared)
+
+    // Unknown output
+    let unknown = iosmux.core.sim_guard.analyze_dyld_shared_cache_probe("")
+    assert(unknown.status == .Unknown)
+
+    // Disabled daemon log diagnosis: photos excluded from simslim_except, pim deduped, UTF-8 safe truncation
+    let long_korean = "오류: "
+    let k: u64 = 0u64
+    while k < 30u64 {
+        long_korean.push("가나다라마바사아자차")
+        k = k + 1u64
+    }
+    let logs = "Error: photolibraryd connection invalidated $long_korean\ncom.apple.contactsd failed\ncom.apple.mobileassetd missing\ncom.apple.dasd background task failed\n"
+    let diag = iosmux.core.sim_guard.diagnose_disabled_daemon_logs(logs, ["pim"])
+    assert(!diag.findings.is_empty())
+
+    let saw_photos = false
+    let saw_assets = false
+    let saw_bgtask = false
+    for f in diag.findings {
+        assert(f.evidence_line.len() <= 223u64)
+        if f.service_group == "photos" {
+            saw_photos = true
+        }
+        if f.service_group == "assets" {
+            saw_assets = true
+        }
+        if f.service_group == "bgtask" {
+            saw_bgtask = true
+        }
+    }
+    assert(saw_photos)
+    assert(saw_assets)
+    assert(saw_bgtask)
+    // `photos`, `assets`, `bgtask` must never appear in recommended_simslim_except; `pim` already present
+    assert(!diag.recommended_simslim_except.contains("photos"))
+    assert(!diag.recommended_simslim_except.contains("assets"))
+    assert(!diag.recommended_simslim_except.contains("bgtask"))
+    assert(!diag.recommended_simslim_except.contains("pim"))
+}
+
+// =============================================================================
+// 3. Resilience tests (`iosmux.core.resilience`)
+// =============================================================================
+
+test "resilience transient error classification and exponential backoff" {
+    assert(iosmux.core.resilience.is_transient_error(.Timeout { cmd: "boot", timeout_secs: 30u64 }))
+    assert(iosmux.core.resilience.is_transient_error(.Qmp { msg: "socket reset" }))
+    assert(iosmux.core.resilience.is_transient_error(.CommandFailed { cmd: "ssh", stderr: "Connection reset by peer" }))
+    assert(!iosmux.core.resilience.is_transient_error(.CommandFailed { cmd: "sim", stderr: "invalid bundle id" }))
+    assert(iosmux.core.resilience.is_transient_error(.Io { msg: "broken pipe" }))
+    assert(!iosmux.core.resilience.is_transient_error(.Io { msg: "permission denied" }))
+    assert(!iosmux.core.resilience.is_transient_error(.DeviceNotFound { device: "d1" }))
+    assert(!iosmux.core.resilience.is_transient_error(.Config { msg: "bad toml" }))
+    assert(!iosmux.core.resilience.is_transient_error(.PhaseViolation { host: "h1", detail: "busy" }))
+    assert(!iosmux.core.resilience.is_transient_error(.Unsupported { driver: "bar", op: "foo" }))
+
+    assert(iosmux.core.resilience.retry_backoff_ms(200u64, 1u64) == 200u64)
+    assert(iosmux.core.resilience.retry_backoff_ms(200u64, 2u64) == 400u64)
+    assert(iosmux.core.resilience.retry_backoff_ms(200u64, 3u64) == 800u64)
+    assert(iosmux.core.resilience.retry_backoff_ms(200u64, 20u64) <= 2000u64)
+}
+
+test "resilience circuit breaker state machine" {
+    let cfg = iosmux.core.resilience.ResilienceConfig {
+        max_retries: 2u64,
+        base_backoff_ms: 50u64,
+        recovery_threshold: 2u32,
+        circuit_open_threshold: 3u32,
+        cooldown_secs: 10u64,
+        auto_recover: true,
+    }
+    let cb = iosmux.core.resilience.CircuitBreakerState.new("sim-1", cfg)
+    let t0 = 1_000_000_000i64
+    let transient = iosmux.core.IosmuxError.Timeout { cmd: "tap", timeout_secs: 5u64 }
+
+    // Initially closed
+    cb.check_circuit_at("tap", t0)?
+    assert(cb.metrics_at(t0).circuit_state == "closed")
+
+    // Record op + retry + failure #1 (below recovery_threshold) & #2 (triggers auto_recover)
+    cb.record_op()
+    cb.record_retry()
+    let rec1 = cb.record_failure_at(transient, t0 + 1_000_000i64)
+    assert(!rec1)
+    let rec2 = cb.record_failure_at(transient, t0 + 2_000_000i64)
+    assert(rec2)
+    assert(cb.metrics_at(t0 + 2_000_000i64).consecutive_failures == 2u32)
+
+    // Failure #3 trips circuit open
+    let rec3 = cb.record_failure_at(transient, t0 + 3_000_000i64)
+    assert(!rec3)
+    assert(cb.metrics_at(t0 + 3_000_000i64).circuit_state == "open")
+
+    // Before cooldown expires, check_circuit_at rejects
+    let rejected = try {
+        cb.check_circuit_at("tap", t0 + 5_000_000_000i64)?
+        false
+    } catch { _ => true }
+    assert(rejected)
+
+    // After cooldown expires (10s), state becomes half_open and check passes
+    let after_cd = t0 + 11_000_000_000i64
+    assert(cb.metrics_at(after_cd).circuit_state == "half_open")
+    cb.check_circuit_at("tap", after_cd)?
+
+    // Recovery + success closes circuit and resets consecutive failures
+    cb.record_recovery_result(true)
+    cb.record_success()
+    let m = cb.metrics_at(after_cd)
+    assert(m.circuit_state == "closed")
+    assert(m.consecutive_failures == 0u32)
+    assert(m.recoveries_attempted == 1u64)
+    assert(m.recoveries_succeeded == 1u64)
+    assert(m.retries == 1u64)
+    assert(m.total_ops == 1u64)
+}
+
+// =============================================================================
+// 4. Remote lock tests (`iosmux.core.remote_lock`)
+// =============================================================================
+
+test "remote_lock sanitize, parse_last_json_object, and in_memory coordination" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        assert(iosmux.core.remote_lock.sanitize_lock_segment("mac box/1:a") == "mac_box_1_a")
+        assert(iosmux.core.remote_lock.RemoteLockPhase.Build.as_str() == "build")
+        assert(iosmux.core.remote_lock.RemoteLockPhase.Crawl.as_str() == "crawl")
+        assert(iosmux.core.remote_lock.RemoteLockPhase.Upload.as_str() == "upload")
+        assert(iosmux.core.remote_lock.RemoteLockPhase.ColdBoot.as_str() == "cold_boot")
+
+        let noisy = "MOTD warning line\n{\"ok\":true,\"val\":42}\n"
+        let parsed = iosmux.core.remote_lock.parse_last_json_object(noisy)
+        assert(parsed is .Some(_))
+
+        let transport = iosmux.core.remote_lock.RemoteLockTransport.in_memory()
+        let rlock = iosmux.core.remote_lock.RemoteHostLock.with_transport("macbox", move transport)
+            .with_lease_ttl_secs(5u64)
+            .with_backoff_ms(5u64, 10u64)
+
+        // Phase A (Build) blocks Phase B (Crawl) from another client
+        let build_opt = rlock.try_acquire_for_client("client-a", .Build, 2u64, "xcodebuild")?
+        assert(build_opt is .Some(_))
+        let .Some(build_lease) = build_opt else { assert(false); return }
+        let blocked_crawl = rlock.try_acquire_for_client("client-b", .Crawl, 2u64, "crawl")?
+        assert(blocked_crawl is .None)
+
+        // Upload is allowed concurrently with Build, but serialized against another Upload
+        let up1_opt = rlock.try_acquire_for_client("client-b", .Upload, 2u64, "rsync-1")?
+        assert(up1_opt is .Some(_))
+        let .Some(up1) = up1_opt else { assert(false); return }
+        let up2_opt = rlock.try_acquire_for_client("client-c", .Upload, 2u64, "rsync-2")?
+        assert(up2_opt is .None)
+
+        assert(rlock.release_lease(mut up1)?)
+        assert(up1.is_released())
+        assert(rlock.release_lease(mut build_lease)?)
+
+        // Crawl allows up to max_concurrent_sims = 2 slots (0 and 1), 3rd blocked
+        let c0_opt = rlock.try_acquire_for_client("client-a", .Crawl, 2u64, "sim-0")?
+        let c1_opt = rlock.try_acquire_for_client("client-b", .Crawl, 2u64, "sim-1")?
+        let c2_opt = rlock.try_acquire_for_client("client-c", .Crawl, 2u64, "sim-2")?
+        assert(c0_opt is .Some(_))
+        assert(c1_opt is .Some(_))
+        assert(c2_opt is .None)
+        let .Some(c0) = c0_opt else { assert(false); return }
+        let .Some(c1) = c1_opt else { assert(false); return }
+        assert(c0.slot() == .Some(0u64))
+        assert(c1.slot() == .Some(1u64))
+
+        // Renew increments transport renew_count
+        assert(rlock.renew_lease(mut c0)?)
+        assert(rlock.transport.renew_count() == 1u64)
+
+        // Inspect shows both active crawl leases
+        let active = rlock.inspect()?
+        assert(active.len() == 2u64)
+
+        // Force break_stale(true) evicts all leases; subsequent renew marks c0 lost
+        let removed = rlock.break_stale(true)?
+        assert(removed == 2u64)
+        let renewed_after = rlock.renew_lease(mut c0)?
+        assert(!renewed_after)
+        assert(c0.is_lost())
+
+        // TTL expiry reaping via virtual clock advance
+        let cb_opt = rlock.try_acquire_for_client("client-a", .ColdBoot, 1u64, "boot-1")?
+        assert(cb_opt is .Some(_))
+        let cb2_blocked = rlock.try_acquire_for_client("client-b", .ColdBoot, 1u64, "boot-2")?
+        assert(cb2_blocked is .None)
+        rlock.transport.advance_clock_ms(10_000i64)
+        let cb2_ok = rlock.try_acquire_for_client("client-b", .ColdBoot, 1u64, "boot-2")?
+        assert(cb2_ok is .Some(_))
+
+        // Transport error fails closed
+        rlock.transport.set_transport_error(.Some("ssh unreachable"))
+        let failed = try {
+            let _ = rlock.try_acquire(.Build, 2u64, "build")?
+            false
+        } catch {
+            iosmux.core.IosmuxError.CommandFailed { .. } => true,
+            _ => false,
+        }
+        assert(failed)
+    }
+}
+
+// =============================================================================
+// 5. Phase lock tests (`iosmux.core.phase_lock`)
+// =============================================================================
+
+test "phase_lock build/crawl exclusion, slot cap, upload, and cold_boot" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let tmp = std.test.TempDir.with_prefix("iosmux-phase-test")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let mgr = iosmux.core.phase_lock.HostPhaseManager.with_lock_dir(tmp.path())
+        mgr.register_host("macbox", 2u64)
+        let g = mgr.guard_for("macbox")
+
+        // Build excludes Crawl
+        let bp = g.acquire_build_for_op("xcodebuild-app", 500u64)?
+        assert(mgr.probe_host_lock_local("macbox").state == "phase_a_build")
+        assert(g.try_acquire_crawl()? is .None)
+
+        // Timeout reports PhaseViolation with holder op and pid
+        let timeout_detail: str = try {
+            let _ = g.acquire_crawl_for_op("blocked-crawl", 30u64)?
+            ""
+        } catch {
+            iosmux.core.IosmuxError.PhaseViolation { detail, .. } => detail,
+            _ => "",
+        }
+        assert(timeout_detail.contains("xcodebuild-app"))
+
+        // Upload is concurrent with Build, serialized against second Upload
+        let up1 = g.acquire_upload_for_op("rsync-1", 500u64)?
+        assert(mgr.probe_upload_lock_local("macbox").state == "uploading")
+        assert(g.try_acquire_upload()? is .None)
+        iosmux.core.phase_lock.UploadPermit.release(move up1)
+        assert(mgr.probe_upload_lock_local("macbox").state == "idle")
+
+        iosmux.core.phase_lock.BuildPermit.release(move bp)
+        assert(mgr.probe_host_lock_local("macbox").state == "idle")
+
+        // Crawl dual slot cap (0 and 1), 3rd blocked; cross-manager instance enforces same flock cap
+        let mgr2 = iosmux.core.phase_lock.HostPhaseManager.with_lock_dir(tmp.path())
+        mgr2.register_host("macbox", 2u64)
+        let g2 = mgr2.guard_for("macbox")
+
+        let cp0 = g.acquire_crawl_for_op("sim-0", 500u64)?
+        let cp1 = g2.acquire_crawl_for_op("sim-1", 500u64)?
+        assert(cp0.slot() == 0u64)
+        assert(cp1.slot() == 1u64)
+        assert(mgr.probe_host_lock_local("macbox").state == "phase_b_crawl")
+        assert(g.try_acquire_build()? is .None)
+        assert(g2.try_acquire_crawl()? is .None)
+
+        // Release slot 0 -> next crawl gets slot 0
+        iosmux.core.phase_lock.CrawlPermit.release(move cp0)
+        let cp0_again = g2.acquire_crawl_for_op("sim-0b", 500u64)?
+        assert(cp0_again.slot() == 0u64)
+        iosmux.core.phase_lock.CrawlPermit.release(move cp0_again)
+        iosmux.core.phase_lock.CrawlPermit.release(move cp1)
+
+        // ColdBoot serialization and probe
+        let cb = g.acquire_cold_boot_with_timeout(500u64)?
+        assert(mgr.probe_cold_boot_lock_local("macbox").state == "cold_booting")
+        assert(g.try_acquire_cold_boot()? is .None)
+        iosmux.core.phase_lock.ColdBootPermit.release(move cb)
+        assert(mgr.probe_cold_boot_lock_local("macbox").state == "idle")
+    }
+}
+
+test "phase_lock fail-closed on unwritable lock_dir, stale cleanup, and from_config remote key" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let tmp = std.test.TempDir.with_prefix("iosmux-phase-stale")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        // Fail closed when lock_dir is a regular file
+        let bad_dir = tmp.join("not-a-dir")?
+        std.sys.write_text(bad_dir, "file")?
+        let bad_mgr = iosmux.core.phase_lock.HostPhaseManager.with_lock_dir(bad_dir)
+        let bad_g = bad_mgr.guard_for("h1")
+        let failed = try {
+            let _ = bad_g.try_acquire_build()?
+            false
+        } catch { _ => true }
+        assert(failed)
+
+        // Inspect & break_stale_locks cleans dead PID + un-flocked orphan while keeping live flock
+        let lock_dir = tmp.join("locks")?
+        std.sys.Fs.make_dir_all(lock_dir)?
+        let mgr = iosmux.core.phase_lock.HostPhaseManager.with_lock_dir(lock_dir)
+        let g = mgr.guard_for("h2")
+        let live_permit = g.acquire_build_for_op("live-build", 500u64)?
+
+        // Write an un-flocked dead-PID orphan lock file for upload
+        let dead_path = iosmux.core.phase_lock.lock_path_in_dir(lock_dir, "h2", "upload")
+        std.sys.write_text(dead_path, "{\"pid\":4194303,\"host\":\"local\",\"op\":\"dead-up\",\"phase\":\"upload\",\"acquired_at\":\"2026-01-01T00:00:00Z\",\"expires_at\":\"2026-01-01T00:01:00Z\"}")?
+
+        let insp = mgr.inspect_host_locks("h2")?
+        assert(insp.locks.len() == 2u64)
+
+        let report = mgr.break_stale_locks("h2")?
+        assert(report.cleared_files.len() == 1u64)
+        assert(report.skipped_active_files.len() == 1u64)
+        assert(std.sys.Fs.read_text(dead_path)?.trim().is_empty())
+
+        iosmux.core.phase_lock.BuildPermit.release(move live_permit)
+
+        // HostPhaseManager.from_config sets canonical DEFAULT_REMOTE_LOCK_KEY for SSH hosts
+        let cfg = iosmux.core.IosmuxConfig.from_toml_str(r#"
+[hosts.macbox-a]
+transport = "ssh"
+ssh_target = "macbox.lan"
+enforce_two_phase = true
+max_concurrent_sims = 2
+"#)?
+        let cfg_mgr = iosmux.core.phase_lock.HostPhaseManager.from_config(cfg)
+        let cfg_g = cfg_mgr.guard_for("macbox-a")
+        assert(cfg_g.has_remote_lock())
+        assert(cfg_g.remote_lock_key() == .Some(iosmux.core.remote_lock.DEFAULT_REMOTE_LOCK_KEY))
+    }
+}
+
+// =============================================================================
+// 6. Lease tests (`iosmux.core.lease`)
+// =============================================================================
+
+test "lease acquire, conflict, renew, fencing, and matching" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let tmp = std.test.TempDir.with_prefix("iosmux-lease-test")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let mgr = iosmux.core.lease.LeaseManager.at_dir(tmp.path())
+        let l1 = mgr.acquire("dev-1", "agent-a", 60u64, .Some("smoke"))?
+        assert(l1.device_id == "dev-1")
+        assert(l1.owner == "agent-a")
+        assert(l1.fencing_token == 1u64)
+        assert(l1.remaining_secs_now() > 0i64)
+
+        // Different owner fails with PhaseViolation
+        let conflicted = try {
+            let _ = mgr.acquire("dev-1", "agent-b", 60u64, .None)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.PhaseViolation { .. } => true,
+            _ => false,
+        }
+        assert(conflicted)
+
+        // Same owner re-acquire refreshes lease and preserves fencing token
+        let l2 = mgr.acquire("dev-1", "agent-a", 120u64, .Some("smoke-2"))?
+        assert(l2.fencing_token == 1u64)
+
+        // Fencing verification: stale token 99 fails, current token 1 succeeds
+        let stale_ok = try {
+            let _ = mgr.verify_fencing("dev-1", "agent-a", 99u64)?
+            true
+        } catch { _ => false }
+        assert(!stale_ok)
+        let verified = mgr.verify_fencing("dev-1", "agent-a", 1u64)?
+        assert(verified.fencing_token == 1u64)
+
+        // Fenced renew keeps same fencing token
+        let renewed = mgr.renew_fenced("dev-1", "agent-a", 1u64, 180u64)?
+        assert(renewed.fencing_token == 1u64)
+
+        // acquire_matching filters by driver & kind and skips busy dev-1
+        let cfg = iosmux.core.IosmuxConfig.from_toml_str(r#"
+[[devices]]
+id = "dev-1"
+driver = "x86sim"
+kind = "x86sim"
+enabled = true
+
+[[devices]]
+id = "dev-2"
+driver = "x86sim"
+kind = "x86sim"
+enabled = true
+
+[[devices]]
+id = "usb-1"
+driver = "usb"
+kind = "physical_iphone"
+enabled = true
+"#)?
+        let matched = mgr.acquire_matching(cfg.devices, .Some("x86sim"), .Some("x86sim"), "agent-b", 60u64, .None)?
+        assert(matched.device_id == "dev-2")
+
+        // Release with wrong fencing token returns .None; matching token releases
+        assert(mgr.release_if_fencing_matches("dev-1", "agent-a", 99u64)? is .None)
+        assert(mgr.release_if_fencing_matches("dev-1", "agent-a", 1u64)? is .Some(_))
+        let released2 = mgr.release("dev-2", .Some("agent-b"), false)?
+        assert(released2.device_id == "dev-2")
+        assert(mgr.list()?.is_empty())
+    }
+}
+
+test "lease ensure_auto_lease, dead-pid reaping, queue anti-jump, and heartbeat" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let tmp = std.test.TempDir.with_prefix("iosmux-lease-auto")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let mgr = iosmux.core.lease.LeaseManager.at_dir(tmp.path())
+
+        // Auto-lease acquire + extend-only behavior
+        let a1_opt = mgr.ensure_auto_lease("dev-auto", "worker-1", 120u64, .None)?
+        let .Some(a1) = a1_opt else { assert(false); return }
+        let exp1 = a1.expires_at.clone()
+        let a2_opt = mgr.ensure_auto_lease("dev-auto", "worker-1", 30u64, .None)?
+        let .Some(a2) = a2_opt else { assert(false); return }
+        assert(a2.expires_at == exp1)
+
+        // Force-release tombstone blocks same owner's fenced auto-lease silently reacquiring
+        let _ = mgr.release("dev-auto", .Some("admin"), true)?
+        let fenced_blocked = try {
+            let _ = mgr.ensure_auto_lease_fenced("dev-auto", "worker-1", .Some(a1.fencing_token), 60u64, .None)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.PhaseViolation { .. } => true,
+            _ => false,
+        }
+        assert(fenced_blocked)
+
+        // Dead local PID is reaped automatically on acquire; detached pid: .None is preserved
+        let dead_l = mgr.acquire_with_pid("dev-dead", "ghost", 60u64, .None, .Some(4194303u32))?
+        assert(dead_l.pid == .Some(4194303u32))
+        let takeover = mgr.acquire("dev-dead", "alive-owner", 60u64, .None)?
+        assert(takeover.owner == "alive-owner")
+
+        let detached = mgr.acquire_with_pid("dev-detached", "ci-bot", 60u64, .None, .None)?
+        assert(detached.pid is .None)
+        assert(mgr.prune()? == 0u64)
+        let detached_conflict = try {
+            let _ = mgr.acquire("dev-detached", "other", 60u64, .None)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.PhaseViolation { .. } => true,
+            _ => false,
+        }
+        assert(detached_conflict)
+
+        // Heartbeat state: pulse, tick renew, then eviction detection after force-release
+        let hb_lease = mgr.acquire("dev-hb", "hb-owner", 60u64, .None)?
+        let hb = iosmux.core.lease.LeaseHeartbeatState.start(
+            "dev-hb",
+            "hb-owner",
+            hb_lease.fencing_token,
+            60u64,
+            120u64,
+        )
+        let t1 = hb.origin_ns + 25_000_000_000i64
+        hb.pulse_at(t1)
+        assert(hb.tick_if_due_at(mgr, t1))
+        assert(!hb.is_stopped())
+
+        // Force-release evicts lease -> next due tick detects conflict and stops heartbeat
+        let _ = mgr.release("dev-hb", .Some("operator"), true)?
+        let t2 = hb.origin_ns + 50_000_000_000i64
+        hb.pulse_at(t2)
+        assert(!hb.tick_if_due_at(mgr, t2))
+        assert(hb.is_stopped())
+    }
+}
+
+// =============================================================================
+// 7. Preflight tests (`iosmux.core.preflight`)
+// =============================================================================
+
+priv fn linux_probe_base() -> iosmux.core.preflight.HostPreflightProbe {
+    let bins: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    let names: Vec<str> = [
+        "zsign",
+        "xtool",
+        "x86sim",
+        "agent-iphone",
+        "pymobiledevice3",
+        "ssh",
+        "rsync",
+        "docker",
+        "simbox",
+        "mitmdump",
+        "ios_webkit_debug_proxy",
+    ]
+    for b in names {
+        bins.insert(b.clone(), .Some("/usr/local/bin/$b"))
+    }
+    iosmux.core.preflight.HostPreflightProbe {
+        host_os: "linux",
+        host_arch: "x86_64",
+        memory: .Some(iosmux.core.sim_guard.HostMemorySnapshot {
+            total_bytes: 128u64 * 1024u64 * 1024u64 * 1024u64,
+            available_bytes: 64u64 * 1024u64 * 1024u64 * 1024u64,
+            free_pct: 50.0,
+            source: "linux:/proc/meminfo",
+        }),
+        inotify_max_user_instances: .Some(8192u64),
+        inotify_max_user_watches: .Some(524288u64),
+        udmabuf_rw: .Some(true),
+        kvm_rw: .Some(true),
+        swaps: .Some(iosmux.core.preflight.LinuxSwapSummary {
+            total_kb: 32u64 * 1024u64 * 1024u64,
+            zram_kb: 32u64 * 1024u64 * 1024u64,
+            zram_devices: 1u64,
+        }),
+        x86sim_installed_version: .Some(iosmux.core.x86sim_version.X86SimVersion {
+            major: 0u64,
+            minor: 20u64,
+            patch: 0u64,
+            prerelease: .None,
+        }),
+        running_x86sim_processes: [
+            iosmux.core.preflight.RunningX86SimProcess {
+                pid: 1001u32,
+                role: "sim",
+                version: "0.20.0",
+            },
+        ],
+        x86sim_scopes: [
+            iosmux.core.preflight.X86SimScopeInspection {
+                scope_name: "x86sim-1001.scope",
+                scope_pid: 1001u32,
+                proc_count: 95u64,
+                has_runtime_proc: true,
+                has_guest_boot_proc: true,
+                launcher_age_secs: .None,
+                sample_comms: ["x86sim-boot", "launchd_sim"],
+            },
+        ],
+        binaries: bins,
+    }
+}
+
+priv fn full_linux_config() -> iosmux.core.IosmuxConfig fails { iosmux.core.IosmuxError } {
+    iosmux.core.IosmuxConfig.from_toml_str(r#"
+[hosts.macbox]
+transport = "ssh"
+ssh_target = "macbox"
+provider = "macbox"
+
+[[devices]]
+id = "x86sim-local"
+driver = "x86sim"
+kind = "x86sim"
+enabled = true
+
+[[devices]]
+id = "usb-iphone"
+driver = "usb"
+kind = "physical_iphone"
+enabled = true
+"#)?
+}
+
+priv fn make_nul_cmdline(parts: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts {
+        out.push_str(p)
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn find_check(
+    rep: iosmux.core.preflight.HostPreflightReport,
+    id: str,
+) -> Option<iosmux.core.preflight.PreflightCheck> {
+    for c in rep.checks {
+        if c.id == id {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+test "preflight parses swaps, x86sim cmdline, scope pids, and process age" {
+    let raw_swaps = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/zram0                              partition\t32956668\t4229032\t\t100\n/swapfile                               file\t\t4194304\t\t0\t\t-2\n"
+    let swaps = iosmux.core.preflight.parse_linux_swaps(raw_swaps)
+    assert(swaps.zram_devices == 1u64)
+    assert(swaps.zram_kb == 32956668u64)
+    assert(swaps.total_kb == 32956668u64 + 4194304u64)
+
+    let serve_cmd = make_nul_cmdline([
+        "/home/u/.local/share/x86sim/app/0.18.0/tools/launcher/target/release/x86sim",
+        "serve",
+        "run",
+        "--listen",
+        "127.0.0.1:7380",
+    ])
+    assert(
+        iosmux.core.preflight.parse_x86sim_proc_cmdline(1292729u32, serve_cmd)
+            == .Some(iosmux.core.preflight.RunningX86SimProcess {
+                pid: 1292729u32,
+                role: "serve",
+                version: "0.18.0",
+            })
+    )
+
+    let boot_cmd = make_nul_cmdline([
+        "/home/u/.local/share/x86sim/app/0.19.1/tools/launcher/target/release/x86sim",
+        "ctl",
+        "boot",
+    ])
+    assert(
+        iosmux.core.preflight.parse_x86sim_proc_cmdline(1908972u32, boot_cmd)
+            == .Some(iosmux.core.preflight.RunningX86SimProcess {
+                pid: 1908972u32,
+                role: "sim",
+                version: "0.19.1",
+            })
+    )
+
+    let helper_cmd = make_nul_cmdline([
+        "/home/u/.local/share/x86sim/app/0.19.1/tools/launcher/target/release/x86sim",
+        "ctl",
+        "jetsam",
+    ])
+    assert(iosmux.core.preflight.parse_x86sim_proc_cmdline(1909027u32, helper_cmd) == .None)
+
+    let inner_cmd = make_nul_cmdline([
+        "/home/u/.local/share/x86sim/app/0.12.9/tools/launcher/target/release/x86sim",
+        "ctl",
+        "boot",
+        "inner",
+    ])
+    assert(iosmux.core.preflight.parse_x86sim_proc_cmdline(1247729u32, inner_cmd) == .None)
+
+    let py_cmd = make_nul_cmdline([
+        "python3",
+        "-c",
+        "/x86sim/app/0.18.0/tools/launcher/target/release/x86sim",
+    ])
+    assert(iosmux.core.preflight.parse_x86sim_proc_cmdline(999u32, py_cmd) == .None)
+
+    assert(iosmux.core.preflight.parse_x86sim_scope_pid("x86sim-1247729.scope") == .Some(1247729u32))
+    assert(iosmux.core.preflight.parse_x86sim_scope_pid("x86sim-mtlvk-444447-782267.scope") == .None)
+    assert(iosmux.core.preflight.parse_x86sim_scope_pid("x86sim-serve-90294c38.service") == .None)
+    assert(iosmux.core.preflight.parse_x86sim_scope_pid("x86sim-.scope") == .None)
+
+    let stat = "3116494 (x86sim (boot)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 100000 0 0"
+    assert(iosmux.core.preflight.compute_process_age_secs(stat, 2500.5, 100u64) == .Some(1500u64))
+    assert(iosmux.core.preflight.compute_process_age_secs(stat, 500.0, 100u64) == .Some(0u64))
+}
+
+test "preflight evaluates healthy, drift/warnings, required failures, and scopes" {
+    let cfg = full_linux_config()?
+
+    // 1. Healthy host -> zero issues
+    let rep_ok = iosmux.core.preflight.evaluate_host_preflight(cfg, false, linux_probe_base())
+    assert(rep_ok.warn_count == 0u64)
+    assert(rep_ok.missing_count == 0u64)
+    assert(rep_ok.required_failures == 0u64)
+    assert(!rep_ok.has_issues())
+
+    // 2. Missing zsign, low inotify, udmabuf false, no swap, stale x86sim processes
+    let probe_warn = linux_probe_base()
+    probe_warn.binaries.insert("zsign", .None)
+    probe_warn.inotify_max_user_instances = .Some(1024u64)
+    probe_warn.udmabuf_rw = .Some(false)
+    probe_warn.swaps = .Some(iosmux.core.preflight.LinuxSwapSummary.default())
+    probe_warn.running_x86sim_processes = [
+        iosmux.core.preflight.RunningX86SimProcess { pid: 100u32, role: "serve", version: "0.18.0" },
+        iosmux.core.preflight.RunningX86SimProcess { pid: 101u32, role: "sim", version: "0.18.0" },
+        iosmux.core.preflight.RunningX86SimProcess { pid: 102u32, role: "sim", version: "0.18.0" },
+        iosmux.core.preflight.RunningX86SimProcess { pid: 103u32, role: "sim", version: "0.20.0" },
+    ]
+    let rep_warn = iosmux.core.preflight.evaluate_host_preflight(cfg, false, probe_warn)
+    assert(rep_warn.required_failures == 0u64)
+    assert(rep_warn.has_issues())
+    assert(rep_warn.missing_fixable_tool_ids().contains("zsign"))
+
+    if find_check(rep_warn, "tool.zsign") is .Some(z) {
+        assert(z.status == .Missing)
+        assert(z.fix_tool_id == .Some("zsign"))
+    } else {
+        assert(false)
+    }
+    if find_check(rep_warn, "host.inotify_instances") is .Some(ino) {
+        assert(ino.status == .Warn)
+        if ino.remediation is .Some(r) {
+            assert(r.contains("fs.inotify.max_user_instances=8192"))
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+    if find_check(rep_warn, "runtime.x86sim_drift") is .Some(d) {
+        assert(d.status == .Warn)
+        assert(d.current.contains("3 older process(es)"))
+        assert(d.current.contains("0.18.0 (1 serve, 2 sim)"))
+        assert(d.current.contains("1 up-to-date"))
+    } else {
+        assert(false)
+    }
+
+    // 3. Required failures: missing x86sim, agent-iphone, ssh, docker, kvm_rw=false
+    let probe_req = linux_probe_base()
+    probe_req.binaries.insert("x86sim", .None)
+    probe_req.binaries.insert("agent-iphone", .None)
+    probe_req.binaries.insert("ssh", .None)
+    probe_req.binaries.insert("docker", .None)
+    probe_req.kvm_rw = .Some(false)
+    let rep_req = iosmux.core.preflight.evaluate_host_preflight(cfg, false, probe_req)
+    assert(rep_req.required_failures == 5u64)
+    assert(rep_req.has_required_failures())
+
+    // 4. Orphan & stuck-starting scopes + host remediation actions
+    let probe_scopes = linux_probe_base()
+    probe_scopes.x86sim_scopes = [
+        iosmux.core.preflight.X86SimScopeInspection {
+            scope_name: "x86sim-1247729.scope",
+            scope_pid: 1247729u32,
+            proc_count: 1u64,
+            has_runtime_proc: false,
+            has_guest_boot_proc: false,
+            launcher_age_secs: .None,
+            sample_comms: ["sleep"],
+        },
+        iosmux.core.preflight.X86SimScopeInspection {
+            scope_name: "x86sim-3116494.scope",
+            scope_pid: 3116494u32,
+            proc_count: 14u64,
+            has_runtime_proc: true,
+            has_guest_boot_proc: false,
+            launcher_age_secs: .Some(241980u64),
+            sample_comms: ["x86sim-boot", "darlingserver", "mldr"],
+        },
+        iosmux.core.preflight.X86SimScopeInspection {
+            scope_name: "x86sim-9999999.scope",
+            scope_pid: 9999999u32,
+            proc_count: 10u64,
+            has_runtime_proc: true,
+            has_guest_boot_proc: false,
+            launcher_age_secs: .Some(30u64),
+            sample_comms: ["x86sim-boot", "darlingserver"],
+        },
+    ]
+    let rep_scopes = iosmux.core.preflight.evaluate_host_preflight(cfg, false, probe_scopes)
+    assert(rep_scopes.warn_count == 2u64)
+    if find_check(rep_scopes, "runtime.x86sim_orphan_scopes") is .Some(o) {
+        assert(o.status == .Warn)
+        assert(o.current.contains("x86sim-1247729.scope"))
+    } else {
+        assert(false)
+    }
+    if find_check(rep_scopes, "runtime.x86sim_stuck_scopes") is .Some(s) {
+        assert(s.status == .Warn)
+        assert(s.current.contains("x86sim-3116494.scope"))
+        assert(!s.current.contains("x86sim-9999999.scope"))
+    } else {
+        assert(false)
+    }
+    let fixes = rep_scopes.host_remediation_actions()
+    assert(fixes.len() == 2u64)
+}
+
+// =============================================================================
+// 8. v0.15.0 Config, SimGuard (simslim v0.19.0), and X86SimVersion (v0.20.0) tests
+// =============================================================================
+
+test "v015 config bridge_control_lock simslim_profile warm_idle and vphone fields" {
+    let raw = r#"
+[hosts.macbox]
+transport = "ssh"
+ssh_target = "macbox"
+simslim_profile = "/etc/iosmux/simslim-ci.json"
+warm_idle_secs = 600
+
+[[devices]]
+id = "usb-default"
+driver = "usb"
+kind = "physical_iphone"
+
+[[devices]]
+id = "usb-opt-out"
+driver = "usb"
+kind = "physical_ipad"
+bridge_control_lock = false
+
+[[devices]]
+id = "sim-default"
+driver = "sim"
+kind = "iphone_sim"
+host = "macbox"
+
+[[devices]]
+id = "vphone-mac"
+driver = "vphone"
+kind = "vphone"
+vphone_transport = "vphone-sock"
+vphone_socket = "/tmp/vphone.sock"
+"#
+    let cfg = iosmux.core.IosmuxConfig.from_toml_str(raw)?
+    let .Some(macbox) = cfg.hosts.lookup("macbox") else { assert(false); return }
+    assert(macbox.simslim_profile == .Some("/etc/iosmux/simslim-ci.json"))
+    assert(macbox.warm_idle_secs == .Some(600u64))
+
+    // USB device without bridge_control_lock defaults to true for agent-iphone >= 0.4.33 strict mode.
+    assert(cfg.devices[0u64].bridge_control_lock == .None)
+    assert(cfg.devices[0u64].effective_bridge_control_lock())
+
+    // Explicit bridge_control_lock = false still opts out cleanly.
+    assert(cfg.devices[1u64].bridge_control_lock == .Some(false))
+    assert(!cfg.devices[1u64].effective_bridge_control_lock())
+
+    // Non-USB simulator defaults to false.
+    assert(cfg.devices[2u64].bridge_control_lock == .None)
+    assert(!cfg.devices[2u64].effective_bridge_control_lock())
+
+    // Vphone transport + socket fields deserialize cleanly.
+    assert(cfg.devices[3u64].vphone_transport == .Some("vphone-sock"))
+    assert(cfg.devices[3u64].vphone_socket == .Some("/tmp/vphone.sock"))
+}
+
+test "sim_guard v019 dyld json fb25870208 missing runtime and probe builder" {
+    // simslim v0.19.0 JSON: macOS 27.2.x FB25870208 4x RAM __DATA_CONST bug
+    let fb_bug = iosmux.core.sim_guard.analyze_dyld_shared_cache_probe(
+        "DYLD_CACHE_FILES=present\nSIMSLIM_MEASURE_JSON={\"sharedCacheUnshared\":true,\"dyldCacheMissing\":false}\n",
+    )
+    assert(fb_bug.status == .MissingOrUnshared)
+    let .Some(fb_warn) = fb_bug.warning else { assert(false); return }
+    assert(fb_warn.contains("FB25870208"))
+    assert(fb_warn.contains("27.3+"))
+    assert(fb_warn.contains("26.5"))
+
+    // simslim v0.19.0 JSON: missing cache with specific runtimeId
+    let json_missing = iosmux.core.sim_guard.analyze_dyld_shared_cache_probe(
+        "DYLD_CACHE_FILES=missing\nSIMSLIM_MEASURE_JSON={\"sharedCacheUnshared\":false,\"dyldCacheMissing\":true,\"runtimeId\":\"com.apple.CoreSimulator.SimRuntime.iOS-27-2\"}\n",
+    )
+    assert(json_missing.status == .MissingOrUnshared)
+    let .Some(miss_warn) = json_missing.warning else { assert(false); return }
+    assert(miss_warn.contains("dyld_shared_cache update com.apple.CoreSimulator.SimRuntime.iOS-27-2"))
+
+    // simslim v0.19.0 JSON: iOS 27+ prebuilt shared cache overrides empty legacy dir
+    let ios27_ok = iosmux.core.sim_guard.analyze_dyld_shared_cache_probe(
+        "DYLD_CACHE_FILES=missing\nSIMSLIM_MEASURE_JSON={\"sharedCacheUnshared\":false,\"dyldCacheMissing\":false}\n",
+    )
+    assert(ios27_ok.status == .Ok)
+    assert(ios27_ok.warning == .None)
+
+    // Raw JSON input without SIMSLIM_MEASURE_JSON= prefix
+    let raw_json_ok = iosmux.core.sim_guard.analyze_dyld_shared_cache_probe(
+        "{\"shared_cache_unshared\":false,\"dyld_cache_missing\":false}",
+    )
+    assert(raw_json_ok.status == .Ok)
+
+    let probe_cmd = iosmux.core.sim_guard.build_macos_dyld_cache_probe_shell(
+        .Some("11111111-2222-3333-4444-555555555555"),
+    )
+    assert(probe_cmd.contains("simslim measure 11111111-2222-3333-4444-555555555555 --json"))
+    assert(probe_cmd.contains("RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*"))
+    assert(!probe_cmd.contains("find "))
+    assert(iosmux.core.sim_guard.MACOS_DYLD_CACHE_FILES_PROBE_SHELL.starts_with("/bin/sh -c "))
+    assert(!iosmux.core.sim_guard.MACOS_DYLD_CACHE_FILES_PROBE_SHELL.contains("find "))
+    assert(!iosmux.core.sim_guard.MACOS_DYLD_CACHE_FILES_PROBE_SHELL.contains("simslim measure"))
+    assert(iosmux.core.sim_guard.MACOS_DYLD_CACHE_FILES_PROBE_SHELL.contains("RuntimeRoot/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache*"))
+
+    let default_probe = iosmux.core.sim_guard.build_macos_dyld_cache_probe_shell(.None)
+    assert(default_probe == iosmux.core.sim_guard.MACOS_DYLD_CACHE_PROBE_SHELL)
+}
+
+test "sim_guard maps push maps location and linkd to valid simslim categories" {
+    let logs = "Error: com.apple.apsd connection refused\nError: com.apple.geod Mach service unavailable\nError: com.apple.locationd CoreLocation failed\nError: com.apple.linkd XPC connection invalidated\n"
+    let diag = iosmux.core.sim_guard.diagnose_disabled_daemon_logs(logs, [])
+    assert(diag.findings.len() == 4u64)
+    assert(diag.recommended_simslim_except.contains("store"))
+    assert(diag.recommended_simslim_except.contains("apps"))
+    assert(diag.recommended_simslim_except.contains("widgets"))
+    assert(!diag.recommended_simslim_except.contains("push"))
+    assert(!diag.recommended_simslim_except.contains("maps"))
+    assert(!diag.recommended_simslim_except.contains("location"))
+    assert(diag.recommended_x86sim_needs.contains("location"))
+    assert(diag.recommended_x86sim_needs.contains("maps"))
+}
+
+test "sim_guard parses simslim auto report json and excludes photos from except" {
+    let cmd = iosmux.core.sim_guard.build_simslim_auto_report_command("ABCD-1234", 120u64)
+    let expected_cmd: Vec<str> = ["simslim", "auto", "report", "ABCD-1234", "--since", "120s", "--json"]
+    assert(cmd == expected_cmd)
+
+    let raw = r#"{
+        "udid": "ABCD-1234",
+        "sinceSecs": 120,
+        "wakeups": [
+            {"label": "com.apple.storekitd", "category": "store", "count": 3, "lastSeen": "2026-12-25T10:00:00Z"},
+            {"label": "com.apple.chronod", "category": "widgets", "count": 2},
+            {"label": "com.apple.assetsd", "category": "photos", "count": 5}
+        ]
+    }"#
+    let rep = iosmux.core.sim_guard.parse_simslim_auto_report(raw)?
+    assert(rep.udid == .Some("ABCD-1234"))
+    assert(rep.since_secs == .Some(120u64))
+    assert(rep.total_wakeups == 10u64)
+    assert(rep.wakeups.len() == 3u64)
+    let expected_except: Vec<str> = ["store", "widgets"]
+    assert(rep.recommended_simslim_except == expected_except)
+    assert(rep.wakeups[0u64].last_seen == .Some("2026-12-25T10:00:00Z"))
+
+    // Reject empty and malformed JSON
+    let empty_err = try {
+        let _ = iosmux.core.sim_guard.parse_simslim_auto_report("   ")?
+        false
+    } catch { _ => true }
+    assert(empty_err)
+
+    let bad_err = try {
+        let _ = iosmux.core.sim_guard.parse_simslim_auto_report("{not json")?
+        false
+    } catch { _ => true }
+    assert(bad_err)
+}
+
+test "x86sim_version recommended min version and upgrade advisory cover 020 features" {
+    let .Some(v19_0) = iosmux.core.x86sim_version.parse_x86sim_version("0.19.0") else { assert(false); return }
+    let .Some(v19_1) = iosmux.core.x86sim_version.parse_x86sim_version("0.19.1") else { assert(false); return }
+    let .Some(v20_rc) = iosmux.core.x86sim_version.parse_x86sim_version("0.20.0-rc1") else { assert(false); return }
+    let .Some(v20) = iosmux.core.x86sim_version.parse_x86sim_version("0.20.0") else { assert(false); return }
+    let .Some(v20_dirty) = iosmux.core.x86sim_version.parse_x86sim_version("0.20.0-dirty") else { assert(false); return }
+
+    assert(!v19_0.meets_recommended_min())
+    assert(v19_0.upgrade_advisory() == .None)
+
+    assert(!v19_1.meets_recommended_min())
+    assert(!v19_1.has_basic_jetsam_pruning())
+    let .Some(adv) = v19_1.upgrade_advisory() else { assert(false); return }
+    assert(adv.contains("#910"))
+    assert(adv.contains("darlingserver#17"))
+    assert(adv.contains("#909"))
+    assert(adv.contains("-27%"))
+
+    assert(!v20_rc.meets_recommended_min())
+    assert(v20.meets_recommended_min())
+    assert(v20.has_basic_jetsam_pruning())
+    assert(v20.upgrade_advisory() == .None)
+    assert(v20_dirty.meets_recommended_min())
+}

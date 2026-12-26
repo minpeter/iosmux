@@ -1,0 +1,1397 @@
+namespace iosmux.mcp.validator
+
+/// Maximum incoming MCP tool arguments JSON payload size (512 KiB, C33 DoS guard).
+pub const MAX_ARGUMENT_BYTES: u64 = 512u64 * 1024u64
+
+/// Maximum recursive JSON schema validation depth (C33 DoS guard).
+pub const MAX_VALIDATION_DEPTH: u64 = 16u64
+
+/// Maximum echoed characters of untrusted caller input in error messages (C30).
+pub const MAX_ECHO_CHARS: u64 = 40u64
+
+/// Small stable MCP error code vocabulary for actionable model recovery.
+@derive(std.Eq, Copy, std.Json)
+pub enum ErrorCode {
+    @std.Json(rename: "VALIDATION_ERROR")
+    ValidationError,
+    @std.Json(rename: "UNKNOWN_TOOL")
+    UnknownTool,
+    @std.Json(rename: "NOT_FOUND")
+    NotFound,
+    @std.Json(rename: "AUTH_SCOPE_DENIED")
+    AuthScopeDenied,
+    @std.Json(rename: "RATE_LIMITED")
+    RateLimited,
+    @std.Json(rename: "CONFLICT")
+    Conflict,
+    @std.Json(rename: "UPSTREAM_TIMEOUT")
+    UpstreamTimeout,
+    @std.Json(rename: "UPSTREAM_UNAVAILABLE")
+    UpstreamUnavailable,
+    @std.Json(rename: "PRECONDITION_FAILED")
+    PreconditionFailed,
+    @std.Json(rename: "EXECUTION_ERROR")
+    ExecutionError,
+}
+
+pub fn ErrorCode.as_str(c: ErrorCode) -> str {
+    match c {
+        .ValidationError => "VALIDATION_ERROR",
+        .UnknownTool => "UNKNOWN_TOOL",
+        .NotFound => "NOT_FOUND",
+        .AuthScopeDenied => "AUTH_SCOPE_DENIED",
+        .RateLimited => "RATE_LIMITED",
+        .Conflict => "CONFLICT",
+        .UpstreamTimeout => "UPSTREAM_TIMEOUT",
+        .UpstreamUnavailable => "UPSTREAM_UNAVAILABLE",
+        .PreconditionFailed => "PRECONDITION_FAILED",
+        .ExecutionError => "EXECUTION_ERROR",
+    }
+}
+
+/// Structured model-visible execution or validation error returned with `isError: true`.
+@derive(std.Json)
+pub struct ToolError {
+    pub code: ErrorCode,
+    pub message: str,
+    pub retryable: bool,
+    pub retry_hint: str,
+    @std.Json(omit_empty: true)
+    pub details: Option<std.json.Value> = .None,
+}
+
+pub fn ToolError.validation(message: str, retry_hint: str) -> ToolError {
+    ToolError {
+        code: .ValidationError,
+        message: sanitize_error_text(message),
+        retryable: true,
+        retry_hint: sanitize_error_text(retry_hint),
+        details: .None,
+    }
+}
+
+pub fn ToolError.with_details(move err: ToolError, move details: std.json.Value) -> ToolError {
+    ToolError {
+        code: err.code,
+        message: err.message,
+        retryable: err.retryable,
+        retry_hint: err.retry_hint,
+        details: .Some(details),
+    }
+}
+
+pub fn ToolError.unknown_tool(tool_name: str, known_tools: Vec<str>) -> ToolError {
+    let safe_name = truncate_echo(tool_name)
+    let suggestion = closest_match(tool_name, known_tools)
+    let hint = match suggestion {
+        .Some(best) => "Did you mean `$best`? Call tools/list to inspect available iosmux_* tools.",
+        .None => "Call tools/list to inspect available iosmux_* tools.",
+    }
+    let details: Option<std.json.Value> = match suggestion {
+        .Some(best) => {
+            let b = std.json.object()
+            b.push("did_you_mean", iosmux.core.json_str(best))
+            .Some(b.finish())
+        }
+        .None => .None,
+    }
+    ToolError {
+        code: .UnknownTool,
+        message: "unknown tool `$safe_name`",
+        retryable: true,
+        retry_hint: hint,
+        details,
+    }
+}
+
+pub fn ToolError.hidden_tool(tool_name: str) -> ToolError {
+    let safe_name = truncate_echo(tool_name)
+    ToolError {
+        code: .AuthScopeDenied,
+        message: "tool `$safe_name` is not enabled in the active MCP profile or tool groups",
+        retryable: false,
+        retry_hint: "Call tools/list to inspect enabled tools for this server profile.",
+        details: .None,
+    }
+}
+
+pub fn ToolError.to_json_value(err: ToolError) -> std.json.Value {
+    let b = std.json.object()
+    b.push("code", iosmux.core.json_str(err.code.as_str()))
+    if err.details is .Some(d) {
+        b.push("details", d.clone())
+    }
+    b.push("message", iosmux.core.json_str(err.message))
+    b.push("retry_hint", iosmux.core.json_str(err.retry_hint))
+    b.push("retryable", std.json.Value.Bool { value: err.retryable })
+    b.finish()
+}
+
+/// Serialize to canonical compact JSON envelope `{ "error": ..., "success": false }`.
+pub fn ToolError.to_mcp_json_string(err: ToolError) -> str {
+    let b = std.json.object()
+    b.push("error", err.to_json_value())
+    b.push("success", std.json.Value.Bool { value: false })
+    iosmux.mcp.schema.canonical_json_string(b.finish())
+}
+
+/// Strip ANSI escape codes, bidi overrides/isolates, zero-width characters, and C0/C1 controls
+/// from untrusted strings before returning them in error responses (C30).
+pub fn sanitize_error_text(input: str) -> str {
+    let bs: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let pos: u64 = 0u64
+    while pos < input.len() {
+        let dec = std.text.decode_char(input, pos)
+        let cp: u32 = dec.c
+        let next = pos + dec.len
+        if cp == 0x1Bu32 {
+            // Strip ANSI CSI sequences (`ESC [ ... final_byte`).
+            pos = next
+            if pos < input.len() {
+                let peek = std.text.decode_char(input, pos)
+                let pcp: u32 = peek.c
+                if pcp == 0x5Bu32 {
+                    pos = pos + peek.len
+                    while pos < input.len() {
+                        let nd = std.text.decode_char(input, pos)
+                        let ncp: u32 = nd.c
+                        pos = pos + nd.len
+                        if ncp >= 0x40u32 && ncp <= 0x7Eu32 {
+                            break
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        let is_bidi_or_zw = (cp >= 0x200Bu32 && cp <= 0x200Fu32)
+            || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+            || (cp >= 0x2060u32 && cp <= 0x2069u32)
+            || cp == 0xFEFFu32
+        if is_bidi_or_zw {
+            pos = next
+            continue
+        }
+        let is_control = cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+        if is_control && cp != 0x0Au32 && cp != 0x09u32 {
+            pos = next
+            continue
+        }
+        out.push_bytes(bs[pos..next])
+        pos = next
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        pos = pos + dec.len
+        count = count + 1u64
+    }
+    count
+}
+
+/// Sanitize and truncate untrusted echoed values to at most 40 characters.
+pub fn truncate_echo(input: str) -> str {
+    let clean = sanitize_error_text(input)
+    if count_chars(clean) <= MAX_ECHO_CHARS {
+        clean
+    } else {
+        let prefix = iosmux.core.take_chars(clean, MAX_ECHO_CHARS)
+        "$prefix..."
+    }
+}
+
+priv fn levenshtein(a: str, b: str) -> u64 {
+    let av: Vec<u32> = []
+    let pos: u64 = 0u64
+    while pos < a.len() {
+        let d = std.text.decode_char(a, pos)
+        let cp: u32 = d.c
+        av.push(cp)
+        pos = pos + d.len
+    }
+    let bv: Vec<u32> = []
+    pos = 0u64
+    while pos < b.len() {
+        let d = std.text.decode_char(b, pos)
+        let cp: u32 = d.c
+        bv.push(cp)
+        pos = pos + d.len
+    }
+    let blen = bv.len()
+    let prev: Vec<u64> = Vec.with_capacity<u64>(blen + 1u64)
+    let curr: Vec<u64> = Vec.with_capacity<u64>(blen + 1u64)
+    for j in 0u64..(blen + 1u64) {
+        prev.push(j)
+        curr.push(0u64)
+    }
+    for i in 0u64..av.len() {
+        curr[0u64] = i + 1u64
+        let ac = av[i]
+        for j in 0u64..blen {
+            let cost: u64 = if ac != bv[j] { 1u64 } else { 0u64 }
+            let del = prev[j + 1u64] + 1u64
+            let ins = curr[j] + 1u64
+            let sub = prev[j] + cost
+            let best = if del < ins { del } else { ins }
+            if sub < best { best = sub }
+            curr[j + 1u64] = best
+        }
+        for j in 0u64..(blen + 1u64) {
+            prev[j] = curr[j]
+        }
+    }
+    prev[blen]
+}
+
+/// Find the closest candidate by case-insensitive Levenshtein distance (clamped threshold 2..=4).
+pub fn closest_match(needle: str, candidates: Vec<str>) -> Option<str> {
+    let best_str: Option<str> = .None
+    let best_dist: u64 = 0u64
+    let n_low = iosmux.core.ascii_lower(needle)
+    for cand in candidates {
+        let d = levenshtein(n_low, iosmux.core.ascii_lower(cand))
+        let half = cand.len() / 2u64
+        let max_dist = if half < 2u64 {
+            2u64
+        } else if half > 4u64 {
+            4u64
+        } else {
+            half
+        }
+        if d <= max_dist {
+            if best_str is .None || d < best_dist {
+                best_str = .Some(cand.clone())
+                best_dist = d
+            }
+        }
+    }
+    best_str
+}
+
+priv fn obj_find(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn obj_contains_key(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn unescape_json_pointer_segment(seg: str) -> str {
+    let step1 = std.text.replace(seg, "~1", "/")
+    std.text.replace(step1, "~0", "~")
+}
+
+priv fn resolve_local_ref(root: std.json.Value, pointer: str) -> Option<std.json.Value> {
+    let .Some(ptr) = iosmux.core.strip_prefix_str(pointer, "#") else { return .None }
+    if ptr.is_empty() {
+        return .Some(root.clone())
+    }
+    let .Some(rest) = iosmux.core.strip_prefix_str(ptr, "/") else { return .None }
+    let parts = rest.split("/")
+    let cur = root.clone()
+    for seg in parts {
+        let unescaped = unescape_json_pointer_segment(seg)
+        match cur {
+            .Object { keys, values } => {
+                let found: Option<std.json.Value> = .None
+                for i in 0u64..keys.len() {
+                    if keys[i] == unescaped {
+                        found = .Some(values[i].clone())
+                        break
+                    }
+                }
+                let .Some(next_val) = found else { return .None }
+                cur = next_val
+            }
+            .List { items } => {
+                let idx = try { std.num.parse_u64(unescaped)? } catch { _ => return .None }
+                if idx >= items.len() { return .None }
+                cur = items[idx].clone()
+            }
+            _ => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+priv fn is_json_integer(v: std.json.Value) -> bool {
+    match v {
+        .Number { value } => {
+            let txt = value.text
+            if txt.contains(".") || txt.contains("e") || txt.contains("E") {
+                return false
+            }
+            let as_i = try {
+                let _ = std.num.parse_i64(txt)?
+                true
+            } catch {
+                _ => false,
+            }
+            if as_i { return true }
+            try {
+                let _ = std.num.parse_u64(txt)?
+                true
+            } catch {
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+priv fn value_as_f64_opt(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn value_as_u64_opt(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            if value.text.contains(".") || value.text.contains("e") || value.text.contains("E") {
+                return .None
+            }
+            try { .Some(std.num.parse_u64(value.text)?) } catch { _ => .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn single_type_match(value: std.json.Value, ty: str) -> bool {
+    match ty {
+        "string" => value.is_str(),
+        "boolean" => value.is_bool(),
+        "null" => value.is_null(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        // Strict integer check: reject floats like 1.5, strings, booleans.
+        "integer" => is_json_integer(value),
+        "number" => value.is_number(),
+        _ => true,
+    }
+}
+
+priv fn value_matches_type(value: std.json.Value, expected: std.json.Value) -> bool {
+    match expected {
+        .Str { value: ty } => single_type_match(value, ty),
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .Str { value: ty } => {
+                        if single_type_match(value, ty) { return true }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+priv fn json_type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => if is_json_integer(v) { "integer" } else { "number" },
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+priv fn format_expected_type(expected: std.json.Value) -> str {
+    match expected {
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .Str { value } => parts.push(value.clone()),
+                    _ => {}
+                }
+            }
+            std.text.join(parts, " | ")
+        }
+        _ => expected.encode(),
+    }
+}
+
+priv fn is_multiple_of(num: f64, mult: f64) -> bool {
+    if !std.f64.is_finite(num) || !std.f64.is_finite(mult) || mult <= 0.0 {
+        return false
+    }
+    let ratio = num / mult
+    let rounded = std.f64.round(ratio)
+    if !std.f64.is_finite(rounded) {
+        return false
+    }
+    let eps = std.f64.max(1e-9, 1e-9 * std.f64.abs(ratio))
+    std.f64.abs(ratio - rounded) <= eps
+}
+
+/// Structural JSON equality with numeric equivalence (`1 == 1.0`).
+pub fn json_values_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value: ba } => match b {
+            .Bool { value: bb } => ba == bb,
+            _ => false,
+        },
+        .Number { value: na } => match b {
+            .Number { value: nb } => {
+                let fa: Option<f64> = try { .Some(std.num.parse_f64(na.text)?) } catch { std.Malformed { .. } => .None }
+                let fb: Option<f64> = try { .Some(std.num.parse_f64(nb.text)?) } catch { std.Malformed { .. } => .None }
+                match (fa, fb) {
+                    (.Some(x), .Some(y)) => x == y,
+                    _ => na.text == nb.text,
+                }
+            }
+            _ => false,
+        },
+        .Str { value: sa } => match b {
+            .Str { value: sb } => sa == sb,
+            _ => false,
+        },
+        .List { items: aa } => match b {
+            .List { items: ab } => {
+                if aa.len() != ab.len() { return false }
+                for i in 0u64..aa.len() {
+                    if !json_values_equal(aa[i], ab[i]) { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Object { keys: ka, values: va } => match b {
+            .Object { keys: kb, values: vb } => {
+                if ka.len() != kb.len() { return false }
+                for i in 0u64..ka.len() {
+                    let found = false
+                    for j in 0u64..kb.len() {
+                        if kb[j] == ka[i] {
+                            if !json_values_equal(va[i], vb[j]) { return false }
+                            found = true
+                            break
+                        }
+                    }
+                    if !found { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+priv fn array_items_unique(items: buf<std.json.Value>) -> bool {
+    let n = items.len()
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            if json_values_equal(items[i], items[j]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_ascii_only(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b >= 128u8 { return false }
+    }
+    true
+}
+
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn parse_ascii_digits_u32(bs: [u8], start: u64, end: u64) -> Option<u32> {
+    if end <= start || end > bs.len { return .None }
+    let acc: u32 = 0u32
+    for i in start..end {
+        let b = bs[i]
+        if !iosmux.core.is_ascii_digit(b) { return .None }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+    }
+    .Some(acc)
+}
+
+priv fn validate_rfc3339_time(s: str) -> bool {
+    if !is_ascii_only(s) || s.len() < 9u64 { return false }
+    let b: [u8] = s
+    if b[2u64] != 58u8 || b[5u64] != 58u8 { return false }
+    let .Some(hh) = parse_ascii_digits_u32(b, 0u64, 2u64) else { return false }
+    let .Some(mm) = parse_ascii_digits_u32(b, 3u64, 5u64) else { return false }
+    let .Some(ss) = parse_ascii_digits_u32(b, 6u64, 8u64) else { return false }
+    if hh > 23u32 || mm > 59u32 || ss > 60u32 { return false }
+    let pos: u64 = 8u64
+    if pos < b.len && b[pos] == 46u8 {
+        pos = pos + 1u64
+        let frac_start = pos
+        while pos < b.len && iosmux.core.is_ascii_digit(b[pos]) {
+            pos = pos + 1u64
+        }
+        if pos == frac_start { return false }
+    }
+    let rem = b.len - pos
+    if rem == 1u64 && (b[pos] == 90u8 || b[pos] == 122u8) {
+        return true
+    }
+    if rem == 6u64 {
+        let sign_ok = b[pos] == 43u8 || b[pos] == 45u8
+        if !sign_ok || b[pos + 3u64] != 58u8 { return false }
+        let .Some(oh) = parse_ascii_digits_u32(b, pos + 1u64, pos + 3u64) else { return false }
+        let .Some(om) = parse_ascii_digits_u32(b, pos + 4u64, pos + 6u64) else { return false }
+        return oh <= 23u32 && om <= 59u32
+    }
+    false
+}
+
+priv fn is_valid_ipv4(s: str) -> bool {
+    if !is_ascii_only(s) { return false }
+    let parts = s.split(".")
+    if parts.len() != 4u64 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3u64 { return false }
+        let pb: [u8] = p
+        if pb.len > 1u64 && pb[0u64] == 48u8 { return false }
+        let .Some(v) = parse_ascii_digits_u32(pb, 0u64, pb.len) else { return false }
+        if v > 255u32 { return false }
+    }
+    true
+}
+
+priv fn is_valid_ipv6_group(g: str) -> bool {
+    if g.is_empty() || g.len() > 4u64 { return false }
+    let gb: [u8] = g
+    for b in gb {
+        if !is_ascii_hex_byte(b) { return false }
+    }
+    true
+}
+
+priv fn is_valid_ipv6(s: str) -> bool {
+    if !is_ascii_only(s) || s.len() < 2u64 || s.contains(":::") { return false }
+    let has_double = s.contains("::")
+    if has_double {
+        let .Some((left, right)) = iosmux.core.split_once_str(s, "::") else { return false }
+        if right.contains("::") { return false }
+        let count: u64 = 0u64
+        if !left.is_empty() {
+            let lparts = left.split(":")
+            for p in lparts {
+                if !is_valid_ipv6_group(p) { return false }
+                count = count + 1u64
+            }
+        }
+        if !right.is_empty() {
+            let rparts = right.split(":")
+            let rlen = rparts.len()
+            for i in 0u64..rlen {
+                let p = rparts[i]
+                if i + 1u64 == rlen && p.contains(".") {
+                    if !is_valid_ipv4(p) { return false }
+                    count = count + 2u64
+                } else {
+                    if !is_valid_ipv6_group(p) { return false }
+                    count = count + 1u64
+                }
+            }
+        }
+        return count <= 7u64
+    }
+    let parts = s.split(":")
+    let plen = parts.len()
+    let count: u64 = 0u64
+    for i in 0u64..plen {
+        let p = parts[i]
+        if i + 1u64 == plen && p.contains(".") {
+            if !is_valid_ipv4(p) { return false }
+            count = count + 2u64
+        } else {
+            if !is_valid_ipv6_group(p) { return false }
+            count = count + 1u64
+        }
+    }
+    count == 8u64
+}
+
+priv fn has_any_whitespace(s: str) -> bool {
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let d = std.text.decode_char(s, pos)
+        if std.text.is_whitespace(d.c) { return true }
+        pos = pos + d.len
+    }
+    false
+}
+
+priv fn validate_string_format(fmt: str, s: str) -> bool {
+    match fmt {
+        "date" => {
+            if !is_ascii_only(s) || s.len() != 10u64 { return false }
+            let b: [u8] = s
+            if b[4u64] != 45u8 || b[7u64] != 45u8 { return false }
+            let .Some(_) = parse_ascii_digits_u32(b, 0u64, 4u64) else { return false }
+            let .Some(mo) = parse_ascii_digits_u32(b, 5u64, 7u64) else { return false }
+            let .Some(dy) = parse_ascii_digits_u32(b, 8u64, 10u64) else { return false }
+            mo >= 1u32 && mo <= 12u32 && dy >= 1u32 && dy <= 31u32
+        }
+        "time" => validate_rfc3339_time(s),
+        "date-time" => {
+            if !is_ascii_only(s) || s.len() < 20u64 { return false }
+            let b: [u8] = s
+            if b[10u64] != 84u8 && b[10u64] != 116u8 { return false }
+            let dv: view str = s[0u64..10u64]
+            let ds: str = ""
+            ds.push(dv)
+            let tv: view str = s[11u64..s.len()]
+            let ts: str = ""
+            ts.push(tv)
+            validate_string_format("date", ds) && validate_rfc3339_time(ts)
+        }
+        "duration" => {
+            if !is_ascii_only(s) || s.len() < 2u64 || !s.starts_with("P") { return false }
+            let b: [u8] = s
+            for i in 1u64..b.len {
+                let c = b[i]
+                let ok = iosmux.core.is_ascii_digit(c)
+                    || c == 89u8 || c == 77u8 || c == 87u8 || c == 68u8
+                    || c == 84u8 || c == 72u8 || c == 83u8 || c == 46u8
+                if !ok { return false }
+            }
+            true
+        }
+        "email" => {
+            let .Some((local, domain)) = iosmux.core.split_once_str(s, "@") else { return false }
+            !local.is_empty()
+                && !has_any_whitespace(local)
+                && !has_any_whitespace(domain)
+                && domain.contains(".")
+                && !domain.starts_with(".")
+                && !domain.ends_with(".")
+        }
+        "hostname" => {
+            if !is_ascii_only(s) || s.is_empty() || s.len() > 253u64 { return false }
+            let labels = s.split(".")
+            for label in labels {
+                if label.is_empty() || label.len() > 63u64 { return false }
+                if label.starts_with("-") || label.ends_with("-") { return false }
+                let lb: [u8] = label
+                for c in lb {
+                    if !iosmux.core.is_ascii_alnum(c) && c != 45u8 { return false }
+                }
+            }
+            true
+        }
+        "uri" => {
+            let .Some((scheme, rest)) = iosmux.core.split_once_str(s, ":") else { return false }
+            if rest.is_empty() || has_any_whitespace(s) || !is_ascii_only(scheme) || scheme.is_empty() {
+                return false
+            }
+            let sb: [u8] = scheme
+            if !is_ascii_alpha_byte(sb[0u64]) { return false }
+            for c in sb {
+                if !iosmux.core.is_ascii_alnum(c) && c != 43u8 && c != 45u8 && c != 46u8 {
+                    return false
+                }
+            }
+            true
+        }
+        "uuid" => {
+            if !is_ascii_only(s) || s.len() != 36u64 { return false }
+            let b: [u8] = s
+            if b[8u64] != 45u8 || b[13u64] != 45u8 || b[18u64] != 45u8 || b[23u64] != 45u8 {
+                return false
+            }
+            for i in 0u64..36u64 {
+                if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 { continue }
+                if !is_ascii_hex_byte(b[i]) { return false }
+            }
+            true
+        }
+        "ipv4" => is_valid_ipv4(s),
+        "ipv6" => is_valid_ipv6(s),
+        _ => true,
+    }
+}
+
+priv fn fmt_f64_display(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    s
+}
+
+/// Validate `args` strictly against the semantic source `inputSchema` before dispatch.
+pub fn validate_tool_arguments(
+    tool_name: str,
+    schema: std.json.Value,
+    args: std.json.Value,
+) fails { ToolError } {
+    let encoded_len = args.encode().len()
+    if encoded_len > MAX_ARGUMENT_BYTES {
+        fail ToolError.validation(
+            "arguments payload for `$tool_name` exceeds $MAX_ARGUMENT_BYTES byte limit",
+            "Reduce payload size (e.g., pass a file path instead of inline data).",
+        )
+    }
+    if !args.is_object() {
+        fail ToolError.validation(
+            "arguments for `$tool_name` must be a JSON object",
+            "Pass a JSON object matching the tool's inputSchema.",
+        )
+    }
+    validate_node(tool_name, schema, schema, args, "$", 0u64)?
+}
+
+priv fn validate_node(
+    tool_name: str,
+    root_schema: std.json.Value,
+    schema: std.json.Value,
+    value: std.json.Value,
+    path: str,
+    depth: u64,
+) fails { ToolError } {
+    if depth > MAX_VALIDATION_DEPTH {
+        fail ToolError.validation(
+            "argument nesting depth exceeds maximum of $MAX_VALIDATION_DEPTH at `$path`",
+            "Flatten nested arguments to match the tool schema.",
+        )
+    }
+
+    match schema {
+        .Bool { value: b } => {
+            if !b {
+                fail ToolError.validation(
+                    "value at `$path` is disallowed by `false` schema",
+                    "Remove or change `$path`.",
+                )
+            }
+            return
+        }
+        .Object { .. } => {}
+        _ => return,
+    }
+
+    // Follow local `$ref` pointers (and continue evaluating Draft 2020-12 sibling keywords).
+    if obj_find(schema, r"$ref") is .Some(ref_val) {
+        if ref_val is .Str { value: ref_uri } {
+            let lower = iosmux.core.ascii_lower(ref_uri.trim())
+            if lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("file://")
+                || !ref_uri.starts_with("#")
+            {
+                let safe_ref = truncate_echo(ref_uri)
+                fail ToolError.validation(
+                    "external $$ref `$safe_ref` at `$path` is forbidden",
+                    "Inline local schema definitions under root $$defs.",
+                )
+            }
+            let .Some(target) = resolve_local_ref(root_schema, ref_uri) else {
+                let safe_ref = truncate_echo(ref_uri)
+                fail ToolError.validation(
+                    "unresolved internal $$ref `$safe_ref` at `$path`",
+                    "Fix the tool schema so internal $$ref resolves under root $$defs.",
+                )
+            }
+            validate_node(tool_name, root_schema, target, value, path, depth + 1u64)?
+        }
+    }
+
+    // Composition: `anyOf`
+    if obj_find(schema, "anyOf") is .Some(any_val) {
+        if any_val is .List { items: branches } {
+            let matched = false
+            let last_err: Option<ToolError> = .None
+            for i in 0u64..branches.len() {
+                let res = try validate_node(tool_name, root_schema, branches[i], value, path, depth + 1u64)
+                match res {
+                    .Ok(_) => {
+                        matched = true
+                        break
+                    }
+                    .Err(e) => { last_err = .Some(e) }
+                }
+            }
+            if !matched {
+                if last_err is .Some(e) {
+                    fail e
+                }
+                fail ToolError.validation(
+                    "value at `$path` did not match any allowed schema branch",
+                    "Inspect `$tool_name` inputSchema for accepted types at `$path`.",
+                )
+            }
+        }
+    }
+
+    // Composition: `oneOf` (exclusive matching)
+    if obj_find(schema, "oneOf") is .Some(one_val) {
+        if one_val is .List { items: branches } {
+            let matches: u64 = 0u64
+            let last_err: Option<ToolError> = .None
+            for i in 0u64..branches.len() {
+                let res = try validate_node(tool_name, root_schema, branches[i], value, path, depth + 1u64)
+                match res {
+                    .Ok(_) => { matches = matches + 1u64 }
+                    .Err(e) => { last_err = .Some(e) }
+                }
+            }
+            if matches > 1u64 {
+                fail ToolError.validation(
+                    "value at `$path` matched $matches branches of exclusive `oneOf`",
+                    "Provide fields matching exactly one variant.",
+                )
+            }
+            if matches == 0u64 {
+                if last_err is .Some(e) {
+                    fail e
+                }
+                fail ToolError.validation(
+                    "value at `$path` matched 0 branches of `oneOf`",
+                    "Provide fields matching one allowed variant.",
+                )
+            }
+        }
+    }
+
+    // Composition: `allOf`
+    if obj_find(schema, "allOf") is .Some(all_val) {
+        if all_val is .List { items: branches } {
+            for i in 0u64..branches.len() {
+                validate_node(tool_name, root_schema, branches[i], value, path, depth + 1u64)?
+            }
+        }
+    }
+
+    // Composition: `not`
+    if obj_find(schema, "not") is .Some(not_schema) {
+        let res = try validate_node(tool_name, root_schema, not_schema, value, path, depth + 1u64)
+        if res is .Ok(_) {
+            fail ToolError.validation(
+                "value at `$path` must NOT match negated `not` schema",
+                "Provide a value at `$path` that satisfies the negated constraint.",
+            )
+        }
+    }
+
+    // Type check
+    if obj_find(schema, "type") is .Some(expected_ty) {
+        if !value_matches_type(value, expected_ty) {
+            let exp_fmt = format_expected_type(expected_ty)
+            let got_ty = json_type_name(value)
+            let det = std.json.object()
+            det.push("expected", expected_ty.clone())
+            det.push("path", iosmux.core.json_str(path))
+            fail ToolError.validation(
+                "invalid type at `$path` for `$tool_name`: expected $exp_fmt, got $got_ty",
+                "Provide a valid $exp_fmt value for `$path`.",
+            ).with_details(det.finish())
+        }
+    }
+
+    // Const check
+    if obj_find(schema, "const") is .Some(expected_const) {
+        if !json_values_equal(value, expected_const) {
+            let exp_s = expected_const.encode()
+            fail ToolError.validation(
+                "invalid constant value at `$path`",
+                "Set `$path` to $exp_s.",
+            )
+        }
+    }
+
+    // Enum check
+    if obj_find(schema, "enum") is .Some(enum_val) {
+        if enum_val is .List { items: allowed } {
+            let ok = false
+            for i in 0u64..allowed.len() {
+                if json_values_equal(value, allowed[i]) {
+                    ok = true
+                    break
+                }
+            }
+            if !ok {
+                let allowed_strs: Vec<str> = []
+                let str_cands: Vec<str> = []
+                for i in 0u64..allowed.len() {
+                    match allowed[i] {
+                        .Str { value: sv } => {
+                            allowed_strs.push(sv.clone())
+                            str_cands.push(sv.clone())
+                        }
+                        _ => allowed_strs.push(allowed[i].encode()),
+                    }
+                }
+                let got_preview = match value {
+                    .Str { value: sv } => truncate_echo(sv),
+                    _ => truncate_echo(value.encode()),
+                }
+                let dym = match value {
+                    .Str { value: sv } => match closest_match(sv, str_cands) {
+                        .Some(best) => " Did you mean `$best`?",
+                        .None => "",
+                    },
+                    _ => "",
+                }
+                let joined = std.text.join(allowed_strs, ", ")
+                let det = std.json.object()
+                det.push("allowed_values", enum_val.clone())
+                det.push("path", iosmux.core.json_str(path))
+                fail ToolError.validation(
+                    "invalid value `$got_preview` at `$path` for `$tool_name`",
+                    "Use one of [$joined].$dym",
+                ).with_details(det.finish())
+            }
+        }
+    }
+
+    // String constraints
+    if value is .Str { value: s } {
+        let char_len = count_chars(s)
+        if obj_find(schema, "minLength") is .Some(ml_v) {
+            if value_as_u64_opt(ml_v) is .Some(min_len) && char_len < min_len {
+                fail ToolError.validation(
+                    "string at `$path` is too short (minLength=$min_len)",
+                    "Provide a non-empty string with at least $min_len character(s).",
+                )
+            }
+        }
+        if obj_find(schema, "maxLength") is .Some(xl_v) {
+            if value_as_u64_opt(xl_v) is .Some(max_len) && char_len > max_len {
+                fail ToolError.validation(
+                    "string at `$path` exceeds maxLength=$max_len",
+                    "Shorten `$path` to at most $max_len characters.",
+                )
+            }
+        }
+        if obj_find(schema, "pattern") is .Some(pat_v) {
+            if pat_v is .Str { value: pat } {
+                let compiled = try {
+                    regex.Matcher.compile(pat, regex.CompileOptions {})?
+                } catch {
+                    regex.Refused { .. } => fail ToolError.validation(
+                        "invalid regex pattern in schema at `$path`",
+                        "Contact server maintainer to fix schema pattern.",
+                    ),
+                }
+                let sb: [u8] = s
+                if !compiled.is_match_bytes_at(sb, 0u64) {
+                    fail ToolError.validation(
+                        "string at `$path` does not match required pattern `$pat`",
+                        "Format `$path` to match `$pat`.",
+                    )
+                }
+            }
+        }
+        if obj_find(schema, "format") is .Some(fmt_v) {
+            if fmt_v is .Str { value: fmt } {
+                if !validate_string_format(fmt, s) {
+                    let safe_s = truncate_echo(s)
+                    fail ToolError.validation(
+                        "string `$safe_s` at `$path` does not match format `$fmt`",
+                        "Provide a valid `$fmt` value for `$path`.",
+                    )
+                }
+            }
+        }
+    }
+
+    // Numeric constraints
+    if value_as_f64_opt(value) is .Some(num) {
+        if obj_find(schema, "minimum") is .Some(min_v) {
+            if value_as_f64_opt(min_v) is .Some(min) && num < min {
+                let ns = fmt_f64_display(num)
+                let ms = fmt_f64_display(min)
+                fail ToolError.validation(
+                    "number at `$path` ($ns) is below minimum $ms",
+                    "Pass a value >= $ms for `$path`.",
+                )
+            }
+        }
+        if obj_find(schema, "maximum") is .Some(max_v) {
+            if value_as_f64_opt(max_v) is .Some(max) && num > max {
+                let ns = fmt_f64_display(num)
+                let ms = fmt_f64_display(max)
+                fail ToolError.validation(
+                    "number at `$path` ($ns) exceeds maximum $ms",
+                    "Pass a value <= $ms for `$path`.",
+                )
+            }
+        }
+        if obj_find(schema, "exclusiveMinimum") is .Some(emin_v) {
+            if value_as_f64_opt(emin_v) is .Some(emin) && num <= emin {
+                let ns = fmt_f64_display(num)
+                let ms = fmt_f64_display(emin)
+                fail ToolError.validation(
+                    "number at `$path` ($ns) must be > $ms",
+                    "Pass a value strictly greater than $ms for `$path`.",
+                )
+            }
+        }
+        if obj_find(schema, "exclusiveMaximum") is .Some(emax_v) {
+            if value_as_f64_opt(emax_v) is .Some(emax) && num >= emax {
+                let ns = fmt_f64_display(num)
+                let ms = fmt_f64_display(emax)
+                fail ToolError.validation(
+                    "number at `$path` ($ns) must be < $ms",
+                    "Pass a value strictly less than $ms for `$path`.",
+                )
+            }
+        }
+        if obj_find(schema, "multipleOf") is .Some(mult_v) {
+            if value_as_f64_opt(mult_v) is .Some(mult)
+                && std.f64.is_finite(mult)
+                && mult > 0.0
+                && !is_multiple_of(num, mult)
+            {
+                let ns = fmt_f64_display(num)
+                let ms = fmt_f64_display(mult)
+                fail ToolError.validation(
+                    "number at `$path` ($ns) must be a multiple of $ms",
+                    "Pass a multiple of $ms for `$path`.",
+                )
+            }
+        }
+    }
+
+    // Array constraints
+    if value is .List { items: arr } {
+        if obj_find(schema, "minItems") is .Some(mi_v) {
+            if value_as_u64_opt(mi_v) is .Some(min_items) && arr.len() < min_items {
+                fail ToolError.validation(
+                    "array at `$path` requires at least $min_items item(s)",
+                    "Include at least $min_items element(s) in `$path`.",
+                )
+            }
+        }
+        if obj_find(schema, "maxItems") is .Some(xi_v) {
+            if value_as_u64_opt(xi_v) is .Some(max_items) && arr.len() > max_items {
+                fail ToolError.validation(
+                    "array at `$path` exceeds maxItems=$max_items",
+                    "Provide at most $max_items element(s) in `$path`.",
+                )
+            }
+        }
+        if obj_find(schema, "uniqueItems") is .Some(ui_v) {
+            if ui_v.as_bool() == .Some(true) && !array_items_unique(arr) {
+                fail ToolError.validation(
+                    "array at `$path` contains duplicate items (uniqueItems=true)",
+                    "Deduplicate elements in `$path`.",
+                )
+            }
+        }
+        if obj_find(schema, "items") is .Some(item_schema) {
+            for idx in 0u64..arr.len() {
+                validate_node(
+                    tool_name,
+                    root_schema,
+                    item_schema,
+                    arr[idx],
+                    "$path[$idx]",
+                    depth + 1u64,
+                )?
+            }
+        }
+    }
+
+    // Object constraints
+    if value is .Object { keys: obj_keys, values: obj_vals } {
+        if obj_find(schema, "minProperties") is .Some(mp_v) {
+            if value_as_u64_opt(mp_v) is .Some(min_props) && obj_keys.len() < min_props {
+                fail ToolError.validation(
+                    "object at `$path` requires at least $min_props propert(ies)",
+                    "Include at least $min_props field(s) in `$path`.",
+                )
+            }
+        }
+        if obj_find(schema, "maxProperties") is .Some(xp_v) {
+            if value_as_u64_opt(xp_v) is .Some(max_props) && obj_keys.len() > max_props {
+                fail ToolError.validation(
+                    "object at `$path` exceeds maxProperties=$max_props",
+                    "Provide at most $max_props field(s) in `$path`.",
+                )
+            }
+        }
+
+        let props_opt = obj_find(schema, "properties")
+
+        if obj_find(schema, "required") is .Some(req_v) {
+            if req_v is .List { items: req_arr } {
+                for i in 0u64..req_arr.len() {
+                    if req_arr[i] is .Str { value: rk } {
+                        if !obj_contains_key(value, rk) {
+                            let desc_hint: str = ""
+                            if props_opt is .Some(props_val) {
+                                if obj_find(props_val, rk) is .Some(ps) {
+                                    if iosmux.core.json_get_str(ps, "description") is .Some(d) {
+                                        desc_hint = " ($d)"
+                                    }
+                                }
+                            }
+                            let det = std.json.object()
+                            det.push("missing_field", iosmux.core.json_str(rk))
+                            det.push("path", iosmux.core.json_str(path))
+                            fail ToolError.validation(
+                                "missing required field `$rk` at `$path` for `$tool_name`",
+                                "Include required field `$rk`$desc_hint and retry.",
+                            ).with_details(det.finish())
+                        }
+                    }
+                }
+            }
+        }
+
+        let addl_opt = obj_find(schema, "additionalProperties")
+        let valid_keys: Vec<str> = []
+        if props_opt is .Some(props_val) {
+            if props_val is .Object { keys: pk, .. } {
+                for i in 0u64..pk.len() {
+                    valid_keys.push(pk[i].clone())
+                }
+            }
+        }
+
+        for i in 0u64..obj_keys.len() {
+            let k = obj_keys[i]
+            let v = obj_vals[i]
+            let child_path = "$path.$k"
+            let prop_schema: Option<std.json.Value> = match props_opt {
+                .Some(props_val) => obj_find(props_val, k),
+                .None => .None,
+            }
+            if prop_schema is .Some(ps) {
+                validate_node(tool_name, root_schema, ps, v, child_path, depth + 1u64)?
+            } else {
+                if addl_opt is .Some(addl_schema) {
+                    if addl_schema.as_bool() == .Some(false) {
+                        let safe_k = truncate_echo(k)
+                        let hint = if valid_keys.is_empty() {
+                            "`$tool_name` takes no arguments; pass {}."
+                        } else if closest_match(k, valid_keys) is .Some(best) {
+                            let joined = std.text.join(valid_keys, ", ")
+                            "Did you mean `$best`? Allowed fields: [$joined]."
+                        } else {
+                            let joined = std.text.join(valid_keys, ", ")
+                            "Remove `$safe_k`. Allowed fields: [$joined]."
+                        }
+                        let allowed_json_items: Vec<std.json.Value> = []
+                        for vk in valid_keys {
+                            allowed_json_items.push(iosmux.core.json_str(vk))
+                        }
+                        let det = std.json.object()
+                        det.push("allowed_fields", iosmux.core.json_arr(allowed_json_items))
+                        det.push("path", iosmux.core.json_str(child_path))
+                        fail ToolError.validation(
+                            "unexpected field `$safe_k` at `$path` for `$tool_name`",
+                            hint,
+                        ).with_details(det.finish())
+                    } else if addl_schema.is_object() {
+                        validate_node(
+                            tool_name,
+                            root_schema,
+                            addl_schema,
+                            v,
+                            child_path,
+                            depth + 1u64,
+                        )?
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Convert a raw handler error string into a structured, actionable `ToolError`.
+pub fn classify_runtime_error(tool_name: str, raw: str) -> ToolError {
+    let trimmed = raw.trim()
+
+    // Preserve structured JSON failure payloads (e.g. iosmux_assert / iosmux_batch / iosmux_flow)
+    // inside `details` while wrapping in the uniform actionable error envelope.
+    if trimmed.starts_with("{") {
+        if iosmux.core.json_parse_opt(trimmed) is .Some(parsed) {
+            if iosmux.core.json_get_bool(parsed, "passed") == .Some(false) {
+                let fail_msgs: Vec<str> = []
+                if obj_find(parsed, "failures") is .Some(fv) {
+                    if fv is .List { items: arr } {
+                        for i in 0u64..arr.len() {
+                            if arr[i] is .Str { value: fs } {
+                                fail_msgs.push(fs.clone())
+                            }
+                        }
+                    }
+                }
+                let summary = if fail_msgs.is_empty() {
+                    "`$tool_name` check failed"
+                } else {
+                    std.text.join(fail_msgs, "; ")
+                }
+                return ToolError {
+                    code: .ExecutionError,
+                    message: sanitize_error_text(summary),
+                    retryable: false,
+                    retry_hint: "Inspect `details` and run `iosmux_observe` to verify the live screen state before retrying.",
+                    details: .Some(parsed.clone()),
+                }
+            }
+            if iosmux.core.json_get_bool(parsed, "ok") == .Some(false) {
+                return ToolError {
+                    code: .ExecutionError,
+                    message: "`$tool_name` failed during execution",
+                    retryable: false,
+                    retry_hint: "Inspect `details.steps` for the failing step and adjust arguments or screen state.",
+                    details: .Some(parsed.clone()),
+                }
+            }
+        }
+    }
+
+    let clean = sanitize_error_text(trimmed)
+    let lower = iosmux.core.ascii_lower(clean)
+
+    // Check timeout BEFORE scanning for validation/not-found keywords so waiting for
+    // user-supplied text like "Invalid password" or "Not found" still classifies as timeout.
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return ToolError {
+            code: .UpstreamTimeout,
+            message: clean,
+            retryable: true,
+            retry_hint: "Check current UI state via `iosmux_observe` or increase `timeout_secs` before retrying.",
+            details: .None,
+        }
+    }
+
+    if lower.contains("missing required")
+        || lower.contains("requires `")
+        || lower.contains("invalid ")
+        || lower.contains("unsupported ")
+        || lower.contains("unknown iosmux_")
+    {
+        return ToolError {
+            code: .ValidationError,
+            message: clean,
+            retryable: true,
+            retry_hint: "Check required/companion fields for `$tool_name` (or bind defaults via `iosmux_session`) and retry.",
+            details: .None,
+        }
+    }
+
+    if lower.contains("not found") || lower.contains("unknown host") {
+        let hint = if lower.contains("device `") {
+            "Call `iosmux_devices` (action=\"devices\") to list valid device_id values."
+        } else if lower.contains("host") {
+            "Call `iosmux_host_status` to list configured host IDs."
+        } else {
+            "Verify the target identifier or path exists and retry."
+        }
+        return ToolError {
+            code: .NotFound,
+            message: clean,
+            retryable: false,
+            retry_hint: hint,
+            details: .None,
+        }
+    }
+
+    if lower.contains("device_estopped") {
+        return ToolError {
+            code: .PreconditionFailed,
+            message: clean,
+            retryable: false,
+            retry_hint: "Clear the agent-iphone emergency stop from a local human operator terminal (`agent-iphone estop --clear`) before retrying.",
+            details: .None,
+        }
+    }
+
+    let is_lease_conflict = lower.contains("lease")
+        && (lower.contains("held by")
+            || lower.contains("leased by")
+            || lower.contains("currently leased")
+            || lower.contains("already leased")
+            || lower.contains("owned by")
+            || lower.contains("busy")
+            || lower.contains("conflict"))
+
+    if lower.contains("fencing")
+        || lower.contains("control_locked")
+        || lower.contains("control_busy")
+        || lower.contains("phase lock violation")
+        || is_lease_conflict
+    {
+        return ToolError {
+            code: .Conflict,
+            message: clean,
+            retryable: true,
+            retry_hint: "Inspect active leases via `iosmux_session` (action=\"lease_list\") or choose another device from `iosmux_devices`.",
+            details: .None,
+        }
+    }
+
+    if lower.contains("permission") || lower.contains("denied") || lower.contains("unauthorized") {
+        return ToolError {
+            code: .AuthScopeDenied,
+            message: clean,
+            retryable: false,
+            retry_hint: "Verify host/device permissions or TCC grants via `iosmux_env`.",
+            details: .None,
+        }
+    }
+
+    if lower.contains("connection refused")
+        || lower.contains("unreachable")
+        || lower.contains("failed to spawn")
+        || lower.contains("not installed")
+        || lower.contains("broken pipe")
+    {
+        return ToolError {
+            code: .UpstreamUnavailable,
+            message: clean,
+            retryable: true,
+            retry_hint: "Run `iosmux_doctor` or `iosmux_recover` to restore driver connectivity, then retry.",
+            details: .None,
+        }
+    }
+
+    ToolError {
+        code: .ExecutionError,
+        message: clean,
+        retryable: false,
+        retry_hint: "Inspect the error message and device state via `iosmux_observe` or `iosmux_doctor` before retrying.",
+        details: .None,
+    }
+}

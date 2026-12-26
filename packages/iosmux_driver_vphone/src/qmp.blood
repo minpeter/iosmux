@@ -1,0 +1,399 @@
+namespace iosmux.driver.vphone
+
+/// Maximum time allowed for any single QMP socket operation (milliseconds).
+pub const QMP_IO_TIMEOUT_MS: i32 = 10000i32
+
+/// Maximum buffered line length for QMP JSON replies (1 MiB safety cap).
+const QMP_MAX_LINE_BYTES: u64 = 1_048_576u64
+
+/// QEMU Machine Protocol (QMP) client over Unix domain socket for the Linux
+/// `YahiaAngelo/vphone-linux` (`-M vresearch101`) lane (`stop`/`cont`/`quit`/`screendump`).
+pub struct QmpClient {
+    pub socket_path: str,
+    pub io_timeout_ms: i32 = 10000i32,
+}
+
+pub fn QmpClient.new(socket_path: str) -> QmpClient {
+    QmpClient {
+        socket_path: socket_path.clone(),
+        io_timeout_ms: QMP_IO_TIMEOUT_MS,
+    }
+}
+
+pub fn QmpClient.with_timeout_ms(socket_path: str, io_timeout_ms: i32) -> QmpClient {
+    let eff = if io_timeout_ms < 1i32 { 1i32 } else { io_timeout_ms }
+    QmpClient {
+        socket_path: socket_path.clone(),
+        io_timeout_ms: eff,
+    }
+}
+
+pub fn QmpClient.socket_path(c: QmpClient) -> str {
+    c.socket_path.clone()
+}
+
+priv fn qmp_timeout_secs(timeout_ms: i32) -> u64 {
+    if timeout_ms <= 0i32 {
+        return 1u64
+    }
+    let s = (timeout_ms.to_i64().to_u64() + 999u64) / 1000u64
+    if s < 1u64 { 1u64 } else { s }
+}
+
+priv fn qmp_is_socket_timeout_errno(rc: i64) -> bool {
+    // EAGAIN / EWOULDBLOCK (-11 on Linux, -35 on macOS) or ETIMEDOUT (-110 on Linux, -60 on macOS)
+    rc == -11i64 || rc == -35i64 || rc == -110i64 || rc == -60i64
+}
+
+priv fn qmp_json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn qmp_extract_line(mut pending: Vec<u8>) -> Option<str> {
+    let nl_pos: Option<u64> = .None
+    for i in 0u64..pending.len() {
+        if pending[i] == 10u8 {
+            nl_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = nl_pos else { return .None }
+    let line_end = if pos > 0u64 && pending[pos - 1u64] == 13u8 {
+        pos - 1u64
+    } else {
+        pos
+    }
+    let line_bytes: Vec<u8> = Vec.with_capacity<u8>(line_end)
+    for i in 0u64..line_end {
+        line_bytes.push(pending[i])
+    }
+    let rem_start = pos + 1u64
+    let rem_len = pending.len() - rem_start
+    let next_pending: Vec<u8> = Vec.with_capacity<u8>(rem_len)
+    for i in rem_start..pending.len() {
+        next_pending.push(pending[i])
+    }
+    pending = move next_pending
+    .Some(std.text.from_utf8_lossy(line_bytes.view_of()))
+}
+
+priv fn qmp_read_line(
+    fd: i32,
+    mut pending: Vec<u8>,
+    cmd_label: str,
+    stage: str,
+    timeout_secs: u64,
+    deadline_ns: i64,
+) -> Option<str> needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let chunk = iosmux.sys.zero_bytes(4096u64)
+    loop {
+        if qmp_extract_line(mut pending) is .Some(line) {
+            return .Some(line)
+        }
+        if pending.len() >= QMP_MAX_LINE_BYTES {
+            fail iosmux.core.IosmuxError.Qmp {
+                msg: "QMP $stage reply exceeded $QMP_MAX_LINE_BYTES byte limit",
+            }
+        }
+        if iosmux.sys.now_monotonic_ns() >= deadline_ns {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: "$cmd_label:$stage",
+                timeout_secs,
+            }
+        }
+        let n = iosmux.sys.fd_read_some(fd, mut chunk)
+        if n == 0i64 {
+            if pending.is_empty() {
+                return .None
+            }
+            let out = std.text.from_utf8_lossy(pending.view_of())
+            pending.clear()
+            return .Some(out)
+        }
+        if n < 0i64 {
+            if qmp_is_socket_timeout_errno(n) {
+                fail iosmux.core.IosmuxError.Timeout {
+                    cmd: "$cmd_label:$stage",
+                    timeout_secs,
+                }
+            }
+            fail iosmux.core.IosmuxError.Qmp {
+                msg: "read $stage failed (errno=${-n})",
+            }
+        }
+        let cnt = n.to_u64()
+        for i in 0u64..cnt {
+            pending.push(chunk[i])
+        }
+    }
+}
+
+priv fn qmp_write_all(
+    fd: i32,
+    payload: str,
+    cmd_label: str,
+    stage: str,
+    timeout_secs: u64,
+) needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let bs: [u8] = payload
+    let written = iosmux.sys.fd_write_all(fd, bs)
+    if written < 0i64 {
+        if qmp_is_socket_timeout_errno(written) {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: "$cmd_label:$stage",
+                timeout_secs,
+            }
+        }
+        fail iosmux.core.IosmuxError.Qmp {
+            msg: "write $stage failed (errno=${-written})",
+        }
+    }
+}
+
+pub fn QmpClient.execute(
+    c: QmpClient,
+    command: str,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    c.execute_with_args(command, .None)?
+}
+
+pub fn QmpClient.execute_with_args(
+    c: QmpClient,
+    command: str,
+    arguments: Option<std.json.Value>,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let timeout_ms = if c.io_timeout_ms < 1i32 { 1i32 } else { c.io_timeout_ms }
+    let timeout_ns = timeout_ms.to_i64() * 1_000_000i64
+    let timeout_secs = qmp_timeout_secs(timeout_ms)
+    let cmd_label = "qmp:$command"
+
+    let fd = iosmux.sys.unix_connect(c.socket_path, timeout_ms)
+    if fd < 0i32 {
+        let rc = fd.to_i64()
+        if qmp_is_socket_timeout_errno(rc) {
+            fail iosmux.core.IosmuxError.Timeout {
+                cmd: "$cmd_label:connect",
+                timeout_secs,
+            }
+        }
+        fail iosmux.core.IosmuxError.Qmp {
+            msg: "connect ${c.socket_path} failed (errno=${-rc})",
+        }
+    }
+    defer { let _ = iosmux.sys.close_raw(fd) }
+
+    let pending: Vec<u8> = []
+
+    // 1. Read QMP greeting
+    let greeting = qmp_read_line(
+        fd,
+        mut pending,
+        cmd_label,
+        "greeting",
+        timeout_secs,
+        iosmux.sys.now_monotonic_ns() + timeout_ns,
+    )?
+    if greeting is .None {
+        fail iosmux.core.IosmuxError.Qmp { msg: "EOF while reading QMP greeting" }
+    }
+
+    // 2. Negotiate capabilities
+    qmp_write_all(
+        fd,
+        "{\"execute\":\"qmp_capabilities\"}\r\n",
+        cmd_label,
+        "write_caps",
+        timeout_secs,
+    )?
+    let .Some(caps_line) = qmp_read_line(
+        fd,
+        mut pending,
+        cmd_label,
+        "read_caps",
+        timeout_secs,
+        iosmux.sys.now_monotonic_ns() + timeout_ns,
+    )? else {
+        fail iosmux.core.IosmuxError.Qmp { msg: "EOF while reading QMP capabilities reply" }
+    }
+    let caps_val = try { std.json.Value.parse(caps_line)? } catch {
+        std.json.Bad { at, expected, .. } => {
+            fail iosmux.core.IosmuxError.Qmp {
+                msg: "invalid QMP capabilities reply JSON at byte $at (expected $expected)",
+            }
+        }
+    }
+    if qmp_json_field(caps_val, "error") is .Some(err_v) {
+        let err_s = std.json.Value.encode(err_v)
+        fail iosmux.core.IosmuxError.Qmp { msg: "qmp_capabilities failed: $err_s" }
+    }
+
+    // 3. Execute requested command
+    let req_b = std.json.object()
+    req_b.push("execute", iosmux.core.json_str(command))
+    if arguments is .Some(args) {
+        req_b.push("arguments", args.clone())
+    }
+    let req_val = req_b.finish()
+    let payload = "${std.json.Value.encode(req_val)}\r\n"
+    qmp_write_all(fd, payload, cmd_label, "write", timeout_secs)?
+
+    // Read until a non-event JSON response arrives (skip up to 64 async events).
+    let reply_deadline = iosmux.sys.now_monotonic_ns() + timeout_ns
+    for _ in 0u64..64u64 {
+        let .Some(line) = qmp_read_line(
+            fd,
+            mut pending,
+            cmd_label,
+            "reply",
+            timeout_secs,
+            reply_deadline,
+        )? else {
+            break
+        }
+        if iosmux.core.json_parse_opt(line) is .Some(v) {
+            if qmp_json_field(v, "event") is .Some(_) {
+                continue
+            }
+            if qmp_json_field(v, "error") is .Some(err_v) {
+                let err_s = std.json.Value.encode(err_v)
+                fail iosmux.core.IosmuxError.Qmp { msg: "$command failed: $err_s" }
+            }
+            return v
+        }
+    }
+    fail iosmux.core.IosmuxError.Qmp {
+        msg: "no valid response for QMP command `$command`",
+    }
+}
+
+/// Send QEMU QMP `input-send-event` array (e.g. pointer/key events) to the guest.
+pub fn QmpClient.input_send_event(
+    c: QmpClient,
+    events: Vec<std.json.Value>,
+) -> std.json.Value needs { iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args_b = std.json.object()
+    args_b.push("events", iosmux.core.json_arr(events))
+    c.execute_with_args("input-send-event", .Some(args_b.finish()))?
+}
+
+// -----------------------------------------------------------------------------
+// PPM P6 Parser (for QMP screendump fast path)
+// -----------------------------------------------------------------------------
+
+priv fn qmp_ppm_next_token(data: [u8], mut pos: u64) -> Option<str> {
+    while pos < data.len {
+        let b = data[pos]
+        if iosmux.core.is_ascii_ws(b) {
+            pos += 1u64
+        } else if b == 35u8 {
+            while pos < data.len && data[pos] != 10u8 {
+                pos += 1u64
+            }
+        } else {
+            break
+        }
+    }
+    if pos >= data.len {
+        return .None
+    }
+    let start = pos
+    while pos < data.len && !iosmux.core.is_ascii_ws(data[pos]) && data[pos] != 35u8 {
+        pos += 1u64
+    }
+    let tok_bytes = data[start..pos]
+    .Some(std.text.from_utf8_lossy(tok_bytes))
+}
+
+priv fn qmp_ppm_parse_u32(tok: Option<str>, field: str) -> u32 fails { iosmux.core.IosmuxError } {
+    let .Some(s) = tok else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "missing PPM $field",
+        }
+    }
+    let v = try { std.num.parse_u32(s)? } catch {
+        std.Malformed { .. } => {
+            fail iosmux.core.IosmuxError.Parse {
+                context: "vphone ppm",
+                detail: "invalid PPM $field `$s`",
+            }
+        }
+        std.Overflow { .. } => {
+            fail iosmux.core.IosmuxError.Parse {
+                context: "vphone ppm",
+                detail: "PPM $field overflow `$s`",
+            }
+        }
+    }
+    v
+}
+
+/// Parse a binary PPM (`P6`) framebuffer image produced by QEMU QMP `screendump` into `RgbFrame`.
+pub fn parse_ppm_p6_to_rgb(data: [u8]) -> iosmux.core.RgbFrame fails { iosmux.core.IosmuxError } {
+    let pos: u64 = 0u64
+    let .Some(magic) = qmp_ppm_next_token(data, mut pos) else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "missing PPM magic header",
+        }
+    }
+    if magic != "P6" {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "unsupported PPM magic `$magic` (expected P6)",
+        }
+    }
+    let width = qmp_ppm_parse_u32(qmp_ppm_next_token(data, mut pos), "width")?
+    let height = qmp_ppm_parse_u32(qmp_ppm_next_token(data, mut pos), "height")?
+    let maxval = qmp_ppm_parse_u32(qmp_ppm_next_token(data, mut pos), "maxval")?
+    if width == 0u32 || height == 0u32 || maxval != 255u32 {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "unsupported PPM dimensions/maxval (${width}x${height}, maxval=$maxval)",
+        }
+    }
+    if pos >= data.len || !iosmux.core.is_ascii_ws(data[pos]) {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "missing single whitespace separator after PPM maxval",
+        }
+    }
+    pos += 1u64
+
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    if w64 > 65536u64 || h64 > 65536u64 {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "PPM pixel buffer size overflow",
+        }
+    }
+    let expected = w64 * h64 * 3u64
+    let avail = if data.len >= pos { data.len - pos } else { 0u64 }
+    if avail < expected {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "vphone ppm",
+            detail: "truncated PPM pixel data: got $avail bytes, expected $expected",
+        }
+    }
+
+    let rgb: Vec<u8> = Vec.with_capacity<u8>(expected)
+    for i in pos..(pos + expected) {
+        rgb.push(data[i])
+    }
+    iosmux.core.RgbFrame {
+        width,
+        height,
+        rgb: move rgb,
+    }
+}

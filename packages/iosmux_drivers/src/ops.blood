@@ -1,0 +1,1799 @@
+namespace iosmux.drivers.ops
+
+// =============================================================================
+// Shared internal helpers
+// =============================================================================
+
+priv fn elapsed_ms_since(start_ns: i64) -> u64 needs { iosmux.sys.Native } {
+    let now = iosmux.sys.now_monotonic_ns()
+    if now <= start_ns {
+        0u64
+    } else {
+        (now - start_ns).to_u64() / 1_000_000u64
+    }
+}
+
+priv fn write_text_file(
+    path: str,
+    content: str,
+) needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail iosmux.core.IosmuxError.Io { msg: "failed to create dir `$parent`: $e" }
+            }
+        }
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(content.len())
+    bytes.push_str(content)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        e => fail iosmux.core.IosmuxError.Io { msg: "failed to write `$path`: $e" }
+    }
+}
+
+priv fn write_rgb_png_file(
+    out_path: str,
+    width: u32,
+    height: u32,
+    rgb: [u8],
+) -> bool needs { std.sys.Fs } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if out_path.is_empty() || w == 0u64 || h == 0u64 || rgb.len < w * h * 3u64 {
+        return false
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(out_path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+    let npx = w * h
+    let rgba = Vec.with_capacity<u8>(npx * 4u64)
+    for i in 0u64..npx {
+        let off = i * 3u64
+        rgba.push(rgb[off])
+        rgba.push(rgb[off + 1u64])
+        rgba.push(rgb[off + 2u64])
+        rgba.push(255u8)
+    }
+    let img = image.Image { w: width, h: height, pixels: move rgba }
+    let png_bytes = try { image.png_encode(img)? } catch { _ => return false }
+    try {
+        std.sys.Fs.write_atomic(out_path, png_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn grab_rgb_frame(
+    mut drv: iosmux.drivers.Driver,
+) -> iosmux.core.RgbFrame needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let fast_opt: Option<iosmux.core.RgbFrame> = try {
+        drv.screenshot_rgb()?
+    } catch {
+        _ => .None
+    }
+    if fast_opt is .Some(frame) {
+        return frame
+    }
+    let pid = iosmux.sys.getpid()
+    let ts = iosmux.sys.now_realtime_ns()
+    let tmp = std.path.join(std.sys.temp_dir(), "iosmux-rgb-$pid-$ts.png")
+    let meta = try {
+        drv.screenshot(tmp)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () }
+            fail e
+        }
+    }
+    let read_path = if meta.path.is_empty() { tmp.clone() } else { meta.path.clone() }
+    let raw = try {
+        std.sys.Fs.read(read_path)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () }
+            fail iosmux.core.IosmuxError.Io { msg: "failed to read screenshot `$read_path`: $e" }
+        }
+    }
+    let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () }
+    let img = try {
+        image.decode(raw, image.Caps.default())?
+    } catch {
+        _ => fail iosmux.core.IosmuxError.Parse {
+            context: "launch screenshot decode",
+            detail: "failed to decode PNG frame at `$read_path`",
+        }
+    }
+    let npx = img.w.to_u64() * img.h.to_u64()
+    if npx == 0u64 || img.pixels.len() < npx * 4u64 {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "screenshot PNG decode",
+            detail: "decoded image has empty pixel buffer",
+        }
+    }
+    let rgb = Vec.with_capacity<u8>(npx * 3u64)
+    for i in 0u64..npx {
+        let base = i * 4u64
+        rgb.push(img.pixels[base])
+        rgb.push(img.pixels[base + 1u64])
+        rgb.push(img.pixels[base + 2u64])
+    }
+    iosmux.core.RgbFrame {
+        width: img.w,
+        height: img.h,
+        rgb: move rgb,
+    }
+}
+
+// =============================================================================
+// 1. Auto-scroll to target (full screen or scoped inside container)
+// =============================================================================
+
+priv fn find_target_in_snapshot(
+    snap: iosmux.core.AxSnapshot,
+    selector_raw: str,
+    container_selector: Option<str>,
+) -> Option<iosmux.core.AxNode> {
+    let target_sel = iosmux.core.selector.Selector.parse(selector_raw)
+    if container_selector is .Some(c_raw) {
+        let trimmed = c_raw.trim()
+        if !trimmed.is_empty() {
+            let scoped = iosmux.core.selector.Selector.Spatial {
+                target: Box.new(target_sel),
+                relation: .Inside,
+                anchor: Box.new(iosmux.core.selector.Selector.parse(trimmed)),
+            }
+            return scoped.find_first(snap)
+        }
+    }
+    target_sel.find_first(snap)
+}
+
+/// Repeatedly scroll in `dir` (up to `max_scrolls` gestures, capped at 30) until a
+/// non-occluded AX element matching `selector` appears (optionally scoped inside `container_selector`).
+pub fn scroll_to_target_inside(
+    mut drv: iosmux.drivers.Driver,
+    selector: str,
+    container_selector: Option<str>,
+    dir: iosmux.core.ScrollDir,
+    max_scrolls: u32,
+) -> iosmux.core.AxNode needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let limit = if max_scrolls > 30u32 { 30u32 } else { max_scrolls }
+    let prev_rev: str = ""
+    let step: u32 = 0u32
+
+    while true {
+        let snap = drv.snapshot_ax()?
+        if find_target_in_snapshot(snap, selector, container_selector.clone()) is .Some(node) {
+            if !node.occluded {
+                return node
+            }
+        }
+        if step >= limit {
+            break
+        }
+        if !prev_rev.is_empty() && prev_rev == snap.rev {
+            // Reached end of scrollable list — UI rev did not change after previous scroll.
+            break
+        }
+        prev_rev = snap.rev.clone()
+
+        let dragged_in_container = false
+        if container_selector is .Some(c_raw) {
+            let ct = c_raw.trim()
+            if !ct.is_empty() {
+                if iosmux.core.selector.Selector.parse(ct).find_first(snap) is .Some(cnode) {
+                    if cnode.frame.w > 20.0f32 && cnode.frame.h > 40.0f32 {
+                        let cx = cnode.frame.x + cnode.frame.w * 0.5f32
+                        let cy = cnode.frame.y + cnode.frame.h * 0.5f32
+                        let dx = cnode.frame.w * 0.30f32
+                        let dy = cnode.frame.h * 0.30f32
+                        let (from_pt, to_pt) = match dir {
+                            .Down => (iosmux.core.TapTarget.Point { x: cx, y: cy + dy }, iosmux.core.TapTarget.Point { x: cx, y: cy - dy }),
+                            .Up => (iosmux.core.TapTarget.Point { x: cx, y: cy - dy }, iosmux.core.TapTarget.Point { x: cx, y: cy + dy }),
+                            .Right => (iosmux.core.TapTarget.Point { x: cx + dx, y: cy }, iosmux.core.TapTarget.Point { x: cx - dx, y: cy }),
+                            .Left => (iosmux.core.TapTarget.Point { x: cx - dx, y: cy }, iosmux.core.TapTarget.Point { x: cx + dx, y: cy }),
+                        }
+                        dragged_in_container = try {
+                            drv.drag(from_pt, to_pt, 0u64, 300u64)?
+                            true
+                        } catch {
+                            _ => false
+                        }
+                    }
+                }
+            }
+        }
+
+        if !dragged_in_container {
+            drv.scroll(dir, 0.55f32)?
+        }
+        let _ = try { drv.wait_still(1u32)? } catch { _ => iosmux.core.SettleResult { moved: false, settled: true, elapsed_ms: 0u64, detail: "" } }
+        step += 1u32
+    }
+
+    fail iosmux.core.IosmuxError.CommandFailed {
+        cmd: "${drv.id()}:scroll_to",
+        stderr: "target `$selector` not found after $step scroll(s) (${dir.as_str()})",
+    }
+}
+
+/// Repeatedly scroll in `dir` until `target` becomes visible and non-occluded in the AX tree.
+pub fn scroll_to_target(
+    mut drv: iosmux.drivers.Driver,
+    target: iosmux.core.TapTarget,
+    max_scrolls: u32,
+    dir: iosmux.core.ScrollDir,
+) -> iosmux.core.AxNode needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match target {
+        .Ref { ref_id } => scroll_to_target_inside(mut drv, ref_id, .None, dir, max_scrolls)?,
+        .Text { query } => scroll_to_target_inside(mut drv, query, .None, dir, max_scrolls)?,
+        .Point { x, y } => {
+            let snap = drv.snapshot_ax()?
+            match snap.node_at_point(x, y) {
+                .Some(n) => n,
+                .None => fail iosmux.core.IosmuxError.CommandFailed {
+                    cmd: "${drv.id()}:scroll_to",
+                    stderr: "no AX node found at point (${iosmux.core.fmt_f64_0(x.to_f64())},${iosmux.core.fmt_f64_0(y.to_f64())})",
+                },
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 2. TaskRouter & driver routing over concrete `Driver` lists
+// =============================================================================
+
+pub struct TaskRouter {
+    pub summaries: Vec<iosmux.core.router.DriverSummary> = [],
+}
+
+pub fn TaskRouter.from_summaries(
+    summaries: Vec<iosmux.core.router.DriverSummary>,
+) -> TaskRouter {
+    TaskRouter { summaries: summaries.clone() }
+}
+
+pub fn TaskRouter.from_drivers(drivers: Vec<iosmux.drivers.Driver>) -> TaskRouter {
+    let summaries: Vec<iosmux.core.router.DriverSummary> = Vec.with_capacity<iosmux.core.router.DriverSummary>(drivers.len())
+    for d in drivers {
+        summaries.push(d.summary())
+    }
+    TaskRouter { summaries: move summaries }
+}
+
+pub fn TaskRouter.route(
+    r: TaskRouter,
+    req: iosmux.core.RouteRequest,
+) -> iosmux.core.RouteDecision fails { iosmux.core.IosmuxError } {
+    iosmux.core.router.route_summaries(req, r.summaries)?
+}
+
+pub fn TaskRouter.route_with_health(
+    r: TaskRouter,
+    req: iosmux.core.RouteRequest,
+    health: Map<str, iosmux.core.HealthReport>,
+) -> iosmux.core.RouteDecision fails { iosmux.core.IosmuxError } {
+    iosmux.core.router.route_summaries_with_health(req, r.summaries, health)?
+}
+
+pub fn TaskRouter.route_with_leases(
+    r: TaskRouter,
+    req: iosmux.core.RouteRequest,
+    active_leases: Vec<iosmux.core.router.RouterLease>,
+    caller_owner: Option<str>,
+) -> iosmux.core.RouteDecision fails { iosmux.core.IosmuxError } {
+    iosmux.core.router.route_summaries_with_leases(req, r.summaries, active_leases, caller_owner)?
+}
+
+pub fn TaskRouter.route_with_health_and_leases(
+    r: TaskRouter,
+    req: iosmux.core.RouteRequest,
+    health: Map<str, iosmux.core.HealthReport>,
+    active_leases: Vec<iosmux.core.router.RouterLease>,
+    caller_owner: Option<str>,
+) -> iosmux.core.RouteDecision fails { iosmux.core.IosmuxError } {
+    iosmux.core.router.route_summaries_with_health_and_leases(req, r.summaries, health, active_leases, caller_owner)?
+}
+
+/// Route `req` against `drivers` (falling back to building drivers from `cfg` if `drivers` is empty).
+pub fn route_drivers(
+    mut drivers: Vec<iosmux.drivers.Driver>,
+    cfg: iosmux.core.IosmuxConfig,
+    req: iosmux.core.RouteRequest,
+) -> iosmux.core.RouteDecision fails { iosmux.core.IosmuxError } {
+    if drivers.is_empty() && !cfg.devices.is_empty() {
+        let built = iosmux.drivers.build_drivers(cfg, false)?
+        for b in move built {
+            drivers.push(move b)
+        }
+    }
+    let router = TaskRouter.from_drivers(drivers)
+    router.route(req)?
+}
+
+/// Route `req` against `drivers` while probing live device health reports and honoring active leases.
+pub fn route_drivers_with_live_health(
+    mut drivers: Vec<iosmux.drivers.Driver>,
+    req: iosmux.core.RouteRequest,
+    active_leases: Vec<iosmux.core.router.RouterLease>,
+    caller_owner: Option<str>,
+) -> iosmux.core.RouteDecision needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let reports = iosmux.drivers.run_doctor_reports(mut drivers)
+    let health_map: Map<str, iosmux.core.HealthReport> = Map.new<str, iosmux.core.HealthReport>()
+    for rep in reports {
+        health_map.insert(rep.device_id.clone(), rep.clone())
+    }
+    let router = TaskRouter.from_drivers(drivers)
+    router.route_with_health_and_leases(req, health_map, active_leases, caller_owner)?
+}
+
+// =============================================================================
+// 3. Declarative flow runner (`run_flow`)
+// =============================================================================
+
+priv fn resolve_flow_tap_target(
+    step: iosmux.core.flow.FlowStep,
+    vars: Map<str, str>,
+) -> iosmux.core.TapTarget fails { iosmux.core.IosmuxError } {
+    if step.x is .Some(x) {
+        if step.y is .Some(y) {
+            return .Point { x, y }
+        }
+    }
+    if step.ref_id is .Some(r) {
+        return .Ref { ref_id: iosmux.core.flow.interpolate_vars(r, vars) }
+    }
+    if step.text is .Some(t) {
+        return .Text { query: iosmux.core.flow.interpolate_vars(t, vars) }
+    }
+    fail iosmux.core.IosmuxError.Parse {
+        context: "flow step `${step.op}`",
+        detail: "expected `text`, `ref_id`, or `x`/`y` coordinates",
+    }
+}
+
+priv fn step_display_name(step: iosmux.core.flow.FlowStep, vars: Map<str, str>) -> str {
+    if step.name is .Some(n) {
+        if !n.trim().is_empty() {
+            return iosmux.core.flow.interpolate_vars(n, vars)
+        }
+    }
+    if step.text is .Some(t) {
+        if step.secret {
+            return "${step.op} [REDACTED]"
+        }
+        let iv = iosmux.core.flow.interpolate_vars(t, vars)
+        return "${step.op} \"$iv\""
+    }
+    if step.ref_id is .Some(r) {
+        let iv = iosmux.core.flow.interpolate_vars(r, vars)
+        return "${step.op} $iv"
+    }
+    if step.bundle_id is .Some(b) {
+        let iv = iosmux.core.flow.interpolate_vars(b, vars)
+        return "${step.op} $iv"
+    }
+    step.op.clone()
+}
+
+priv fn execute_flow_step_once(
+    mut drv: iosmux.drivers.Driver,
+    spec: iosmux.core.flow.FlowSpec,
+    step: iosmux.core.flow.FlowStep,
+    vars: Map<str, str>,
+    artifact_dir: Option<str>,
+    step_index: u64,
+) -> (Option<Vec<f32>>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let op = iosmux.core.ascii_lower(step.op.trim())
+    let tap_point: Option<Vec<f32>> = .None
+    let screen_identity: Option<str> = .None
+
+    match op {
+        "open" => {
+            let raw_bid = match step.bundle_id {
+                .Some(b) => b.clone(),
+                .None => match spec.bundle_id {
+                    .Some(b) => b.clone(),
+                    .None => fail iosmux.core.IosmuxError.Parse {
+                        context: "flow step `open`",
+                        detail: "missing `bundle_id` on step and flow spec",
+                    },
+                },
+            }
+            let bid = iosmux.core.flow.interpolate_vars(raw_bid, vars)
+            drv.open(bid)?
+        }
+        "terminate" => {
+            let raw_bid = match step.bundle_id {
+                .Some(b) => b.clone(),
+                .None => match spec.bundle_id {
+                    .Some(b) => b.clone(),
+                    .None => fail iosmux.core.IosmuxError.Parse {
+                        context: "flow step `terminate`",
+                        detail: "missing `bundle_id` on step and flow spec",
+                    },
+                },
+            }
+            let bid = iosmux.core.flow.interpolate_vars(raw_bid, vars)
+            drv.terminate(bid)?
+        }
+        "tap" => {
+            if step.x is .Some(x) {
+                if step.y is .Some(y) {
+                    drv.tap(x, y)?
+                    tap_point = .Some([x, y])
+                    return (tap_point, screen_identity)
+                }
+            }
+            if step.inside is .Some(c_raw) {
+                let container = iosmux.core.flow.interpolate_vars(c_raw, vars)
+                let query = match step.text {
+                    .Some(t) => iosmux.core.flow.interpolate_vars(t, vars),
+                    .None => match step.ref_id {
+                        .Some(r) => iosmux.core.flow.interpolate_vars(r, vars),
+                        .None => fail iosmux.core.IosmuxError.Parse {
+                            context: "flow step `tap`",
+                            detail: "`inside` requires `text` or `ref_id`",
+                        },
+                    },
+                }
+                let snap = drv.snapshot_ax()?
+                screen_identity = .Some(snap.screen_identity.clone())
+                let .Some(node) = find_target_in_snapshot(snap, query, .Some(container.clone())) else {
+                    fail iosmux.core.IosmuxError.CommandFailed {
+                        cmd: "${drv.id()}:tap",
+                        stderr: "target `$query` not found inside `$container`",
+                    }
+                }
+                if node.occluded {
+                    fail iosmux.core.IosmuxError.CommandFailed {
+                        cmd: "${drv.id()}:tap",
+                        stderr: "target `$query` inside `$container` is occluded",
+                    }
+                }
+                let pt = node.tap_point()
+                drv.tap(pt.0, pt.1)?
+                tap_point = .Some([pt.0, pt.1])
+            } else {
+                let target = resolve_flow_tap_target(step, vars)?
+                // Best-effort resolve tap coordinates for trace visualization without altering driver state
+                // only when artifacts are requested.
+                if artifact_dir is .Some(_) {
+                    let snap_opt: Option<iosmux.core.AxSnapshot> = try {
+                        .Some(drv.snapshot_ax()?)
+                    } catch {
+                        _ => .None
+                    }
+                    if snap_opt is .Some(s) {
+                        screen_identity = .Some(s.screen_identity.clone())
+                        if s.resolve_target(target.clone()) is .Some(n) {
+                            let pt = n.tap_point()
+                            tap_point = .Some([pt.0, pt.1])
+                        }
+                    }
+                }
+                drv.tap_target(target)?
+            }
+        }
+        "long_press" => {
+            let target = resolve_flow_tap_target(step, vars)?
+            let dur = match step.duration_ms { .Some(d) => d, .None => 800u64 }
+            drv.long_press(target, dur)?
+        }
+        "type" => {
+            let .Some(raw_t) = step.text else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `type`",
+                    detail: "missing `text` field",
+                }
+            }
+            let txt = iosmux.core.flow.interpolate_vars(raw_t, vars)
+            drv.type_text(txt, step.secret)?
+        }
+        "fill" => {
+            let pairs: Vec<(str, str)> = []
+            for kv in step.fields.entries() {
+                let k = iosmux.core.flow.interpolate_vars(kv.0, vars)
+                let v = iosmux.core.flow.interpolate_vars(kv.1, vars)
+                pairs.push((k, v))
+            }
+            if pairs.is_empty() {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `fill`",
+                    detail: "missing non-empty `fields` table",
+                }
+            }
+            drv.fill_form(pairs, step.submit)?
+        }
+        "key" => {
+            let .Some(raw_k) = step.key else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `key`",
+                    detail: "missing `key` field",
+                }
+            }
+            let k = iosmux.core.flow.interpolate_vars(raw_k, vars)
+            drv.press_key(iosmux.core.KeyAction.parse(k))?
+        }
+        "scroll" => {
+            let dir = match step.direction {
+                .Some(d) => match iosmux.core.ScrollDir.parse_str(d) {
+                    .Some(v) => v,
+                    .None => fail iosmux.core.IosmuxError.Parse {
+                        context: "flow step `scroll`",
+                        detail: "invalid scroll direction `$d`",
+                    },
+                },
+                .None => iosmux.core.ScrollDir.Down,
+            }
+            let ratio = match step.ratio { .Some(r) => r, .None => 0.55f32 }
+            drv.scroll(dir, ratio)?
+        }
+        "scroll_to" => {
+            let raw_q = match step.text {
+                .Some(t) => t.clone(),
+                .None => match step.ref_id {
+                    .Some(r) => r.clone(),
+                    .None => fail iosmux.core.IosmuxError.Parse {
+                        context: "flow step `scroll_to`",
+                        detail: "missing `text` or `ref_id`",
+                    },
+                },
+            }
+            let query = iosmux.core.flow.interpolate_vars(raw_q, vars)
+            let inside_opt: Option<str> = match step.inside {
+                .Some(c) => .Some(iosmux.core.flow.interpolate_vars(c, vars)),
+                .None => .None,
+            }
+            let dir = match step.direction {
+                .Some(d) => match iosmux.core.ScrollDir.parse_str(d) {
+                    .Some(v) => v,
+                    .None => iosmux.core.ScrollDir.Down,
+                },
+                .None => iosmux.core.ScrollDir.Down,
+            }
+            let max_s = match step.timeout_secs { .Some(m) => m, .None => 8u32 }
+            let node = scroll_to_target_inside(mut drv, query, inside_opt, dir, max_s)?
+            let pt = node.tap_point()
+            tap_point = .Some([pt.0, pt.1])
+        }
+        "open_url" => {
+            let .Some(raw_u) = step.url else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `open_url`",
+                    detail: "missing `url` field",
+                }
+            }
+            let u = iosmux.core.flow.interpolate_vars(raw_u, vars)
+            drv.open_url(u)?
+        }
+        "wait_still" => {
+            let t = match step.timeout_secs { .Some(v) => v, .None => 10u32 }
+            let _ = drv.wait_still(t)?
+        }
+        "wait_for" => {
+            let .Some(raw_q) = step.text else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `wait_for`",
+                    detail: "missing `text` field",
+                }
+            }
+            let query = iosmux.core.flow.interpolate_vars(raw_q, vars)
+            let timeout_s = match step.timeout_secs { .Some(v) => v.to_u64(), .None => 15u64 }
+            let budget_ms = if timeout_s == 0u64 { 1000u64 } else { timeout_s * 1000u64 }
+            let start = iosmux.sys.now_monotonic_ns()
+            let satisfied = false
+            while true {
+                let snap = drv.snapshot_ax()?
+                screen_identity = .Some(snap.screen_identity.clone())
+                let matched = iosmux.core.flow.snapshot_matches_query(snap, query)
+                if (step.gone && !matched) || (!step.gone && matched) {
+                    satisfied = true
+                    break
+                }
+                let el = elapsed_ms_since(start)
+                if el >= budget_ms {
+                    break
+                }
+                let rem = budget_ms - el
+                let pause = if rem < 200u64 { rem } else { 200u64 }
+                iosmux.sys.sleep_ms(pause)
+            }
+            if !satisfied {
+                fail iosmux.core.IosmuxError.Timeout {
+                    cmd: "wait_for($query, gone=${step.gone})",
+                    timeout_secs: timeout_s,
+                }
+            }
+        }
+        "assert" => {
+            let snap = drv.snapshot_ax()?
+            screen_identity = .Some(snap.screen_identity.clone())
+            for raw_c in step.contains {
+                let c = iosmux.core.flow.interpolate_vars(raw_c, vars)
+                if !iosmux.core.flow.snapshot_matches_query(snap, c) {
+                    fail iosmux.core.IosmuxError.CommandFailed {
+                        cmd: "${drv.id()}:assert",
+                        stderr: "expected screen to contain `$c` (screen_id=`${snap.screen_identity}`)",
+                    }
+                }
+            }
+            for raw_nc in step.not_contains {
+                let nc = iosmux.core.flow.interpolate_vars(raw_nc, vars)
+                if iosmux.core.flow.snapshot_matches_query(snap, nc) {
+                    fail iosmux.core.IosmuxError.CommandFailed {
+                        cmd: "${drv.id()}:assert",
+                        stderr: "expected screen NOT to contain `$nc` (screen_id=`${snap.screen_identity}`)",
+                    }
+                }
+            }
+        }
+        "appearance" => {
+            let raw_m = match step.mode { .Some(m) => m.clone(), .None => "light" }
+            let .Some(mode) = iosmux.core.Appearance.parse_str(iosmux.core.flow.interpolate_vars(raw_m, vars)) else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `appearance`",
+                    detail: "invalid appearance mode `$raw_m`",
+                }
+            }
+            drv.set_appearance(mode)?
+        }
+        "content_size" => {
+            let raw_s = match step.size { .Some(s) => s.clone(), .None => "large" }
+            let .Some(sz) = iosmux.core.DynamicTypeSize.parse_str(iosmux.core.flow.interpolate_vars(raw_s, vars)) else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `content_size`",
+                    detail: "invalid Dynamic Type size `$raw_s`",
+                }
+            }
+            drv.set_content_size(sz)?
+        }
+        "rotate" => {
+            let raw_o = match step.orientation { .Some(o) => o.clone(), .None => "portrait" }
+            let .Some(ori) = iosmux.core.DeviceOrientation.parse_str(iosmux.core.flow.interpolate_vars(raw_o, vars)) else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `rotate`",
+                    detail: "invalid orientation `$raw_o`",
+                }
+            }
+            drv.set_orientation(ori)?
+        }
+        "hardware" => {
+            let raw_h = match step.hardware { .Some(h) => h.clone(), .None => "" }
+            let .Some(hw) = iosmux.core.HardwareAction.parse_str(iosmux.core.flow.interpolate_vars(raw_h, vars)) else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `hardware`",
+                    detail: "invalid hardware action `$raw_h`",
+                }
+            }
+            drv.hardware_action(hw)?
+        }
+        "status_bar" => {
+            let time_opt: Option<str> = match step.text {
+                .Some(t) => .Some(iosmux.core.flow.interpolate_vars(t, vars)),
+                .None => .None,
+            }
+            drv.set_status_bar(iosmux.core.StatusBarSpec {
+                clear: step.clear,
+                time: time_opt,
+            })?
+        }
+        "location" => {
+            let loc: iosmux.core.LocationSpec = if step.clear {
+                .Clear
+            } else if step.lat is .Some(lat) {
+                match step.lon {
+                    .Some(lon) => .Point { lat, lon },
+                    .None => fail iosmux.core.IosmuxError.Parse {
+                        context: "flow step `location`",
+                        detail: "missing `lon` field",
+                    },
+                }
+            } else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `location`",
+                    detail: "expected `clear = true` or `lat` + `lon`",
+                }
+            }
+            drv.set_location(loc)?
+        }
+        "privacy" => {
+            let raw_a = match step.action { .Some(a) => a.clone(), .None => "grant" }
+            let .Some(act) = iosmux.core.PrivacyAction.parse_str(raw_a) else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `privacy`",
+                    detail: "invalid privacy action `$raw_a`",
+                }
+            }
+            let .Some(svc) = step.service else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `privacy`",
+                    detail: "missing `service` field",
+                }
+            }
+            let bid: Option<str> = match step.bundle_id {
+                .Some(b) => .Some(iosmux.core.flow.interpolate_vars(b, vars)),
+                .None => match spec.bundle_id {
+                    .Some(b) => .Some(iosmux.core.flow.interpolate_vars(b, vars)),
+                    .None => .None,
+                },
+            }
+            drv.privacy(act, iosmux.core.flow.interpolate_vars(svc, vars), bid)?
+        }
+        "biometric" => {
+            let raw_a = match step.action { .Some(a) => a.clone(), .None => "match" }
+            let .Some(act) = iosmux.core.BiometricAction.parse_str(raw_a) else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `biometric`",
+                    detail: "invalid biometric action `$raw_a`",
+                }
+            }
+            let raw_k = match step.kind { .Some(k) => k.clone(), .None => "face" }
+            let .Some(kind) = iosmux.core.BiometricKind.parse_str(raw_k) else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `biometric`",
+                    detail: "invalid biometric kind `$raw_k`",
+                }
+            }
+            drv.biometric(act, kind)?
+        }
+        "push" => {
+            let raw_bid = match step.bundle_id {
+                .Some(b) => b.clone(),
+                .None => match spec.bundle_id {
+                    .Some(b) => b.clone(),
+                    .None => fail iosmux.core.IosmuxError.Parse {
+                        context: "flow step `push`",
+                        detail: "missing `bundle_id`",
+                    },
+                },
+            }
+            let bid = iosmux.core.flow.interpolate_vars(raw_bid, vars)
+            let payload = match step.payload {
+                .Some(p) => p.clone(),
+                .None => iosmux.core.json_obj([]),
+            }
+            drv.push_notification(bid, payload)?
+        }
+        "clipboard_set" => {
+            let .Some(raw_t) = step.text else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `clipboard_set`",
+                    detail: "missing `text` field",
+                }
+            }
+            drv.clipboard_set(iosmux.core.flow.interpolate_vars(raw_t, vars))?
+        }
+        "screenshot" => {
+            let out = match step.out_path {
+                .Some(p) => iosmux.core.flow.interpolate_vars(p, vars),
+                .None => match artifact_dir {
+                    .Some(dir) => std.path.join(dir, "step-$step_index-shot.png"),
+                    .None => std.path.join(std.sys.temp_dir(), "iosmux-flow-step-$step_index.png"),
+                },
+            }
+            let _ = drv.screenshot(out)?
+        }
+        "audit" => {
+            let rep = drv.ax_audit(false)?
+            screen_identity = .Some(rep.screen_identity.clone())
+            let max_errs = match step.max_errors { .Some(m) => m, .None => 0u64 }
+            if rep.error_count > max_errs {
+                fail iosmux.core.IosmuxError.CommandFailed {
+                    cmd: "${drv.id()}:audit",
+                    stderr: "accessibility audit found ${rep.error_count} error(s) (max allowed: $max_errs)",
+                }
+            }
+        }
+        "edge_swipe" => {
+            let raw_e = match step.direction {
+                .Some(d) => d.clone(),
+                .None => match step.action { .Some(a) => a.clone(), .None => "" },
+            }
+            let .Some(edge) = iosmux.core.EdgeSwipeKind.parse_str(iosmux.core.flow.interpolate_vars(raw_e, vars)) else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `edge_swipe`",
+                    detail: "invalid edge swipe `$raw_e`",
+                }
+            }
+            drv.edge_swipe(edge)?
+        }
+        "condition" => {
+            let raw_c = match step.mode {
+                .Some(m) => m.clone(),
+                .None => match step.action { .Some(a) => a.clone(), .None => "" },
+            }
+            let .Some(cond) = iosmux.core.DeviceCondition.parse_str(iosmux.core.flow.interpolate_vars(raw_c, vars)) else {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `condition`",
+                    detail: "invalid device condition `$raw_c`",
+                }
+            }
+            drv.set_condition(cond)?
+        }
+        "key_combo" => {
+            let keys: Vec<str> = []
+            if step.key is .Some(raw_k) {
+                let interp = iosmux.core.flow.interpolate_vars(raw_k, vars)
+                for part in interp.split("+") {
+                    let t = part.trim()
+                    if !t.is_empty() { keys.push(t) }
+                }
+            } else {
+                for raw_c in step.contains {
+                    let t = iosmux.core.flow.interpolate_vars(raw_c, vars).trim()
+                    if !t.is_empty() { keys.push(t) }
+                }
+            }
+            if keys.is_empty() {
+                fail iosmux.core.IosmuxError.Parse {
+                    context: "flow step `key_combo`",
+                    detail: "missing `key` (e.g. `cmd+c`) or `contains` key list",
+                }
+            }
+            drv.key_combo(keys)?
+        }
+        "sleep" => {
+            let ms = match step.duration_ms { .Some(d) => d, .None => 500u64 }
+            if ms > 0u64 {
+                iosmux.sys.sleep_ms(ms)
+            }
+        }
+        _ => fail iosmux.core.IosmuxError.Parse {
+            context: "flow step",
+            detail: "unsupported flow op `${step.op}`",
+        },
+    }
+
+    (tap_point, screen_identity)
+}
+
+/// Execute a declarative `FlowSpec` against `drv` with variable interpolation, retries,
+/// conditional `if_visible`, `repeat`/`until_visible`, and optional HTML/JSON trace artifacts.
+pub fn run_flow(
+    mut drv: iosmux.drivers.Driver,
+    spec: iosmux.core.flow.FlowSpec,
+    vars: Map<str, str>,
+    artifact_dir: Option<str>,
+) -> iosmux.core.flow.FlowRunReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let run_start = iosmux.sys.now_monotonic_ns()
+    let effective_vars = iosmux.core.flow.build_effective_vars(spec, vars)
+
+    if artifact_dir is .Some(dir) {
+        if !dir.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+
+    let results: Vec<iosmux.core.flow.FlowStepResult> = Vec.with_capacity<iosmux.core.flow.FlowStepResult>(spec.steps.len())
+    let passed_steps: u64 = 0u64
+    let failed_steps: u64 = 0u64
+    let overall_passed = true
+    let point_width = iosmux.core.flow.DEFAULT_POINT_WIDTH
+    let point_height = iosmux.core.flow.DEFAULT_POINT_HEIGHT
+
+    for idx in 0u64..spec.steps.len() {
+        let step = spec.steps[idx]
+        let step_num = idx + 1u64
+        let step_start = iosmux.sys.now_monotonic_ns()
+        let name = step_display_name(step, effective_vars)
+
+        // Optional `if_visible` guard: skip step if query is not currently visible.
+        if step.if_visible is .Some(raw_cond) {
+            let cond = iosmux.core.flow.interpolate_vars(raw_cond, effective_vars)
+            let snap_opt: Option<iosmux.core.AxSnapshot> = try {
+                .Some(drv.snapshot_ax()?)
+            } catch {
+                _ => .None
+            }
+            let visible = match snap_opt {
+                .Some(s) => {
+                    if s.point_width > 1.0f32 { point_width = s.point_width }
+                    if s.point_height > 1.0f32 { point_height = s.point_height }
+                    iosmux.core.flow.snapshot_matches_query(s, cond)
+                }
+                .None => false,
+            }
+            if !visible {
+                passed_steps += 1u64
+                results.push(iosmux.core.flow.FlowStepResult {
+                    index: step_num,
+                    name,
+                    op: step.op.clone(),
+                    passed: true,
+                    skipped: true,
+                    attempts: 0u64,
+                    elapsed_ms: elapsed_ms_since(step_start),
+                })
+                continue
+            }
+        }
+
+        let before_shot: Option<str> = match artifact_dir {
+            .Some(dir) => {
+                if !dir.is_empty() {
+                    let p = std.path.join(dir, "step-$step_num-before.png")
+                    let ok = try { let _ = drv.screenshot(p)?; true } catch { _ => false }
+                    if ok { .Some(p) } else { .None }
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+
+        let max_iters: u64 = match step.repeat {
+            .Some(n) => if n < 1u64 { 1u64 } else { n },
+            .None => 1u64,
+        }
+        let max_attempts: u64 = step.retries + 1u64
+        let total_attempts: u64 = 0u64
+        let step_passed = true
+        let last_err: Option<str> = .None
+        let last_tap_pt: Option<Vec<f32>> = .None
+        let last_sid: Option<str> = .None
+
+        for _iter in 0u64..max_iters {
+            // Optional `until_visible` early exit before executing iteration.
+            if step.until_visible is .Some(raw_until) {
+                let ucond = iosmux.core.flow.interpolate_vars(raw_until, effective_vars)
+                let snap_opt: Option<iosmux.core.AxSnapshot> = try {
+                    .Some(drv.snapshot_ax()?)
+                } catch {
+                    _ => .None
+                }
+                if snap_opt is .Some(s) {
+                    last_sid = .Some(s.screen_identity.clone())
+                    if iosmux.core.flow.snapshot_matches_query(s, ucond) {
+                        break
+                    }
+                }
+            }
+
+            let iter_ok = false
+            for attempt in 1u64..(max_attempts + 1u64) {
+                total_attempts += 1u64
+                let err_opt: Option<str> = .None
+                let out_opt: Option<(Option<Vec<f32>>, Option<str>)> = try {
+                    .Some(execute_flow_step_once(
+                        mut drv,
+                        spec,
+                        step,
+                        effective_vars,
+                        artifact_dir.clone(),
+                        step_num,
+                    )?)
+                } catch {
+                    e => {
+                        err_opt = .Some(e.to_string())
+                        .None
+                    }
+                }
+                if out_opt is .Some(meta_pair) {
+                    if meta_pair.0 is .Some(pt) { last_tap_pt = .Some(pt) }
+                    if meta_pair.1 is .Some(sid) { last_sid = .Some(sid) }
+                    iter_ok = true
+                    last_err = .None
+                    break
+                }
+                last_err = err_opt
+                if attempt < max_attempts && step.retry_delay_ms > 0u64 {
+                    iosmux.sys.sleep_ms(step.retry_delay_ms)
+                }
+            }
+
+            if !iter_ok {
+                step_passed = false
+                break
+            }
+        }
+
+        let after_shot: Option<str> = match artifact_dir {
+            .Some(dir) => {
+                if !dir.is_empty() {
+                    let p = std.path.join(dir, "step-$step_num-after.png")
+                    let ok = try { let _ = drv.screenshot(p)?; true } catch { _ => false }
+                    if ok { .Some(p) } else { .None }
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+
+        let failure_shot: Option<str> = if !step_passed {
+            match artifact_dir {
+                .Some(dir) => {
+                    if !dir.is_empty() {
+                        let p = std.path.join(dir, "step-$step_num-failure.png")
+                        let ok = try { let _ = drv.screenshot(p)?; true } catch { _ => false }
+                        if ok { .Some(p) } else { after_shot.clone() }
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+
+        if step_passed {
+            passed_steps += 1u64
+        } else {
+            failed_steps += 1u64
+            overall_passed = false
+        }
+
+        results.push(iosmux.core.flow.FlowStepResult {
+            index: step_num,
+            name,
+            op: step.op.clone(),
+            passed: step_passed,
+            skipped: false,
+            attempts: total_attempts,
+            elapsed_ms: elapsed_ms_since(step_start),
+            error: last_err,
+            failure_screenshot: failure_shot,
+            before_screenshot: before_shot,
+            after_screenshot: after_shot,
+            tap_point: last_tap_pt,
+            screen_identity: last_sid,
+        })
+
+        if !step_passed && !step.continue_on_error {
+            break
+        }
+    }
+
+    let report = iosmux.core.flow.FlowRunReport {
+        flow_name: spec.name.clone(),
+        device_id: drv.id(),
+        passed: overall_passed,
+        total_steps: spec.steps.len(),
+        passed_steps,
+        failed_steps,
+        elapsed_ms: elapsed_ms_since(run_start),
+        point_width,
+        point_height,
+        steps: move results,
+    }
+
+    if artifact_dir is .Some(dir) {
+        if !dir.is_empty() {
+            let json_path = std.path.join(dir, "flow-trace.json")
+            let _ = try { write_text_file(json_path, std.json.encode_pretty(report))? } catch { _ => () }
+            let html_path = std.path.join(dir, "flow-trace.html")
+            let html = iosmux.core.report.render_flow_trace_html(report)
+            let _ = try { write_text_file(html_path, html)? } catch { _ => () }
+        }
+    }
+
+    report
+}
+
+// =============================================================================
+// 4. Autonomous exploratory app crawler (`crawl_app`)
+// =============================================================================
+
+priv fn find_matching_screen_idx(
+    screens: Vec<iosmux.core.crawler.CrawledScreen>,
+    hashes: Vec<u64>,
+    screen_identity: str,
+    rev: str,
+    dhash: u64,
+    has_rgb: bool,
+    dup_threshold: u32,
+) -> Option<u64> {
+    for i in 0u64..screens.len() {
+        if !rev.is_empty() && screens[i].rev == rev {
+            return .Some(i)
+        }
+        if !screen_identity.is_empty()
+            && screens[i].screen_identity == screen_identity
+            && has_rgb
+            && iosmux.core.vision.hamming_distance(hashes[i], dhash) <= dup_threshold
+        {
+            return .Some(i)
+        }
+        if !has_rgb && !screen_identity.is_empty() && screens[i].screen_identity == screen_identity {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_back_node(snap: iosmux.core.AxSnapshot) -> Option<iosmux.core.AxNode> {
+    for n in snap.nodes {
+        if n.clickable && !n.occluded && iosmux.core.crawler.is_back_label(n.label) {
+            return .Some(n.clone())
+        }
+    }
+    .None
+}
+
+/// Autonomous exploratory app crawler with screen deduplication, OS alert dismissal,
+/// unexpected-exit recovery, accessibility & contrast auditing, SoM overlays, and Mermaid graph output.
+pub fn crawl_app(
+    mut drv: iosmux.drivers.Driver,
+    opts: iosmux.core.crawler.CrawlOptions,
+) -> iosmux.core.crawler.CrawlReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    if !opts.out_dir.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(opts.out_dir)? } catch { std.sys.IoError { .. } => () }
+    }
+    if !opts.bundle_id.is_empty() {
+        drv.open(opts.bundle_id)?
+        let _ = try { drv.wait_still(opts.settle_secs)? } catch { _ => iosmux.core.SettleResult { moved: false, settled: true, elapsed_ms: 0u64, detail: "" } }
+    }
+
+    let screens: Vec<iosmux.core.crawler.CrawledScreen> = []
+    let screen_hashes: Vec<u64> = []
+    let transitions: Vec<iosmux.core.crawler.CrawlTransition> = []
+    let tried: Map<str, bool> = Map.new<str, bool>()
+
+    let steps_executed: u64 = 0u64
+    let total_a11y_errors: u64 = 0u64
+    let total_a11y_warnings: u64 = 0u64
+    let total_contrast_failures: u64 = 0u64
+    let blank_or_spinner_screens: u64 = 0u64
+    let unexpected_exits: u64 = 0u64
+    let alerts_dismissed: u64 = 0u64
+
+    let max_iter = opts.max_steps + 6u64
+    let iter: u64 = 0u64
+
+    while steps_executed < opts.max_steps && iter < max_iter {
+        iter += 1u64
+        let snap = drv.snapshot_ax()?
+
+        // 1. Dismiss non-blocking OS permission/system alerts automatically.
+        if iosmux.core.crawler.find_os_alert_dismiss_target(snap) is .Some(alert_btn) {
+            let _ = try { drv.tap_target(.Text { query: alert_btn })? } catch { _ => () }
+            alerts_dismissed += 1u64
+            let _ = try { drv.wait_still(opts.settle_secs)? } catch { _ => iosmux.core.SettleResult { moved: false, settled: true, elapsed_ms: 0u64, detail: "" } }
+            continue
+        }
+
+        // 2. Recover from unexpected exit out of target bundle.
+        if !opts.bundle_id.is_empty() {
+            if snap.front_bundle_id is .Some(front) {
+                if !iosmux.core.eq_ignore_ascii_case(front, opts.bundle_id)
+                    && !iosmux.core.eq_ignore_ascii_case(front, "com.apple.springboard")
+                {
+                    unexpected_exits += 1u64
+                    let _ = try { drv.open(opts.bundle_id)? } catch { _ => () }
+                    let _ = try { drv.wait_still(opts.settle_secs)? } catch { _ => iosmux.core.SettleResult { moved: false, settled: true, elapsed_ms: 0u64, detail: "" } }
+                    continue
+                }
+            }
+        }
+
+        // 3. Capture RGB frame (best-effort) for perceptual dHash, health & contrast checks.
+        let rgb_opt: Option<iosmux.core.RgbFrame> = try {
+            .Some(grab_rgb_frame(mut drv)?)
+        } catch {
+            _ => .None
+        }
+        let has_rgb = rgb_opt is .Some(_)
+        let dhash: u64 = match rgb_opt {
+            .Some(f) => iosmux.core.vision.dhash64(f.width, f.height, f.rgb, true),
+            .None => 0u64,
+        }
+
+        let current_screen_id: str = match find_matching_screen_idx(
+            screens,
+            screen_hashes,
+            snap.screen_identity,
+            snap.rev,
+            dhash,
+            has_rgb,
+            opts.dhash_dup_threshold,
+        ) {
+            .Some(idx) => screens[idx].screen_id.clone(),
+            .None => {
+                if screens.len() >= opts.max_screens {
+                    break
+                }
+                let s_num = screens.len() + 1u64
+                let sid = "S$s_num"
+                let audit = iosmux.core.audit.audit_ax_snapshot(snap)
+                let health = match rgb_opt {
+                    .Some(f) => iosmux.core.vision.analyze_screen_health(f.width, f.height, f.rgb),
+                    .None => iosmux.core.vision.ScreenHealthHeuristic {
+                        body_luma_std: 0.0,
+                        outer_luma_std: 0.0,
+                        center_luma_std: 0.0,
+                        likely_blank: false,
+                        likely_loading_spinner: false,
+                        dhash_hex: iosmux.core.vision.format_dhash(0u64),
+                    },
+                }
+                let contrast_findings: Vec<iosmux.core.vision.ContrastFinding> = if opts.check_contrast {
+                    match rgb_opt {
+                        .Some(f) => iosmux.core.vision.estimate_ax_contrast(f.width, f.height, f.rgb, snap, 4.5),
+                        .None => [],
+                    }
+                } else {
+                    []
+                }
+
+                let raw_png: str = ""
+                let som_png: Option<str> = .None
+                if !opts.out_dir.is_empty() {
+                    let raw_path = std.path.join(opts.out_dir, "$sid-raw.png")
+                    let wrote_raw = match rgb_opt {
+                        .Some(f) => write_rgb_png_file(raw_path, f.width, f.height, f.rgb),
+                        .None => try { let _ = drv.screenshot(raw_path)?; true } catch { _ => false },
+                    }
+                    if wrote_raw {
+                        raw_png = raw_path
+                    }
+                    if opts.save_som {
+                        if rgb_opt is .Some(f) {
+                            let som_buf = f.rgb.clone()
+                            iosmux.core.som.render_som_overlay(f.width, f.height, mut som_buf, snap, true)
+                            let som_path = std.path.join(opts.out_dir, "$sid-som.png")
+                            if write_rgb_png_file(som_path, f.width, f.height, som_buf) {
+                                som_png = .Some(som_path)
+                            }
+                        }
+                    }
+                }
+
+                total_a11y_errors += audit.error_count
+                total_a11y_warnings += audit.warning_count
+                total_contrast_failures += contrast_findings.len()
+                if health.likely_blank || health.likely_loading_spinner {
+                    blank_or_spinner_screens += 1u64
+                }
+
+                screens.push(iosmux.core.crawler.CrawledScreen {
+                    screen_id: sid.clone(),
+                    screen_identity: snap.screen_identity.clone(),
+                    rev: snap.rev.clone(),
+                    dhash_hex: iosmux.core.vision.format_dhash(dhash),
+                    front_bundle_id: snap.front_bundle_id.clone(),
+                    raw_png,
+                    som_png,
+                    interactive_nodes: audit.interactive_nodes,
+                    a11y_errors: audit.error_count,
+                    a11y_warnings: audit.warning_count,
+                    contrast_failures: contrast_findings.len(),
+                    health,
+                    audit,
+                    contrast_findings: move contrast_findings,
+                })
+                screen_hashes.push(dhash)
+                sid
+            }
+        }
+
+        // 4. Pick next unexplored clickable candidate on current screen, or backtrack.
+        let step_t0 = iosmux.sys.now_monotonic_ns()
+        if iosmux.core.crawler.pick_next_crawl_candidate(snap, current_screen_id, tried, opts.allow_destructive) is .Some(cand) {
+            let node = cand.1
+            let action_key = cand.2
+            tried.insert(iosmux.core.crawler.crawl_tried_key(current_screen_id, action_key), true)
+            steps_executed += 1u64
+
+            let pt = node.tap_point()
+            let tap_ok = try {
+                drv.tap(pt.0, pt.1)?
+                true
+            } catch {
+                _ => false
+            }
+            let _ = try { drv.wait_still(opts.settle_secs)? } catch { _ => iosmux.core.SettleResult { moved: false, settled: true, elapsed_ms: 0u64, detail: "" } }
+
+            let next_snap_opt: Option<iosmux.core.AxSnapshot> = try {
+                .Some(drv.snapshot_ax()?)
+            } catch {
+                _ => .None
+            }
+            let to_screen = match next_snap_opt {
+                .Some(ns) => match find_matching_screen_idx(
+                    screens,
+                    screen_hashes,
+                    ns.screen_identity,
+                    ns.rev,
+                    0u64,
+                    false,
+                    opts.dhash_dup_threshold,
+                ) {
+                    .Some(i) => screens[i].screen_id.clone(),
+                    .None => {
+                        let next_n = screens.len() + 1u64
+                        "S$next_n"
+                    }
+                },
+                .None => current_screen_id.clone(),
+            }
+            let status = if !tap_ok {
+                "error"
+            } else if to_screen == current_screen_id {
+                "same_screen"
+            } else {
+                "navigated"
+            }
+            transitions.push(iosmux.core.crawler.CrawlTransition {
+                step: steps_executed,
+                from_screen: current_screen_id.clone(),
+                action: "tap",
+                target_label: node.label.clone(),
+                to_screen,
+                elapsed_ms: elapsed_ms_since(step_t0),
+                status,
+            })
+        } else {
+            // All candidates on this screen explored: try a back button, else stop crawling.
+            let back_key = iosmux.core.crawler.crawl_tried_key(current_screen_id, "__back__")
+            if tried.contains(back_key) {
+                break
+            }
+            tried.insert(back_key, true)
+            let back_node_opt = find_back_node(snap)
+            if back_node_opt is .Some(bn) {
+                steps_executed += 1u64
+                let pt = bn.tap_point()
+                let ok = try { drv.tap(pt.0, pt.1)?; true } catch { _ => false }
+                let _ = try { drv.wait_still(opts.settle_secs)? } catch { _ => iosmux.core.SettleResult { moved: false, settled: true, elapsed_ms: 0u64, detail: "" } }
+                transitions.push(iosmux.core.crawler.CrawlTransition {
+                    step: steps_executed,
+                    from_screen: current_screen_id.clone(),
+                    action: "back",
+                    target_label: bn.label.clone(),
+                    to_screen: "",
+                    elapsed_ms: elapsed_ms_since(step_t0),
+                    status: if ok { "backtracked" } else { "error" },
+                })
+            } else {
+                break
+            }
+        }
+    }
+
+    let mermaid_graph = iosmux.core.crawler.render_mermaid_graph(screens, transitions)
+    let report = iosmux.core.crawler.CrawlReport {
+        device_id: drv.id(),
+        bundle_id: opts.bundle_id.clone(),
+        elapsed_ms: elapsed_ms_since(start_ns),
+        steps_executed,
+        unique_screens: screens.len(),
+        total_a11y_errors,
+        total_a11y_warnings,
+        total_contrast_failures,
+        blank_or_spinner_screens,
+        unexpected_exits,
+        alerts_dismissed,
+        screens: move screens,
+        transitions: move transitions,
+        mermaid_graph,
+    }
+
+    if !opts.out_dir.is_empty() {
+        let mmd_path = std.path.join(opts.out_dir, "crawl-graph.mmd")
+        let _ = try { write_text_file(mmd_path, report.mermaid_graph)? } catch { _ => () }
+        let json_path = std.path.join(opts.out_dir, "crawl-report.json")
+        let _ = try { write_text_file(json_path, std.json.encode_pretty(report))? } catch { _ => () }
+    }
+
+    report
+}
+
+// =============================================================================
+// 5. Delta-debugging flow shrinker on a live/mock driver (`shrink_flow_on_driver`)
+// =============================================================================
+
+priv fn shrink_indices_key(xs: Vec<u64>) -> str {
+    let out: str = ""
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push(",") }
+        std.text.push_u64(mut out, xs[i])
+    }
+    out
+}
+
+priv fn clone_u64_list(xs: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(xs.len())
+    for x in xs { out.push(x) }
+    out
+}
+
+priv fn build_candidate_flow(
+    spec: iosmux.core.flow.FlowSpec,
+    prefix_len: u64,
+    tail_rel: Vec<u64>,
+) -> iosmux.core.flow.FlowSpec {
+    let steps: Vec<iosmux.core.flow.FlowStep> = Vec.with_capacity<iosmux.core.flow.FlowStep>(prefix_len + tail_rel.len())
+    for i in 0u64..prefix_len {
+        steps.push(spec.steps[i].clone())
+    }
+    for rel in tail_rel {
+        steps.push(spec.steps[prefix_len + rel].clone())
+    }
+    let vars_copy: Map<str, str> = Map.new<str, str>()
+    for kv in spec.vars.entries() {
+        vars_copy.insert(kv.0.clone(), kv.1.clone())
+    }
+    iosmux.core.flow.FlowSpec {
+        name: spec.name.clone(),
+        bundle_id: spec.bundle_id.clone(),
+        vars: move vars_copy,
+        steps: move steps,
+    }
+}
+
+priv fn replay_candidate_fails(
+    mut drv: iosmux.drivers.Driver,
+    candidate: iosmux.core.flow.FlowSpec,
+    vars: Map<str, str>,
+    reset_bundle_id: Option<str>,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    if reset_bundle_id is .Some(bid) {
+        if !bid.is_empty() {
+            let _ = try { drv.terminate(bid)? } catch { _ => () }
+        }
+    }
+    let rep = run_flow(mut drv, candidate, vars, .None)
+    !rep.passed
+}
+
+/// Minimize a failing declarative `FlowSpec` on `drv` via Zeller & Hildebrandt `ddmin`
+/// while preserving `opts.keep_prefix` setup steps and respecting `opts.max_attempts`.
+pub fn shrink_flow_on_driver(
+    mut drv: iosmux.drivers.Driver,
+    spec: iosmux.core.flow.FlowSpec,
+    vars: Map<str, str>,
+    opts: iosmux.core.shrink.ShrinkOptions,
+) -> iosmux.core.shrink.ShrinkReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let original_steps = spec.steps.len()
+    let prefix_len = if opts.keep_prefix < original_steps { opts.keep_prefix } else { original_steps }
+    let reset_bid: Option<str> = match opts.reset_bundle_id {
+        .Some(b) => .Some(b.clone()),
+        .None => spec.bundle_id.clone(),
+    }
+
+    // Verify original flow fails before shrinking.
+    let attempts: u64 = 1u64
+    if !replay_candidate_fails(mut drv, spec, vars, reset_bid.clone()) {
+        let minimal_flow = spec.clone()
+        let minimal_toml = try { iosmux.core.flow.render_flow_toml(minimal_flow)? } catch { _ => "" }
+        let kept_all: Vec<u64> = Vec.with_capacity<u64>(original_steps)
+        for i in 0u64..original_steps { kept_all.push(i) }
+        return iosmux.core.shrink.ShrinkReport {
+            flow_name: spec.name.clone(),
+            original_steps,
+            minimal_steps: original_steps,
+            attempts,
+            still_fails: false,
+            kept_indices: move kept_all,
+            removed_indices: [],
+            minimal_flow,
+            minimal_toml,
+        }
+    }
+
+    let shrinkable_len = if original_steps > prefix_len { original_steps - prefix_len } else { 0u64 }
+    let subset: Vec<u64> = Vec.with_capacity<u64>(shrinkable_len)
+    for i in 0u64..shrinkable_len { subset.push(i) }
+
+    if shrinkable_len > 0u64 && attempts < opts.max_attempts {
+        let tested: Map<str, bool> = Map.new<str, bool>()
+        tested.insert(shrink_indices_key(subset), true)
+
+        // Quick check: empty shrinkable tail (prefix only).
+        let empty: Vec<u64> = []
+        tested.insert("", true)
+        attempts += 1u64
+        let empty_cand = build_candidate_flow(spec, prefix_len, empty)
+        if replay_candidate_fails(mut drv, empty_cand, vars, reset_bid.clone()) {
+            subset = []
+        } else {
+            let granularity: u64 = 2u64
+            while subset.len() >= 2u64 && attempts < opts.max_attempts {
+                let n = if granularity < subset.len() { granularity } else { subset.len() }
+                let reduced = false
+
+                // Partition `subset` into `n` balanced contiguous chunks.
+                let chunks: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+                let base = subset.len() / n
+                let rem = subset.len() % n
+                let cursor: u64 = 0u64
+                for i in 0u64..n {
+                    let sz = base + (if i < rem { 1u64 } else { 0u64 })
+                    let ch: Vec<u64> = Vec.with_capacity<u64>(sz)
+                    for k in 0u64..sz { ch.push(subset[cursor + k]) }
+                    chunks.push(move ch)
+                    cursor += sz
+                }
+
+                // 1. Try complements first.
+                for i in 0u64..chunks.len() {
+                    if attempts >= opts.max_attempts { break }
+                    let cap = if subset.len() > chunks[i].len() { subset.len() - chunks[i].len() } else { 0u64 }
+                    let comp: Vec<u64> = Vec.with_capacity<u64>(cap)
+                    for j in 0u64..chunks.len() {
+                        if j != i {
+                            for x in chunks[j] { comp.push(x) }
+                        }
+                    }
+                    let key = shrink_indices_key(comp)
+                    if tested.contains(key) { continue }
+                    tested.insert(move key, true)
+                    attempts += 1u64
+                    let cand = build_candidate_flow(spec, prefix_len, comp)
+                    if replay_candidate_fails(mut drv, cand, vars, reset_bid.clone()) {
+                        subset = move comp
+                        granularity = if n > 1u64 && (n - 1u64) > 2u64 { n - 1u64 } else { 2u64 }
+                        reduced = true
+                        break
+                    }
+                }
+                if reduced { continue }
+
+                // 2. Try individual chunks.
+                if n > 2u64 {
+                    for i in 0u64..chunks.len() {
+                        if attempts >= opts.max_attempts { break }
+                        if chunks[i].is_empty() { continue }
+                        let key = shrink_indices_key(chunks[i])
+                        if tested.contains(key) { continue }
+                        tested.insert(move key, true)
+                        attempts += 1u64
+                        let cand = build_candidate_flow(spec, prefix_len, chunks[i])
+                        if replay_candidate_fails(mut drv, cand, vars, reset_bid.clone()) {
+                            subset = clone_u64_list(chunks[i])
+                            granularity = 2u64
+                            reduced = true
+                            break
+                        }
+                    }
+                    if reduced { continue }
+                }
+
+                if granularity < subset.len() {
+                    let doubled = granularity * 2u64
+                    granularity = if doubled < subset.len() { doubled } else { subset.len() }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    let kept_indices: Vec<u64> = Vec.with_capacity<u64>(prefix_len + subset.len())
+    let kept_set: Map<u64, bool> = Map.new<u64, bool>()
+    for i in 0u64..prefix_len {
+        kept_indices.push(i)
+        kept_set.insert(i, true)
+    }
+    for rel in subset {
+        let abs_i = prefix_len + rel
+        kept_indices.push(abs_i)
+        kept_set.insert(abs_i, true)
+    }
+
+    let removed_indices: Vec<u64> = []
+    for i in 0u64..original_steps {
+        if !kept_set.contains(i) {
+            removed_indices.push(i)
+        }
+    }
+
+    let minimal_steps_vec: Vec<iosmux.core.flow.FlowStep> = Vec.with_capacity<iosmux.core.flow.FlowStep>(kept_indices.len())
+    for i in kept_indices {
+        minimal_steps_vec.push(spec.steps[i].clone())
+    }
+    let vars_copy: Map<str, str> = Map.new<str, str>()
+    for kv in spec.vars.entries() {
+        vars_copy.insert(kv.0.clone(), kv.1.clone())
+    }
+    let minimal_flow = iosmux.core.flow.FlowSpec {
+        name: "${spec.name}-min",
+        bundle_id: spec.bundle_id.clone(),
+        vars: move vars_copy,
+        steps: move minimal_steps_vec,
+    }
+    let minimal_toml = try { iosmux.core.flow.render_flow_toml(minimal_flow)? } catch { _ => "" }
+
+    iosmux.core.shrink.ShrinkReport {
+        flow_name: spec.name.clone(),
+        original_steps,
+        minimal_steps: minimal_flow.steps.len(),
+        attempts,
+        still_fails: true,
+        kept_indices: move kept_indices,
+        removed_indices: move removed_indices,
+        minimal_flow,
+        minimal_toml,
+    }
+}
+
+// =============================================================================
+// 6. Zero-SDK Cold Launch Profiler (`measure_cold_launch`)
+// =============================================================================
+
+@derive(std.Eq, Copy, std.Json)
+pub struct ColdLaunchOptions {
+    pub runs: u64 = 3u64,
+    pub timeout_secs: u64 = 15u64,
+    pub settle_pause_ms: u64 = 450u64,
+    pub poll_interval_ms: u64 = 60u64,
+    pub quiet_window_ms: u64 = 450u64,
+}
+
+pub fn ColdLaunchOptions.default() -> ColdLaunchOptions {
+    ColdLaunchOptions {}
+}
+
+/// Measure zero-SDK cold-launch `TTID` and `TTFD` across `opts.runs` launches of `bundle_id`
+/// purely from the display pipeline (`screenshot_rgb` or PNG fallback).
+pub fn measure_cold_launch(
+    mut drv: iosmux.drivers.Driver,
+    bundle_id: str,
+    opts: ColdLaunchOptions,
+) -> iosmux.core.launch.LaunchBenchReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let n = if opts.runs < 1u64 { 1u64 } else { opts.runs }
+    let timeout_s = if opts.timeout_secs < 1u64 { 1u64 } else { opts.timeout_secs }
+    let budget_ms = timeout_s * 1000u64
+    let samples: Vec<iosmux.core.launch.LaunchSample> = Vec.with_capacity<iosmux.core.launch.LaunchSample>(n)
+
+    for run_idx in 1u64..(n + 1u64) {
+        let _ = try { drv.terminate(bundle_id)? } catch { _ => () }
+        if opts.settle_pause_ms > 0u64 {
+            iosmux.sys.sleep_ms(opts.settle_pause_ms)
+        }
+
+        let base_frame = grab_rgb_frame(mut drv)?
+        let base_dhash = iosmux.core.vision.dhash64(base_frame.width, base_frame.height, base_frame.rgb, true)
+        let prev_frame = base_frame.clone()
+        let final_dhash = base_dhash
+
+        let t0 = iosmux.sys.now_monotonic_ns()
+        drv.open(bundle_id)?
+
+        let ttid_ms: Option<u64> = .None
+        let ttfd_ms: Option<u64> = .None
+        let quiet_since_ms: Option<u64> = .None
+        let timed_out = true
+        let frames_sampled: u64 = 0u64
+
+        while true {
+            let now_ms = elapsed_ms_since(t0)
+            let frame = grab_rgb_frame(mut drv)?
+            frames_sampled += 1u64
+            let dh = iosmux.core.vision.dhash64(frame.width, frame.height, frame.rgb, true)
+            final_dhash = dh
+            let health = iosmux.core.vision.analyze_screen_health(frame.width, frame.height, frame.rgb)
+            let l1_base = iosmux.core.launch.body_mean_l1(base_frame, frame)
+            let h_dist = iosmux.core.vision.hamming_distance(base_dhash, dh)
+
+            if ttid_ms is .None {
+                if !health.likely_blank && (l1_base >= 2.5 || h_dist >= 4u32) {
+                    ttid_ms = .Some(now_ms)
+                }
+            }
+
+            if ttid_ms is .Some(_) {
+                let delta_prev = iosmux.core.launch.body_mean_l1(prev_frame, frame)
+                if !health.likely_blank && !health.likely_loading_spinner && delta_prev < 1.2 {
+                    match quiet_since_ms {
+                        .None => {
+                            quiet_since_ms = .Some(now_ms)
+                            if opts.quiet_window_ms == 0u64 {
+                                ttfd_ms = .Some(now_ms)
+                                timed_out = false
+                                break
+                            }
+                        }
+                        .Some(q0) => {
+                            if now_ms >= q0 && (now_ms - q0) >= opts.quiet_window_ms {
+                                ttfd_ms = .Some(q0)
+                                timed_out = false
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    quiet_since_ms = .None
+                }
+            }
+
+            prev_frame = move frame
+            if now_ms >= budget_ms {
+                break
+            }
+            if opts.poll_interval_ms > 0u64 {
+                iosmux.sys.sleep_ms(opts.poll_interval_ms)
+            }
+        }
+
+        samples.push(iosmux.core.launch.LaunchSample {
+            run: run_idx,
+            ttid_ms,
+            ttfd_ms,
+            timed_out,
+            frames_sampled,
+            baseline_dhash: iosmux.core.vision.format_dhash(base_dhash),
+            final_dhash: iosmux.core.vision.format_dhash(final_dhash),
+        })
+    }
+
+    iosmux.core.launch.build_launch_bench_report(drv.id(), bundle_id, n, move samples)
+}
+
+// =============================================================================
+// 7. Unified Full-Stack Telemetry Snapshot (`capture_telemetry_snapshot`)
+// =============================================================================
+
+/// Capture a full-stack telemetry snapshot from `drv` with optional FPS profiling duration (`fps_secs > 0.0`).
+pub fn capture_telemetry_snapshot_with_fps(
+    mut drv: iosmux.drivers.Driver,
+    bundle_id: Option<str>,
+    fps_secs: f64,
+) -> iosmux.core.telemetry.TelemetrySnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let app_state: Option<std.json.Value> = try {
+        .Some(drv.app_state(bundle_id.clone())?)
+    } catch {
+        _ => .None
+    }
+    let crashes: Option<std.json.Value> = try {
+        .Some(drv.crashes(bundle_id.clone(), 10u64)?)
+    } catch {
+        _ => .None
+    }
+    let network_raw: Option<std.json.Value> = try {
+        .Some(drv.network_ctl(.Log { bundle_id: bundle_id.clone(), filter: .None })?)
+    } catch {
+        _ => .None
+    }
+    let fps: Option<iosmux.core.FpsProfileReport> = if fps_secs > 0.0 {
+        try {
+            .Some(drv.profile_fps(fps_secs)?)
+        } catch {
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    let ax_snap: Option<iosmux.core.AxSnapshot> = try {
+        .Some(drv.snapshot_ax()?)
+    } catch {
+        _ => .None
+    }
+    let rgb_frame: Option<iosmux.core.RgbFrame> = try {
+        .Some(grab_rgb_frame(mut drv)?)
+    } catch {
+        _ => .None
+    }
+
+    iosmux.core.telemetry.aggregate_telemetry_snapshot(
+        drv.id(),
+        bundle_id,
+        app_state,
+        crashes,
+        network_raw,
+        fps,
+        ax_snap,
+        rgb_frame,
+    )
+}
+
+/// Capture a unified full-stack telemetry snapshot from `drv` (without FPS profiling pause).
+pub fn capture_telemetry_snapshot(
+    mut drv: iosmux.drivers.Driver,
+    bundle_id: Option<str>,
+) -> iosmux.core.telemetry.TelemetrySnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    capture_telemetry_snapshot_with_fps(mut drv, bundle_id, 0.0)
+}

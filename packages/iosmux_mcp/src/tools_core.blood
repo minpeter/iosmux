@@ -1,0 +1,3149 @@
+namespace iosmux.mcp
+
+// =============================================================================
+// Core MCP tools (23 tools):
+//   iosmux_devices, iosmux_session, iosmux_defaults, iosmux_condition,
+//   iosmux_observe, iosmux_tap, iosmux_type, iosmux_key, iosmux_scroll,
+//   iosmux_open_url, iosmux_wait_still, iosmux_logs, iosmux_recover,
+//   iosmux_wait_for, iosmux_assert, iosmux_batch, iosmux_gesture, iosmux_env,
+//   iosmux_system, iosmux_network, iosmux_sensors, iosmux_flow, iosmux_exec
+// =============================================================================
+
+priv fn tc_json_val(encoded: str) -> std.json.Value {
+    iosmux.core.json_parse_opt(encoded) ?? std.json.Value.Null
+}
+
+priv fn tc_clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn tc_elapsed_ms_since(start_ns: i64) -> u64 needs { iosmux.sys.Native } {
+    let now = iosmux.sys.now_monotonic_ns()
+    if now <= start_ns {
+        0u64
+    } else {
+        (now - start_ns).to_u64() / 1_000_000u64
+    }
+}
+
+priv fn tc_count_chars(s: str) -> u64 {
+    let count: u64 = 0u64
+    let bs: [u8] = s
+    for b in bs {
+        if (b & 0xC0u8) != 0x80u8 {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn tc_opt_str_val(o: Option<str>) -> std.json.Value {
+    match o {
+        .Some(s) => iosmux.core.json_str(s),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn tc_val_to_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => std.json.encode(v),
+    }
+}
+
+priv fn tc_write_text_file(
+    path: str,
+    content: str,
+) needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail iosmux.core.IosmuxError.Io { msg: "failed to create dir `$parent`: $e" }
+            }
+        }
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(content.len())
+    bytes.push_str(content)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        e => fail iosmux.core.IosmuxError.Io { msg: "failed to write `$path`: $e" }
+    }
+}
+
+priv fn tc_temp_screenshot_path(dev_id: str) -> str needs { std.sys.Env, iosmux.sys.Native } {
+    let pid = iosmux.sys.getpid()
+    let ts = iosmux.sys.now_realtime_ns()
+    std.path.join(std.sys.temp_dir(), "iosmux-shot-$dev_id-$pid-$ts.png")
+}
+
+priv fn tc_encode_path_image_for_mcp(
+    path: str,
+    max_dim: u32,
+    snap_opt: Option<iosmux.core.AxSnapshot>,
+) -> Result<(str, str, u32, u32), str> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => return .Err("failed to read screenshot `$path`: $e")
+    }
+    let img = try {
+        image.decode(raw, image.Caps.default())?
+    } catch {
+        _ => return .Err("failed to decode screenshot `$path`")
+    }
+    let npx = img.w.to_u64() * img.h.to_u64()
+    if npx == 0u64 || img.pixels.len() < npx * 4u64 {
+        return .Err("decoded screenshot `$path` has empty pixel buffer")
+    }
+    let rgb: Vec<u8> = Vec.with_capacity<u8>(npx * 3u64)
+    for i in 0u64..npx {
+        let base = i * 4u64
+        rgb.push(img.pixels[base])
+        rgb.push(img.pixels[base + 1u64])
+        rgb.push(img.pixels[base + 2u64])
+    }
+    if snap_opt is .Some(snap) {
+        iosmux.core.som.render_som_overlay(img.w, img.h, mut rgb, snap, false)
+    }
+    let (dw, dh, drgb) = iosmux.core.som.downscale_rgb(img.w, img.h, rgb.view_of(), max_dim)
+    let dnpx = dw.to_u64() * dh.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(dnpx * 4u64)
+    for i in 0u64..dnpx {
+        let off = i * 3u64
+        rgba.push(drgb[off])
+        rgba.push(drgb[off + 1u64])
+        rgba.push(drgb[off + 2u64])
+        rgba.push(255u8)
+    }
+    let out_img = image.Image { w: dw, h: dh, pixels: move rgba }
+    let jpg = try {
+        image.jpeg_encode(out_img, 82u32)?
+    } catch {
+        _ => return .Err("failed to JPEG-encode screenshot `$path`")
+    }
+    let b64 = iosmux.core.base64.encode(jpg.view_of())
+    .Ok((b64, "image/jpeg", dw, dh))
+}
+
+priv fn tc_kind_matches_filter(kind: iosmux.core.DeviceKind, filter: str) -> bool {
+    let want = iosmux.core.ascii_lower(filter.trim())
+    let snake = kind.as_str()
+    let compact = snake.replace("_", "")
+    snake.contains(want) || compact.contains(want)
+}
+
+priv fn tc_matching_enabled_device_ids(
+    cfg: iosmux.core.IosmuxConfig,
+    driver_filter: Option<str>,
+    kind_filter: Option<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in cfg.devices {
+        if !d.enabled { continue }
+        if driver_filter is .Some(df) {
+            if !iosmux.core.eq_ignore_ascii_case(d.driver, df) { continue }
+        }
+        if kind_filter is .Some(kf) {
+            if !tc_kind_matches_filter(d.kind, kf) { continue }
+        }
+        out.push(d.id.clone())
+    }
+    out
+}
+
+priv fn tc_parse_location_spec(v: std.json.Value) -> Result<iosmux.core.LocationSpec, str> {
+    if (json_get_bool(v, "clear") ?? false) {
+        return .Ok(.Clear)
+    }
+    if json_get_str(v, "mode") is .Some(mode_s) {
+        if iosmux.core.ascii_lower(mode_s.trim()) == "clear" {
+            return .Ok(.Clear)
+        }
+    }
+    if json_get_str(v, "scenario") is .Some(sc) {
+        if !sc.trim().is_empty() {
+            return .Ok(.Scenario { name: sc })
+        }
+    }
+    if json_get_str(v, "name") is .Some(sc_name) {
+        if (json_get_str(v, "mode") ?? "") == "scenario" {
+            return .Ok(.Scenario { name: sc_name })
+        }
+    }
+    if json_get_val(v, "waypoints") is .Some(wp_val) {
+        match wp_val {
+            .List { items } => {
+                let wps: Vec<Vec<f64>> = []
+                for i in 0u64..items.len() {
+                    let pt = items[i]
+                    match pt {
+                        .List { items: coords } => {
+                            if coords.len() < 2u64 {
+                                return .Err("location waypoint #$i must have [lat, lon]")
+                            }
+                            let lat_o = tc_val_as_f64(coords[0u64])
+                            let lon_o = tc_val_as_f64(coords[1u64])
+                            let .Some(lat) = lat_o else { return .Err("location waypoint #$i invalid lat") }
+                            let .Some(lon) = lon_o else { return .Err("location waypoint #$i invalid lon") }
+                            wps.push([lat, lon])
+                        }
+                        .Object { .. } => {
+                            let lat_o = json_get_f64(pt, "lat")
+                            let lon_o = json_get_f64(pt, "lon")
+                            let .Some(lat) = lat_o else { return .Err("location waypoint #$i missing numeric lat") }
+                            let .Some(lon) = lon_o else { return .Err("location waypoint #$i missing numeric lon") }
+                            wps.push([lat, lon])
+                        }
+                        _ => return .Err("location waypoint #$i must be [lat, lon] or {lat, lon}"),
+                    }
+                }
+                if wps.is_empty() {
+                    return .Err("location `waypoints` must not be empty")
+                }
+                return .Ok(.Route {
+                    waypoints: move wps,
+                    speed_mps: json_get_f64(v, "speed_mps"),
+                    interval_secs: json_get_f64(v, "interval_secs"),
+                })
+            }
+            _ => return .Err("location `waypoints` must be an array"),
+        }
+    }
+    let lat_opt = json_get_f64(v, "lat")
+    let lon_opt = json_get_f64(v, "lon")
+    if lat_opt is .Some(lat) {
+        if lon_opt is .Some(lon) {
+            return .Ok(.Point { lat, lon })
+        }
+    }
+    .Err("invalid location spec: provide `lat`+`lon`, `waypoints`, `scenario`, or `clear: true`")
+}
+
+priv fn tc_val_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None },
+        _ => .None,
+    }
+}
+
+priv fn tc_parse_status_bar_spec(v: std.json.Value) -> Result<iosmux.core.StatusBarSpec, str> {
+    if !v.is_object() {
+        return .Err("invalid status_bar spec: expected JSON object")
+    }
+    let wifi_bars: Option<u8> = match json_get_u64(v, "wifi_bars") {
+        .Some(n) => if n <= 255u64 { .Some(n.to_u8()) } else { return .Err("invalid status_bar.wifi_bars") },
+        .None => .None,
+    }
+    let cellular_bars: Option<u8> = match json_get_u64(v, "cellular_bars") {
+        .Some(n) => if n <= 255u64 { .Some(n.to_u8()) } else { return .Err("invalid status_bar.cellular_bars") },
+        .None => .None,
+    }
+    let battery_level: Option<u8> = match json_get_u64(v, "battery_level") {
+        .Some(n) => if n <= 255u64 { .Some(n.to_u8()) } else { return .Err("invalid status_bar.battery_level") },
+        .None => .None,
+    }
+    .Ok(iosmux.core.StatusBarSpec {
+        clear: json_get_bool(v, "clear") ?? false,
+        time: json_get_str(v, "time"),
+        data_network: json_get_str(v, "data_network"),
+        wifi_bars,
+        cellular_bars,
+        battery_state: json_get_str(v, "battery_state"),
+        battery_level,
+        operator_name: json_get_str(v, "operator_name"),
+    })
+}
+
+priv fn tc_parse_network_action(args: std.json.Value) -> Result<iosmux.core.NetworkAction, str> {
+    let .Some(action) = json_get_str(args, "action") else {
+        return .Err("invalid network action: missing `action`")
+    }
+    match iosmux.core.ascii_lower(action.trim()) {
+        "capture" => {
+            let .Some(bundle_id) = json_get_str(args, "bundle_id") else {
+                return .Err("network `capture` requires `bundle_id`")
+            }
+            let .Some(enable) = json_get_bool(args, "enable") else {
+                return .Err("network `capture` requires boolean `enable`")
+            }
+            let relaunch = json_get_bool(args, "relaunch") ?? false
+            .Ok(.Capture { bundle_id, enable, relaunch })
+        }
+        "log" => .Ok(.Log {
+            bundle_id: json_get_str(args, "bundle_id"),
+            filter: json_get_str(args, "filter"),
+        }),
+        "clear" => .Ok(.Clear),
+        "mock_add" => {
+            let .Some(url) = json_get_str(args, "url") else {
+                return .Err("network `mock_add` requires `url`")
+            }
+            let status: Option<u16> = match json_get_u64(args, "status") {
+                .Some(n) => if n <= 65535u64 { .Some(n.to_u16()) } else { return .Err("invalid HTTP `status`") },
+                .None => .None,
+            }
+            .Ok(.MockAdd {
+                url,
+                status,
+                body: json_get_str(args, "body"),
+                body_file: json_get_str(args, "body_file"),
+                latency_ms: json_get_u64(args, "latency_ms"),
+                fail: json_get_str(args, "fail"),
+            })
+        }
+        "mock_list" => .Ok(.MockList),
+        "mock_remove" => {
+            let .Some(id) = json_get_str(args, "id") else {
+                return .Err("network `mock_remove` requires `id`")
+            }
+            .Ok(.MockRemove { id })
+        }
+        "mock_clear" => .Ok(.MockClear),
+        other => .Err("invalid network action `$other`"),
+    }
+}
+
+priv fn tc_parse_sensor_action(args: std.json.Value) -> Result<iosmux.core.SensorAction, str> {
+    let .Some(sensor) = json_get_str(args, "sensor") else {
+        return .Err("invalid sensor action: missing `sensor`")
+    }
+    match iosmux.core.ascii_lower(sensor.trim()) {
+        "camera" => {
+            let .Some(mode) = json_get_str(args, "mode") else {
+                return .Err("sensor `camera` requires `mode`")
+            }
+            .Ok(.Camera { mode, source: json_get_str(args, "source") })
+        }
+        "motion" => {
+            let .Some(mode) = json_get_str(args, "mode") else {
+                return .Err("sensor `motion` requires `mode`")
+            }
+            .Ok(.Motion {
+                mode,
+                preset: json_get_str(args, "preset"),
+                attitude: json_get_str(args, "attitude"),
+                gravity: json_get_str(args, "gravity"),
+                file: json_get_str(args, "file"),
+            })
+        }
+        "nfc" => {
+            let .Some(mode) = json_get_str(args, "mode") else {
+                return .Err("sensor `nfc` requires `mode`")
+            }
+            .Ok(.Nfc { mode, file: json_get_str(args, "file") })
+        }
+        "bluetooth" => {
+            let .Some(mode) = json_get_str(args, "mode") else {
+                return .Err("sensor `bluetooth` requires `mode`")
+            }
+            .Ok(.Bluetooth {
+                mode,
+                file: json_get_str(args, "file"),
+                name: json_get_str(args, "name"),
+                characteristic: json_get_str(args, "characteristic"),
+                value: json_get_str(args, "value"),
+            })
+        }
+        "bg_task" => {
+            let .Some(bundle_id) = json_get_str(args, "bundle_id") else {
+                return .Err("sensor `bg_task` requires `bundle_id`")
+            }
+            .Ok(.BgTask {
+                bundle_id,
+                identifier: json_get_str(args, "identifier"),
+                expire: json_get_bool(args, "expire") ?? false,
+            })
+        }
+        "audio_record" => {
+            let .Some(out_path) = json_get_str(args, "out_path") else {
+                return .Err("sensor `audio_record` requires `out_path`")
+            }
+            let .Some(secs_u) = json_get_u64(args, "secs") else {
+                return .Err("sensor `audio_record` requires `secs`")
+            }
+            .Ok(.AudioRecord { out_path, secs: secs_u.to_u32() })
+        }
+        "haptics" => {
+            let .Some(mode) = json_get_str(args, "mode") else {
+                return .Err("sensor `haptics` requires `mode`")
+            }
+            .Ok(.Haptics { mode })
+        }
+        other => .Err("invalid sensor action `$other`"),
+    }
+}
+
+priv fn tc_parse_scroll_dir(raw: str) -> Result<iosmux.core.ScrollDir, str> {
+    match iosmux.core.ScrollDir.parse_str(raw) {
+        .Some(d) => .Ok(d),
+        .None => .Err("invalid scroll direction `$raw` (expected up|down|left|right)"),
+    }
+}
+
+priv fn tc_resolve_idx_or_err(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> Result<(str, u64), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let err_opt: Option<str> = .None
+    let idx_opt: Option<u64> = try {
+        .Some(srv.resolve_driver_idx(session_id, args)?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    if err_opt is .Some(msg) { return .Err(msg) }
+    match idx_opt {
+        .Some(idx) => .Ok((srv.drivers[idx].id(), idx)),
+        .None => .Err("failed to resolve target device"),
+    }
+}
+
+// =============================================================================
+// 1. iosmux_devices
+// =============================================================================
+
+priv fn tc_devices_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let action = iosmux.core.ascii_lower((json_get_str(args, "action") ?? "devices").trim())
+    match action {
+        "devices" | "list" => {
+            let items: Vec<std.json.Value> = []
+            for d in srv.drivers {
+                items.push(iosmux.core.json_obj([
+                    ("id", iosmux.core.json_str(d.id())),
+                    ("kind", tc_json_val(std.json.encode(d.kind()))),
+                    ("host", tc_opt_str_val(d.host_name())),
+                    ("capabilities", tc_json_val(std.json.encode(d.capabilities()))),
+                ]))
+            }
+            .Ok { out: ToolOutput.json_val(iosmux.core.json_obj([("devices", iosmux.core.json_arr(items))])) }
+        }
+        "doctor" => {
+            let reports = iosmux.drivers.run_doctor_reports(mut srv.drivers)
+            let preflight = iosmux.core.preflight.probe_host_preflight(srv.cfg, false)
+            let rep_vals: Vec<std.json.Value> = []
+            for rep in reports {
+                rep_vals.push(tc_json_val(std.json.encode(rep)))
+            }
+            let body = iosmux.core.json_obj([
+                ("reports", iosmux.core.json_arr(rep_vals)),
+                ("preflight", tc_json_val(std.json.encode(preflight))),
+            ])
+            .Ok { out: ToolOutput.json_val(body) }
+        }
+        "ecosystem" => {
+            let rep = iosmux.core.ecosystem.probe_ecosystem_multi_host(srv.cfg.hosts)
+            .Ok { out: ToolOutput.json_val(tc_json_val(std.json.encode(rep))) }
+        }
+        "route" => {
+            let .Some(target) = json_get_str(args, "target") else {
+                return .Err { msg: "`action=\"route\"` requires `target`" }
+            }
+            let req = iosmux.core.RouteRequest {
+                artifact: .Some(iosmux.core.AppArtifact.parse(target)),
+                form_factors: json_get_str_list(args, "form_factors"),
+                driver_override: json_get_str_list(args, "driver_override"),
+                require_native_ax: json_get_bool(args, "require_native_ax") ?? false,
+            }
+            let live_health = json_get_bool(args, "live_health") ?? false
+            let owner = srv.sessions.lease_owner_for(session_id)
+
+            let summaries: Vec<iosmux.core.router.DriverSummary> = []
+            for d in srv.drivers {
+                summaries.push(d.summary())
+            }
+
+            let raw_leases: Vec<iosmux.core.lease.DeviceLease> = try {
+                srv.lease_mgr.list()?
+            } catch {
+                _ => []
+            }
+            let active_leases: Vec<iosmux.core.router.RouterLease> = []
+            for l in raw_leases {
+                active_leases.push(iosmux.core.router.RouterLease {
+                    lease_id: l.lease_id.clone(),
+                    device_id: l.device_id.clone(),
+                    owner: l.owner.clone(),
+                    remaining_secs: l.remaining_secs_now(),
+                })
+            }
+
+            let err_opt: Option<str> = .None
+            let dec_opt: Option<iosmux.core.RouteDecision> = if live_health {
+                let reps = iosmux.drivers.run_doctor_reports(mut srv.drivers)
+                let hmap: Map<str, iosmux.core.HealthReport> = Map.new<str, iosmux.core.HealthReport>()
+                for r in reps {
+                    hmap.insert(r.device_id.clone(), r.clone())
+                }
+                try {
+                    .Some(iosmux.core.router.route_summaries_with_health_and_leases(
+                        req,
+                        summaries,
+                        hmap,
+                        active_leases,
+                        .Some(owner),
+                    )?)
+                } catch {
+                    e => { err_opt = .Some(e.to_string()); .None }
+                }
+            } else {
+                try {
+                    .Some(iosmux.core.router.route_summaries_with_leases(
+                        req,
+                        summaries,
+                        active_leases,
+                        .Some(owner),
+                    )?)
+                } catch {
+                    e => { err_opt = .Some(e.to_string()); .None }
+                }
+            }
+
+            if err_opt is .Some(msg) { return .Err { msg } }
+            match dec_opt {
+                .Some(dec) => .Ok { out: ToolOutput.json_val(tc_json_val(std.json.encode(dec))) },
+                .None => .Err { msg: "routing failed" },
+            }
+        }
+        other => .Err { msg: "unsupported iosmux_devices action `$other` (use devices|doctor|route|ecosystem)" },
+    }
+}
+
+// =============================================================================
+// 2. iosmux_session
+// =============================================================================
+
+priv fn tc_session_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let effective_sid: str = if json_get_str(args, "session_id") is .Some(raw_sid) {
+        let .Some(parsed) = iosmux.mcp.session.sanitize_session_id(raw_sid) else {
+            return .Err { msg: "invalid session_id `$raw_sid`" }
+        }
+        if parsed != session_id {
+            return .Err {
+                msg: "conflicting session IDs: request is bound to `$session_id`, cannot target `$parsed`",
+            }
+        }
+        parsed
+    } else {
+        session_id.clone()
+    }
+
+    let action = iosmux.core.ascii_lower((json_get_str(args, "action") ?? "get").trim())
+    let default_owner = srv.sessions.lease_owner_for(effective_sid)
+
+    match action {
+        "release" => {
+            let rep = srv.release_session(effective_sid)
+            let rel_devs: Vec<std.json.Value> = []
+            for d in rep.released_devices { rel_devs.push(iosmux.core.json_str(d)) }
+            let clones: Vec<std.json.Value> = []
+            for c in rep.checked_in_ephemeral_clones { clones.push(iosmux.core.json_str(c)) }
+            let body = iosmux.core.json_obj([
+                ("ok", std.json.Value.Bool { value: true }),
+                ("session_id", iosmux.core.json_str(rep.session_id)),
+                ("owner", iosmux.core.json_str(rep.owner)),
+                ("existed", std.json.Value.Bool { value: rep.existed }),
+                ("released_devices", iosmux.core.json_arr(rel_devs)),
+                ("checked_in_ephemeral_clones", iosmux.core.json_arr(clones)),
+            ])
+            return .Ok { out: ToolOutput.json_val(body) }
+        }
+        "lease_list" => {
+            let err_opt: Option<str> = .None
+            let list_opt: Option<Vec<iosmux.core.lease.DeviceLease>> = try {
+                .Some(srv.lease_mgr.list()?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) { return .Err { msg } }
+            let leases = list_opt ?? []
+            let body = iosmux.core.json_obj([
+                ("ok", std.json.Value.Bool { value: true }),
+                ("leases", tc_json_val(std.json.encode(leases))),
+            ])
+            return .Ok { out: ToolOutput.json_val(body) }
+        }
+        "lease_acquire" => {
+            let explicit_owner: Option<str> = match json_get_str(args, "owner") {
+                .Some(s) => {
+                    let t = s.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .None => .None,
+            }
+            let owner = match explicit_owner {
+                .Some(o) => o,
+                .None => default_owner.clone(),
+            }
+            let ttl_secs = json_get_u64(args, "ttl_secs") ?? 600u64
+            let wait_secs = tc_clamp_u64(json_get_u64(args, "wait_secs") ?? 0u64, 0u64, 3600u64)
+            let note = json_get_str(args, "note")
+            let dev_id_opt: Option<str> = match json_get_str(args, "device_id") {
+                .Some(s) => if s.trim().is_empty() { .None } else { .Some(s) },
+                .None => .None,
+            }
+
+            let err_opt: Option<str> = .None
+            let lease_opt: Option<iosmux.core.lease.DeviceLease> = match dev_id_opt {
+                .Some(dev_id) => {
+                    if wait_secs > 0u64 {
+                        try {
+                            .Some(srv.lease_mgr.acquire_wait(dev_id, owner, ttl_secs, note.clone(), wait_secs)?)
+                        } catch {
+                            e => { err_opt = .Some(e.to_string()); .None }
+                        }
+                    } else {
+                        try {
+                            .Some(srv.lease_mgr.acquire(dev_id, owner, ttl_secs, note.clone())?)
+                        } catch {
+                            e => { err_opt = .Some(e.to_string()); .None }
+                        }
+                    }
+                }
+                .None => {
+                    let driver_f = json_get_str(args, "driver")
+                    let kind_f = json_get_str(args, "kind")
+                    if wait_secs > 0u64 {
+                        let cands = tc_matching_enabled_device_ids(srv.cfg, driver_f, kind_f)
+                        try {
+                            .Some(srv.lease_mgr.acquire_matching_wait(cands, owner, ttl_secs, note.clone(), wait_secs)?)
+                        } catch {
+                            e => { err_opt = .Some(e.to_string()); .None }
+                        }
+                    } else {
+                        try {
+                            .Some(srv.lease_mgr.acquire_matching(srv.cfg.devices, driver_f, kind_f, owner, ttl_secs, note.clone())?)
+                        } catch {
+                            e => { err_opt = .Some(e.to_string()); .None }
+                        }
+                    }
+                }
+            }
+            if err_opt is .Some(msg) { return .Err { msg } }
+            let .Some(lease) = lease_opt else { return .Err { msg: "failed to acquire lease" } }
+
+            let reason = match lease.note {
+                .Some(n) => n.clone(),
+                .None => "mcp:lease_acquire",
+            }
+            srv.notify_driver_lease_acquired(lease.device_id, lease.owner, ttl_secs, reason)
+            if lease.owner == default_owner {
+                let sid = srv.sessions.get_or_create_session(effective_sid)
+                let _ = srv.sessions.record_lease_if_active(sid, lease.device_id, lease.fencing_token)
+            }
+            let body = iosmux.core.json_obj([
+                ("ok", std.json.Value.Bool { value: true }),
+                ("lease", tc_json_val(std.json.encode(lease))),
+            ])
+            return .Ok { out: ToolOutput.json_val(body) }
+        }
+        "lease_release" => {
+            let target_opt: Option<str> = match json_get_str(args, "device_id") {
+                .Some(s) => .Some(s),
+                .None => match json_get_str(args, "target") {
+                    .Some(s) => .Some(s),
+                    .None => json_get_str(args, "lease_id"),
+                },
+            }
+            let .Some(target) = target_opt else {
+                return .Err { msg: "`lease_release` requires `device_id` or `target`" }
+            }
+            let force = json_get_bool(args, "force") ?? false
+            let explicit_owner: Option<str> = match json_get_str(args, "owner") {
+                .Some(s) => {
+                    let t = s.trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                }
+                .None => .None,
+            }
+            let effective_owner: Option<str> = if force && (explicit_owner is .None) {
+                .None
+            } else {
+                match explicit_owner {
+                    .Some(o) => .Some(o),
+                    .None => .Some(default_owner.clone()),
+                }
+            }
+            let err_opt: Option<str> = .None
+            let rel_opt: Option<iosmux.core.lease.DeviceLease> = try {
+                .Some(srv.lease_mgr.release(target, effective_owner, force)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) { return .Err { msg } }
+            let .Some(released) = rel_opt else { return .Err { msg: "failed to release lease" } }
+
+            srv.notify_driver_lease_released(released.device_id, released.owner)
+            if released.owner == default_owner {
+                srv.sessions.clear_lease(effective_sid, released.device_id)
+            }
+            let body = iosmux.core.json_obj([
+                ("ok", std.json.Value.Bool { value: true }),
+                ("released", tc_json_val(std.json.encode(released))),
+            ])
+            return .Ok { out: ToolOutput.json_val(body) }
+        }
+        _ => {}
+    }
+
+    let sid = srv.sessions.get_or_create_session(effective_sid)
+    if !srv.sessions.has_active_session(sid) {
+        return .Err { msg: "session `$sid` is closed or expired" }
+    }
+
+    match action {
+        "get" => {}
+        "set" => {
+            let dev_opt: Option<str> = match json_get_str(args, "device_id") {
+                .Some(raw_d) => {
+                    let did = raw_d.trim()
+                    if did.is_empty() {
+                        .None
+                    } else {
+                        if !(srv.find_driver_idx(did) is .Some(_)) {
+                            let valid: Vec<str> = []
+                            for d in srv.drivers { valid.push(d.id()) }
+                            let joined = std.text.join(valid, ", ")
+                            return .Err { msg: "device `$did` not found; available devices: [$joined]" }
+                        }
+                        .Some(did)
+                    }
+                }
+                .None => .None,
+            }
+            let bid_opt: Option<str> = match json_get_str(args, "bundle_id") {
+                .Some(s) => if s.trim().is_empty() { .None } else { .Some(s.trim()) },
+                .None => .None,
+            }
+            let rp_opt: Option<str> = match json_get_str(args, "record_path") {
+                .Some(s) => if s.trim().is_empty() { .None } else { .Some(s.trim()) },
+                .None => .None,
+            }
+            let _ = srv.sessions.update_defaults(sid, dev_opt, bid_opt, rp_opt)
+        }
+        "clear" => {
+            let _ = srv.sessions.clear_defaults(sid)
+        }
+        other => {
+            return .Err {
+                msg: "unknown iosmux_session action `$other` (use get|set|clear|release|lease_list|lease_acquire|lease_release)",
+            }
+        }
+    }
+
+    let st_opt = srv.sessions.get_session(sid)
+    let b = std.json.object()
+    b.push("ok", std.json.Value.Bool { value: true })
+    b.push("session_id", iosmux.core.json_str(sid))
+    b.push("owner", iosmux.core.json_str(default_owner))
+    match st_opt {
+        .Some(st) => {
+            b.push("device_id", tc_opt_str_val(st.device_id))
+            b.push("bundle_id", tc_opt_str_val(st.bundle_id))
+            b.push("record_path", tc_opt_str_val(st.record_path))
+            if st.trajectory_enabled {
+                let traj = iosmux.core.json_obj([
+                    ("enabled", std.json.Value.Bool { value: true }),
+                    ("dir", tc_opt_str_val(st.trajectory_dir)),
+                ])
+                b.push("trajectory", traj)
+            }
+        }
+        .None => {
+            b.push("device_id", std.json.Value.Null)
+            b.push("bundle_id", std.json.Value.Null)
+            b.push("record_path", std.json.Value.Null)
+        }
+    }
+    .Ok { out: ToolOutput.json_val(b.finish()) }
+}
+
+// =============================================================================
+// 3. iosmux_defaults
+// =============================================================================
+
+priv fn tc_defaults_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let .Some(bundle_id) = srv.resolve_bundle_id(session_id, args) else {
+        return .Err { msg: "`iosmux_defaults` requires `bundle_id` (or set via `iosmux_session`)" }
+    }
+    let action = iosmux.core.ascii_lower((json_get_str(args, "action") ?? "read").trim())
+    let drv = srv.drivers[idx].clone()
+
+    let out: ToolOutcome = match action {
+        "read" => {
+            let key = json_get_str(args, "key")
+            let err_opt: Option<str> = .None
+            let val_opt: Option<std.json.Value> = try {
+                .Some(drv.defaults_read(bundle_id, key)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("bundle_id", iosmux.core.json_str(bundle_id)),
+                        ("defaults", val_opt ?? std.json.Value.Null),
+                    ])),
+                }
+            }
+        }
+        "write" => {
+            let .Some(key) = json_get_str(args, "key") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`iosmux_defaults` write requires `key`" }
+            }
+            let .Some(value) = json_get_str(args, "value") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`iosmux_defaults` write requires `value`" }
+            }
+            let value_type = json_get_str(args, "value_type")
+            let err_opt: Option<str> = .None
+            try {
+                drv.defaults_write(bundle_id, key, value, value_type)?
+            } catch {
+                e => { err_opt = .Some(e.to_string()) }
+            }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("bundle_id", iosmux.core.json_str(bundle_id)),
+                        ("action", iosmux.core.json_str("write")),
+                        ("key", iosmux.core.json_str(key)),
+                    ])),
+                }
+            }
+        }
+        "delete" => {
+            let .Some(key) = json_get_str(args, "key") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`iosmux_defaults` delete requires `key`" }
+            }
+            let err_opt: Option<str> = .None
+            try {
+                drv.defaults_delete(bundle_id, key)?
+            } catch {
+                e => { err_opt = .Some(e.to_string()) }
+            }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("bundle_id", iosmux.core.json_str(bundle_id)),
+                        ("action", iosmux.core.json_str("delete")),
+                        ("key", iosmux.core.json_str(key)),
+                    ])),
+                }
+            }
+        }
+        other => .Err { msg: "unknown iosmux_defaults action `$other` (use read|write|delete)" },
+    }
+    srv.drivers[idx] = move drv
+    out
+}
+
+// =============================================================================
+// 4. iosmux_condition
+// =============================================================================
+
+priv fn tc_condition_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let .Some(raw) = json_get_str(args, "condition") else {
+        return .Err { msg: "`iosmux_condition` requires `condition`" }
+    }
+    let .Some(cond) = iosmux.core.DeviceCondition.parse_str(raw) else {
+        return .Err { msg: "invalid condition `$raw`" }
+    }
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    try {
+        drv.set_condition(cond)?
+    } catch {
+        e => { err_opt = .Some(e.to_string()) }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    .Ok {
+        out: ToolOutput.json_val(iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("device_id", iosmux.core.json_str(device_id)),
+            ("condition", iosmux.core.json_str(cond.as_str())),
+        ])),
+    }
+}
+
+// =============================================================================
+// 5. iosmux_observe
+// =============================================================================
+
+priv fn tc_observe_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let diff_flag = json_get_bool(args, "diff") ?? false
+    let format = json_get_str(args, "format") ?? (if diff_flag { "diff" } else { "compact" })
+    let interactive_only = json_get_bool(args, "interactive_only") ?? false
+    let max_nodes = json_get_u64(args, "max_nodes")
+    let include_image = json_get_bool(args, "include_image") ?? false
+    let annotate = json_get_bool(args, "annotate") ?? false
+    let force_full = json_get_bool(args, "force_full") ?? false
+    let max_dim = tc_clamp_u64(json_get_u64(args, "max_dim") ?? 720u64, 64u64, 2048u64).to_u32()
+
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    let snap_opt: Option<iosmux.core.AxSnapshot> = try {
+        .Some(drv.snapshot_ax()?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    let .Some(snap) = snap_opt else { return .Err { msg: "snapshot_ax failed" } }
+
+    let sid = srv.sessions.get_or_create_session(session_id)
+    let prev = srv.sessions.record_snapshot_if_active(sid, device_id, snap.clone())
+
+    let unchanged = match prev {
+        .Some(p) => !snap.rev.is_empty() && snap.rev == p.rev,
+        .None => false,
+    }
+    if unchanged && format != "json" && !force_full {
+        return .Ok {
+            out: ToolOutput.text("The screen did not change. (rev ${snap.rev} · id ${snap.screen_identity})"),
+        }
+    }
+
+    let text: str = match format {
+        "json" => std.json.encode(snap),
+        "diff" => {
+            let raw_diff = match prev {
+                .Some(p) => snap.diff_against(p),
+                .None => snap.to_compact_text(interactive_only, max_nodes),
+            }
+            fence_untrusted_text("ax_diff", raw_diff)
+        }
+        _ => fence_untrusted_text("ax", snap.to_compact_text(interactive_only, max_nodes)),
+    }
+
+    if include_image {
+        let drv2 = srv.drivers[idx].clone()
+        let som_opt: Option<iosmux.core.AxSnapshot> = if annotate { .Some(snap.clone()) } else { .None }
+        let img_err: Option<str> = .None
+        let img_res: Option<(str, str, u32, u32)> = try {
+            .Some(capture_inline_image_for_mcp(mut drv2, device_id, max_dim, som_opt)?)
+        } catch {
+            e => { img_err = .Some(e.to_string()); .None }
+        }
+        srv.drivers[idx] = move drv2
+        if img_err is .Some(msg) { return .Err { msg } }
+        if img_res is .Some(pair) {
+            return .Ok { out: ToolOutput.text_and_image(text, pair.0, pair.1) }
+        }
+    }
+
+    .Ok { out: ToolOutput.text(text) }
+}
+
+// =============================================================================
+// 6. iosmux_tap
+// =============================================================================
+
+priv fn tc_tap_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let .Some(target) = parse_tap_target_from_json(args) else {
+        return .Err { msg: "`iosmux_tap` requires `ref_id`, `text`, or numeric `x` & `y`" }
+    }
+    let settle = json_get_bool(args, "settle") ?? false
+    let return_diff = json_get_bool(args, "return_diff") ?? false
+
+    let drv = srv.drivers[idx].clone()
+    let tap_err: Option<str> = .None
+    try {
+        drv.tap_target(target.clone())?
+    } catch {
+        e => { tap_err = .Some(e.to_string()) }
+    }
+    if tap_err is .Some(msg) {
+        srv.drivers[idx] = move drv
+        return .Err { msg }
+    }
+
+    if settle {
+        let _ = try { drv.wait_still(5u32)? } catch { _ => iosmux.core.SettleResult { moved: false, settled: true, elapsed_ms: 0u64, detail: "" } }
+    }
+
+    if return_diff {
+        let snap_err: Option<str> = .None
+        let snap_opt: Option<iosmux.core.AxSnapshot> = try {
+            .Some(drv.snapshot_ax()?)
+        } catch {
+            e => { snap_err = .Some(e.to_string()); .None }
+        }
+        srv.drivers[idx] = move drv
+        if snap_err is .Some(msg) { return .Err { msg } }
+        let .Some(snap) = snap_opt else { return .Err { msg: "snapshot_ax failed" } }
+        let sid = srv.sessions.get_or_create_session(session_id)
+        let prev = srv.sessions.record_snapshot_if_active(sid, device_id, snap.clone())
+        let diff = match prev {
+            .Some(p) => snap.diff_against(p),
+            .None => snap.to_compact_text(false, .Some(60u64)),
+        }
+        return .Ok { out: ToolOutput.text(fence_untrusted_text("ax_diff", diff)) }
+    }
+
+    srv.drivers[idx] = move drv
+    .Ok {
+        out: ToolOutput.json_val(iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("device_id", iosmux.core.json_str(device_id)),
+            ("target", tc_json_val(std.json.encode(target))),
+        ])),
+    }
+}
+
+// =============================================================================
+// 7. iosmux_type
+// =============================================================================
+
+priv fn tc_type_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let .Some(text) = json_get_str(args, "text") else {
+        return .Err { msg: "`iosmux_type` requires `text`" }
+    }
+    let secret = json_get_bool(args, "secret") ?? false
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    try {
+        drv.type_text(text, secret)?
+    } catch {
+        e => { err_opt = .Some(e.to_string()) }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    .Ok {
+        out: ToolOutput.json_val(iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("device_id", iosmux.core.json_str(device_id)),
+            ("chars", std.json.Value.from_u64(tc_count_chars(text))),
+            ("secret", std.json.Value.Bool { value: secret }),
+        ])),
+    }
+}
+
+// =============================================================================
+// 8. iosmux_key
+// =============================================================================
+
+priv fn tc_key_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let .Some(raw) = json_get_str(args, "key") else {
+        return .Err { msg: "`iosmux_key` requires `key`" }
+    }
+    let key = iosmux.core.KeyAction.parse(raw)
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    try {
+        drv.press_key(key.clone())?
+    } catch {
+        e => { err_opt = .Some(e.to_string()) }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    .Ok {
+        out: ToolOutput.json_val(iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("device_id", iosmux.core.json_str(device_id)),
+            ("key", tc_json_val(std.json.encode(key))),
+        ])),
+    }
+}
+
+// =============================================================================
+// 9. iosmux_scroll
+// =============================================================================
+
+priv fn tc_scroll_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let dir_raw = json_get_str(args, "direction") ?? (json_get_str(args, "dir") ?? "down")
+    let dir = match tc_parse_scroll_dir(dir_raw) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err { msg },
+    }
+    let ratio_f64 = json_get_f64(args, "ratio") ?? 0.55
+    let ratio = ratio_f64.to_f32()
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    try {
+        drv.scroll(dir, ratio)?
+    } catch {
+        e => { err_opt = .Some(e.to_string()) }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    .Ok {
+        out: ToolOutput.json_val(iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("device_id", iosmux.core.json_str(device_id)),
+            ("direction", tc_json_val(std.json.encode(dir))),
+            ("ratio", std.json.Value.from_f64(ratio.to_f64())),
+        ])),
+    }
+}
+
+// =============================================================================
+// 10. iosmux_open_url
+// =============================================================================
+
+priv fn tc_open_url_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let .Some(url) = json_get_str(args, "url") else {
+        return .Err { msg: "`iosmux_open_url` requires `url`" }
+    }
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    try {
+        drv.open_url(url)?
+    } catch {
+        e => { err_opt = .Some(e.to_string()) }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    .Ok {
+        out: ToolOutput.json_val(iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("device_id", iosmux.core.json_str(device_id)),
+            ("url", iosmux.core.json_str(url)),
+        ])),
+    }
+}
+
+// =============================================================================
+// 11. iosmux_wait_still
+// =============================================================================
+
+priv fn tc_wait_still_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (_, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let timeout_secs = (json_get_u64(args, "timeout_secs") ?? 10u64).to_u32()
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    let res_opt: Option<iosmux.core.SettleResult> = try {
+        .Some(drv.wait_still(timeout_secs)?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    match res_opt {
+        .Some(r) => .Ok { out: ToolOutput.json_val(tc_json_val(std.json.encode(r))) },
+        .None => .Err { msg: "wait_still failed" },
+    }
+}
+
+// =============================================================================
+// 12. iosmux_logs
+// =============================================================================
+
+priv fn tc_logs_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (_, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let bundle_id = json_get_str(args, "bundle_id")
+    let lines = json_get_u64(args, "lines") ?? 80u64
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    let out_opt: Option<str> = try {
+        .Some(drv.logs(bundle_id, lines)?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    .Ok { out: ToolOutput.text(fence_untrusted_text("syslog", out_opt ?? "")) }
+}
+
+// =============================================================================
+// 13. iosmux_recover
+// =============================================================================
+
+priv fn tc_recover_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (_, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    let res_opt: Option<iosmux.core.RecoverResult> = try {
+        .Some(drv.recover()?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    match res_opt {
+        .Some(r) => .Ok { out: ToolOutput.json_val(tc_json_val(std.json.encode(r))) },
+        .None => .Err { msg: "recover failed" },
+    }
+}
+
+// =============================================================================
+// 14. iosmux_wait_for
+// =============================================================================
+
+priv fn tc_find_text_node(snap: iosmux.core.AxSnapshot, q: str) -> Option<iosmux.core.AxNode> {
+    let ql = iosmux.core.ascii_lower(q)
+    for n in snap.nodes {
+        if iosmux.core.ascii_lower(n.label).contains(ql) {
+            return .Some(n.clone())
+        }
+        if n.value is .Some(v) {
+            if iosmux.core.ascii_lower(v).contains(ql) {
+                return .Some(n.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn tc_wait_for_inner(
+    mut srv: McpServer,
+    session_id: str,
+    device_id: str,
+    idx: u64,
+    args: std.json.Value,
+) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let text_q: Option<str> = match json_get_str(args, "text") {
+        .Some(s) => if s.trim().is_empty() { .None } else { .Some(s.trim()) },
+        .None => .None,
+    }
+    let screen_q: Option<str> = match json_get_str(args, "screen_id") {
+        .Some(s) => if s.trim().is_empty() { .None } else { .Some(s.trim()) },
+        .None => .None,
+    }
+    if (text_q is .None) && (screen_q is .None) {
+        return .Err("`iosmux_wait_for` requires `text` or `screen_id`")
+    }
+    let gone = json_get_bool(args, "gone") ?? false
+    let timeout_secs = tc_clamp_u64(json_get_u64(args, "timeout_secs") ?? 15u64, 1u64, 120u64)
+    let poll_ms = tc_clamp_u64(json_get_u64(args, "poll_ms") ?? 300u64, 50u64, 5000u64)
+
+    let start_ns = iosmux.sys.now_monotonic_ns()
+    let budget_ms = timeout_secs * 1000u64
+    let last_screen_id: str = ""
+
+    while true {
+        let drv = srv.drivers[idx].clone()
+        let snap_err: Option<str> = .None
+        let snap_opt: Option<iosmux.core.AxSnapshot> = try {
+            .Some(drv.snapshot_ax()?)
+        } catch {
+            e => { snap_err = .Some(e.to_string()); .None }
+        }
+        srv.drivers[idx] = move drv
+        if snap_err is .Some(msg) { return .Err(msg) }
+        let .Some(snap) = snap_opt else { return .Err("snapshot_ax failed") }
+
+        let matched_node_opt: Option<iosmux.core.AxNode> = match text_q {
+            .Some(q) => tc_find_text_node(snap, q),
+            .None => .None,
+        }
+        let has_text_q = text_q is .Some(_)
+        let has_screen_q = screen_q is .Some(_)
+        let screen_present = match screen_q {
+            .Some(sq) => iosmux.core.ascii_lower(snap.screen_identity).contains(iosmux.core.ascii_lower(sq)),
+            .None => false,
+        }
+
+        let condition_met = if has_text_q && has_screen_q {
+            if gone { (matched_node_opt is .None) && !screen_present } else { (matched_node_opt is .Some(_)) && screen_present }
+        } else if has_text_q {
+            if gone { matched_node_opt is .None } else { matched_node_opt is .Some(_) }
+        } else if has_screen_q {
+            if gone { !screen_present } else { screen_present }
+        } else {
+            false
+        }
+
+        if condition_met {
+            let matched_val: std.json.Value = match matched_node_opt {
+                .Some(n) => {
+                    let pt = n.tap_point()
+                    iosmux.core.json_obj([
+                        ("ref_id", tc_opt_str_val(n.ref_id)),
+                        ("role", iosmux.core.json_str(n.role)),
+                        ("label", iosmux.core.json_str(n.label)),
+                        ("occluded", std.json.Value.Bool { value: n.occluded }),
+                        ("tap_point", iosmux.core.json_arr([
+                            std.json.Value.from_f64(pt.0.to_f64()),
+                            std.json.Value.from_f64(pt.1.to_f64()),
+                        ])),
+                    ])
+                }
+                .None => std.json.Value.Null,
+            }
+            let sid = srv.sessions.get_or_create_session(session_id)
+            let _ = srv.sessions.record_snapshot_if_active(sid, device_id, snap.clone())
+            return .Ok(iosmux.core.json_obj([
+                ("matched", std.json.Value.Bool { value: true }),
+                ("gone", std.json.Value.Bool { value: gone }),
+                ("device_id", iosmux.core.json_str(device_id)),
+                ("elapsed_ms", std.json.Value.from_u64(tc_elapsed_ms_since(start_ns))),
+                ("rev", iosmux.core.json_str(snap.rev)),
+                ("screen_identity", iosmux.core.json_str(snap.screen_identity)),
+                ("matched_node", matched_val),
+            ]))
+        }
+
+        last_screen_id = snap.screen_identity.clone()
+        if tc_elapsed_ms_since(start_ns) >= budget_ms {
+            break
+        }
+        iosmux.sys.sleep_ms(poll_ms)
+    }
+
+    let tq_s = match text_q { .Some(s) => "Some(\"$s\")", .None => "None" }
+    let sq_s = match screen_q { .Some(s) => "Some(\"$s\")", .None => "None" }
+    .Err("wait_for timed out after ${timeout_secs}s on `$device_id` (text=$tq_s, screen_id=$sq_s, gone=$gone, last_screen=$last_screen_id)")
+}
+
+priv fn tc_wait_for_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    match tc_wait_for_inner(mut srv, session_id, device_id, idx, args) {
+        .Ok(v) => .Ok { out: ToolOutput.json_val(v) },
+        .Err(msg) => .Err { msg },
+    }
+}
+
+// =============================================================================
+// 15. iosmux_assert
+// =============================================================================
+
+priv fn tc_assert_inner(
+    mut srv: McpServer,
+    session_id: str,
+    device_id: str,
+    idx: u64,
+    args: std.json.Value,
+) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let contains = json_get_str_list(args, "contains")
+    let not_contains = json_get_str_list(args, "not_contains")
+    let not_occluded = json_get_str_list(args, "not_occluded")
+    let screen_id: Option<str> = match json_get_str(args, "screen_id") {
+        .Some(s) => if s.trim().is_empty() { .None } else { .Some(s.trim()) },
+        .None => .None,
+    }
+    let strict = json_get_bool(args, "strict") ?? true
+
+    let drv = srv.drivers[idx].clone()
+    let snap_err: Option<str> = .None
+    let snap_opt: Option<iosmux.core.AxSnapshot> = try {
+        .Some(drv.snapshot_ax()?)
+    } catch {
+        e => { snap_err = .Some(e.to_string()); .None }
+    }
+    srv.drivers[idx] = move drv
+    if snap_err is .Some(msg) { return .Err(msg) }
+    let .Some(snap) = snap_opt else { return .Err("snapshot_ax failed") }
+
+    let sid = srv.sessions.get_or_create_session(session_id)
+    let _ = srv.sessions.record_snapshot_if_active(sid, device_id, snap.clone())
+
+    let failures: Vec<str> = []
+    for needle in contains {
+        if tc_find_text_node(snap, needle) is .None {
+            failures.push("missing expected text: \"$needle\"")
+        }
+    }
+    for needle in not_contains {
+        if tc_find_text_node(snap, needle) is .Some(_) {
+            failures.push("unexpected text present: \"$needle\"")
+        }
+    }
+    for needle in not_occluded {
+        let nl = iosmux.core.ascii_lower(needle)
+        let hit: Option<iosmux.core.AxNode> = .None
+        for n in snap.nodes {
+            if iosmux.core.ascii_lower(n.label).contains(nl) {
+                hit = .Some(n.clone())
+                break
+            }
+        }
+        match hit {
+            .None => failures.push("not_occluded target missing: \"$needle\""),
+            .Some(n) => {
+                if n.occluded {
+                    let cov = match n.under { .Some(u) => u.clone(), .None => "overlay" }
+                    failures.push("target \"$needle\" is occluded by $cov")
+                }
+            }
+        }
+    }
+    if screen_id is .Some(expected_sid) {
+        if !iosmux.core.ascii_lower(snap.screen_identity).contains(iosmux.core.ascii_lower(expected_sid)) {
+            failures.push("screen_identity `${snap.screen_identity}` did not match expected `$expected_sid`")
+        }
+    }
+
+    let passed = failures.is_empty()
+    let fail_vals: Vec<std.json.Value> = []
+    for f in failures { fail_vals.push(iosmux.core.json_str(f)) }
+    let report = iosmux.core.json_obj([
+        ("passed", std.json.Value.Bool { value: passed }),
+        ("device_id", iosmux.core.json_str(device_id)),
+        ("rev", iosmux.core.json_str(snap.rev)),
+        ("screen_identity", iosmux.core.json_str(snap.screen_identity)),
+        ("node_count", std.json.Value.from_u64(snap.nodes.len())),
+        ("failures", iosmux.core.json_arr(fail_vals)),
+    ])
+
+    if !passed && strict {
+        return .Err(std.json.encode(report))
+    }
+    .Ok(report)
+}
+
+priv fn tc_assert_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    match tc_assert_inner(mut srv, session_id, device_id, idx, args) {
+        .Ok(v) => .Ok { out: ToolOutput.json_val(v) },
+        .Err(msg) => .Err { msg },
+    }
+}
+
+// =============================================================================
+// 16. iosmux_batch
+// =============================================================================
+
+priv fn tc_exec_batch_step(
+    mut srv: McpServer,
+    session_id: str,
+    device_id: str,
+    idx: u64,
+    step_idx: u64,
+    op: str,
+    step: std.json.Value,
+) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    if op == "wait_for" {
+        return tc_wait_for_inner(mut srv, session_id, device_id, idx, step)
+    }
+    if op == "assert" {
+        return tc_assert_inner(mut srv, session_id, device_id, idx, step)
+    }
+    if op == "sleep" {
+        let raw_ms = json_get_u64(step, "ms") ?? 250u64
+        let ms = if raw_ms > 10_000u64 { 10_000u64 } else { raw_ms }
+        iosmux.sys.sleep_ms(ms)
+        return .Ok(iosmux.core.json_obj([("slept_ms", std.json.Value.from_u64(ms))]))
+    }
+
+    let drv = srv.drivers[idx].clone()
+    let res: Result<std.json.Value, str> = match op {
+        "open" => {
+            let .Some(bid) = json_get_str(step, "bundle_id") else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `open` missing `bundle_id`")
+            }
+            try {
+                drv.open(bid)?
+                .Ok(iosmux.core.json_obj([("bundle_id", iosmux.core.json_str(bid))]))
+            } catch { e => .Err(e.to_string()) }
+        }
+        "terminate" => {
+            let .Some(bid) = json_get_str(step, "bundle_id") else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `terminate` missing `bundle_id`")
+            }
+            try {
+                drv.terminate(bid)?
+                .Ok(iosmux.core.json_obj([("bundle_id", iosmux.core.json_str(bid))]))
+            } catch { e => .Err(e.to_string()) }
+        }
+        "tap" => {
+            let .Some(target) = parse_tap_target_from_json(step) else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `tap` requires `ref_id`, `text`, or `x`+`y`")
+            }
+            try {
+                drv.tap_target(target.clone())?
+                .Ok(iosmux.core.json_obj([("target", tc_json_val(std.json.encode(target)))]))
+            } catch { e => .Err(e.to_string()) }
+        }
+        "type" => {
+            let .Some(text) = json_get_str(step, "text") else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `type` missing `text`")
+            }
+            let secret = json_get_bool(step, "secret") ?? false
+            try {
+                drv.type_text(text, secret)?
+                .Ok(iosmux.core.json_obj([
+                    ("chars", std.json.Value.from_u64(tc_count_chars(text))),
+                    ("secret", std.json.Value.Bool { value: secret }),
+                ]))
+            } catch { e => .Err(e.to_string()) }
+        }
+        "key" => {
+            let .Some(raw) = json_get_str(step, "key") else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `key` missing `key`")
+            }
+            let key = iosmux.core.KeyAction.parse(raw)
+            try {
+                drv.press_key(key.clone())?
+                .Ok(iosmux.core.json_obj([("key", tc_json_val(std.json.encode(key)))]))
+            } catch { e => .Err(e.to_string()) }
+        }
+        "scroll" => {
+            let dir_raw = json_get_str(step, "direction") ?? (json_get_str(step, "dir") ?? "down")
+            match tc_parse_scroll_dir(dir_raw) {
+                .Ok(dir) => {
+                    let ratio = (json_get_f64(step, "ratio") ?? 0.55).to_f32()
+                    try {
+                        drv.scroll(dir, ratio)?
+                        .Ok(iosmux.core.json_obj([
+                            ("direction", tc_json_val(std.json.encode(dir))),
+                            ("ratio", std.json.Value.from_f64(ratio.to_f64())),
+                        ]))
+                    } catch { e => .Err(e.to_string()) }
+                }
+                .Err(msg) => .Err(msg),
+            }
+        }
+        "open_url" => {
+            let .Some(url) = json_get_str(step, "url") else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `open_url` missing `url`")
+            }
+            try {
+                drv.open_url(url)?
+                .Ok(iosmux.core.json_obj([("url", iosmux.core.json_str(url))]))
+            } catch { e => .Err(e.to_string()) }
+        }
+        "wait_still" => {
+            let secs = (json_get_u64(step, "timeout_secs") ?? 5u64).to_u32()
+            try {
+                let r = drv.wait_still(secs)?
+                .Ok(tc_json_val(std.json.encode(r)))
+            } catch { e => .Err(e.to_string()) }
+        }
+        "appearance" => {
+            let m = iosmux.core.ascii_lower((json_get_str(step, "mode") ?? "light").trim())
+            let mode: iosmux.core.Appearance = if m == "dark" { .Dark } else { .Light }
+            try {
+                drv.set_appearance(mode)?
+                .Ok(iosmux.core.json_obj([("mode", tc_json_val(std.json.encode(mode)))]))
+            } catch { e => .Err(e.to_string()) }
+        }
+        "long_press" => {
+            let .Some(tgt) = parse_tap_target_from_json(step) else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `long_press` requires `ref_id`, `text`, or `x`+`y`")
+            }
+            let ms = json_get_u64(step, "duration_ms") ?? 800u64
+            try {
+                drv.long_press(tgt, ms)?
+                .Ok(iosmux.core.json_obj([("duration_ms", std.json.Value.from_u64(ms))]))
+            } catch { e => .Err(e.to_string()) }
+        }
+        "rotate" => {
+            let .Some(s) = json_get_str(step, "orientation") else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `rotate` missing `orientation`")
+            }
+            match iosmux.core.DeviceOrientation.parse_str(s) {
+                .Some(orient) => try {
+                    drv.set_orientation(orient)?
+                    .Ok(iosmux.core.json_obj([("orientation", tc_json_val(std.json.encode(orient)))]))
+                } catch { e => .Err(e.to_string()) },
+                .None => .Err("step #$step_idx invalid orientation `$s`"),
+            }
+        }
+        "hardware" => {
+            let hw_opt: Option<str> = match json_get_str(step, "hardware_action") {
+                .Some(s) => .Some(s),
+                .None => json_get_str(step, "button"),
+            }
+            let .Some(s) = hw_opt else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `hardware` missing `hardware_action`")
+            }
+            match iosmux.core.HardwareAction.parse_str(s) {
+                .Some(hw) => try {
+                    drv.hardware_action(hw)?
+                    .Ok(iosmux.core.json_obj([("hardware_action", tc_json_val(std.json.encode(hw)))]))
+                } catch { e => .Err(e.to_string()) },
+                .None => .Err("step #$step_idx invalid hardware_action `$s`"),
+            }
+        }
+        "content_size" => {
+            let s_opt: Option<str> = match json_get_str(step, "size") {
+                .Some(s) => .Some(s),
+                .None => json_get_str(step, "content_size"),
+            }
+            let .Some(s) = s_opt else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `content_size` missing `size`")
+            }
+            match iosmux.core.DynamicTypeSize.parse_str(s) {
+                .Some(sz) => try {
+                    drv.set_content_size(sz)?
+                    .Ok(iosmux.core.json_obj([("content_size", iosmux.core.json_str(sz.as_simctl_arg()))]))
+                } catch { e => .Err(e.to_string()) },
+                .None => .Err("step #$step_idx invalid content_size `$s`"),
+            }
+        }
+        "location" => {
+            match tc_parse_location_spec(step) {
+                .Ok(spec) => try {
+                    drv.set_location(spec.clone())?
+                    .Ok(iosmux.core.json_obj([("location", tc_json_val(std.json.encode(spec)))]))
+                } catch { e => .Err(e.to_string()) },
+                .Err(msg) => .Err(msg),
+            }
+        }
+        "privacy" => {
+            let act_raw: Option<str> = match json_get_str(step, "privacy_action") {
+                .Some(s) => .Some(s),
+                .None => json_get_str(step, "mode"),
+            }
+            let act_opt: Option<iosmux.core.PrivacyAction> = match act_raw {
+                .Some(s) => iosmux.core.PrivacyAction.parse_str(s),
+                .None => .None,
+            }
+            let .Some(act) = act_opt else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `privacy` missing `privacy_action`")
+            }
+            let .Some(svc) = json_get_str(step, "service") else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `privacy` missing `service`")
+            }
+            let bid = json_get_str(step, "bundle_id")
+            try {
+                drv.privacy(act, svc, bid)?
+                .Ok(iosmux.core.json_obj([
+                    ("action", tc_json_val(std.json.encode(act))),
+                    ("service", iosmux.core.json_str(svc)),
+                ]))
+            } catch { e => .Err(e.to_string()) }
+        }
+        "biometric" => {
+            let act_raw: Option<str> = match json_get_str(step, "biometric_action") {
+                .Some(s) => .Some(s),
+                .None => json_get_str(step, "mode"),
+            }
+            let act_opt: Option<iosmux.core.BiometricAction> = match act_raw {
+                .Some(s) => iosmux.core.BiometricAction.parse_str(s),
+                .None => .None,
+            }
+            let .Some(act) = act_opt else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `biometric` missing `biometric_action`")
+            }
+            let kind: iosmux.core.BiometricKind = match json_get_str(step, "biometric_kind") {
+                .Some(ks) => iosmux.core.BiometricKind.parse_str(ks) ?? .Face,
+                .None => .Face,
+            }
+            try {
+                drv.biometric(act, kind)?
+                .Ok(iosmux.core.json_obj([
+                    ("biometric_action", tc_json_val(std.json.encode(act))),
+                    ("biometric_kind", tc_json_val(std.json.encode(kind))),
+                ]))
+            } catch { e => .Err(e.to_string()) }
+        }
+        "clipboard_set" => {
+            let .Some(text) = json_get_str(step, "text") else {
+                srv.drivers[idx] = move drv
+                return .Err("step #$step_idx `clipboard_set` missing `text`")
+            }
+            try {
+                drv.clipboard_set(text)?
+                .Ok(iosmux.core.json_obj([("chars", std.json.Value.from_u64(tc_count_chars(text)))]))
+            } catch { e => .Err(e.to_string()) }
+        }
+        other => .Err("unsupported batch step op `$other`"),
+    }
+    srv.drivers[idx] = move drv
+    res
+}
+
+priv fn tc_batch_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let .Some(steps_val) = json_get_val(args, "steps") else {
+        return .Err { msg: "`iosmux_batch` requires a `steps` array" }
+    }
+    let steps_items: Vec<std.json.Value> = match steps_val {
+        .List { items } => {
+            let v: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { v.push(items[i].clone()) }
+            v
+        }
+        _ => return .Err { msg: "`iosmux_batch` requires a `steps` array" },
+    }
+    let continue_on_error = json_get_bool(args, "continue_on_error") ?? false
+    let final_observe = json_get_bool(args, "final_observe") ?? true
+    let include_image = json_get_bool(args, "include_image") ?? false
+    let annotate = json_get_bool(args, "annotate") ?? false
+    let max_dim = tc_clamp_u64(json_get_u64(args, "max_dim") ?? 720u64, 64u64, 2048u64).to_u32()
+
+    let t0 = iosmux.sys.now_monotonic_ns()
+    let step_logs: Vec<std.json.Value> = []
+    let all_ok = true
+
+    for s_idx in 0u64..steps_items.len() {
+        let step = steps_items[s_idx]
+        let op_opt: Option<str> = match json_get_str(step, "op") {
+            .Some(s) => .Some(s),
+            .None => json_get_str(step, "action"),
+        }
+        let .Some(op) = op_opt else {
+            return .Err { msg: "batch step #$s_idx missing `op`" }
+        }
+        let st0 = iosmux.sys.now_monotonic_ns()
+        let step_res = tc_exec_batch_step(mut srv, session_id, device_id, idx, s_idx, op, step)
+        let elapsed_ms = tc_elapsed_ms_since(st0)
+
+        match step_res {
+            .Ok(detail) => {
+                step_logs.push(iosmux.core.json_obj([
+                    ("step", std.json.Value.from_u64(s_idx)),
+                    ("op", iosmux.core.json_str(op)),
+                    ("ok", std.json.Value.Bool { value: true }),
+                    ("elapsed_ms", std.json.Value.from_u64(elapsed_ms)),
+                    ("detail", detail),
+                ]))
+            }
+            .Err(err) => {
+                all_ok = false
+                step_logs.push(iosmux.core.json_obj([
+                    ("step", std.json.Value.from_u64(s_idx)),
+                    ("op", iosmux.core.json_str(op)),
+                    ("ok", std.json.Value.Bool { value: false }),
+                    ("elapsed_ms", std.json.Value.from_u64(elapsed_ms)),
+                    ("error", iosmux.core.json_str(err)),
+                ]))
+                if !continue_on_error {
+                    let fail_body = iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: false }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("failed_step", std.json.Value.from_u64(s_idx)),
+                        ("total_ms", std.json.Value.from_u64(tc_elapsed_ms_since(t0))),
+                        ("steps", iosmux.core.json_arr(step_logs)),
+                    ])
+                    return .Err { msg: std.json.encode(fail_body) }
+                }
+            }
+        }
+    }
+
+    let sb = std.json.object()
+    sb.push("ok", std.json.Value.Bool { value: all_ok })
+    sb.push("device_id", iosmux.core.json_str(device_id))
+    sb.push("total_ms", std.json.Value.from_u64(tc_elapsed_ms_since(t0)))
+    sb.push("steps", iosmux.core.json_arr(step_logs))
+
+    if final_observe || include_image {
+        let drv = srv.drivers[idx].clone()
+        let snap_err: Option<str> = .None
+        let snap_opt: Option<iosmux.core.AxSnapshot> = try {
+            .Some(drv.snapshot_ax()?)
+        } catch {
+            e => { snap_err = .Some(e.to_string()); .None }
+        }
+        srv.drivers[idx] = move drv
+        if snap_err is .Some(msg) { return .Err { msg } }
+        let .Some(snap) = snap_opt else { return .Err { msg: "final snapshot_ax failed" } }
+
+        let sid = srv.sessions.get_or_create_session(session_id)
+        let _ = srv.sessions.record_snapshot_if_active(sid, device_id, snap.clone())
+        if final_observe {
+            sb.push("final_observe", iosmux.core.json_str(fence_untrusted_text("ax", snap.to_compact_text(false, .Some(60u64)))))
+            sb.push("rev", iosmux.core.json_str(snap.rev))
+            sb.push("screen_identity", iosmux.core.json_str(snap.screen_identity))
+        }
+        let summary_text = std.json.encode(sb.finish())
+        if include_image {
+            let drv2 = srv.drivers[idx].clone()
+            let som_opt: Option<iosmux.core.AxSnapshot> = if annotate { .Some(snap.clone()) } else { .None }
+            let img_err: Option<str> = .None
+            let img_res: Option<(str, str, u32, u32)> = try {
+                .Some(capture_inline_image_for_mcp(mut drv2, device_id, max_dim, som_opt)?)
+            } catch {
+                e => { img_err = .Some(e.to_string()); .None }
+            }
+            srv.drivers[idx] = move drv2
+            if img_err is .Some(msg) { return .Err { msg } }
+            if img_res is .Some(pair) {
+                return .Ok { out: ToolOutput.text_and_image(summary_text, pair.0, pair.1) }
+            }
+        }
+        return .Ok { out: ToolOutput.text(summary_text) }
+    }
+
+    .Ok { out: ToolOutput.text(std.json.encode(sb.finish())) }
+}
+
+// =============================================================================
+// 17. iosmux_gesture
+// =============================================================================
+
+priv fn tc_gesture_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let .Some(action) = json_get_str(args, "action") else {
+        return .Err { msg: "`iosmux_gesture` requires `action` (long_press|drag|pinch|set_value|fill_form|rotate|hardware)" }
+    }
+    let drv = srv.drivers[idx].clone()
+    let out: ToolOutcome = match action {
+        "long_press" => {
+            let .Some(target) = parse_tap_target_from_json(args) else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`long_press` requires `ref_id`, `text`, or numeric `x` & `y`" }
+            }
+            let duration_ms = json_get_u64(args, "duration_ms") ?? 800u64
+            let err_opt: Option<str> = .None
+            try { drv.long_press(target, duration_ms)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("long_press")),
+                        ("duration_ms", std.json.Value.from_u64(duration_ms)),
+                    ])),
+                }
+            }
+        }
+        "drag" => {
+            let .Some(from_obj) = json_get_val(args, "from") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`drag` requires `from` object" }
+            }
+            let .Some(to_obj) = json_get_val(args, "to") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`drag` requires `to` object" }
+            }
+            let .Some(from_t) = parse_tap_target_from_json(from_obj) else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`drag` invalid `from` target" }
+            }
+            let .Some(to_t) = parse_tap_target_from_json(to_obj) else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`drag` invalid `to` target" }
+            }
+            let hold_ms = json_get_u64(args, "hold_ms") ?? 500u64
+            let duration_ms = json_get_u64(args, "duration_ms") ?? 400u64
+            let err_opt: Option<str> = .None
+            try { drv.drag(from_t, to_t, hold_ms, duration_ms)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("drag")),
+                    ])),
+                }
+            }
+        }
+        "pinch" => {
+            let .Some(cx_f) = json_get_f64(args, "cx") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`pinch` requires `cx`, `cy`, `r1`, `r2`" }
+            }
+            let .Some(cy_f) = json_get_f64(args, "cy") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`pinch` requires `cy`" }
+            }
+            let .Some(r1_f) = json_get_f64(args, "r1") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`pinch` requires `r1`" }
+            }
+            let .Some(r2_f) = json_get_f64(args, "r2") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`pinch` requires `r2`" }
+            }
+            let duration_ms = json_get_u64(args, "duration_ms") ?? 400u64
+            let cx = cx_f.to_f32()
+            let cy = cy_f.to_f32()
+            let r1 = r1_f.to_f32()
+            let r2 = r2_f.to_f32()
+            let err_opt: Option<str> = .None
+            try { drv.pinch(cx, cy, r1, r2, duration_ms)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("pinch")),
+                        ("cx", std.json.Value.from_f64(cx.to_f64())),
+                        ("cy", std.json.Value.from_f64(cy.to_f64())),
+                        ("r1", std.json.Value.from_f64(r1.to_f64())),
+                        ("r2", std.json.Value.from_f64(r2.to_f64())),
+                    ])),
+                }
+            }
+        }
+        "set_value" => {
+            let .Some(target) = parse_tap_target_from_json(args) else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`set_value` requires `ref_id`, `text`, or numeric `x` & `y`" }
+            }
+            let .Some(value) = json_get_str(args, "value") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`set_value` requires `value` string" }
+            }
+            let err_opt: Option<str> = .None
+            try { drv.set_value(target, value)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("set_value")),
+                        ("value", iosmux.core.json_str(value)),
+                    ])),
+                }
+            }
+        }
+        "fill_form" => {
+            let .Some(fields_val) = json_get_val(args, "fields") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`fill_form` requires `fields` object mapping target -> value" }
+            }
+            let fields: Vec<(str, str)> = match fields_val {
+                .Object { keys, values } => {
+                    let pairs: Vec<(str, str)> = []
+                    for i in 0u64..keys.len() {
+                        pairs.push((keys[i].clone(), tc_val_to_str(values[i])))
+                    }
+                    pairs
+                }
+                _ => {
+                    srv.drivers[idx] = move drv
+                    return .Err { msg: "`fill_form` requires `fields` object mapping target -> value" }
+                }
+            }
+            let field_count = fields.len()
+            let submit = json_get_bool(args, "submit") ?? false
+            let err_opt: Option<str> = .None
+            try { drv.fill_form(fields, submit)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("fill_form")),
+                        ("fields", std.json.Value.from_u64(field_count)),
+                        ("submit", std.json.Value.Bool { value: submit }),
+                    ])),
+                }
+            }
+        }
+        "rotate" => {
+            let .Some(orient_str) = json_get_str(args, "orientation") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`rotate` requires `orientation` (portrait|portrait_upside_down|landscape_left|landscape_right)" }
+            }
+            let .Some(orient) = iosmux.core.DeviceOrientation.parse_str(orient_str) else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "invalid orientation `$orient_str`" }
+            }
+            let err_opt: Option<str> = .None
+            try { drv.set_orientation(orient)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("rotate")),
+                        ("orientation", tc_json_val(std.json.encode(orient))),
+                    ])),
+                }
+            }
+        }
+        "hardware" => {
+            let .Some(hw_str) = json_get_str(args, "hardware_action") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`hardware` requires `hardware_action` (shake|memory_warning|app_switcher|lock|side|volume_up|volume_down|siri|action_button|wallet|mute)" }
+            }
+            let .Some(hw) = iosmux.core.HardwareAction.parse_str(hw_str) else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "invalid hardware_action `$hw_str`" }
+            }
+            let err_opt: Option<str> = .None
+            try { drv.hardware_action(hw)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("hardware")),
+                        ("hardware_action", tc_json_val(std.json.encode(hw))),
+                    ])),
+                }
+            }
+        }
+        other => .Err { msg: "unsupported gesture action `$other`" },
+    }
+    srv.drivers[idx] = move drv
+    out
+}
+
+// =============================================================================
+// 18. iosmux_env
+// =============================================================================
+
+priv fn tc_env_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let drv = srv.drivers[idx].clone()
+    let applied: Vec<std.json.Value> = []
+
+    if json_get_str(args, "appearance") is .Some(m) {
+        let .Some(mode) = iosmux.core.Appearance.parse_str(m) else {
+            srv.drivers[idx] = move drv
+            return .Err { msg: "invalid appearance `$m`" }
+        }
+        let err_opt: Option<str> = .None
+        try { drv.set_appearance(mode)? } catch { e => { err_opt = .Some(e.to_string()) } }
+        if err_opt is .Some(msg) {
+            srv.drivers[idx] = move drv
+            return .Err { msg }
+        }
+        applied.push(iosmux.core.json_str("appearance=$m"))
+    }
+
+    if json_get_str(args, "content_size") is .Some(cs) {
+        let .Some(size) = iosmux.core.DynamicTypeSize.parse_str(cs) else {
+            srv.drivers[idx] = move drv
+            return .Err { msg: "invalid content_size `$cs`" }
+        }
+        let err_opt: Option<str> = .None
+        try { drv.set_content_size(size)? } catch { e => { err_opt = .Some(e.to_string()) } }
+        if err_opt is .Some(msg) {
+            srv.drivers[idx] = move drv
+            return .Err { msg }
+        }
+        applied.push(iosmux.core.json_str("content_size=${size.as_simctl_arg()}"))
+    }
+
+    let a11y = iosmux.core.A11ySettings {
+        increase_contrast: json_get_bool(args, "increase_contrast"),
+        reduce_transparency: json_get_bool(args, "reduce_transparency"),
+        reduce_motion: json_get_bool(args, "reduce_motion"),
+    }
+    if (a11y.increase_contrast is .Some(_)) || (a11y.reduce_transparency is .Some(_)) || (a11y.reduce_motion is .Some(_)) {
+        let err_opt: Option<str> = .None
+        try { drv.set_a11y_settings(a11y)? } catch { e => { err_opt = .Some(e.to_string()) } }
+        if err_opt is .Some(msg) {
+            srv.drivers[idx] = move drv
+            return .Err { msg }
+        }
+        applied.push(iosmux.core.json_str("a11y_settings"))
+    }
+
+    let lang = json_get_str(args, "language")
+    let loc = json_get_str(args, "locale")
+    let tz = json_get_str(args, "timezone")
+    if (lang is .Some(_)) || (loc is .Some(_)) || (tz is .Some(_)) {
+        let err_opt: Option<str> = .None
+        try { drv.set_locale(lang, loc, tz)? } catch { e => { err_opt = .Some(e.to_string()) } }
+        if err_opt is .Some(msg) {
+            srv.drivers[idx] = move drv
+            return .Err { msg }
+        }
+        applied.push(iosmux.core.json_str("locale"))
+    }
+
+    if json_get_val(args, "status_bar") is .Some(sb_val) {
+        let spec = match tc_parse_status_bar_spec(sb_val) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                srv.drivers[idx] = move drv
+                return .Err { msg }
+            }
+        }
+        let is_clear = spec.clear
+        let err_opt: Option<str> = .None
+        try { drv.set_status_bar(spec)? } catch { e => { err_opt = .Some(e.to_string()) } }
+        if err_opt is .Some(msg) {
+            srv.drivers[idx] = move drv
+            return .Err { msg }
+        }
+        applied.push(iosmux.core.json_str(if is_clear { "status_bar=clear" } else { "status_bar=override" }))
+    }
+
+    if json_get_val(args, "location") is .Some(loc_val) {
+        let spec = match tc_parse_location_spec(loc_val) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                srv.drivers[idx] = move drv
+                return .Err { msg }
+            }
+        }
+        let err_opt: Option<str> = .None
+        try { drv.set_location(spec)? } catch { e => { err_opt = .Some(e.to_string()) } }
+        if err_opt is .Some(msg) {
+            srv.drivers[idx] = move drv
+            return .Err { msg }
+        }
+        applied.push(iosmux.core.json_str("location"))
+    }
+
+    if json_get_val(args, "privacy") is .Some(priv_val) {
+        let priv_items: Vec<std.json.Value> = match priv_val {
+            .List { items } => {
+                let v: Vec<std.json.Value> = []
+                for i in 0u64..items.len() { v.push(items[i].clone()) }
+                v
+            }
+            .Object { .. } => [priv_val.clone()],
+            _ => [],
+        }
+        for p in priv_items {
+            let act_opt: Option<iosmux.core.PrivacyAction> = match json_get_str(p, "action") {
+                .Some(s) => iosmux.core.PrivacyAction.parse_str(s),
+                .None => .None,
+            }
+            let .Some(act) = act_opt else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "privacy item requires `action` (grant|revoke|reset)" }
+            }
+            let .Some(svc) = json_get_str(p, "service") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "privacy item requires `service`" }
+            }
+            let bid = json_get_str(p, "bundle_id")
+            let err_opt: Option<str> = .None
+            try { drv.privacy(act, svc, bid)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                srv.drivers[idx] = move drv
+                return .Err { msg }
+            }
+            applied.push(iosmux.core.json_str("privacy:${act.as_str()}:$svc"))
+        }
+    }
+
+    if (json_get_bool(args, "keychain_reset") ?? false) {
+        let err_opt: Option<str> = .None
+        try { drv.keychain_reset()? } catch { e => { err_opt = .Some(e.to_string()) } }
+        if err_opt is .Some(msg) {
+            srv.drivers[idx] = move drv
+            return .Err { msg }
+        }
+        applied.push(iosmux.core.json_str("keychain_reset"))
+    }
+
+    srv.drivers[idx] = move drv
+    .Ok {
+        out: ToolOutput.json_val(iosmux.core.json_obj([
+            ("ok", std.json.Value.Bool { value: true }),
+            ("device_id", iosmux.core.json_str(device_id)),
+            ("applied", iosmux.core.json_arr(applied)),
+        ])),
+    }
+}
+
+// =============================================================================
+// 19. iosmux_system
+// =============================================================================
+
+priv fn tc_system_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let .Some(action) = json_get_str(args, "action") else {
+        return .Err { msg: "`iosmux_system` requires `action`" }
+    }
+    let drv = srv.drivers[idx].clone()
+    let out: ToolOutcome = match action {
+        "biometric" => {
+            let act_opt: Option<iosmux.core.BiometricAction> = match json_get_str(args, "biometric_action") {
+                .Some(s) => iosmux.core.BiometricAction.parse_str(s),
+                .None => .None,
+            }
+            let .Some(act) = act_opt else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`biometric` requires `biometric_action` (enroll|unenroll|match|nomatch)" }
+            }
+            let kind: iosmux.core.BiometricKind = match json_get_str(args, "biometric_kind") {
+                .Some(ks) => iosmux.core.BiometricKind.parse_str(ks) ?? .Face,
+                .None => .Face,
+            }
+            let err_opt: Option<str> = .None
+            try { drv.biometric(act, kind)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("biometric")),
+                        ("biometric_action", tc_json_val(std.json.encode(act))),
+                        ("biometric_kind", tc_json_val(std.json.encode(kind))),
+                    ])),
+                }
+            }
+        }
+        "push_notification" => {
+            let .Some(bid) = json_get_str(args, "bundle_id") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`push_notification` requires `bundle_id`" }
+            }
+            let .Some(payload) = json_get_val(args, "payload") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`push_notification` requires `payload` JSON object" }
+            }
+            let err_opt: Option<str> = .None
+            try { drv.push_notification(bid, payload)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("push_notification")),
+                        ("bundle_id", iosmux.core.json_str(bid)),
+                    ])),
+                }
+            }
+        }
+        "clipboard_set" => {
+            let .Some(text) = json_get_str(args, "text") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`clipboard_set` requires `text`" }
+            }
+            let err_opt: Option<str> = .None
+            try { drv.clipboard_set(text)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("clipboard_set")),
+                        ("chars", std.json.Value.from_u64(tc_count_chars(text))),
+                    ])),
+                }
+            }
+        }
+        "clipboard_get" => {
+            let err_opt: Option<str> = .None
+            let text_opt: Option<str> = try { .Some(drv.clipboard_get()?) } catch { e => { err_opt = .Some(e.to_string()); .None } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("clipboard_get")),
+                        ("text", iosmux.core.json_str(text_opt ?? "")),
+                    ])),
+                }
+            }
+        }
+        "add_media" => {
+            let paths = json_get_str_list(args, "paths")
+            if paths.is_empty() {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`add_media` requires non-empty `paths` array" }
+            }
+            let cnt = paths.len()
+            let err_opt: Option<str> = .None
+            try { drv.add_media(paths)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("add_media")),
+                        ("count", std.json.Value.from_u64(cnt)),
+                    ])),
+                }
+            }
+        }
+        "file_push" => {
+            let .Some(local) = json_get_str(args, "local_path") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`file_push` requires `local_path`" }
+            }
+            let remote = json_get_str(args, "remote_path") ?? ""
+            let err_opt: Option<str> = .None
+            try { drv.file_push(local, remote)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("file_push")),
+                        ("local_path", iosmux.core.json_str(local)),
+                        ("remote_path", iosmux.core.json_str(remote)),
+                    ])),
+                }
+            }
+        }
+        "file_pull" => {
+            let .Some(remote) = json_get_str(args, "remote_path") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`file_pull` requires `remote_path`" }
+            }
+            let .Some(local) = json_get_str(args, "local_path") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`file_pull` requires `local_path`" }
+            }
+            let err_opt: Option<str> = .None
+            try { drv.file_pull(remote, local)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("file_pull")),
+                        ("remote_path", iosmux.core.json_str(remote)),
+                        ("local_path", iosmux.core.json_str(local)),
+                    ])),
+                }
+            }
+        }
+        "uninstall" => {
+            let .Some(bid) = json_get_str(args, "bundle_id") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`uninstall` requires `bundle_id`" }
+            }
+            let err_opt: Option<str> = .None
+            try { drv.uninstall(bid)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("uninstall")),
+                        ("bundle_id", iosmux.core.json_str(bid)),
+                    ])),
+                }
+            }
+        }
+        "list_apps" => {
+            let err_opt: Option<str> = .None
+            let apps_opt: Option<Vec<iosmux.core.InstalledApp>> = try {
+                .Some(drv.list_apps()?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                let apps = apps_opt ?? []
+                let cnt = apps.len()
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("count", std.json.Value.from_u64(cnt)),
+                        ("apps", tc_json_val(std.json.encode(apps))),
+                    ])),
+                }
+            }
+        }
+        "app_state" => {
+            let bid = json_get_str(args, "bundle_id")
+            let err_opt: Option<str> = .None
+            let st_opt: Option<std.json.Value> = try {
+                .Some(drv.app_state(bid)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("state", st_opt ?? std.json.Value.Null),
+                    ])),
+                }
+            }
+        }
+        "launch_app" => {
+            let .Some(bid) = json_get_str(args, "bundle_id") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`launch_app` requires `bundle_id`" }
+            }
+            let env_pairs: Vec<Vec<str>> = []
+            if json_get_val(args, "env") is .Some(ev) {
+                match ev {
+                    .Object { keys, values } => {
+                        for i in 0u64..keys.len() {
+                            env_pairs.push([keys[i].clone(), tc_val_to_str(values[i])])
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let opts = iosmux.core.LaunchOptions {
+                args: json_get_str_list(args, "launch_args"),
+                env: move env_pairs,
+                terminate_running: json_get_bool(args, "terminate_running") ?? false,
+            }
+            let err_opt: Option<str> = .None
+            try { drv.launch_app(bid, opts)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("launch_app")),
+                        ("bundle_id", iosmux.core.json_str(bid)),
+                    ])),
+                }
+            }
+        }
+        "crashes" => {
+            let proc_or_bid = json_get_str(args, "bundle_id")
+            let limit = json_get_u64(args, "limit") ?? 20u64
+            let err_opt: Option<str> = .None
+            let res_opt: Option<std.json.Value> = try {
+                .Some(drv.crashes(proc_or_bid, limit)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("crashes", res_opt ?? std.json.Value.Null),
+                    ])),
+                }
+            }
+        }
+        "record_video" => {
+            let rec_action = json_get_str(args, "record_action") ?? "status"
+            let act: iosmux.core.RecordAction = match rec_action {
+                "start" => {
+                    let .Some(out_p) = json_get_str(args, "out_path") else {
+                        srv.drivers[idx] = move drv
+                        return .Err { msg: "`record_video` start requires `out_path`" }
+                    }
+                    let max_s: Option<u32> = match json_get_u64(args, "max_secs") {
+                        .Some(n) => .Some(n.to_u32()),
+                        .None => .None,
+                    }
+                    .Start { out_path: out_p, max_secs: max_s }
+                }
+                "stop" => .Stop,
+                "status" => .Status,
+                "clip" => {
+                    let .Some(out_p) = json_get_str(args, "out_path") else {
+                        srv.drivers[idx] = move drv
+                        return .Err { msg: "`record_video` clip requires `out_path`" }
+                    }
+                    let secs = (json_get_u64(args, "seconds") ?? 5u64).to_u32()
+                    .Clip { out_path: out_p, seconds: secs }
+                }
+                other => {
+                    srv.drivers[idx] = move drv
+                    return .Err { msg: "invalid record_action `$other`" }
+                }
+            }
+            let err_opt: Option<str> = .None
+            let res_opt: Option<std.json.Value> = try {
+                .Some(drv.record_video(act)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok { out: ToolOutput.json_val(res_opt ?? std.json.Value.Null) }
+            }
+        }
+        other => .Err { msg: "unsupported system action `$other`" },
+    }
+    srv.drivers[idx] = move drv
+    out
+}
+
+// =============================================================================
+// 20. iosmux_network
+// =============================================================================
+
+priv fn tc_network_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (_, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let act = match tc_parse_network_action(args) {
+        .Ok(a) => a,
+        .Err(msg) => return .Err { msg },
+    }
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    let res_opt: Option<std.json.Value> = try {
+        .Some(drv.network_ctl(act)?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    .Ok { out: ToolOutput.json_val(res_opt ?? std.json.Value.Null) }
+}
+
+// =============================================================================
+// 21. iosmux_sensors
+// =============================================================================
+
+priv fn tc_sensors_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (_, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let act = match tc_parse_sensor_action(args) {
+        .Ok(a) => a,
+        .Err(msg) => return .Err { msg },
+    }
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    let res_opt: Option<std.json.Value> = try {
+        .Some(drv.sensor_ctl(act)?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    .Ok { out: ToolOutput.json_val(res_opt ?? std.json.Value.Null) }
+}
+
+// =============================================================================
+// 22. iosmux_flow
+// =============================================================================
+
+priv fn tc_flow_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let (_, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+
+    let spec_err: Option<str> = .None
+    let spec_opt: Option<iosmux.core.flow.FlowSpec> = if json_get_str(args, "flow_path") is .Some(fp) {
+        try {
+            .Some(iosmux.core.flow.load_flow_file(fp)?)
+        } catch {
+            e => { spec_err = .Some(e.to_string()); .None }
+        }
+    } else if json_get_val(args, "flow") is .Some(inline_v) {
+        try {
+            .Some(iosmux.core.flow.parse_flow_json(std.json.encode(inline_v))?)
+        } catch {
+            e => { spec_err = .Some("invalid flow spec: $e"); .None }
+        }
+    } else {
+        return .Err { msg: "`iosmux_flow` requires either `flow_path` or inline `flow`" }
+    }
+    if spec_err is .Some(msg) { return .Err { msg } }
+    let .Some(spec) = spec_opt else { return .Err { msg: "failed to load flow spec" } }
+
+    let vars: Map<str, str> = Map.new<str, str>()
+    if json_get_val(args, "vars") is .Some(vv) {
+        match vv {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    vars.insert(keys[i].clone(), tc_val_to_str(values[i]))
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let drv = srv.drivers[idx].clone()
+    if (json_get_bool(args, "shrink") ?? false) {
+        let opts = iosmux.core.shrink.ShrinkOptions {
+            keep_prefix: json_get_u64(args, "keep_prefix") ?? 1u64,
+            max_attempts: json_get_u64(args, "max_attempts") ?? 40u64,
+            reset_bundle_id: json_get_str(args, "reset_bundle_id"),
+        }
+        let report = iosmux.drivers.ops.shrink_flow_on_driver(mut drv, spec, vars, opts)
+        srv.drivers[idx] = move drv
+        if json_get_str(args, "out_toml") is .Some(out_toml) {
+            let write_err: Option<str> = .None
+            try {
+                tc_write_text_file(out_toml, report.minimal_toml)?
+            } catch {
+                e => { write_err = .Some("failed to write minimized flow TOML `$out_toml`: $e") }
+            }
+            if write_err is .Some(msg) { return .Err { msg } }
+        }
+        return .Ok { out: ToolOutput.json_val(tc_json_val(std.json.encode(report))) }
+    }
+
+    let art_dir = json_get_str(args, "artifacts_dir")
+    let report = iosmux.drivers.ops.run_flow(mut drv, spec, vars, art_dir)
+    srv.drivers[idx] = move drv
+
+    if json_get_str(args, "junit_path") is .Some(junit_path) {
+        let xml = iosmux.core.flow.render_junit_xml([report.clone()])
+        let write_err: Option<str> = .None
+        try {
+            tc_write_text_file(junit_path, xml)?
+        } catch {
+            e => { write_err = .Some("failed to write JUnit XML `$junit_path`: $e") }
+        }
+        if write_err is .Some(msg) { return .Err { msg } }
+    }
+
+    let encoded = std.json.encode(report)
+    if report.passed {
+        .Ok { out: ToolOutput.json_val(tc_json_val(encoded)) }
+    } else {
+        .Err { msg: encoded }
+    }
+}
+
+// =============================================================================
+// 23. iosmux_exec
+// =============================================================================
+
+priv fn tc_exec_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let .Some(action) = json_get_str(args, "action") else {
+        return .Err { msg: "missing required argument `action`" }
+    }
+
+    match action {
+        "tap" => return tc_tap_tool(mut srv, session_id, args),
+        "type" => return tc_type_tool(mut srv, session_id, args),
+        "key" => return tc_key_tool(mut srv, session_id, args),
+        "scroll" => return tc_scroll_tool(mut srv, session_id, args),
+        "open_url" => return tc_open_url_tool(mut srv, session_id, args),
+        "wait_still" => return tc_wait_still_tool(mut srv, session_id, args),
+        "logs" => return tc_logs_tool(mut srv, session_id, args),
+        "recover" => return tc_recover_tool(mut srv, session_id, args),
+        _ => {}
+    }
+
+    let (device_id, idx) = match tc_resolve_idx_or_err(mut srv, session_id, args) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err { msg },
+    }
+    let drv = srv.drivers[idx].clone()
+
+    let out: ToolOutcome = match action {
+        "prepare" => {
+            let err_opt: Option<str> = .None
+            try { drv.prepare()? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("prepare")),
+                    ])),
+                }
+            }
+        }
+        "install" => {
+            let .Some(target) = json_get_str(args, "target") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`install` requires `target` (.app or .ipa path)" }
+            }
+            let err_opt: Option<str> = .None
+            let bid_opt: Option<str> = try {
+                .Some(drv.install(iosmux.core.AppArtifact.parse(target))?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("bundle_id", iosmux.core.json_str(bid_opt ?? "")),
+                    ])),
+                }
+            }
+        }
+        "open" => {
+            let .Some(bid) = json_get_str(args, "bundle_id") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`open` requires `bundle_id`" }
+            }
+            let err_opt: Option<str> = .None
+            try { drv.open(bid)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("bundle_id", iosmux.core.json_str(bid)),
+                    ])),
+                }
+            }
+        }
+        "terminate" => {
+            let .Some(bid) = json_get_str(args, "bundle_id") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`terminate` requires `bundle_id`" }
+            }
+            let err_opt: Option<str> = .None
+            try { drv.terminate(bid)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("bundle_id", iosmux.core.json_str(bid)),
+                    ])),
+                }
+            }
+        }
+        "ax" => {
+            let format = json_get_str(args, "format") ?? "compact"
+            let err_opt: Option<str> = .None
+            let snap_opt: Option<iosmux.core.AxSnapshot> = try {
+                .Some(drv.snapshot_ax()?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                let .Some(snap) = snap_opt else {
+                    srv.drivers[idx] = move drv
+                    return .Err { msg: "snapshot_ax failed" }
+                }
+                let sid = srv.sessions.get_or_create_session(session_id)
+                let prev = srv.sessions.record_snapshot_if_active(sid, device_id, snap.clone())
+                match format {
+                    "json" => .Ok { out: ToolOutput.json_val(tc_json_val(std.json.encode(snap))) },
+                    "diff" => {
+                        let dtxt = match prev {
+                            .Some(p) => snap.diff_against(p),
+                            .None => snap.to_compact_text(false, .Some(80u64)),
+                        }
+                        .Ok { out: ToolOutput.text(fence_untrusted_text("ax_diff", dtxt)) }
+                    }
+                    _ => .Ok { out: ToolOutput.text(fence_untrusted_text("ax", snap.to_compact_text(false, .Some(80u64)))) },
+                }
+            }
+        }
+        "screenshot" => {
+            let explicit = json_get_str(args, "out_path")
+            let include_image = json_get_bool(args, "include_image") ?? true
+            let annotate = json_get_bool(args, "annotate") ?? false
+            let max_dim = tc_clamp_u64(json_get_u64(args, "max_dim") ?? 720u64, 64u64, 2048u64).to_u32()
+
+            if (explicit is .None) && include_image {
+                let snap_opt: Option<iosmux.core.AxSnapshot> = if annotate {
+                    try { .Some(drv.snapshot_ax()?) } catch { _ => .None }
+                } else {
+                    .None
+                }
+                let annotated = annotate && (snap_opt is .Some(_))
+                let img_err: Option<str> = .None
+                let img_res: Option<(str, str, u32, u32)> = try {
+                    .Some(capture_inline_image_for_mcp(mut drv, device_id, max_dim, snap_opt)?)
+                } catch {
+                    e => { img_err = .Some(e.to_string()); .None }
+                }
+                if img_err is .Some(msg) {
+                    .Err { msg }
+                } else if img_res is .Some(pair) {
+                    let meta_json = std.json.encode(iosmux.core.json_obj([
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("width", std.json.Value.from_u64(pair.2.to_u64())),
+                        ("height", std.json.Value.from_u64(pair.3.to_u64())),
+                        ("annotated", std.json.Value.Bool { value: annotated }),
+                        ("zero_copy_mem", std.json.Value.Bool { value: true }),
+                    ]))
+                    .Ok { out: ToolOutput.text_and_image(meta_json, pair.0, pair.1) }
+                } else {
+                    .Err { msg: "screenshot capture failed" }
+                }
+            } else {
+                let out_path = match explicit {
+                    .Some(p) => p.clone(),
+                    .None => tc_temp_screenshot_path(device_id),
+                }
+                let shot_err: Option<str> = .None
+                let meta_opt: Option<iosmux.core.FrameMeta> = try {
+                    .Some(drv.screenshot(out_path)?)
+                } catch {
+                    e => { shot_err = .Some(e.to_string()); .None }
+                }
+                if shot_err is .Some(msg) {
+                    .Err { msg }
+                } else {
+                    let .Some(meta) = meta_opt else {
+                        srv.drivers[idx] = move drv
+                        return .Err { msg: "screenshot failed" }
+                    }
+                    let meta_json = std.json.encode(meta)
+                    let read_path = if meta.path.is_empty() { out_path.clone() } else { meta.path.clone() }
+                    let exists = std.sys.Fs.exists(read_path) ?? false
+                    if include_image && exists {
+                        let snap_opt: Option<iosmux.core.AxSnapshot> = if annotate {
+                            try { .Some(drv.snapshot_ax()?) } catch { _ => .None }
+                        } else {
+                            .None
+                        }
+                        let enc_res = tc_encode_path_image_for_mcp(read_path, max_dim, snap_opt)
+                        if explicit is .None {
+                            let _ = try { std.sys.Fs.remove(out_path)? } catch { _ => () }
+                        }
+                        match enc_res {
+                            .Ok(pair) => .Ok { out: ToolOutput.text_and_image(meta_json, pair.0, pair.1) },
+                            .Err(msg) => .Err { msg },
+                        }
+                    } else {
+                        .Ok { out: ToolOutput.text(meta_json) }
+                    }
+                }
+            }
+        }
+        "appearance" => {
+            let .Some(m) = json_get_str(args, "mode") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`appearance` requires `mode` (light|dark)" }
+            }
+            let .Some(mode) = iosmux.core.Appearance.parse_str(m) else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "invalid appearance `$m`" }
+            }
+            let err_opt: Option<str> = .None
+            try { drv.set_appearance(mode)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("mode", tc_json_val(std.json.encode(mode))),
+                    ])),
+                }
+            }
+        }
+        "park" => {
+            let err_opt: Option<str> = .None
+            try { drv.park()? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("park")),
+                    ])),
+                }
+            }
+        }
+        "stop" => {
+            let err_opt: Option<str> = .None
+            try { drv.force_stop()? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("action", iosmux.core.json_str("stop")),
+                    ])),
+                }
+            }
+        }
+        "clipboard_get" => {
+            let err_opt: Option<str> = .None
+            let text_opt: Option<str> = try { .Some(drv.clipboard_get()?) } catch { e => { err_opt = .Some(e.to_string()); .None } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("text", iosmux.core.json_str(text_opt ?? "")),
+                    ])),
+                }
+            }
+        }
+        "clipboard_set" => {
+            let .Some(text) = json_get_str(args, "text") else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`clipboard_set` requires `text`" }
+            }
+            let err_opt: Option<str> = .None
+            try { drv.clipboard_set(text)? } catch { e => { err_opt = .Some(e.to_string()) } }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok {
+                    out: ToolOutput.json_val(iosmux.core.json_obj([
+                        ("ok", std.json.Value.Bool { value: true }),
+                        ("device_id", iosmux.core.json_str(device_id)),
+                        ("chars", std.json.Value.from_u64(tc_count_chars(text))),
+                    ])),
+                }
+            }
+        }
+        "alert" => {
+            let alert_action = json_get_str(args, "alert_action") ?? "status"
+            let label = json_get_str(args, "label")
+            let confirm_risky = json_get_bool(args, "confirm_risky") ?? false
+            let err_opt: Option<str> = .None
+            let res_opt: Option<std.json.Value> = try {
+                .Some(drv.handle_alert(alert_action, label, confirm_risky)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok { out: ToolOutput.json_val(res_opt ?? std.json.Value.Null) }
+            }
+        }
+        "ax_action" => {
+            let .Some(target) = parse_tap_target_from_json(args) else {
+                srv.drivers[idx] = move drv
+                return .Err { msg: "`ax_action` requires `ref_id`, `text`, or numeric `x` & `y`" }
+            }
+            let ax_act = json_get_str(args, "ax_action") ?? "activate"
+            let err_opt: Option<str> = .None
+            let res_opt: Option<std.json.Value> = try {
+                .Some(drv.ax_action(target, ax_act)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) {
+                .Err { msg }
+            } else {
+                .Ok { out: ToolOutput.json_val(res_opt ?? std.json.Value.Null) }
+            }
+        }
+        other => .Err { msg: "unsupported exec action `$other`" },
+    }
+    srv.drivers[idx] = move drv
+    out
+}
+
+// =============================================================================
+// Public dispatcher entrypoint for the 23 core tools
+// =============================================================================
+
+pub fn dispatch_core_tool(
+    mut srv: McpServer,
+    session_id: str,
+    name: str,
+    args: std.json.Value,
+) -> Option<ToolOutcome> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    match name {
+        "iosmux_devices" => .Some(tc_devices_tool(mut srv, session_id, args)),
+        "iosmux_session" => .Some(tc_session_tool(mut srv, session_id, args)),
+        "iosmux_defaults" => .Some(tc_defaults_tool(mut srv, session_id, args)),
+        "iosmux_condition" => .Some(tc_condition_tool(mut srv, session_id, args)),
+        "iosmux_observe" => .Some(tc_observe_tool(mut srv, session_id, args)),
+        "iosmux_tap" => .Some(tc_tap_tool(mut srv, session_id, args)),
+        "iosmux_type" => .Some(tc_type_tool(mut srv, session_id, args)),
+        "iosmux_key" => .Some(tc_key_tool(mut srv, session_id, args)),
+        "iosmux_scroll" => .Some(tc_scroll_tool(mut srv, session_id, args)),
+        "iosmux_open_url" => .Some(tc_open_url_tool(mut srv, session_id, args)),
+        "iosmux_wait_still" => .Some(tc_wait_still_tool(mut srv, session_id, args)),
+        "iosmux_logs" => .Some(tc_logs_tool(mut srv, session_id, args)),
+        "iosmux_recover" => .Some(tc_recover_tool(mut srv, session_id, args)),
+        "iosmux_wait_for" => .Some(tc_wait_for_tool(mut srv, session_id, args)),
+        "iosmux_assert" => .Some(tc_assert_tool(mut srv, session_id, args)),
+        "iosmux_batch" => .Some(tc_batch_tool(mut srv, session_id, args)),
+        "iosmux_gesture" => .Some(tc_gesture_tool(mut srv, session_id, args)),
+        "iosmux_env" => .Some(tc_env_tool(mut srv, session_id, args)),
+        "iosmux_system" => .Some(tc_system_tool(mut srv, session_id, args)),
+        "iosmux_network" => .Some(tc_network_tool(mut srv, session_id, args)),
+        "iosmux_sensors" => .Some(tc_sensors_tool(mut srv, session_id, args)),
+        "iosmux_flow" => .Some(tc_flow_tool(mut srv, session_id, args)),
+        "iosmux_exec" => .Some(tc_exec_tool(mut srv, session_id, args)),
+        _ => .None,
+    }
+}

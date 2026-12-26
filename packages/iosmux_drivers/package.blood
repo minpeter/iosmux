@@ -1,0 +1,19 @@
+/// `iosmux_drivers`: Unified static-dispatch `Driver` enum, `MockDriver`, `TaskRouter`,
+/// `ResilientDriver` circuit-breaker/retry wrapper, and driver-executing algorithms
+/// (`scroll_to_target`, `run_flow`, `crawl_app`, `shrink_flow_on_driver`, `measure_cold_launch`,
+/// `capture_telemetry_snapshot`).
+Package {
+    name: "iosmux_drivers"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "iosmux_sys", caps: [.Fs, .Net, .Process, .Env, .Clock, .Random], allow_ffi: true }
+        Dep { name: "iosmux_core", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_driver_sim", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_driver_x86sim", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_driver_usb", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_driver_vphone", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "iosmux_driver_fleet", caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+}

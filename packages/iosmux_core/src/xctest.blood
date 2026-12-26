@@ -1,0 +1,199 @@
+namespace iosmux.core.xctest
+
+/// One sharded `xcodebuild test-without-building` invocation specification.
+@derive(std.Eq, std.Json)
+pub struct XctestShardSpec {
+    pub device_id: str,
+    pub udid: str,
+    pub xctestrun_path: str,
+    pub only_testing: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub result_bundle_path: Option<str> = .None,
+}
+
+/// Aggregated result of executing one XCTest shard on a simulator destination.
+@derive(std.Eq, std.Json)
+pub struct XctestShardReport {
+    pub device_id: str,
+    pub udid: str,
+    pub passed: bool,
+    pub tests_run: u64,
+    pub failures: u64,
+    pub elapsed_ms: u64,
+    pub command: str,
+    pub summary: str,
+}
+
+/// Distribute `test_targets` round-robin across `(device_id, udid)` destinations.
+/// If `test_targets` is empty, each destination runs the full `.xctestrun` suite.
+pub fn plan_xctest_shards(
+    destinations: Vec<(str, str)>,
+    xctestrun_path: str,
+    test_targets: Vec<str>,
+    result_dir: Option<str>,
+) -> Vec<XctestShardSpec> fails { iosmux.core.IosmuxError } {
+    if destinations.is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "xctest sharding requires at least one simulator destination",
+        }
+    }
+    let shards: Vec<XctestShardSpec> = Vec.with_capacity<XctestShardSpec>(destinations.len())
+    for dest in destinations {
+        let dev_id = dest.0.clone()
+        let udid = dest.1.clone()
+        let rb: Option<str> = match result_dir {
+            .Some(d) => .Some("$d/$dev_id.xcresult"),
+            .None => .None,
+        }
+        shards.push(XctestShardSpec {
+            device_id: dev_id,
+            udid,
+            xctestrun_path: xctestrun_path.clone(),
+            only_testing: [],
+            result_bundle_path: rb,
+        })
+    }
+
+    let shard_count = shards.len()
+    let idx: u64 = 0u64
+    for target in test_targets {
+        let slot = idx % shard_count
+        shards[slot].only_testing.push(target.clone())
+        idx = idx + 1u64
+    }
+    shards
+}
+
+priv fn sh_q(s: str) -> str {
+    let escaped = std.text.replace(s, "'", "'\\''")
+    "'$escaped'"
+}
+
+/// Build the shell-escaped `xcodebuild test-without-building` command for one shard.
+pub fn build_xctest_command(shard: XctestShardSpec) -> str {
+    let parts: Vec<str> = [
+        "xcodebuild",
+        "test-without-building",
+        "-xctestrun",
+        sh_q(shard.xctestrun_path),
+        "-destination",
+        sh_q("id=${shard.udid}"),
+    ]
+    for t in shard.only_testing {
+        let qt = sh_q(t)
+        parts.push("-only-testing:$qt")
+    }
+    if shard.result_bundle_path is .Some(rb) {
+        parts.push("-resultBundlePath")
+        parts.push(sh_q(rb))
+    }
+    std.text.join(parts, " ")
+}
+
+/// Parse `Executed N tests, with M failures` lines from `xcodebuild` output.
+///
+/// `xcodebuild` emits `Executed ...` summaries at every nesting level (individual test classes,
+/// `.xctest` bundles, and outer `All tests` / `Selected tests` suites). To avoid 2x-3x double
+/// counting, prefer `All tests` / `Selected tests` summaries when present, then `.xctest`
+/// bundle summaries, and fall back to summing all `Executed` lines only when no outer suite
+/// summary exists.
+pub fn parse_xctest_counts(output: str) -> (u64, u64) {
+    let top_run: u64 = 0u64
+    let top_fail: u64 = 0u64
+    let saw_top: bool = false
+
+    let bundle_run: u64 = 0u64
+    let bundle_fail: u64 = 0u64
+    let saw_bundle: bool = false
+
+    let all_run: u64 = 0u64
+    let all_fail: u64 = 0u64
+
+    let pending_suite: Option<str> = .None
+
+    for line in output.lines() {
+        let trimmed = line.trim()
+        if iosmux.core.strip_prefix_str(trimmed, "Test Suite '") is .Some(rest) {
+            let end_quote_opt: Option<u64> = try {
+                .Some(rest.find("'")?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            if end_quote_opt is .Some(end_quote) {
+                let suite_v: view str = rest[0u64..end_quote]
+                let suite_name: str = ""
+                suite_name.push(suite_v)
+                let after_v: view str = rest[(end_quote + 1u64)..rest.len()]
+                let after: str = ""
+                after.push(after_v)
+                if after.contains(" passed") || after.contains(" failed") {
+                    pending_suite = .Some(suite_name)
+                } else if after.contains(" started") {
+                    pending_suite = .None
+                }
+                continue
+            }
+        }
+
+        let exec_idx_opt: Option<u64> = try {
+            .Some(line.find("Executed ")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let .Some(idx) = exec_idx_opt else { continue }
+        let rest_v: view str = line[(idx + 9u64)..line.len()]
+        let rest_s: str = ""
+        rest_s.push(rest_v)
+        let toks = iosmux.core.split_whitespace(rest_s)
+        if toks.is_empty() { continue }
+        let run_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(toks[0u64])?)
+        } catch {
+            _ => .None
+        }
+        let .Some(run_cnt) = run_opt else { continue }
+
+        let fail_cnt: u64 = 0u64
+        let with_idx_opt: Option<u64> = try {
+            .Some(rest_s.find("with ")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if with_idx_opt is .Some(fi) {
+            let after_with_v: view str = rest_s[(fi + 5u64)..rest_s.len()]
+            let after_with: str = ""
+            after_with.push(after_with_v)
+            let ftoks = iosmux.core.split_whitespace(after_with)
+            if !ftoks.is_empty() {
+                fail_cnt = try { std.num.parse_u64(ftoks[0u64])? } catch { _ => 0u64 }
+            }
+        }
+
+        all_run = all_run + run_cnt
+        all_fail = all_fail + fail_cnt
+
+        let cur_suite = pending_suite.clone()
+        pending_suite = .None
+        if cur_suite is .Some(suite) {
+            if iosmux.core.eq_ignore_ascii_case(suite, "All tests")
+                || iosmux.core.eq_ignore_ascii_case(suite, "Selected tests")
+            {
+                saw_top = true
+                top_run = top_run + run_cnt
+                top_fail = top_fail + fail_cnt
+            } else if suite.ends_with(".xctest") {
+                saw_bundle = true
+                bundle_run = bundle_run + run_cnt
+                bundle_fail = bundle_fail + fail_cnt
+            }
+        }
+    }
+
+    if saw_top {
+        (top_run, top_fail)
+    } else if saw_bundle {
+        (bundle_run, bundle_fail)
+    } else {
+        (all_run, all_fail)
+    }
+}

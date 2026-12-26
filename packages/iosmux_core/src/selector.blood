@@ -1,0 +1,496 @@
+namespace iosmux.core.selector
+
+@derive(std.Eq, Copy)
+pub enum SpatialRelation {
+    RightOf,
+    LeftOf,
+    Above,
+    Below,
+    Inside,
+}
+
+@derive(std.Eq)
+pub enum Selector {
+    Any,
+    Ref { ref_id: str },
+    Id { id: str },
+    Role { role: str },
+    RoleAndLabel { role: str, label: str },
+    TextGlob { pat: str },
+    Text { query: str },
+    Spatial {
+        target: Box<Selector>,
+        relation: SpatialRelation,
+        anchor: Box<Selector>,
+    },
+}
+
+priv fn is_known_role_prefix(r: str) -> bool {
+    r == "button"
+        || r == "switch"
+        || r == "toggle"
+        || r == "cell"
+        || r == "textfield"
+        || r == "securetextfield"
+        || r == "searchfield"
+        || r == "text"
+        || r == "statictext"
+        || r == "heading"
+        || r == "link"
+        || r == "tab"
+        || r == "slider"
+        || r == "stepper"
+        || r == "picker"
+        || r == "image"
+        || r == "checkbox"
+        || r == "alert"
+        || r == "sheet"
+        || r == "navigationbar"
+        || r == "tabbar"
+}
+
+priv fn paren_closes_at_end(s: str, open_paren_idx: u64) -> bool {
+    let bs: [u8] = s
+    if open_paren_idx >= bs.len || bs[open_paren_idx] != 40u8 {
+        return false
+    }
+    let depth: u64 = 0u64
+    for idx in open_paren_idx..bs.len {
+        let b = bs[idx]
+        if b == 40u8 {
+            depth = depth + 1u64
+        } else if b == 41u8 {
+            if depth > 0u64 { depth = depth - 1u64 }
+            if depth == 0u64 {
+                return idx == bs.len - 1u64
+            }
+        }
+    }
+    false
+}
+
+priv fn match_spatial_op(s: str) -> Option<(u64, SpatialRelation)> {
+    if s.starts_with("right_of(") { return .Some((9u64, .RightOf)) }
+    if s.starts_with("left_of(") { return .Some((8u64, .LeftOf)) }
+    if s.starts_with("below(") { return .Some((6u64, .Below)) }
+    if s.starts_with("above(") { return .Some((6u64, .Above)) }
+    if s.starts_with("inside(") { return .Some((7u64, .Inside)) }
+    .None
+}
+
+priv fn try_parse_spatial(s: str) -> Option<Selector> {
+    if !s.ends_with(")") { return .None }
+    let lower = iosmux.core.ascii_lower(s)
+
+    if match_spatial_op(lower) is .Some(op) {
+        let kw_len = op.0
+        let rel = op.1
+        if paren_closes_at_end(lower, kw_len - 1u64) {
+            let inner_v: view str = s[kw_len..(s.len() - 1u64)]
+            let inner: str = ""
+            inner.push(inner_v)
+            let it = inner.trim()
+            if !it.is_empty() {
+                return .Some(.Spatial {
+                    target: Box.new(Selector.Any),
+                    relation: rel,
+                    anchor: Box.new(Selector.parse(it)),
+                })
+            }
+        }
+    }
+
+    let bs: [u8] = lower
+    let depth: u64 = 0u64
+    for pos in 0u64..bs.len {
+        let b = bs[pos]
+        if b == 40u8 {
+            depth = depth + 1u64
+        } else if b == 41u8 {
+            if depth > 0u64 { depth = depth - 1u64 }
+        } else if b == 58u8 && depth == 0u64 {
+            let after_v: view str = lower[(pos + 1u64)..lower.len()]
+            let after: str = ""
+            after.push(after_v)
+            if match_spatial_op(after) is .Some(op) {
+                let kw_len = op.0
+                let rel = op.1
+                if paren_closes_at_end(lower, pos + kw_len) {
+                    let lhs_v: view str = s[0u64..pos]
+                    let lhs_s: str = ""
+                    lhs_s.push(lhs_v)
+                    let lhs = lhs_s.trim()
+                    let inner_v: view str = s[(pos + 1u64 + kw_len)..(s.len() - 1u64)]
+                    let inner_s: str = ""
+                    inner_s.push(inner_v)
+                    let inner = inner_s.trim()
+                    if !lhs.is_empty() && !inner.is_empty() {
+                        let norm = normalize_role(lhs)
+                        let target_sel = if is_known_role_prefix(norm) {
+                            Selector.Role { role: norm }
+                        } else {
+                            Selector.parse(lhs)
+                        }
+                        return .Some(.Spatial {
+                            target: Box.new(target_sel),
+                            relation: rel,
+                            anchor: Box.new(Selector.parse(inner)),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn Selector.parse(raw: str) -> Selector {
+    let s = raw.trim()
+    if s == "*" { return .Any }
+    if try_parse_spatial(s) is .Some(sp) { return sp }
+    if s.starts_with("@") && s.len() > 1u64 {
+        return .Ref { ref_id: s }
+    }
+    if iosmux.core.strip_prefix_ci(s, "id:") is .Some(rest) {
+        return .Id { id: rest.trim() }
+    }
+    if iosmux.core.strip_prefix_str(s, "#") is .Some(rest) {
+        let t = rest.trim()
+        if !t.is_empty() { return .Id { id: t } }
+    }
+    if iosmux.core.strip_prefix_ci(s, "role:") is .Some(rest) {
+        return .Role { role: iosmux.core.ascii_lower(rest.trim()) }
+    }
+    if iosmux.core.strip_prefix_ci(s, "text~=") is .Some(rest) {
+        return .TextGlob { pat: rest.trim() }
+    }
+    if iosmux.core.strip_prefix_ci(s, "label:") is .Some(rest) {
+        let t = rest.trim()
+        if !t.is_empty() { return .Text { query: t } }
+    }
+    if iosmux.core.split_once_str(s, ":") is .Some(pair) {
+        let role_norm = normalize_role(pair.0)
+        let rest_t = pair.1.trim()
+        if is_known_role_prefix(role_norm) && !rest_t.is_empty() {
+            return .RoleAndLabel { role: role_norm, label: rest_t }
+        }
+    }
+    .Text { query: s }
+}
+
+priv fn vis_penalty_of(n: iosmux.core.AxNode) -> u8 {
+    if !n.occluded && n.clickable { return 0u8 }
+    if !n.occluded && !n.clickable { return 1u8 }
+    if n.occluded && n.clickable { return 2u8 }
+    3u8
+}
+
+priv fn query_indices(sel: Selector, snap: iosmux.core.AxSnapshot) -> Vec<u64> {
+    match sel {
+        .Spatial { target, relation, anchor } => {
+            let anc_idxs = query_indices(anchor.get(), snap)
+            if anc_idxs.is_empty() { return [] }
+            let anc_idx = anc_idxs[0u64]
+            let anc = snap.nodes[anc_idx]
+            let cand_idxs = query_indices(target.get(), snap)
+            let matched: Vec<(u8, u32, u64, u64)> = []
+            for rank_i in 0u64..cand_idxs.len() {
+                let node_idx = cand_idxs[rank_i]
+                if node_idx == anc_idx { continue }
+                let node = snap.nodes[node_idx]
+                if spatial_distance_sq(node.frame, anc.frame, relation) is .Some(dist_sq) {
+                    matched.push((vis_penalty_of(node), dist_sq, rank_i, node_idx))
+                }
+            }
+            // Insertion sort by (vis_penalty, dist_sq, rank_i)
+            let i: u64 = 1u64
+            while i < matched.len() {
+                let j = i
+                while j > 0u64 {
+                    let a = matched[j - 1u64]
+                    let b = matched[j]
+                    let gt = a.0 > b.0
+                        || (a.0 == b.0 && a.1 > b.1)
+                        || (a.0 == b.0 && a.1 == b.1 && a.2 > b.2)
+                    if gt {
+                        matched.swap(j - 1u64, j)
+                        j = j - 1u64
+                    } else {
+                        break
+                    }
+                }
+                i = i + 1u64
+            }
+            let out: Vec<u64> = Vec.with_capacity<u64>(matched.len())
+            for item in matched {
+                out.push(item.3)
+            }
+            return out
+        }
+        _ => {}
+    }
+
+    let scored: Vec<(u8, u64)> = []
+    for i in 0u64..snap.nodes.len() {
+        let n = snap.nodes[i]
+        if match_node(sel, i, n) is .Some(tier) {
+            let rank = tier * 4u8 + vis_penalty_of(n)
+            scored.push((rank, i))
+        }
+    }
+    let i: u64 = 1u64
+    while i < scored.len() {
+        let j = i
+        while j > 0u64 {
+            let a = scored[j - 1u64]
+            let b = scored[j]
+            if a.0 > b.0 || (a.0 == b.0 && a.1 > b.1) {
+                scored.swap(j - 1u64, j)
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        i = i + 1u64
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(scored.len())
+    for item in scored {
+        out.push(item.1)
+    }
+    out
+}
+
+pub fn Selector.query(sel: Selector, snap: iosmux.core.AxSnapshot) -> Vec<iosmux.core.AxNode> {
+    let idxs = query_indices(sel, snap)
+    let out: Vec<iosmux.core.AxNode> = Vec.with_capacity<iosmux.core.AxNode>(idxs.len())
+    for idx in idxs {
+        out.push(snap.nodes[idx].clone())
+    }
+    out
+}
+
+pub fn Selector.find_first(sel: Selector, snap: iosmux.core.AxSnapshot) -> Option<iosmux.core.AxNode> {
+    let idxs = query_indices(sel, snap)
+    if idxs.is_empty() {
+        .None
+    } else {
+        .Some(snap.nodes[idxs[0u64]].clone())
+    }
+}
+
+priv fn match_node(sel: Selector, idx: u64, n: iosmux.core.AxNode) -> Option<u8> {
+    match sel {
+        .Any => .Some(0u8),
+        .Spatial { .. } => .None,
+        .Ref { ref_id } => {
+            if iosmux.core.eq_ignore_ascii_case(n.display_ref(idx), ref_id)
+                || iosmux.core.eq_ignore_ascii_case(n.id, ref_id)
+            {
+                .Some(0u8)
+            } else {
+                .None
+            }
+        }
+        .Id { id } => {
+            if !n.id.is_empty() && iosmux.core.eq_ignore_ascii_case(n.id, id) {
+                .Some(0u8)
+            } else {
+                .None
+            }
+        }
+        .Role { role } => {
+            if role_matches(n.role, role) { .Some(0u8) } else { .None }
+        }
+        .RoleAndLabel { role, label } => {
+            if !role_matches(n.role, role) { return .None }
+            let q = iosmux.core.ascii_lower(label)
+            let lbl = iosmux.core.ascii_lower(n.label)
+            if lbl == q {
+                .Some(0u8)
+            } else if lbl.contains(q) {
+                .Some(1u8)
+            } else if n.value is .Some(v) && iosmux.core.ascii_lower(v).contains(q) {
+                .Some(1u8)
+            } else {
+                .None
+            }
+        }
+        .TextGlob { pat } => {
+            if glob_match_ci(pat, n.label) {
+                .Some(0u8)
+            } else if n.value is .Some(v) && glob_match_ci(pat, v) {
+                .Some(1u8)
+            } else {
+                .None
+            }
+        }
+        .Text { query } => {
+            let q = iosmux.core.ascii_lower(query)
+            if q.is_empty() { return .None }
+            let lbl = iosmux.core.ascii_lower(n.label)
+            if lbl == q {
+                .Some(0u8)
+            } else if lbl.contains(q) {
+                .Some(1u8)
+            } else if n.value is .Some(v) && iosmux.core.ascii_lower(v).contains(q) {
+                .Some(1u8)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn normalize_role(raw: str) -> str {
+    let s = iosmux.core.ascii_lower(raw.trim())
+    if iosmux.core.strip_prefix_str(s, "xcuielementtype") is .Some(r) && !r.is_empty() {
+        s = r
+    } else if iosmux.core.strip_prefix_str(s, "ax") is .Some(r) && !r.is_empty() {
+        s = r
+    } else if iosmux.core.strip_prefix_str(s, "ui") is .Some(r) && !r.is_empty() {
+        s = r
+    }
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if iosmux.core.is_ascii_alnum(b) {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn role_matches(node_role: str, want_role: str) -> bool {
+    let nr = normalize_role(node_role)
+    let wr = normalize_role(want_role)
+    if nr.is_empty() || wr.is_empty() { return false }
+    if nr == wr { return true }
+    if wr == "switch" || wr == "toggle" {
+        return nr == "switch" || nr == "toggle"
+    }
+    if wr == "text" || wr == "statictext" {
+        return nr == "text" || nr == "statictext"
+    }
+    if wr == "textfield" {
+        return nr == "textfield" || nr == "securetextfield" || nr == "searchfield"
+    }
+    nr.contains(wr)
+}
+
+/// Case-insensitive wildcard glob matcher (`*` matches 0+ chars, `?` matches 1 char).
+pub fn glob_match_ci(pattern: str, text: str) -> bool {
+    let ps = iosmux.core.ascii_lower(pattern)
+    let ts = iosmux.core.ascii_lower(text)
+    let p: Vec<std.text.Char> = []
+    let pos: u64 = 0u64
+    while pos < ps.len() {
+        let d = std.text.decode_char(ps, pos)
+        p.push(d.c)
+        pos = pos + d.len
+    }
+    let t: Vec<std.text.Char> = []
+    pos = 0u64
+    while pos < ts.len() {
+        let d = std.text.decode_char(ts, pos)
+        t.push(d.c)
+        pos = pos + d.len
+    }
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0u64
+    let qmark = std.text.decode_char("?", 0u64).c
+    let star = std.text.decode_char("*", 0u64).c
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == qmark || p[pi] == t[ti]) {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if pi < p.len() && p[pi] == star {
+            star_pi = .Some(pi)
+            pi = pi + 1u64
+            star_ti = ti
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1u64
+            star_ti = star_ti + 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == star {
+        pi = pi + 1u64
+    }
+    pi == p.len()
+}
+
+priv fn spatial_distance_sq(
+    cand: iosmux.core.RectF32,
+    anchor: iosmux.core.RectF32,
+    rel: SpatialRelation,
+) -> Option<u32> {
+    let cc = cand.center()
+    let ac = anchor.center()
+    let dx = cc.0 - ac.0
+    let dy = cc.1 - ac.1
+    let y_aligned = cand.y + cand.h >= anchor.y - 36.0f32 && cand.y <= anchor.y + anchor.h + 36.0f32
+    let x_aligned = cand.x + cand.w >= anchor.x - 48.0f32 && cand.x <= anchor.x + anchor.w + 48.0f32
+    let ok = match rel {
+        .RightOf => dx > 2.0f32 && y_aligned,
+        .LeftOf => dx < -2.0f32 && y_aligned,
+        .Below => dy > 2.0f32 && x_aligned,
+        .Above => dy < -2.0f32 && x_aligned,
+        .Inside => {
+            cc.0 >= anchor.x
+                && cc.0 <= anchor.x + anchor.w
+                && cc.1 >= anchor.y
+                && cc.1 <= anchor.y + anchor.h
+        }
+    }
+    if !ok { return .None }
+    if rel is .Inside { return .Some(0u32) }
+    let d2 = dx * dx + dy * dy
+    if d2 <= 0.0f32 { return .Some(0u32) }
+    let clamped = if d2 > 4294967000.0f32 { 4294967000.0f32 } else { d2 }
+    .Some((clamped + 0.5f32).to_u32())
+}
+
+/// Hit-test a point `(x, y)` in screen points, returning the deepest non-occluded containing node.
+pub fn node_at_point(snap: iosmux.core.AxSnapshot, x: f32, y: f32) -> Option<iosmux.core.AxNode> {
+    let best_idx: Option<u64> = .None
+    let best_occ = true
+    let best_area: f32 = 1.0e30f32
+    for i in 0u64..snap.nodes.len() {
+        let n = snap.nodes[i]
+        if n.frame.w > 0.0f32
+            && n.frame.h > 0.0f32
+            && x >= n.frame.x
+            && x <= n.frame.x + n.frame.w
+            && y >= n.frame.y
+            && y <= n.frame.y + n.frame.h
+        {
+            let area = n.frame.w * n.frame.h
+            let better = match best_idx {
+                .None => true,
+                .Some(_) => {
+                    if !n.occluded && best_occ {
+                        true
+                    } else if n.occluded && !best_occ {
+                        false
+                    } else {
+                        area < best_area
+                    }
+                }
+            }
+            if better {
+                best_idx = .Some(i)
+                best_occ = n.occluded
+                best_area = area
+            }
+        }
+    }
+    match best_idx {
+        .Some(i) => .Some(snap.nodes[i].clone()),
+        .None => .None,
+    }
+}

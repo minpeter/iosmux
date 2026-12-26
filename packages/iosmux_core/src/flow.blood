@@ -1,0 +1,926 @@
+namespace iosmux.core.flow
+
+/// Maximum recursive depth for `op = "include"` subflows.
+pub const MAX_INCLUDE_DEPTH: u64 = 8u64
+
+/// Default retry delay (ms) between failed flow step attempts.
+pub const DEFAULT_RETRY_DELAY_MS: u64 = 400u64
+
+/// Default logical screen point dimensions for flow reports.
+pub const DEFAULT_POINT_WIDTH: f32 = 393.0f32
+pub const DEFAULT_POINT_HEIGHT: f32 = 852.0f32
+
+/// Declarative test flow specification loadable from TOML or JSON.
+@derive(std.Eq, std.Json)
+pub struct FlowSpec {
+    pub name: str,
+    @std.Json(omit_empty: true)
+    pub bundle_id: Option<str> = .None,
+    pub vars: Map<str, str> = Map.new<str, str>(),
+    pub steps: Vec<FlowStep> = [],
+}
+
+/// One step in a declarative iOS test flow.
+@derive(std.Eq, std.Json)
+pub struct FlowStep {
+    pub op: str = "",
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None,
+    pub retries: u64 = 0u64,
+    pub retry_delay_ms: u64 = 400u64,
+    pub continue_on_error: bool = false,
+    // Control-flow & scoping fields
+    @std.Json(omit_empty: true)
+    pub inside: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub if_visible: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub repeat: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub until_visible: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub include: Option<str> = .None,
+    // Action-specific fields (flat for ergonomic TOML authoring)
+    @std.Json(omit_empty: true)
+    pub bundle_id: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub text: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub ref_id: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub x: Option<f32> = .None,
+    @std.Json(omit_empty: true)
+    pub y: Option<f32> = .None,
+    @std.Json(omit_empty: true)
+    pub duration_ms: Option<u64> = .None,
+    pub secret: bool = false,
+    @std.Json(omit_empty: true)
+    pub key: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub direction: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub ratio: Option<f32> = .None,
+    @std.Json(omit_empty: true)
+    pub url: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub timeout_secs: Option<u32> = .None,
+    pub gone: bool = false,
+    pub contains: Vec<str> = [],
+    pub not_contains: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub mode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub size: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub orientation: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub hardware: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub action: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub service: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub lat: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub lon: Option<f64> = .None,
+    pub clear: bool = false,
+    @std.Json(omit_empty: true)
+    pub out_path: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub max_errors: Option<u64> = .None,
+    pub submit: bool = false,
+    // Table fields MUST stay after scalar fields for TOML serialization.
+    pub fields: Map<str, str> = Map.new<str, str>(),
+    @std.Json(omit_empty: true)
+    pub payload: Option<std.json.Value> = .None,
+}
+
+pub fn FlowStep.default() -> FlowStep {
+    FlowStep {}
+}
+
+/// Execution result of a single flow step.
+/// Note: `tap_point` is encoded as a 2-element `[x, y]` vector for JSON parity with Rust `(f32, f32)`.
+@derive(std.Eq, std.Json)
+pub struct FlowStepResult {
+    pub index: u64,
+    pub name: str,
+    pub op: str,
+    pub passed: bool,
+    pub skipped: bool = false,
+    pub attempts: u64,
+    pub elapsed_ms: u64,
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub failure_screenshot: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub before_screenshot: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub after_screenshot: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub tap_point: Option<Vec<f32>> = .None,
+    @std.Json(omit_empty: true)
+    pub screen_identity: Option<str> = .None,
+}
+
+/// Complete execution report for a declarative flow run on one device.
+@derive(std.Eq, std.Json)
+pub struct FlowRunReport {
+    pub flow_name: str,
+    pub device_id: str,
+    pub passed: bool,
+    pub total_steps: u64,
+    pub passed_steps: u64,
+    pub failed_steps: u64,
+    pub elapsed_ms: u64,
+    pub point_width: f32 = 393.0f32,
+    pub point_height: f32 = 852.0f32,
+    pub steps: Vec<FlowStepResult> = [],
+}
+
+/// One recorded MCP action entry written by `iosmux mcp --record <session.jsonl>`.
+@derive(std.Eq, std.Json)
+pub struct RecordedAction {
+    pub timestamp: str,
+    pub tool: str,
+    @std.Json(omit_empty: true)
+    pub device_id: Option<str> = .None,
+    pub args: std.json.Value,
+}
+
+/// Match either a structured/spatial selector (`switch:right_of(Wi-Fi)`, `button:General`, `@e3`)
+/// or plain substring against `snap`.
+pub fn snapshot_matches_query(snap: iosmux.core.AxSnapshot, query: str) -> bool {
+    let sel = iosmux.core.selector.Selector.parse(query)
+    if !(sel is .Text { .. }) {
+        match sel.find_first(snap) {
+            .Some(n) => !n.occluded,
+            .None => false,
+        }
+    } else {
+        snap.contains_text(query)
+    }
+}
+
+priv fn toml_to_json(v: toml.Value) -> std.json.Value {
+    match v {
+        .Str { v } => std.json.Value.Str { value: v.clone() },
+        .Int { v } => std.json.Value.from_i64(v),
+        .Float { v } => std.json.Value.from_f64(v),
+        .Bool { v } => std.json.Value.Bool { value: v },
+        .DateTime { raw, .. } => std.json.Value.Str { value: raw.clone() },
+        .Array { items } => {
+            let arr: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+            for it in items {
+                arr.push(toml_to_json(it))
+            }
+            iosmux.core.json_arr(arr)
+        }
+        .Table { entries } => {
+            let b = std.json.object()
+            for ent in entries {
+                b.push(ent.key.clone(), toml_to_json(ent.value))
+            }
+            b.finish()
+        }
+    }
+}
+
+priv fn toml_f32(tbl: toml.Value, key: str) -> Option<f32> {
+    if tbl.get_float(key) is .Some(f) { return .Some(f.to_f32()) }
+    if tbl.get_int(key) is .Some(i) { return .Some(i.to_f64().to_f32()) }
+    .None
+}
+
+priv fn toml_f64(tbl: toml.Value, key: str) -> Option<f64> {
+    if tbl.get_float(key) is .Some(f) { return .Some(f) }
+    if tbl.get_int(key) is .Some(i) { return .Some(i.to_f64()) }
+    .None
+}
+
+priv fn toml_u64(tbl: toml.Value, key: str) -> Option<u64> {
+    let .Some(i) = tbl.get_int(key) else { return .None }
+    if i < 0i64 { .Some(0u64) } else { .Some(i.to_u64()) }
+}
+
+priv fn toml_str_vec(tbl: toml.Value, key: str) -> Vec<str> {
+    let .Some(arr) = tbl.get_array(key) else { return [] }
+    let out: Vec<str> = []
+    for item in arr {
+        match item {
+            .Str { v } => out.push(v.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn toml_str_map(tbl: toml.Value, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    let .Some(sub) = tbl.get_table(key) else { return out }
+    match sub {
+        .Table { entries } => {
+            for ent in entries {
+                match ent.value {
+                    .Str { v } => out.insert(ent.key.clone(), v.clone()),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn parse_step_toml(tbl: toml.Value) -> FlowStep fails { iosmux.core.IosmuxError } {
+    let .Some(op) = tbl.get_str("op") else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "flow TOML step",
+            detail: "step missing required `op` field",
+        }
+    }
+    let st = FlowStep { op }
+    if tbl.get_str("name") is .Some(s) { st.name = .Some(s) }
+    if toml_u64(tbl, "retries") is .Some(v) { st.retries = v }
+    if toml_u64(tbl, "retry_delay_ms") is .Some(v) { st.retry_delay_ms = v }
+    if tbl.get_bool("continue_on_error") is .Some(b) { st.continue_on_error = b }
+    if tbl.get_str("inside") is .Some(s) { st.inside = .Some(s) }
+    if tbl.get_str("if_visible") is .Some(s) { st.if_visible = .Some(s) }
+    if toml_u64(tbl, "repeat") is .Some(v) { st.repeat = .Some(v) }
+    if tbl.get_str("until_visible") is .Some(s) { st.until_visible = .Some(s) }
+    if tbl.get_str("include") is .Some(s) { st.include = .Some(s) }
+    if tbl.get_str("bundle_id") is .Some(s) { st.bundle_id = .Some(s) }
+    if tbl.get_str("text") is .Some(s) { st.text = .Some(s) }
+    if tbl.get_str("ref_id") is .Some(s) { st.ref_id = .Some(s) }
+    if toml_f32(tbl, "x") is .Some(v) { st.x = .Some(v) }
+    if toml_f32(tbl, "y") is .Some(v) { st.y = .Some(v) }
+    if toml_u64(tbl, "duration_ms") is .Some(v) { st.duration_ms = .Some(v) }
+    if tbl.get_bool("secret") is .Some(b) { st.secret = b }
+    if tbl.get_str("key") is .Some(s) { st.key = .Some(s) }
+    if tbl.get_str("direction") is .Some(s) { st.direction = .Some(s) }
+    if toml_f32(tbl, "ratio") is .Some(v) { st.ratio = .Some(v) }
+    if tbl.get_str("url") is .Some(s) { st.url = .Some(s) }
+    if toml_u64(tbl, "timeout_secs") is .Some(v) { st.timeout_secs = .Some(v.to_u32()) }
+    if tbl.get_bool("gone") is .Some(b) { st.gone = b }
+    st.contains = toml_str_vec(tbl, "contains")
+    st.not_contains = toml_str_vec(tbl, "not_contains")
+    if tbl.get_str("mode") is .Some(s) { st.mode = .Some(s) }
+    if tbl.get_str("size") is .Some(s) { st.size = .Some(s) }
+    if tbl.get_str("orientation") is .Some(s) { st.orientation = .Some(s) }
+    if tbl.get_str("hardware") is .Some(s) { st.hardware = .Some(s) }
+    if tbl.get_str("action") is .Some(s) { st.action = .Some(s) }
+    if tbl.get_str("service") is .Some(s) { st.service = .Some(s) }
+    if tbl.get_str("kind") is .Some(s) { st.kind = .Some(s) }
+    if toml_f64(tbl, "lat") is .Some(v) { st.lat = .Some(v) }
+    if toml_f64(tbl, "lon") is .Some(v) { st.lon = .Some(v) }
+    if tbl.get_bool("clear") is .Some(b) { st.clear = b }
+    if tbl.get_str("out_path") is .Some(s) { st.out_path = .Some(s) }
+    if toml_u64(tbl, "max_errors") is .Some(v) { st.max_errors = .Some(v) }
+    if tbl.get_bool("submit") is .Some(b) { st.submit = b }
+    st.fields = toml_str_map(tbl, "fields")
+    if tbl.get("payload") is .Some(pv) {
+        st.payload = .Some(toml_to_json(pv))
+    }
+    st
+}
+
+/// Parse a `FlowSpec` from TOML text.
+pub fn parse_flow_toml(raw: str) -> FlowSpec fails { iosmux.core.IosmuxError } {
+    let doc = try { toml.parse(raw)? } catch {
+        e => fail iosmux.core.IosmuxError.Parse {
+            context: "flow TOML",
+            detail: "${e.msg} (line ${e.line}, col ${e.col})",
+        }
+    }
+    let .Some(name) = doc.get_str("name") else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "flow TOML",
+            detail: "flow missing required `name` field",
+        }
+    }
+    let bundle_id = doc.get_str("bundle_id")
+    let vars = toml_str_map(doc, "vars")
+    let steps: Vec<FlowStep> = []
+    if doc.get_array("steps") is .Some(arr) {
+        for item in arr {
+            let st = parse_step_toml(item)?
+            steps.push(move st)
+        }
+    } else {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "flow TOML",
+            detail: "flow missing required `steps` array",
+        }
+    }
+    FlowSpec { name, bundle_id, vars: move vars, steps: move steps }
+}
+
+/// Parse a `FlowSpec` from JSON text.
+pub fn parse_flow_json(raw: str) -> FlowSpec fails { iosmux.core.IosmuxError } {
+    try {
+        std.json.decode<FlowSpec>(raw)?
+    } catch {
+        e => fail iosmux.core.IosmuxError.Parse {
+            context: "flow JSON",
+            detail: "expected ${e.expected} at byte ${e.at}",
+        }
+    }
+}
+
+/// Load a `FlowSpec` from a `.toml` or `.json` file and recursively expand any `op = "include"` subflows.
+pub fn load_flow_file(path: str) -> FlowSpec needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    load_flow_file_inner(path, 0u64)?
+}
+
+priv fn load_flow_file_inner(path: str, depth: u64) -> FlowSpec needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    if depth > MAX_INCLUDE_DEPTH {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "flow include recursion exceeded max depth $MAX_INCLUDE_DEPTH at $path",
+        }
+    }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "failed to read flow `$path`: $kind" }
+        _ => fail iosmux.core.IosmuxError.Io { msg: "failed to read flow `$path`: invalid utf-8" }
+    }
+    let ext_raw = try { std.path.extension(path)? } catch { std.NotFound { .. } => "" }
+    let ext = iosmux.core.ascii_lower(ext_raw)
+    let trimmed_start = raw.trim_start()
+    let spec = if ext == "json" || trimmed_start.starts_with("{") {
+        parse_flow_json(raw)?
+    } else {
+        parse_flow_toml(raw)?
+    }
+
+    let base_dir = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+    let spec_name = spec.name.clone()
+    let spec_bundle_id = spec.bundle_id.clone()
+    let spec_vars: Map<str, str> = Map.new<str, str>()
+    for kv in spec.vars.entries() {
+        spec_vars.insert(kv.0.clone(), kv.1.clone())
+    }
+    let expanded_steps: Vec<FlowStep> = Vec.with_capacity<FlowStep>(spec.steps.len())
+    for step in move spec.steps {
+        if iosmux.core.eq_ignore_ascii_case(step.op, "include") {
+            let inc_raw: Option<str> = match step.include {
+                .Some(s) => .Some(s.clone()),
+                .None => match step.out_path {
+                    .Some(s) => .Some(s.clone()),
+                    .None => match step.text {
+                        .Some(s) => .Some(s.clone()),
+                        .None => .None,
+                    },
+                },
+            }
+            let .Some(inc_str) = inc_raw else {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "`include` step requires `include` file path",
+                }
+            }
+            let resolved_str = interpolate_vars(inc_str, spec_vars)
+            let inc_path = if std.path.is_abs(resolved_str) {
+                resolved_str
+            } else {
+                std.path.join(base_dir, resolved_str)
+            }
+            let sub = load_flow_file_inner(inc_path, depth + 1u64)?
+            for kv in sub.vars.entries() {
+                if !spec_vars.contains(kv.0) {
+                    spec_vars.insert(kv.0.clone(), kv.1.clone())
+                }
+            }
+            let prefix = match step.name {
+                .Some(sn) => sn.clone(),
+                .None => sub.name.clone(),
+            }
+            let sub_bundle_id = sub.bundle_id.clone()
+            let step_if_visible = step.if_visible.clone()
+            for sub_step in move sub.steps {
+                if sub_step.bundle_id is .None {
+                    if sub_bundle_id is .Some(sb) {
+                        sub_step.bundle_id = .Some(sb.clone())
+                    }
+                }
+                if sub_step.if_visible is .None {
+                    if step_if_visible is .Some(iv) {
+                        sub_step.if_visible = .Some(iv.clone())
+                    }
+                }
+                let new_name: str = match sub_step.name {
+                    .Some(sn) => "$prefix/$sn",
+                    .None => "$prefix/${sub_step.op}",
+                }
+                sub_step.name = .Some(new_name)
+                expanded_steps.push(move sub_step)
+            }
+        } else {
+            expanded_steps.push(move step)
+        }
+    }
+    FlowSpec {
+        name: spec_name,
+        bundle_id: spec_bundle_id,
+        vars: move spec_vars,
+        steps: move expanded_steps,
+    }
+}
+
+/// Interpolate `${KEY}` placeholders from `vars`.
+pub fn interpolate_vars(input: str, vars: Map<str, str>) -> str {
+    let out = input.clone()
+    let keys = vars.keys()
+    iosmux.core.sort_strings(mut keys)
+    for k in keys {
+        let .Some(v) = vars.get_view(k) else { continue }
+        let token: str = r"${"
+        token.push(k)
+        token.push("}")
+        if out.contains(token) {
+            let v_owned: str = ""
+            v_owned.push(v)
+            out = out.replace(token, v_owned)
+        }
+    }
+    out
+}
+
+/// Build effective variable map combining `spec.vars`, optional `spec.bundle_id`, and `overrides`.
+pub fn build_effective_vars(spec: FlowSpec, overrides: Map<str, str>) -> Map<str, str> {
+    let vars: Map<str, str> = Map.new<str, str>()
+    for kv in spec.vars.entries() {
+        vars.insert(kv.0.clone(), kv.1.clone())
+    }
+    if spec.bundle_id is .Some(bid) {
+        if !vars.contains("bundle_id") {
+            vars.insert("bundle_id", bid.clone())
+        }
+    }
+    for kv in overrides.entries() {
+        vars.insert(kv.0.clone(), kv.1.clone())
+    }
+    vars
+}
+
+/// Load newline-delimited `RecordedAction` JSONL written by `iosmux mcp --record`.
+pub fn load_recorded_session_jsonl(path: str) -> Vec<RecordedAction> needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "failed to read session JSONL `$path`: $kind" }
+        _ => fail iosmux.core.IosmuxError.Io { msg: "failed to read session JSONL `$path`: invalid utf-8" }
+    }
+    let actions: Vec<RecordedAction> = []
+    let lines = raw.lines()
+    for idx in 0u64..lines.len() {
+        let trimmed = lines[idx].trim()
+        if trimmed.is_empty() { continue }
+        let line_no = idx + 1u64
+        let rec = try { std.json.decode<RecordedAction>(trimmed)? } catch {
+            e => fail iosmux.core.IosmuxError.Parse {
+                context: "session JSONL line $line_no ($path)",
+                detail: "expected ${e.expected} at byte ${e.at}",
+            }
+        }
+        actions.push(move rec)
+    }
+    actions
+}
+
+priv fn arg_str(a: std.json.Value, k: str) -> Option<str> {
+    let .Some(s) = iosmux.core.json_get_str(a, k) else { return .None }
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+priv fn arg_str_list(a: std.json.Value, k: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match a {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == k {
+                    match values[i] {
+                        .List { items } => {
+                            for j in 0u64..items.len() {
+                                match items[j] {
+                                    .Str { value } => out.push(value.clone()),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    break
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Compile a recorded MCP session (`RecordedAction` list) into a clean, reproducible `FlowSpec`
+/// (stripping read-only observations and preserving secret redaction).
+pub fn compile_session_to_flow(name: str, actions: Vec<RecordedAction>) -> FlowSpec {
+    let steps: Vec<FlowStep> = []
+    let vars: Map<str, str> = Map.new<str, str>()
+    let bundle_id: Option<str> = .None
+
+    for act in actions {
+        match act.tool {
+            "iosmux_tap" => {
+                let st = FlowStep { op: "tap" }
+                if arg_str(act.args, "text") is .Some(t) {
+                    st.name = .Some("tap:$t")
+                    st.text = .Some(t)
+                    steps.push(move st)
+                } else if arg_str(act.args, "ref_id") is .Some(r) {
+                    st.name = .Some("tap:$r")
+                    st.ref_id = .Some(r)
+                    steps.push(move st)
+                } else if iosmux.core.json_get_f64(act.args, "x") is .Some(xv) {
+                    if iosmux.core.json_get_f64(act.args, "y") is .Some(yv) {
+                        st.x = .Some(xv.to_f32())
+                        st.y = .Some(yv.to_f32())
+                        steps.push(move st)
+                    }
+                }
+            }
+            "iosmux_type" => {
+                let is_secret = match iosmux.core.json_get_bool(act.args, "secret") {
+                    .Some(b) => b,
+                    .None => false,
+                }
+                let text_opt: Option<str> = if is_secret {
+                    if !vars.contains("SECRET_TEXT") {
+                        vars.insert("SECRET_TEXT", "REPLACE_ME")
+                    }
+                    .Some(r"${SECRET_TEXT}")
+                } else {
+                    arg_str(act.args, "text")
+                }
+                if text_opt is .Some(txt) {
+                    steps.push(FlowStep {
+                        op: "type",
+                        text: .Some(txt),
+                        secret: is_secret,
+                    })
+                }
+            }
+            "iosmux_key" => {
+                if arg_str(act.args, "key") is .Some(k) {
+                    steps.push(FlowStep { op: "key", key: .Some(k) })
+                }
+            }
+            "iosmux_scroll" => {
+                let dir = match arg_str(act.args, "direction") {
+                    .Some(d) => d,
+                    .None => "down",
+                }
+                let ratio_opt: Option<f32> = match iosmux.core.json_get_f64(act.args, "ratio") {
+                    .Some(r) => .Some(r.to_f32()),
+                    .None => .None,
+                }
+                steps.push(FlowStep {
+                    op: "scroll",
+                    direction: .Some(dir),
+                    ratio: ratio_opt,
+                })
+            }
+            "iosmux_open_url" => {
+                if arg_str(act.args, "url") is .Some(u) {
+                    steps.push(FlowStep { op: "open_url", url: .Some(u) })
+                }
+            }
+            "iosmux_wait_still" => {
+                let ts_opt: Option<u32> = match iosmux.core.json_get_u64(act.args, "timeout_secs") {
+                    .Some(n) => .Some(n.to_u32()),
+                    .None => .None,
+                }
+                steps.push(FlowStep { op: "wait_still", timeout_secs: ts_opt })
+            }
+            "iosmux_wait_for" => {
+                if arg_str(act.args, "text") is .Some(t) {
+                    let gone = match iosmux.core.json_get_bool(act.args, "gone") {
+                        .Some(b) => b,
+                        .None => false,
+                    }
+                    let ts_opt: Option<u32> = match iosmux.core.json_get_u64(act.args, "timeout_secs") {
+                        .Some(n) => .Some(n.to_u32()),
+                        .None => .None,
+                    }
+                    steps.push(FlowStep {
+                        op: "wait_for",
+                        text: .Some(t),
+                        gone,
+                        timeout_secs: ts_opt,
+                    })
+                }
+            }
+            "iosmux_assert" => {
+                let contains = arg_str_list(act.args, "contains")
+                let not_contains = arg_str_list(act.args, "not_contains")
+                if !contains.is_empty() || !not_contains.is_empty() {
+                    steps.push(FlowStep {
+                        op: "assert",
+                        contains: move contains,
+                        not_contains: move not_contains,
+                    })
+                }
+            }
+            "iosmux_exec" => {
+                let sub = match arg_str(act.args, "action") { .Some(s) => s, .None => "" }
+                match sub {
+                    "open" => {
+                        if arg_str(act.args, "bundle_id") is .Some(bid) {
+                            if bundle_id is .None {
+                                bundle_id = .Some(bid.clone())
+                            }
+                            steps.push(FlowStep { op: "open", bundle_id: .Some(bid) })
+                        }
+                    }
+                    "terminate" => {
+                        if arg_str(act.args, "bundle_id") is .Some(bid) {
+                            steps.push(FlowStep { op: "terminate", bundle_id: .Some(bid) })
+                        }
+                    }
+                    "appearance" => {
+                        if arg_str(act.args, "mode") is .Some(m) {
+                            steps.push(FlowStep { op: "appearance", mode: .Some(m) })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "iosmux_session" => {
+                if arg_str(act.args, "action") == .Some("set") && bundle_id is .None {
+                    if arg_str(act.args, "bundle_id") is .Some(bid) {
+                        bundle_id = .Some(bid)
+                    }
+                }
+            }
+            "iosmux_env" => {
+                let sub = match arg_str(act.args, "action") { .Some(s) => s, .None => "" }
+                match sub {
+                    "content_size" => {
+                        if arg_str(act.args, "size") is .Some(sz) {
+                            steps.push(FlowStep { op: "content_size", size: .Some(sz) })
+                        }
+                    }
+                    "status_bar" => {
+                        let clear = match iosmux.core.json_get_bool(act.args, "clear") {
+                            .Some(b) => b,
+                            .None => false,
+                        }
+                        steps.push(FlowStep {
+                            op: "status_bar",
+                            clear,
+                            text: arg_str(act.args, "time"),
+                        })
+                    }
+                    "location" => {
+                        let clear = match iosmux.core.json_get_bool(act.args, "clear") {
+                            .Some(b) => b,
+                            .None => false,
+                        }
+                        steps.push(FlowStep {
+                            op: "location",
+                            clear,
+                            lat: iosmux.core.json_get_f64(act.args, "lat"),
+                            lon: iosmux.core.json_get_f64(act.args, "lon"),
+                        })
+                    }
+                    "privacy" => {
+                        if arg_str(act.args, "service") is .Some(svc) {
+                            steps.push(FlowStep {
+                                op: "privacy",
+                                action: arg_str(act.args, "privacy_action"),
+                                service: .Some(svc),
+                                bundle_id: arg_str(act.args, "bundle_id"),
+                            })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "iosmux_audit" => {
+                steps.push(FlowStep { op: "audit", max_errors: .Some(0u64) })
+            }
+            _ => {}
+        }
+    }
+
+    FlowSpec {
+        name: name.clone(),
+        bundle_id,
+        vars: move vars,
+        steps: move steps,
+    }
+}
+
+priv fn fmt_toml_key(k: str) -> str {
+    if toml.is_valid_bare_key(k) {
+        k.clone()
+    } else {
+        toml.format_toml_string(k)
+    }
+}
+
+priv fn push_toml_str_field(mut out: str, key: str, val: str) {
+    out.push(key)
+    out.push(" = ")
+    out.push(toml.format_toml_string(val))
+    out.push("\n")
+}
+
+priv fn push_toml_u64_field(mut out: str, key: str, val: u64) {
+    out.push(key)
+    out.push(" = ")
+    std.text.push_u64(mut out, val)
+    out.push("\n")
+}
+
+priv fn push_toml_f64_field(mut out: str, key: str, val: f64) {
+    out.push(key)
+    out.push(" = ")
+    let num: str = ""
+    std.text.push_f64_shortest(mut num, val)
+    out.push(num)
+    if !num.contains(".") && !num.contains("e") && !num.contains("E") {
+        out.push(".0")
+    }
+    out.push("\n")
+}
+
+priv fn push_toml_str_array(mut out: str, key: str, items: Vec<str>) {
+    out.push(key)
+    out.push(" = [")
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(toml.format_toml_string(items[i]))
+    }
+    out.push("]\n")
+}
+
+priv fn push_json_as_toml_inline(mut out: str, v: std.json.Value) {
+    match v {
+        .Null => {}
+        .Bool { value } => {
+            if value { out.push("true") } else { out.push("false") }
+        }
+        .Number { value } => {
+            out.push(value.text)
+        }
+        .Str { value } => {
+            out.push(toml.format_toml_string(value))
+        }
+        .List { items } => {
+            out.push("[")
+            let first = true
+            for i in 0u64..items.len() {
+                if items[i].is_null() { continue }
+                if !first { out.push(", ") }
+                first = false
+                push_json_as_toml_inline(mut out, items[i])
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{ ")
+            let first = true
+            for i in 0u64..keys.len() {
+                if values[i].is_null() { continue }
+                if !first { out.push(", ") }
+                first = false
+                out.push(fmt_toml_key(keys[i]))
+                out.push(" = ")
+                push_json_as_toml_inline(mut out, values[i])
+            }
+            out.push(" }")
+        }
+    }
+}
+
+/// Serialize a `FlowSpec` to clean, valid TOML so every populated `FlowStep` field
+/// and TOML escape sequence round-trips losslessly.
+pub fn render_flow_toml(spec: FlowSpec) -> str fails { iosmux.core.IosmuxError } {
+    let out: str = ""
+    push_toml_str_field(mut out, "name", spec.name)
+    if spec.bundle_id is .Some(bid) {
+        push_toml_str_field(mut out, "bundle_id", bid)
+    }
+    if !spec.vars.is_empty() {
+        out.push("\n[vars]\n")
+        let vkeys = spec.vars.keys()
+        iosmux.core.sort_strings(mut vkeys)
+        for k in vkeys {
+            let .Some(v) = spec.vars.get_view(k) else { continue }
+            let v_owned: str = ""
+            v_owned.push(v)
+            out.push(fmt_toml_key(k))
+            out.push(" = ")
+            out.push(toml.format_toml_string(v_owned))
+            out.push("\n")
+        }
+    }
+    for st in spec.steps {
+        out.push("\n[[steps]]\n")
+        push_toml_str_field(mut out, "op", st.op)
+        if st.name is .Some(v) { push_toml_str_field(mut out, "name", v) }
+        if st.retries != 0u64 { push_toml_u64_field(mut out, "retries", st.retries) }
+        if st.retry_delay_ms != 0u64 && st.retry_delay_ms != DEFAULT_RETRY_DELAY_MS {
+            push_toml_u64_field(mut out, "retry_delay_ms", st.retry_delay_ms)
+        }
+        if st.continue_on_error { out.push("continue_on_error = true\n") }
+        if st.inside is .Some(v) { push_toml_str_field(mut out, "inside", v) }
+        if st.if_visible is .Some(v) { push_toml_str_field(mut out, "if_visible", v) }
+        if st.repeat is .Some(v) { push_toml_u64_field(mut out, "repeat", v) }
+        if st.until_visible is .Some(v) { push_toml_str_field(mut out, "until_visible", v) }
+        if st.include is .Some(v) { push_toml_str_field(mut out, "include", v) }
+        if st.bundle_id is .Some(v) { push_toml_str_field(mut out, "bundle_id", v) }
+        if st.text is .Some(v) { push_toml_str_field(mut out, "text", v) }
+        if st.ref_id is .Some(v) { push_toml_str_field(mut out, "ref_id", v) }
+        if st.x is .Some(v) { push_toml_f64_field(mut out, "x", v.to_f64()) }
+        if st.y is .Some(v) { push_toml_f64_field(mut out, "y", v.to_f64()) }
+        if st.duration_ms is .Some(v) { push_toml_u64_field(mut out, "duration_ms", v) }
+        if st.secret { out.push("secret = true\n") }
+        if st.key is .Some(v) { push_toml_str_field(mut out, "key", v) }
+        if st.direction is .Some(v) { push_toml_str_field(mut out, "direction", v) }
+        if st.ratio is .Some(v) { push_toml_f64_field(mut out, "ratio", v.to_f64()) }
+        if st.url is .Some(v) { push_toml_str_field(mut out, "url", v) }
+        if st.timeout_secs is .Some(v) { push_toml_u64_field(mut out, "timeout_secs", v.to_u64()) }
+        if st.gone { out.push("gone = true\n") }
+        if !st.contains.is_empty() { push_toml_str_array(mut out, "contains", st.contains) }
+        if !st.not_contains.is_empty() { push_toml_str_array(mut out, "not_contains", st.not_contains) }
+        if st.mode is .Some(v) { push_toml_str_field(mut out, "mode", v) }
+        if st.size is .Some(v) { push_toml_str_field(mut out, "size", v) }
+        if st.orientation is .Some(v) { push_toml_str_field(mut out, "orientation", v) }
+        if st.hardware is .Some(v) { push_toml_str_field(mut out, "hardware", v) }
+        if st.action is .Some(v) { push_toml_str_field(mut out, "action", v) }
+        if st.service is .Some(v) { push_toml_str_field(mut out, "service", v) }
+        if st.kind is .Some(v) { push_toml_str_field(mut out, "kind", v) }
+        if st.lat is .Some(v) { push_toml_f64_field(mut out, "lat", v) }
+        if st.lon is .Some(v) { push_toml_f64_field(mut out, "lon", v) }
+        if st.clear { out.push("clear = true\n") }
+        if st.out_path is .Some(v) { push_toml_str_field(mut out, "out_path", v) }
+        if st.max_errors is .Some(v) { push_toml_u64_field(mut out, "max_errors", v) }
+        if st.submit { out.push("submit = true\n") }
+        if st.payload is .Some(pv) {
+            if !pv.is_null() {
+                out.push("payload = ")
+                push_json_as_toml_inline(mut out, pv)
+                out.push("\n")
+            }
+        }
+        if !st.fields.is_empty() {
+            out.push("[steps.fields]\n")
+            let fkeys = st.fields.keys()
+            iosmux.core.sort_strings(mut fkeys)
+            for fk in fkeys {
+                let .Some(fv) = st.fields.get_view(fk) else { continue }
+                let fv_owned: str = ""
+                fv_owned.push(fv)
+                out.push(fmt_toml_key(fk))
+                out.push(" = ")
+                out.push(toml.format_toml_string(fv_owned))
+                out.push("\n")
+            }
+        }
+    }
+    // Validate round-trip parse before returning
+    let _ = parse_flow_toml(out)?
+    out
+}
+
+/// Render one or more `FlowRunReport`s into CI-standard JUnit XML.
+pub fn render_junit_xml(reports: Vec<FlowRunReport>) -> str {
+    let xml: str = ""
+    xml.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites>\n")
+    for rep in reports {
+        let fn_esc = iosmux.core.report.escape_html(rep.flow_name)
+        let dev_esc = iosmux.core.report.escape_html(rep.device_id)
+        let tests_n = rep.steps.len()
+        let fail_n = rep.failed_steps
+        let secs = rep.elapsed_ms.to_f64() / 1000.0
+        xml.push("  <testsuite name=\"$fn_esc [$dev_esc]\" tests=\"$tests_n\" failures=\"$fail_n\" time=\"")
+        std.text.push_f64(mut xml, secs, 3u8)
+        xml.push("\">\n")
+        for s in rep.steps {
+            let sname_esc = iosmux.core.report.escape_html(s.name)
+            let s_secs = s.elapsed_ms.to_f64() / 1000.0
+            xml.push("    <testcase classname=\"$dev_esc\" name=\"$sname_esc\" time=\"")
+            std.text.push_f64(mut xml, s_secs, 3u8)
+            xml.push("\"")
+            if s.error is .Some(err) {
+                let err_esc = iosmux.core.report.escape_html(err)
+                xml.push(">\n      <failure message=\"$err_esc\">$err_esc</failure>\n    </testcase>\n")
+            } else if s.skipped {
+                xml.push(">\n      <skipped />\n    </testcase>\n")
+            } else {
+                xml.push(" />\n")
+            }
+        }
+        xml.push("  </testsuite>\n")
+    }
+    xml.push("</testsuites>\n")
+    xml
+}

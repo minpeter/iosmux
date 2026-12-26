@@ -1,0 +1,339 @@
+namespace iosmux.mcp.prompts
+
+/// Fence untrusted device/app-originated text (AX trees, syslog streams, alert labels)
+/// to mitigate indirect prompt injection from arbitrary app content.
+pub fn fence_untrusted_text(source: str, text: str) -> str {
+    let escaped = std.text.replace(text, "</untrusted>", "&lt;/untrusted&gt;")
+    "<untrusted source=\"$source\">\n$escaped\n</untrusted>"
+}
+
+/// MCP tool disclosure profile (`Agent` = 15 organic core tools, `Full` = all 49 tools).
+@derive(std.Eq, Copy)
+pub enum McpProfile {
+    /// Organic 15-tool agent facade covering dev loop, observation, interaction,
+    /// flows, managed streaming/preview services, devices/doctor/route/ecosystem,
+    /// session+leases, and device exec escape hatch.
+    Agent,
+    /// Full catalog exposing all 49 tools (including raw ecosystem bridges).
+    Full,
+}
+
+pub fn McpProfile.default() -> McpProfile {
+    .Full
+}
+
+pub fn McpProfile.parse(s: str) -> Result<McpProfile, str> {
+    let low = iosmux.core.ascii_lower(s.trim())
+    match low {
+        "agent" | "core" | "compact" => .Ok(.Agent),
+        "full" | "all" => .Ok(.Full),
+        _ => .Err("unknown MCP profile `$low` (expected `agent` or `full`)"),
+    }
+}
+
+/// The 15 organic core tools advertised in `McpProfile.Agent`.
+pub const AGENT_CORE_TOOLS: [str; 15] = [
+    "iosmux_dev",
+    "iosmux_observe",
+    "iosmux_tap",
+    "iosmux_type",
+    "iosmux_key",
+    "iosmux_scroll",
+    "iosmux_gesture",
+    "iosmux_wait_for",
+    "iosmux_assert",
+    "iosmux_batch",
+    "iosmux_flow",
+    "iosmux_service",
+    "iosmux_devices",
+    "iosmux_session",
+    "iosmux_exec",
+]
+
+/// Returns `true` iff `name` is one of the 15 `AGENT_CORE_TOOLS`.
+pub fn is_agent_core_tool(name: str) -> bool {
+    for t in AGENT_CORE_TOOLS {
+        if t == name { return true }
+    }
+    false
+}
+
+/// Mutation classification for every MCP tool, driving centralized lease enforcement
+/// and per-device in-process serialization.
+@derive(std.Eq, Copy)
+pub enum ToolMutationKind {
+    /// Strictly read-only inspection / observation / assertions / routing. Never acquires a
+    /// device lease and never blocks on per-device mutation locks.
+    ReadOnly,
+    /// Mutates state on a specific iOS device. Enforces per-device serialization, session-scoped
+    /// auto-leasing, fencing-token verification, and heartbeat guards for long-running calls.
+    MutatingDevice,
+    /// Mutates host, pool, lease, session, proxy, or local build state (not a single target device).
+    HostLevel,
+}
+
+priv fn arg_str_lower(args: std.json.Value, key: str, default_val: str) -> str {
+    match iosmux.core.json_get_str(args, key) {
+        .Some(v) => iosmux.core.ascii_lower(v),
+        .None => default_val.clone(),
+    }
+}
+
+priv fn arg_bool(args: std.json.Value, key: str, default_val: bool) -> bool {
+    match iosmux.core.json_get_bool(args, key) {
+        .Some(v) => v,
+        .None => default_val,
+    }
+}
+
+/// Explicitly classify EVERY MCP tool invocation as `ReadOnly`, `MutatingDevice`, or `HostLevel`.
+pub fn classify_tool_mutation(tool_name: str, args: std.json.Value) -> ToolMutationKind {
+    match tool_name {
+        // Strictly read-only tools
+        "iosmux_devices"
+        | "iosmux_doctor"
+        | "iosmux_host_status"
+        | "iosmux_ecosystem"
+        | "iosmux_route"
+        | "iosmux_observe"
+        | "iosmux_wait_still"
+        | "iosmux_wait_for"
+        | "iosmux_assert"
+        | "iosmux_logs"
+        | "iosmux_perf"
+        | "iosmux_visual_diff"
+        | "iosmux_maestro" => .ReadOnly,
+
+        // Unconditionally mutating device tools
+        "iosmux_tap"
+        | "iosmux_type"
+        | "iosmux_key"
+        | "iosmux_scroll"
+        | "iosmux_open_url"
+        | "iosmux_batch"
+        | "iosmux_gesture"
+        | "iosmux_flow"
+        | "iosmux_crawl"
+        | "iosmux_condition"
+        | "iosmux_env"
+        | "iosmux_recover"
+        | "iosmux_launch_bench" => .MutatingDevice,
+
+        // Mode/action-dependent device tools
+        "iosmux_dev" => {
+            let mode = arg_str_lower(args, "mode", "run")
+            match mode {
+                "plan" => .ReadOnly,
+                "preview" => .HostLevel,
+                _ => .MutatingDevice,
+            }
+        }
+        "iosmux_defaults" => {
+            let action = arg_str_lower(args, "action", "read")
+            if action == "read" { .ReadOnly } else { .MutatingDevice }
+        }
+        "iosmux_system" => {
+            let action = arg_str_lower(args, "action", "")
+            match action {
+                "clipboard_get" | "file_pull" | "list_apps" | "app_state" | "crashes" => .ReadOnly,
+                "record_video" => {
+                    let rec_action = arg_str_lower(args, "record_action", "status")
+                    if rec_action == "status" { .ReadOnly } else { .MutatingDevice }
+                }
+                _ => .MutatingDevice,
+            }
+        }
+        "iosmux_network" => {
+            let action = arg_str_lower(args, "action", "")
+            match action {
+                "log" | "mock_list" => .ReadOnly,
+                _ => .MutatingDevice,
+            }
+        }
+        "iosmux_sensors" => {
+            let mode = arg_str_lower(args, "mode", "")
+            if mode == "status" { .ReadOnly } else { .MutatingDevice }
+        }
+        "iosmux_audit" => {
+            if arg_bool(args, "dynamic_type", false) { .MutatingDevice } else { .ReadOnly }
+        }
+        "iosmux_exec" => {
+            let action = arg_str_lower(args, "action", "")
+            match action {
+                "ax" | "screenshot" | "logs" | "wait_still" | "clipboard_get" => .ReadOnly,
+                "alert" => {
+                    let alert_action = arg_str_lower(args, "alert_action", "status")
+                    if alert_action == "status" { .ReadOnly } else { .MutatingDevice }
+                }
+                _ => .MutatingDevice,
+            }
+        }
+
+        // Host / pool / lease / session / artifact / ecosystem bridge tools
+        "iosmux_build" => .HostLevel,
+        "iosmux_host_lifecycle" => {
+            let action = arg_str_lower(args, "action", "")
+            if action == "lock_status" { .ReadOnly } else { .HostLevel }
+        }
+        "iosmux_pool" => {
+            let action = arg_str_lower(args, "action", "")
+            match action {
+                "status" | "ephemeral_list" => .ReadOnly,
+                "ksm" => {
+                    let mode = arg_str_lower(args, "mode", "status")
+                    if mode == "status" { .ReadOnly } else { .HostLevel }
+                }
+                _ => .HostLevel,
+            }
+        }
+        "iosmux_lease" => {
+            let action = arg_str_lower(args, "action", "list")
+            if action == "list" { .ReadOnly } else { .HostLevel }
+        }
+        "iosmux_session" => {
+            let action = arg_str_lower(args, "action", "get")
+            if action == "get" || action == "lease_list" { .ReadOnly } else { .HostLevel }
+        }
+        "iosmux_artifact" => {
+            let action = arg_str_lower(args, "action", "inspect")
+            match action {
+                "inspect" => .ReadOnly,
+                "ship" => {
+                    let execute = arg_bool(args, "execute", false)
+                    let is_usb = match iosmux.core.json_get_str(args, "destination") {
+                        .Some(d) => iosmux.core.eq_ignore_ascii_case(d, "usb"),
+                        .None => false,
+                    }
+                    let has_device = match iosmux.core.json_get_str(args, "device_id") {
+                        .Some(d) => !d.trim().is_empty(),
+                        .None => false,
+                    }
+                    if execute && is_usb && has_device {
+                        .MutatingDevice
+                    } else {
+                        .HostLevel
+                    }
+                }
+                _ => .HostLevel,
+            }
+        }
+        "iosmux_service" => {
+            let action = arg_str_lower(args, "action", "list")
+            if action == "list" || action == "logs" || action == "probe" {
+                .ReadOnly
+            } else {
+                .HostLevel
+            }
+        }
+        "iosmux_farm" => {
+            let action = arg_str_lower(args, "action", "")
+            if action == "usbip_list"
+                || action == "usbip_ports"
+                || action == "pmd3_list"
+                || action == "uhubctl_list"
+                || action == "devicectl_list"
+                || action == "wda_status"
+                || action == "go_ios_list"
+            {
+                .ReadOnly
+            } else {
+                .HostLevel
+            }
+        }
+        "iosmux_proxy" => {
+            let action = arg_str_lower(args, "action", "status")
+            if action == "status" { .ReadOnly } else { .HostLevel }
+        }
+        "iosmux_simbox" => {
+            let action = arg_str_lower(args, "action", "status")
+            if action == "status" || action == "doctor" || action == "verify" || action == "diff" {
+                .ReadOnly
+            } else {
+                .HostLevel
+            }
+        }
+        "iosmux_xtool" => {
+            let action = arg_str_lower(args, "action", "status")
+            if action == "status" { .ReadOnly } else { .HostLevel }
+        }
+        "iosmux_preview" => {
+            let run_now = arg_bool(args, "run", false)
+            let bg = arg_bool(args, "background", false)
+            if !run_now && !bg { .ReadOnly } else { .HostLevel }
+        }
+        "iosmux_argent" => .HostLevel,
+        "iosmux_runtime" => {
+            let action = arg_str_lower(args, "action", "list")
+            if action == "list" { .ReadOnly } else { .HostLevel }
+        }
+        "iosmux_saved" => {
+            let action = arg_str_lower(args, "action", "")
+            let dry_run = arg_bool(args, "dry_run", true)
+            if action == "list" || action == "device_list" || (action == "device_prune" && dry_run) {
+                .ReadOnly
+            } else {
+                .HostLevel
+            }
+        }
+        "iosmux_qa" => {
+            if arg_bool(args, "fix", false) { .HostLevel } else { .ReadOnly }
+        }
+
+        // Conservative fail-closed default for any future unknown tool
+        _ => .HostLevel,
+    }
+}
+
+priv const PROMPT_SCHEMAS_JSON: str = r#"[{"arguments":[{"description":"Target iosmux device ID","name":"device_id","required":true},{"description":"iOS app bundle identifier","name":"bundle_id","required":true}],"description":"Guided Apple HIG + WCAG 2.1 contrast + Dark Mode + Dynamic Type QA audit workflow.","name":"ios_qa_audit"},{"arguments":[{"description":"Target iosmux device ID","name":"device_id","required":true},{"description":"iOS app bundle identifier","name":"bundle_id","required":true}],"description":"Guided crash, console log, FPS jank, and HTTP 4xx/5xx network triage workflow.","name":"ios_crash_triage"},{"arguments":[{"description":"Target iosmux device ID","name":"device_id","required":true},{"description":"iOS app bundle identifier","name":"bundle_id","required":true}],"description":"Guided autonomous exploratory app crawl + HTML QA report + visual regression diff.","name":"ios_exploratory_crawl"}]"#
+
+/// Advertised MCP prompt schemas (`prompts/list`).
+pub fn prompt_schemas() -> std.json.Value {
+    try {
+        std.json.Value.parse(PROMPT_SCHEMAS_JSON)?
+    } catch {
+        std.json.Bad { .. } => iosmux.core.json_arr([])
+    }
+}
+
+/// Render a built-in MCP prompt (`prompts/get`) with `device_id` and `bundle_id` arguments.
+pub fn render_prompt(name: str, args: std.json.Value) -> Result<std.json.Value, str> {
+    let device_id = match iosmux.core.json_get_str(args, "device_id") {
+        .Some(v) => v,
+        .None => "<device_id>",
+    }
+    let bundle_id = match iosmux.core.json_get_str(args, "bundle_id") {
+        .Some(v) => v,
+        .None => "<bundle_id>",
+    }
+
+    let desc: str = ""
+    let text: str = ""
+    match name {
+        "ios_qa_audit" => {
+            desc = "Apple HIG + WCAG + Dark Mode + Dynamic Type QA Audit"
+            text = "Audit `$bundle_id` on device `$device_id`:\n1. Call `iosmux_exec` with `action: \"open\"`, `bundle_id: \"$bundle_id\"` and `iosmux_wait_still`.\n2. Call `iosmux_observe` (`include_image: true`, `annotate: true`) and `iosmux_audit` (`dynamic_type: true`).\n3. Switch to Dark Mode via `iosmux_exec` (`action: \"appearance\"`, `mode: \"dark\"`), re-observe, and verify contrast + visual adaptation via `iosmux_visual_diff`.\n4. Test Accessibility Dynamic Type (`iosmux_env` `content_size: \"accessibility-extra-large\"`) and check for clipped/occluded elements.\n5. Restore Light Mode and `large` content size, then summarize all HIG errors, WCAG contrast failures, and layout regressions."
+        }
+        "ios_crash_triage" => {
+            desc = "iOS Crash & Telemetry Triage"
+            text = "Triage runtime health of `$bundle_id` on device `$device_id`:\n1. Call `iosmux_system` with `action: \"app_state\"` and `action: \"crashes\"` for `$bundle_id`.\n2. Fetch recent logs via `iosmux_logs` (`bundle_id: \"$bundle_id\"`, `lines: 120`).\n3. Inspect zero-proxy URLSession traffic via `iosmux_network` (`action: \"log\"`) for HTTP 4xx/5xx failures.\n4. Sample 2s of live frame delivery via `iosmux_perf` (`duration_secs: 2.0`) to check for >33ms jank.\n5. Correlate crash/exit symptoms with logs and network errors into a root-cause report."
+        }
+        "ios_exploratory_crawl" => {
+            desc = "Autonomous Exploratory Crawl & Visual Diff"
+            text = "Run an autonomous exploratory crawl on `$bundle_id` (`$device_id`):\n1. Call `iosmux_crawl` with `device_id: \"$device_id\"`, `bundle_id: \"$bundle_id\"`, `max_steps: 15`, `max_screens: 10`.\n2. Inspect the returned Mermaid screen-transition graph, HIG errors, WCAG contrast findings, and unexpected exits.\n3. Open the generated `crawl-report.html` path or compare key screens against baselines with `iosmux_visual_diff`."
+        }
+        _ => return .Err("unknown prompt `$name`"),
+    }
+
+    let content_obj = std.json.object()
+    content_obj.push("text", iosmux.core.json_str(text))
+    content_obj.push("type", iosmux.core.json_str("text"))
+
+    let msg_obj = std.json.object()
+    msg_obj.push("content", content_obj.finish())
+    msg_obj.push("role", iosmux.core.json_str("user"))
+
+    let root = std.json.object()
+    root.push("description", iosmux.core.json_str(desc))
+    root.push("messages", iosmux.core.json_arr([msg_obj.finish()]))
+    .Ok(root.finish())
+}

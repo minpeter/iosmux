@@ -1,0 +1,543 @@
+namespace iosmux.core.proxy
+
+/// Minimum safe `mitmproxy` / `mitmdump` version fixing Brotli CVE-2026-111497 and adding HTTP/3 QUIC support.
+pub const MIN_SAFE_MITMPROXY_MAJOR: u64 = 12u64
+pub const MIN_SAFE_MITMPROXY_MINOR: u64 = 3u64
+pub const MIN_SAFE_MITMPROXY_PATCH: u64 = 1u64
+
+priv fn trim_mitm_token(tok: str) -> str {
+    let bs: [u8] = tok
+    let start: u64 = 0u64
+    while start < bs.len && (bs[start] == 118u8 || bs[start] == 86u8) {
+        start = start + 1u64
+    }
+    let end = bs.len
+    while end > start && (bs[end - 1u64] == 44u8 || bs[end - 1u64] == 59u8 || bs[end - 1u64] == 41u8) {
+        end = end - 1u64
+    }
+    iosmux.core.slice_str(tok, start, end)
+}
+
+priv fn split_before_dash_or_plus(s: str) -> str {
+    let bs: [u8] = s
+    for i in 0u64..bs.len {
+        if bs[i] == 45u8 || bs[i] == 43u8 {
+            return iosmux.core.slice_str(s, 0u64, i)
+        }
+    }
+    s.clone()
+}
+
+/// Parse a `mitmdump --version` / `mitmproxy --version` output string into `(major, minor, patch)`.
+pub fn parse_mitmproxy_version(raw: str) -> Option<(u64, u64, u64)> {
+    let lines = raw.trim().lines()
+    let single_line = lines.len() == 1u64
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let lower = iosmux.core.ascii_lower(trimmed)
+        let is_candidate = lower.starts_with("mitmproxy:")
+            || lower.starts_with("mitmdump")
+            || single_line
+        if !is_candidate { continue }
+        let toks = iosmux.core.split_whitespace(trimmed)
+        for tok in toks {
+            let clean = trim_mitm_token(tok)
+            let core = split_before_dash_or_plus(clean)
+            let parts = core.split(".")
+            if parts.len() != 3u64 { continue }
+            let maj_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[0u64])?) } catch { _ => .None }
+            let min_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[1u64])?) } catch { _ => .None }
+            let pat_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[2u64])?) } catch { _ => .None }
+            if maj_opt is .Some(maj) {
+                if min_opt is .Some(min) {
+                    if pat_opt is .Some(pat) {
+                        return .Some((maj, min, pat))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_mitmproxy_below_min(maj: u64, min: u64, pat: u64) -> bool {
+    if maj != MIN_SAFE_MITMPROXY_MAJOR { return maj < MIN_SAFE_MITMPROXY_MAJOR }
+    if min != MIN_SAFE_MITMPROXY_MINOR { return min < MIN_SAFE_MITMPROXY_MINOR }
+    pat < MIN_SAFE_MITMPROXY_PATCH
+}
+
+/// Return a security & HTTP/3 warning if the installed `mitmproxy` / `mitmdump` version is `< 12.3.1`.
+pub fn mitmproxy_version_warning(raw: str) -> Option<str> {
+    let .Some(ver) = parse_mitmproxy_version(raw) else { return .None }
+    let maj = ver.0
+    let min = ver.1
+    let pat = ver.2
+    if is_mitmproxy_below_min(maj, min, pat) {
+        .Some("mitmproxy ${maj}.${min}.${pat} is below 12.3.1 (vulnerable to Brotli CVE-2026-111497 and lacks HTTP/3 QUIC control); upgrade via `uv tool install \"mitmproxy>=12.3.2\"`")
+    } else {
+        .None
+    }
+}
+
+/// One declarative HTTP mock & fault/chaos rule applied by the generated `mitmproxy` addon.
+@derive(std.Eq, std.Json)
+pub struct ProxyMockRule {
+    /// Substring or regex pattern matched against the full request URL.
+    pub url_pattern: str = "",
+    @std.Json(omit_empty: true)
+    pub method: Option<str> = .None,
+    pub status: u16 = 200u16,
+    pub headers: Map<str, str> = Map.new<str, str>(),
+    pub body: str = "",
+    pub delay_ms: u64 = 0u64,
+    /// Optional random additional latency jitter in milliseconds (`0..=jitter_ms`).
+    @std.Json(omit_empty: true)
+    pub jitter_ms: Option<u64> = .None,
+    /// Optional probability in `[0.0, 1.0]` of dropping/killing matching flows.
+    @std.Json(omit_empty: true)
+    pub drop_probability: Option<f64> = .None,
+    /// When `true`, deterministically resets/kills the matching connection (`flow.kill()`).
+    pub reset_connection: bool = false,
+}
+
+pub fn ProxyMockRule.default() -> ProxyMockRule {
+    ProxyMockRule {}
+}
+
+@derive(std.Eq, std.Json)
+pub struct ProxyStartSpec {
+    pub lane: str = "",
+    pub port: u16 = 0u16,
+    @std.Json(omit_empty: true)
+    pub listen_host: Option<str> = .None,
+    pub rules: Vec<ProxyMockRule> = [],
+    @std.Json(omit_empty: true)
+    pub record_flows_path: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub mitmdump_bin: Option<str> = .None,
+    /// Optional HAR output path passed to `mitmdump --set hardump=<path>`.
+    @std.Json(omit_empty: true)
+    pub hardump_path: Option<str> = .None,
+    /// Optional HTTP/3 QUIC toggle (`--set http3=true|false`). When `Some(false)`, also strips
+    /// `Alt-Svc` response headers so iOS `URLSession` does not bypass HTTP/1.1-2 mocks over QUIC.
+    @std.Json(omit_empty: true)
+    pub http3: Option<bool> = .None,
+}
+
+pub fn ProxyStartSpec.default() -> ProxyStartSpec {
+    ProxyStartSpec {}
+}
+
+@derive(std.Eq, std.Json)
+pub struct ProxySession {
+    pub lane: str,
+    pub pid: u32,
+    pub host: str,
+    pub port: u16,
+    pub addon_path: str,
+    @std.Json(omit_empty: true)
+    pub record_flows_path: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub hardump_path: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub http3: Option<bool> = .None,
+    pub rules_count: u64,
+    pub started_at: str,
+    pub alive: bool,
+}
+
+pub fn proxy_state_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(v) => if !v.trim().is_empty() { v } else {
+            match std.sys.Env.var("HOME") {
+                .Some(h) => std.path.join(h, ".cache"),
+                .None => "/tmp",
+            }
+        }
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => std.path.join(h, ".cache"),
+            .None => "/tmp",
+        }
+    }
+    std.path.join(std.path.join(base, "iosmux"), "proxies")
+}
+
+/// Generate a standalone Python `mitmproxy` addon script implementing `rules` (including
+/// latency `delay_ms` + `jitter_ms`, probabilistic `drop_probability`, `reset_connection`,
+/// and optional `Alt-Svc` stripping to keep iOS `URLSession` from upgrading to HTTP/3 QUIC).
+pub fn generate_mitm_addon_py_with_options(
+    rules: Vec<ProxyMockRule>,
+    strip_alt_svc: bool,
+) -> str {
+    let rules_json = std.json.encode_pretty(rules)
+    let rules_json_literal = std.json.encode(rules_json)
+    let alt_svc_hook = if strip_alt_svc {
+        r#"
+def response(flow: http.HTTPFlow) -> None:
+    if flow.response is not None:
+        flow.response.headers.pop("alt-svc", None)
+        flow.response.headers.pop("Alt-Svc", None)
+"#
+    } else {
+        ""
+    }
+    let header = r#"# Auto-generated by iosmux proxy sidecar
+import asyncio
+import json
+import random
+import re
+from mitmproxy import http
+
+RULES = json.loads("#
+    let footer = r#")
+
+async def request(flow: http.HTTPFlow) -> None:
+    url = flow.request.pretty_url
+    method = flow.request.method.upper()
+    for rule in RULES:
+        rm = rule.get("method")
+        if rm and rm.upper() != method:
+            continue
+        pat = rule.get("url_pattern", "")
+        if not pat:
+            continue
+        matched = pat in url
+        if not matched:
+            try:
+                matched = re.search(pat, url) is not None
+            except re.error:
+                matched = False
+        if matched:
+            delay_ms = max(0, int(rule.get("delay_ms") or 0))
+            jitter_ms = max(0, int(rule.get("jitter_ms") or 0))
+            if jitter_ms > 0:
+                total_delay_ms = float(delay_ms) + random.uniform(0.0, float(jitter_ms))
+                if total_delay_ms > 0.0:
+                    await asyncio.sleep(total_delay_ms / 1000.0)
+            elif delay_ms > 0:
+                await asyncio.sleep(delay_ms / 1000.0)
+            if bool(rule.get("reset_connection")):
+                flow.kill()
+                return
+            drop_prob = rule.get("drop_probability")
+            if drop_prob is not None:
+                p = max(0.0, min(1.0, float(drop_prob)))
+                if p > 0.0 and random.random() < p:
+                    flow.kill()
+                    return
+            headers = dict(rule.get("headers") or {})
+            headers.setdefault("content-type", "application/json; charset=utf-8")
+            headers["x-iosmux-mocked"] = "1"
+            flow.response = http.Response.make(
+                int(rule.get("status") or 200),
+                str(rule.get("body") or "").encode("utf-8"),
+                headers,
+            )
+            return
+"#
+    let out: str = ""
+    out.push(header)
+    out.push(rules_json_literal)
+    out.push(footer)
+    out.push(alt_svc_hook)
+    out
+}
+
+/// Generate a standalone Python `mitmproxy` addon script implementing `rules`.
+pub fn generate_mitm_addon_py(rules: Vec<ProxyMockRule>) -> str {
+    generate_mitm_addon_py_with_options(rules, false)
+}
+
+/// Build the `mitmdump` CLI arguments for `spec`, including `--set hardump=...` and `--set http3=...`.
+pub fn build_mitmdump_args(spec: ProxyStartSpec, addon_path: str) -> Vec<str> {
+    let host = match spec.listen_host {
+        .Some(h) => h.clone(),
+        .None => "127.0.0.1",
+    }
+    let args: Vec<str> = [
+        "--listen-host",
+        host,
+        "--listen-port",
+        "${spec.port}",
+        "-s",
+        addon_path.clone(),
+        "--set",
+        "block_global=false",
+    ]
+    if spec.record_flows_path is .Some(flow_out) {
+        args.push("-w")
+        args.push(flow_out.clone())
+    }
+    if spec.hardump_path is .Some(har_out) {
+        args.push("--set")
+        args.push("hardump=$har_out")
+    }
+    if spec.http3 is .Some(h3) {
+        args.push("--set")
+        args.push(if h3 { "http3=true" } else { "http3=false" })
+    }
+    args
+}
+
+priv fn validate_lane_name(lane: str) fails { iosmux.core.IosmuxError } {
+    if lane.is_empty() || lane.len() > 64u64 {
+        fail iosmux.core.IosmuxError.Config { msg: "invalid proxy lane name `$lane`" }
+    }
+    let bs: [u8] = lane
+    for b in bs {
+        let ok = iosmux.core.is_ascii_alnum(b) || b == 45u8 || b == 95u8
+        if !ok {
+            fail iosmux.core.IosmuxError.Config { msg: "invalid proxy lane name `$lane`" }
+        }
+    }
+}
+
+priv fn is_pid_alive(pid: u32) -> bool needs { std.sys.Fs, iosmux.sys.Native } {
+    if pid == 0u32 { return false }
+    let stat_path = "/proc/$pid/stat"
+    let stat_opt: Option<str> = try { .Some(std.sys.Fs.read_text(stat_path)?) } catch { _ => .None }
+    if stat_opt is .Some(stat) {
+        if iosmux.core.rsplit_once_byte(stat, 41u8) is .Some(pair) {
+            let after = pair.1.trim_start()
+            if after.starts_with("Z") { return false }
+            return true
+        }
+    }
+    iosmux.sys.pid_alive(pid.to_i32())
+}
+
+priv fn probe_tcp_bind(host: str, port: u16) -> bool needs { std.sys.Net } {
+    let eff_host = if iosmux.core.eq_ignore_ascii_case(host, "localhost") {
+        "127.0.0.1"
+    } else {
+        host.clone()
+    }
+    let addr_opt: Option<std.sys.SocketAddr> = try {
+        let ip4 = std.sys.Ipv4Addr.parse(eff_host)?
+        .Some(std.sys.SocketAddr.V4 { ip: ip4, port })
+    } catch {
+        std.Malformed { .. } => try {
+            let stripped = eff_host.trim()
+            let clean = match iosmux.core.strip_prefix_str(stripped, "[") {
+                .Some(r) => match iosmux.core.strip_suffix_str(r, "]") {
+                    .Some(inner) => inner,
+                    .None => stripped,
+                }
+                .None => stripped,
+            }
+            let ip6 = std.sys.Ipv6Addr.parse(clean)?
+            .Some(std.sys.SocketAddr.V6 { ip: ip6, port })
+        } catch {
+            std.Malformed { .. } => .None
+        }
+    }
+    let .Some(addr) = addr_opt else { return false }
+    try {
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 150_000_000i64 }))?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(content.len())
+    bytes.push_str(content)
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "failed to write `$path`: $kind" }
+    }
+}
+
+/// Start a background `mitmdump` sidecar for `spec.lane` and persist its metadata.
+pub fn start_proxy_sidecar(
+    spec: ProxyStartSpec,
+) -> ProxySession needs { std.sys.Env, std.sys.Fs, std.sys.Net, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    validate_lane_name(spec.lane)?
+    let dir = proxy_state_dir()
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "failed to create proxy dir `$dir`: $kind" }
+    }
+
+    // Stop any previous stale session for the same lane
+    let _ = try { stop_proxy_sidecar(spec.lane)? } catch { _ => false }
+
+    let addon_path = std.path.join(dir, "${spec.lane}.addon.py")
+    let log_path = std.path.join(dir, "${spec.lane}.log")
+    let meta_path = std.path.join(dir, "${spec.lane}.json")
+    let strip_alt_svc = spec.http3 == .Some(false)
+    let addon_py = generate_mitm_addon_py_with_options(spec.rules, strip_alt_svc)
+    write_text_file(addon_path, addon_py)?
+
+    let host = match spec.listen_host {
+        .Some(h) => h.clone(),
+        .None => "127.0.0.1",
+    }
+    let bin = match spec.mitmdump_bin {
+        .Some(b) => b.clone(),
+        .None => "mitmdump",
+    }
+
+    if spec.record_flows_path is .Some(flow_out) {
+        let parent_opt: Option<str> = try { .Some(std.path.parent(flow_out)?) } catch { std.NotFound { .. } => .None }
+        if parent_opt is .Some(parent) {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+    if spec.hardump_path is .Some(har_out) {
+        let parent_opt: Option<str> = try { .Some(std.path.parent(har_out)?) } catch { std.NotFound { .. } => .None }
+        if parent_opt is .Some(parent) {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+
+    let mitmdump_args = build_mitmdump_args(spec, addon_path)
+    let argv: Vec<str> = [bin.clone()]
+    for arg in mitmdump_args {
+        argv.push(arg.clone())
+    }
+
+    let raw_pid = iosmux.sys.spawn_background(argv, ".", log_path, log_path)
+    if raw_pid <= 0i32 {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: bin.clone(),
+            stderr: "failed to spawn `$bin` (errno/rc=$raw_pid)",
+        }
+    }
+    let pid = raw_pid.to_u32()
+
+    // Wait up to 5s for mitmdump to bind its listening port (or detect early crash)
+    let bind_addr = "$host:${spec.port}"
+    let ready = false
+    for _ in 0u64..33u64 {
+        if !is_pid_alive(pid) {
+            let log_tail = try { std.sys.Fs.read_text(log_path)? } catch { _ => "" }
+            fail iosmux.core.IosmuxError.CommandFailed {
+                cmd: "$bin --listen-port ${spec.port}",
+                stderr: "mitmdump exited early: ${log_tail.trim()}",
+            }
+        }
+        if probe_tcp_bind(host, spec.port) {
+            ready = true
+            break
+        }
+        iosmux.sys.sleep_ms(150u64)
+    }
+    if !ready {
+        if is_pid_alive(pid) {
+            let _ = iosmux.sys.kill_pid(pid.to_i32(), iosmux.sys.SIGTERM)
+            iosmux.sys.sleep_ms(100u64)
+            if is_pid_alive(pid) {
+                let _ = iosmux.sys.kill_pid(pid.to_i32(), iosmux.sys.SIGKILL)
+            }
+        }
+        let log_tail = try { std.sys.Fs.read_text(log_path)? } catch { _ => "" }
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "$bin --listen-port ${spec.port}",
+            stderr: "mitmdump failed to bind $bind_addr within 5s: ${log_tail.trim()}",
+        }
+    }
+
+    let rec_path: Option<str> = match spec.record_flows_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let har_path: Option<str> = match spec.hardump_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let session = ProxySession {
+        lane: spec.lane.clone(),
+        pid,
+        host,
+        port: spec.port,
+        addon_path,
+        record_flows_path: rec_path,
+        hardump_path: har_path,
+        http3: spec.http3,
+        rules_count: spec.rules.len(),
+        started_at: iosmux.core.now_rfc3339_utc(),
+        alive: true,
+    }
+    let meta_json = std.json.encode_pretty(session)
+    write_text_file(meta_path, meta_json)?
+    session
+}
+
+pub fn list_proxy_sidecars() -> Vec<ProxySession> needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let dir = proxy_state_dir()
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        return []
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "failed to list `$dir`: $kind" }
+    }
+    let out: Vec<ProxySession> = []
+    for ent in entries {
+        if !ent.name.ends_with(".json") { continue }
+        let p = std.path.join(dir, ent.name)
+        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+        let .Some(raw) = raw_opt else { continue }
+        let sess_opt: Option<ProxySession> = try { .Some(std.json.decode<ProxySession>(raw)?) } catch {
+            std.json.Bad { .. } => .None
+        }
+        if move sess_opt is .Some(s2) {
+            s2.alive = is_pid_alive(s2.pid)
+            out.push(move s2)
+        }
+    }
+    // Insertion sort by lane name
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && out[j - 1u64].lane > out[j].lane {
+            out.swap(j - 1u64, j)
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn stop_proxy_sidecar(lane: str) -> bool needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    validate_lane_name(lane)?
+    let dir = proxy_state_dir()
+    let meta_path = std.path.join(dir, "$lane.json")
+    if !(std.sys.Fs.exists(meta_path) ?? false) {
+        return false
+    }
+    let raw = try { std.sys.Fs.read_text(meta_path)? } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "failed to read `$meta_path`: $kind" }
+        _ => fail iosmux.core.IosmuxError.Io { msg: "failed to read `$meta_path`: invalid utf-8" }
+    }
+    let sess_opt: Option<ProxySession> = try { .Some(std.json.decode<ProxySession>(raw)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    if sess_opt is .Some(sess) {
+        if is_pid_alive(sess.pid) {
+            let _ = iosmux.sys.kill_pid(sess.pid.to_i32(), iosmux.sys.SIGTERM)
+        }
+    }
+    try { std.sys.Fs.remove(meta_path)? } catch { std.sys.IoError { .. } => () }
+    true
+}
+
+/// Load a JSON array of `ProxyMockRule` from disk.
+pub fn load_mock_rules_file(path: str) -> Vec<ProxyMockRule> needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io { msg: "failed to read `$path`: $kind" }
+        _ => fail iosmux.core.IosmuxError.Io { msg: "failed to read `$path`: invalid utf-8" }
+    }
+    try {
+        std.json.decode<Vec<ProxyMockRule>>(raw)?
+    } catch {
+        e => fail iosmux.core.IosmuxError.Parse {
+            context: path.clone(),
+            detail: "expected ${e.expected} at byte ${e.at}",
+        }
+    }
+}

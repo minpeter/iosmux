@@ -1,0 +1,931 @@
+namespace iosmux.mcp
+
+// =============================================================================
+// QA MCP tools (9 tools):
+//   iosmux_qa, iosmux_launch_bench, iosmux_audit, iosmux_perf,
+//   iosmux_visual_diff, iosmux_crawl, iosmux_maestro, iosmux_simbox,
+//   iosmux_argent
+// =============================================================================
+
+priv fn tq_json_val(encoded: str) -> std.json.Value {
+    iosmux.core.json_parse_opt(encoded) ?? std.json.Value.Null
+}
+
+priv fn tq_clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn tq_write_text_file(
+    path: str,
+    content: str,
+) needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail iosmux.core.IosmuxError.Io { msg: "failed to create dir `$parent`: $e" }
+            }
+        }
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(content.len())
+    bytes.push_str(content)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        e => fail iosmux.core.IosmuxError.Io { msg: "failed to write `$path`: $e" }
+    }
+}
+
+priv fn tq_rgb_to_rgba_image(width: u32, height: u32, rgb: [u8]) -> image.Image {
+    let npx = width.to_u64() * height.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(npx * 4u64)
+    for i in 0u64..npx {
+        let off = i * 3u64
+        if off + 2u64 < rgb.len {
+            rgba.push(rgb[off])
+            rgba.push(rgb[off + 1u64])
+            rgba.push(rgb[off + 2u64])
+            rgba.push(255u8)
+        } else {
+            rgba.push(0u8)
+            rgba.push(0u8)
+            rgba.push(0u8)
+            rgba.push(255u8)
+        }
+    }
+    image.Image { w: width, h: height, pixels: move rgba }
+}
+
+priv fn tq_load_rgb_frame(
+    path: str,
+) -> iosmux.core.RgbFrame needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail iosmux.core.IosmuxError.Io { msg: "failed to read image `$path`: $e" }
+    }
+    if iosmux.sys.png_decode_rgb_fast(raw.view_of()) is .Some(dec) {
+        return iosmux.core.RgbFrame {
+            width: dec.0,
+            height: dec.1,
+            rgb: move dec.2,
+        }
+    }
+    let img = try {
+        image.decode(raw, image.Caps.default())?
+    } catch {
+        _ => fail iosmux.core.IosmuxError.Parse {
+            context: "image decode",
+            detail: "failed to decode image `$path`",
+        }
+    }
+    let npx = img.w.to_u64() * img.h.to_u64()
+    if npx == 0u64 || img.pixels.len() < npx * 4u64 {
+        fail iosmux.core.IosmuxError.Parse {
+            context: "image decode",
+            detail: "decoded image `$path` has empty pixel buffer",
+        }
+    }
+    let rgb: Vec<u8> = Vec.with_capacity<u8>(npx * 3u64)
+    for i in 0u64..npx {
+        let base = i * 4u64
+        rgb.push(img.pixels[base])
+        rgb.push(img.pixels[base + 1u64])
+        rgb.push(img.pixels[base + 2u64])
+    }
+    iosmux.core.RgbFrame {
+        width: img.w,
+        height: img.h,
+        rgb: move rgb,
+    }
+}
+
+priv fn tq_save_rgb_image(
+    path: str,
+    frame: iosmux.core.RgbFrame,
+) needs { std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail iosmux.core.IosmuxError.Io { msg: "failed to create dir `$parent`: $e" }
+            }
+        }
+    }
+    let lower = iosmux.core.ascii_lower(path)
+    let encoded: Vec<u8> = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        let img = tq_rgb_to_rgba_image(frame.width, frame.height, frame.rgb.view_of())
+        try {
+            image.jpeg_encode(img, 82u32)?
+        } catch {
+            _ => fail iosmux.core.IosmuxError.Io { msg: "failed to JPEG-encode diff image `$path`" }
+        }
+    } else if iosmux.sys.png_encode_rgb_fast(frame.width, frame.height, frame.rgb.view_of()) is .Some(fast_png) {
+        fast_png
+    } else {
+        let img = tq_rgb_to_rgba_image(frame.width, frame.height, frame.rgb.view_of())
+        try {
+            image.png_encode(img)?
+        } catch {
+            _ => fail iosmux.core.IosmuxError.Io { msg: "failed to PNG-encode diff image `$path`" }
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(path, encoded.view_of())?
+    } catch {
+        e => fail iosmux.core.IosmuxError.Io { msg: "failed to write diff image `$path`: $e" }
+    }
+}
+
+priv fn tq_grab_driver_rgb_frame(
+    mut drv: iosmux.drivers.Driver,
+    dev_id: str,
+) -> iosmux.core.RgbFrame needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let fast_opt: Option<iosmux.core.RgbFrame> = try {
+        drv.screenshot_rgb()?
+    } catch {
+        _ => .None
+    }
+    if fast_opt is .Some(frame) {
+        return frame
+    }
+    let pid = iosmux.sys.getpid()
+    let ts = iosmux.sys.now_realtime_ns()
+    let tmp = std.path.join(std.sys.temp_dir(), "iosmux-vdiff-$dev_id-$pid-$ts.png")
+    let meta = drv.screenshot(tmp)?
+    let read_path = if meta.path.is_empty() { tmp.clone() } else { meta.path.clone() }
+    let err_opt: Option<iosmux.core.IosmuxError> = .None
+    let res_opt: Option<iosmux.core.RgbFrame> = try {
+        .Some(tq_load_rgb_frame(read_path)?)
+    } catch {
+        e => { err_opt = .Some(e); .None }
+    }
+    let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () }
+    if err_opt is .Some(e) { fail e }
+    match res_opt {
+        .Some(f) => f,
+        .None => fail iosmux.core.IosmuxError.Io { msg: "failed to capture current frame" },
+    }
+}
+
+priv fn tq_parse_masks(
+    args: std.json.Value,
+) -> Result<Vec<iosmux.core.diff.DiffMask>, str> {
+    let masks: Vec<iosmux.core.diff.DiffMask> = []
+    let .Some(mv) = json_get_val(args, "masks") else {
+        return .Ok(move masks)
+    }
+    match mv {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let item = items[i]
+                match item {
+                    .Str { value: s } => {
+                        match iosmux.core.diff.DiffMask.parse(s) {
+                            .Some(dm) => {
+                                if dm.w == 0u32 || dm.h == 0u32 {
+                                    return .Err("invalid mask `$s` (expected \"x,y,w,h\" with w>0, h>0)")
+                                }
+                                masks.push(dm)
+                            }
+                            .None => {
+                                return .Err("invalid mask `$s` (expected \"x,y,w,h\" with w>0, h>0)")
+                            }
+                        }
+                    }
+                    .Object { .. } => {
+                        let xo = json_get_u64(item, "x")
+                        let yo = json_get_u64(item, "y")
+                        let wo = json_get_u64(item, "w")
+                        let ho = json_get_u64(item, "h")
+                        let .Some(xv) = xo else { return .Err("invalid mask object: missing integer `x`") }
+                        let .Some(yv) = yo else { return .Err("invalid mask object: missing integer `y`") }
+                        let .Some(wv) = wo else { return .Err("invalid mask object: missing integer `w`") }
+                        let .Some(hv) = ho else { return .Err("invalid mask object: missing integer `h`") }
+                        if xv > 4294967295u64 || yv > 4294967295u64 || wv == 0u64 || wv > 4294967295u64 || hv == 0u64 || hv > 4294967295u64 {
+                            return .Err("invalid mask object: expected u32 x,y,w,h with w>0, h>0")
+                        }
+                        masks.push(iosmux.core.diff.DiffMask {
+                            x: xv.to_u32(),
+                            y: yv.to_u32(),
+                            w: wv.to_u32(),
+                            h: hv.to_u32(),
+                        })
+                    }
+                    _ => return .Err("invalid mask entry: expected \"x,y,w,h\" string or {x,y,w,h} object"),
+                }
+            }
+            .Ok(move masks)
+        }
+        _ => .Err("`masks` must be an array of \"x,y,w,h\" strings or {x,y,w,h} objects"),
+    }
+}
+
+// =============================================================================
+// 1. iosmux_qa
+// =============================================================================
+
+priv fn tq_qa_tool(
+    mut srv: McpServer,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Fs, iosmux.sys.Native } {
+    let .Some(manifest_path) = json_get_str(args, "manifest_path") else {
+        return .Err { msg: "missing required argument `manifest_path`" }
+    }
+    let fix = json_get_bool(args, "fix") ?? false
+    let backup = json_get_bool(args, "backup") ?? true
+
+    let err_opt: Option<str> = .None
+    let rep_opt: Option<iosmux.qa.QaReport> = try {
+        .Some(iosmux.qa.audit_manifest(manifest_path, srv.cfg.qa, fix, backup)?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    if err_opt is .Some(msg) { return .Err { msg } }
+    match rep_opt {
+        .Some(rep) => .Ok { out: ToolOutput.json_val(tq_json_val(std.json.encode(rep))) },
+        .None => .Err { msg: "qa audit failed" },
+    }
+}
+
+// =============================================================================
+// 2. iosmux_launch_bench
+// =============================================================================
+
+priv fn tq_launch_bench_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let idx_err: Option<str> = .None
+    let idx_opt: Option<u64> = try {
+        .Some(srv.resolve_driver_idx(session_id, args)?)
+    } catch {
+        e => { idx_err = .Some(e.to_string()); .None }
+    }
+    if idx_err is .Some(msg) { return .Err { msg } }
+    let .Some(idx) = idx_opt else { return .Err { msg: "failed to resolve device" } }
+
+    let .Some(bundle_id) = srv.resolve_bundle_id(session_id, args) else {
+        return .Err { msg: "`iosmux_launch_bench` requires `bundle_id` (or set via `iosmux_session`)" }
+    }
+    let runs = tq_clamp_u64(json_get_u64(args, "runs") ?? 3u64, 1u64, 20u64)
+    let timeout_secs = tq_clamp_u64(json_get_u64(args, "timeout_secs") ?? 20u64, 3u64, 120u64)
+    let opts = iosmux.drivers.ops.ColdLaunchOptions {
+        runs,
+        timeout_secs,
+        settle_pause_ms: 450u64,
+        poll_interval_ms: 60u64,
+        quiet_window_ms: 450u64,
+    }
+
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    let rep_opt: Option<iosmux.core.launch.LaunchBenchReport> = try {
+        .Some(iosmux.drivers.ops.measure_cold_launch(mut drv, bundle_id, opts)?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    match rep_opt {
+        .Some(rep) => .Ok { out: ToolOutput.json_val(tq_json_val(std.json.encode(rep))) },
+        .None => .Err { msg: "launch benchmark failed" },
+    }
+}
+
+// =============================================================================
+// 3. iosmux_audit
+// =============================================================================
+
+priv fn tq_audit_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let idx_err: Option<str> = .None
+    let idx_opt: Option<u64> = try {
+        .Some(srv.resolve_driver_idx(session_id, args)?)
+    } catch {
+        e => { idx_err = .Some(e.to_string()); .None }
+    }
+    if idx_err is .Some(msg) { return .Err { msg } }
+    let .Some(idx) = idx_opt else { return .Err { msg: "failed to resolve device" } }
+
+    let dynamic_type = json_get_bool(args, "dynamic_type") ?? false
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    let rep_opt: Option<iosmux.core.audit.AxAuditReport> = try {
+        .Some(drv.ax_audit(dynamic_type)?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    match rep_opt {
+        .Some(rep) => .Ok { out: ToolOutput.json_val(tq_json_val(std.json.encode(rep))) },
+        .None => .Err { msg: "accessibility audit failed" },
+    }
+}
+
+// =============================================================================
+// 4. iosmux_perf
+// =============================================================================
+
+priv fn tq_perf_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let idx_err: Option<str> = .None
+    let idx_opt: Option<u64> = try {
+        .Some(srv.resolve_driver_idx(session_id, args)?)
+    } catch {
+        e => { idx_err = .Some(e.to_string()); .None }
+    }
+    if idx_err is .Some(msg) { return .Err { msg } }
+    let .Some(idx) = idx_opt else { return .Err { msg: "failed to resolve device" } }
+
+    let duration_secs = json_get_f64(args, "duration_secs") ?? 3.0
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    let rep_opt: Option<iosmux.core.FpsProfileReport> = try {
+        .Some(drv.profile_fps(duration_secs)?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    match rep_opt {
+        .Some(rep) => .Ok { out: ToolOutput.json_val(tq_json_val(std.json.encode(rep))) },
+        .None => .Err { msg: "fps profile failed" },
+    }
+}
+
+// =============================================================================
+// 5. iosmux_visual_diff
+// =============================================================================
+
+priv fn tq_visual_diff_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let .Some(baseline_path) = json_get_str(args, "baseline_path") else {
+        return .Err { msg: "`iosmux_visual_diff` requires `baseline_path`" }
+    }
+    let base_err: Option<str> = .None
+    let base_opt: Option<iosmux.core.RgbFrame> = try {
+        .Some(tq_load_rgb_frame(baseline_path)?)
+    } catch {
+        e => { base_err = .Some(e.to_string()); .None }
+    }
+    if base_err is .Some(msg) { return .Err { msg } }
+    let .Some(baseline) = base_opt else { return .Err { msg: "failed to load baseline image" } }
+
+    let current_path_opt: Option<str> = match json_get_str(args, "current_path") {
+        .Some(s) => if s.trim().is_empty() { .None } else { .Some(s) },
+        .None => .None,
+    }
+    let cur_err: Option<str> = .None
+    let cur_opt: Option<iosmux.core.RgbFrame> = match current_path_opt {
+        .Some(cp) => try {
+            .Some(tq_load_rgb_frame(cp)?)
+        } catch {
+            e => { cur_err = .Some(e.to_string()); .None }
+        },
+        .None => {
+            let idx_err: Option<str> = .None
+            let idx_opt: Option<u64> = try {
+                .Some(srv.resolve_driver_idx(session_id, args)?)
+            } catch {
+                e => { idx_err = .Some(e.to_string()); .None }
+            }
+            if idx_err is .Some(msg) { return .Err { msg } }
+            let .Some(idx) = idx_opt else { return .Err { msg: "failed to resolve device" } }
+            let drv = srv.drivers[idx].clone()
+            let dev_id = drv.id()
+            let grabbed: Option<iosmux.core.RgbFrame> = try {
+                .Some(tq_grab_driver_rgb_frame(mut drv, dev_id)?)
+            } catch {
+                e => { cur_err = .Some(e.to_string()); .None }
+            }
+            srv.drivers[idx] = move drv
+            grabbed
+        }
+    }
+    if cur_err is .Some(msg) { return .Err { msg } }
+    let .Some(current) = cur_opt else { return .Err { msg: "failed to load current frame" } }
+
+    let masks = match tq_parse_masks(args) {
+        .Ok(ms) => ms,
+        .Err(msg) => return .Err { msg },
+    }
+    let tol_u64 = tq_clamp_u64(json_get_u64(args, "tolerance") ?? 8u64, 0u64, 255u64)
+    let threshold_pct = json_get_f64(args, "threshold_pct") ?? 0.2
+    let mask_status_bar = json_get_bool(args, "mask_status_bar") ?? true
+    let resize_to_baseline = json_get_bool(args, "resize_to_baseline") ?? false
+    let include_image = json_get_bool(args, "include_image") ?? true
+    let max_dim = tq_clamp_u64(json_get_u64(args, "max_dim") ?? 720u64, 64u64, 2048u64).to_u32()
+    let diff_out_path: Option<str> = match json_get_str(args, "diff_out_path") {
+        .Some(p) => if p.trim().is_empty() { .None } else { .Some(p) },
+        .None => .None,
+    }
+
+    let opts = iosmux.core.diff.VisualDiffOptions {
+        tolerance: tol_u64.to_u8(),
+        threshold_pct,
+        mask_status_bar,
+        masks: move masks,
+        resize_to_baseline,
+    }
+    let need_overlay = include_image || (diff_out_path is .Some(_))
+    let (report, overlay_opt) = iosmux.core.diff.compare_rgb_frames_native(move baseline, current, opts, need_overlay)
+
+    let saved_diff_path: Option<str> = .None
+    if diff_out_path is .Some(out_p) {
+        if overlay_opt is .Some(ov) {
+            let save_err: Option<str> = .None
+            try {
+                tq_save_rgb_image(out_p, ov)?
+            } catch {
+                e => { save_err = .Some(e.to_string()) }
+            }
+            if save_err is .Some(msg) { return .Err { msg } }
+            saved_diff_path = .Some(out_p)
+        }
+    }
+
+    let b = std.json.object()
+    b.push("passed", std.json.Value.Bool { value: report.passed })
+    b.push("width", std.json.Value.from_u64(report.width.to_u64()))
+    b.push("height", std.json.Value.from_u64(report.height.to_u64()))
+    b.push("dimension_mismatch", std.json.Value.Bool { value: report.dimension_mismatch })
+    b.push("compared_pixels", std.json.Value.from_u64(report.compared_pixels))
+    b.push("changed_pixels", std.json.Value.from_u64(report.changed_pixels))
+    b.push("changed_pct", std.json.Value.from_f64(report.changed_pct))
+    b.push("mean_l1", std.json.Value.from_f64(report.mean_l1))
+    b.push("max_channel_diff", std.json.Value.from_u64(report.max_channel_diff.to_u64()))
+    b.push("tolerance", std.json.Value.from_u64(report.tolerance.to_u64()))
+    b.push("threshold_pct", std.json.Value.from_f64(report.threshold_pct))
+    if report.diff_bbox is .Some(bb) {
+        b.push("diff_bbox", tq_json_val(std.json.encode(bb)))
+    }
+    if report.resized_from is .Some(rf) {
+        b.push("resized_from", tq_json_val(std.json.encode(rf)))
+    }
+    if saved_diff_path is .Some(sp) {
+        b.push("diff_image_path", iosmux.core.json_str(sp))
+    }
+    let body = b.finish()
+
+    if include_image {
+        if overlay_opt is .Some(ov) {
+            let (sw, sh, srgb) = iosmux.core.som.downscale_rgb(ov.width, ov.height, ov.rgb.view_of(), max_dim)
+            let rgba_img = tq_rgb_to_rgba_image(sw, sh, srgb.view_of())
+            let jpg_err: Option<str> = .None
+            let jpg_opt: Option<Vec<u8>> = try {
+                .Some(image.jpeg_encode(rgba_img, 82u32)?)
+            } catch {
+                _ => { jpg_err = .Some("failed to encode diff overlay JPEG"); .None }
+            }
+            if jpg_err is .Some(msg) { return .Err { msg } }
+            if jpg_opt is .Some(jpg) {
+                let b64 = iosmux.core.base64.encode(jpg.view_of())
+                return .Ok { out: ToolOutput.text_and_image(std.json.encode_pretty(body), b64, "image/jpeg") }
+            }
+        }
+    }
+
+    .Ok { out: ToolOutput.json_val(body) }
+}
+
+// =============================================================================
+// 6. iosmux_crawl
+// =============================================================================
+
+priv fn tq_crawl_tool(
+    mut srv: McpServer,
+    session_id: str,
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let idx_err: Option<str> = .None
+    let idx_opt: Option<u64> = try {
+        .Some(srv.resolve_driver_idx(session_id, args)?)
+    } catch {
+        e => { idx_err = .Some(e.to_string()); .None }
+    }
+    if idx_err is .Some(msg) { return .Err { msg } }
+    let .Some(idx) = idx_opt else { return .Err { msg: "failed to resolve device" } }
+
+    let .Some(bundle_id) = srv.resolve_bundle_id(session_id, args) else {
+        return .Err { msg: "`iosmux_crawl` requires `bundle_id` (or set via `iosmux_session`)" }
+    }
+    let out_dir = match json_get_str(args, "out_dir") {
+        .Some(s) => if s.trim().is_empty() {
+            std.path.join(std.sys.temp_dir(), "iosmux-crawl-${iosmux.sys.now_realtime_ns()}")
+        } else {
+            s
+        },
+        .None => std.path.join(std.sys.temp_dir(), "iosmux-crawl-${iosmux.sys.now_realtime_ns()}"),
+    }
+    let max_steps = json_get_u64(args, "max_steps") ?? 15u64
+    let max_screens = json_get_u64(args, "max_screens") ?? 10u64
+    let allow_destructive = json_get_bool(args, "allow_destructive") ?? false
+
+    let opts = iosmux.core.crawler.CrawlOptions {
+        bundle_id,
+        out_dir: out_dir.clone(),
+        max_steps,
+        max_screens,
+        allow_destructive,
+    }
+
+    let drv = srv.drivers[idx].clone()
+    let err_opt: Option<str> = .None
+    let rep_opt: Option<iosmux.core.crawler.CrawlReport> = try {
+        .Some(iosmux.drivers.ops.crawl_app(mut drv, opts)?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    srv.drivers[idx] = move drv
+    if err_opt is .Some(msg) { return .Err { msg } }
+    let .Some(report) = rep_opt else { return .Err { msg: "crawl failed" } }
+
+    let html = iosmux.core.report.render_crawl_html(report)
+    let html_path = std.path.join(out_dir, "crawl-report.html")
+    let _ = try { tq_write_text_file(html_path, html)? } catch { _ => () }
+    let mermaid = if !report.mermaid_graph.is_empty() {
+        report.mermaid_graph.clone()
+    } else {
+        iosmux.core.crawler.render_mermaid_graph(report.screens, report.transitions)
+    }
+
+    let body = iosmux.core.json_obj([
+        ("report", tq_json_val(std.json.encode(report))),
+        ("mermaid", iosmux.core.json_str(mermaid)),
+        ("html_path", iosmux.core.json_str(html_path)),
+    ])
+    .Ok { out: ToolOutput.json_val(body) }
+}
+
+// =============================================================================
+// 7. iosmux_maestro
+// =============================================================================
+
+priv fn tq_maestro_tool(
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Fs } {
+    let action = iosmux.core.ascii_lower((json_get_str(args, "action") ?? "").trim())
+    match action {
+        "import" => {
+            let .Some(yaml) = json_get_str(args, "yaml") else {
+                return .Err { msg: "`iosmux_maestro` import requires `yaml`" }
+            }
+            let name = json_get_str(args, "name") ?? "maestro-flow"
+            let err_opt: Option<str> = .None
+            let spec_opt: Option<iosmux.core.flow.FlowSpec> = try {
+                .Some(iosmux.core.maestro.import_maestro_yaml(name, yaml)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) { return .Err { msg } }
+            let .Some(spec) = spec_opt else { return .Err { msg: "failed to import Maestro YAML" } }
+
+            let toml_err: Option<str> = .None
+            let toml_opt: Option<str> = try {
+                .Some(iosmux.core.flow.render_flow_toml(spec)?)
+            } catch {
+                e => { toml_err = .Some(e.to_string()); .None }
+            }
+            if toml_err is .Some(msg) { return .Err { msg } }
+            let toml = toml_opt ?? ""
+
+            let body = iosmux.core.json_obj([
+                ("flow", tq_json_val(std.json.encode(spec))),
+                ("toml", iosmux.core.json_str(toml)),
+            ])
+            .Ok { out: ToolOutput.json_val(body) }
+        }
+        "export" => {
+            let .Some(flow_path) = json_get_str(args, "flow_path") else {
+                return .Err { msg: "`iosmux_maestro` export requires `flow_path`" }
+            }
+            let err_opt: Option<str> = .None
+            let spec_opt: Option<iosmux.core.flow.FlowSpec> = try {
+                .Some(iosmux.core.flow.load_flow_file(flow_path)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+            if err_opt is .Some(msg) { return .Err { msg } }
+            let .Some(spec) = spec_opt else { return .Err { msg: "failed to load flow file" } }
+
+            let yaml = iosmux.core.maestro.export_maestro_yaml(spec)
+            let body = iosmux.core.json_obj([
+                ("yaml", iosmux.core.json_str(yaml)),
+                ("flow_name", iosmux.core.json_str(spec.name)),
+            ])
+            .Ok { out: ToolOutput.json_val(body) }
+        }
+        _ => .Err { msg: "unknown iosmux_maestro action `$action` (expected import|export)" },
+    }
+}
+
+// =============================================================================
+// 8. iosmux_simbox
+// =============================================================================
+
+priv fn tq_simbox_tool(
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    let action = iosmux.core.ascii_lower((json_get_str(args, "action") ?? "status").trim())
+    let bin = json_get_str(args, "bin")
+    let ignore_load_limit = json_get_bool(args, "ignore_load_limit") ?? false
+
+    let err_opt: Option<str> = .None
+    let res_opt: Option<iosmux.core.simbox.SimboxCommandResult> = match action {
+        "status" => try {
+            .Some(iosmux.core.simbox.simbox_status(bin)?)
+        } catch {
+            e => { err_opt = .Some(e.to_string()); .None }
+        },
+        "doctor" => {
+            let profile = json_get_str(args, "profile")
+            let json_flag = json_get_bool(args, "json") ?? true
+            try {
+                .Some(iosmux.core.simbox.simbox_doctor(bin, profile, json_flag)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "setup" => {
+            let device = json_get_str(args, "device") ?? "iphone16"
+            let dry_run = json_get_bool(args, "dry_run") ?? true
+            let dev = json_get_bool(args, "dev") ?? false
+            let yes = json_get_bool(args, "yes") ?? false
+            try {
+                .Some(iosmux.core.simbox.simbox_setup(bin, device, dry_run, dev, yes)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "start" => {
+            let device = json_get_str(args, "device") ?? "iphone16"
+            let timeout_secs = json_get_u64(args, "timeout_secs") ?? 180u64
+            try {
+                .Some(iosmux.core.simbox.simbox_start(bin, device, timeout_secs, ignore_load_limit)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "stop" => {
+            let device = json_get_str(args, "device") ?? "iphone16"
+            try {
+                .Some(iosmux.core.simbox.simbox_stop(bin, device)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "snap" => {
+            let .Some(dir) = json_get_str(args, "dir") else {
+                return .Err { msg: "snap requires `dir`" }
+            }
+            let epoch_ms: Option<u64> = json_get_u64(args, "epoch_ms")
+            if epoch_ms is .None {
+                if json_get_str(args, "out") is .Some(s) {
+                    let trimmed = s.trim()
+                    if !trimmed.is_empty() {
+                        let parsed: Option<u64> = try {
+                            .Some(std.num.parse_u64(trimmed)?)
+                        } catch {
+                            _ => .None
+                        }
+                        epoch_ms = parsed
+                    }
+                }
+            }
+            try {
+                .Some(iosmux.core.simbox.simbox_snap_world(bin, dir, epoch_ms)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "fork" => {
+            let .Some(world) = json_get_str(args, "world") else {
+                return .Err { msg: "fork requires `world`" }
+            }
+            let raw_label: Option<str> = match json_get_str(args, "label") {
+                .Some(s) => .Some(s),
+                .None => json_get_str(args, "out"),
+            }
+            let label: Option<str> = match raw_label {
+                .Some(s) => {
+                    let trimmed = s.trim()
+                    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+                }
+                .None => .None,
+            }
+            try {
+                .Some(iosmux.core.simbox.simbox_fork_digest(bin, world, label)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "verify" => {
+            let .Some(spec) = json_get_str(args, "spec") else {
+                return .Err { msg: "verify requires `spec`" }
+            }
+            let .Some(world) = json_get_str(args, "world") else {
+                return .Err { msg: "verify requires `world`" }
+            }
+            let before = json_get_str(args, "before")
+            let spec_sha256 = json_get_str(args, "spec_sha256")
+            try {
+                .Some(iosmux.core.simbox.simbox_verify_with_options(bin, spec, world, before, spec_sha256)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "diff" => {
+            let .Some(wa) = json_get_str(args, "world_a") else {
+                return .Err { msg: "`iosmux_simbox` diff requires `world_a`" }
+            }
+            let .Some(wb) = json_get_str(args, "world_b") else {
+                return .Err { msg: "`iosmux_simbox` diff requires `world_b`" }
+            }
+            try {
+                .Some(iosmux.core.simbox.simbox_diff(bin, wa, wb)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "chaos" => {
+            let world = json_get_str(args, "world") ?? ""
+            let profile = json_get_str(args, "profile")
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_chaos(bin, world, profile, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "equiv" => {
+            let .Some(world_a) = json_get_str(args, "world_a") else {
+                return .Err { msg: "equiv requires `world_a`" }
+            }
+            let .Some(world_b) = json_get_str(args, "world_b") else {
+                return .Err { msg: "equiv requires `world_b`" }
+            }
+            let spec = json_get_str(args, "spec")
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_equiv(bin, world_a, world_b, spec, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "shrink" => {
+            let .Some(spec) = json_get_str(args, "spec") else {
+                return .Err { msg: "shrink requires `spec`" }
+            }
+            let .Some(world) = json_get_str(args, "world") else {
+                return .Err { msg: "shrink requires `world`" }
+            }
+            let trace = json_get_str(args, "trace")
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_shrink(bin, spec, world, trace, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "bisect" => {
+            let .Some(spec) = json_get_str(args, "spec") else {
+                return .Err { msg: "bisect requires `spec`" }
+            }
+            let good_opt: Option<str> = match json_get_str(args, "good_world") {
+                .Some(s) => .Some(s),
+                .None => json_get_str(args, "world_a"),
+            }
+            let .Some(good_world) = good_opt else {
+                return .Err { msg: "bisect requires `good_world`" }
+            }
+            let bad_opt: Option<str> = match json_get_str(args, "bad_world") {
+                .Some(s) => .Some(s),
+                .None => json_get_str(args, "world_b"),
+            }
+            let .Some(bad_world) = bad_opt else {
+                return .Err { msg: "bisect requires `bad_world`" }
+            }
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_bisect(bin, spec, good_world, bad_world, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "recover_staging" | "recover-staging" => {
+            let dry_run = json_get_bool(args, "dry_run") ?? true
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_recover_staging(bin, dry_run, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "play" => {
+            let .Some(trace) = json_get_str(args, "trace") else {
+                return .Err { msg: "play requires `trace`" }
+            }
+            let device = json_get_str(args, "device")
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_play(bin, trace, device, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "driver" => {
+            let .Some(driver_action) = json_get_str(args, "driver_action") else {
+                return .Err { msg: "driver requires `driver_action` (probe|devices|capture|restore|reconcile)" }
+            }
+            let extra_args = json_get_str_list(args, "args")
+            try {
+                .Some(iosmux.core.simbox.simbox_driver(bin, driver_action, extra_args)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        "raw" => {
+            let raw_args = json_get_str_list(args, "args")
+            if raw_args.is_empty() {
+                return .Err { msg: "`iosmux_simbox` raw requires non-empty `args` array" }
+            }
+            let timeout = json_get_u64(args, "timeout_secs")
+            try {
+                .Some(iosmux.core.simbox.simbox_exec(bin, raw_args, ignore_load_limit, timeout)?)
+            } catch {
+                e => { err_opt = .Some(e.to_string()); .None }
+            }
+        }
+        _ => return .Err { msg: "unsupported simbox action `$action` (use status|doctor|setup|start|stop|snap|fork|verify|diff|chaos|equiv|shrink|bisect|recover_staging|play|driver|raw)" },
+    }
+
+    if err_opt is .Some(msg) { return .Err { msg } }
+    match res_opt {
+        .Some(res) => .Ok { out: ToolOutput.json_val(tq_json_val(std.json.encode(res))) },
+        .None => .Err { msg: "simbox execution failed" },
+    }
+}
+
+// =============================================================================
+// 9. iosmux_argent
+// =============================================================================
+
+priv fn tq_argent_tool(
+    args: std.json.Value,
+) -> ToolOutcome needs { std.sys.Process, iosmux.sys.Native } {
+    let cwd = json_get_str(args, "cwd")
+    let raw_args = json_get_str_list(args, "args")
+    let a_args: Vec<str> = if raw_args.is_empty() { ["doctor"] } else { raw_args }
+
+    let err_opt: Option<str> = .None
+    let res_opt: Option<iosmux.core.ecosystem.ExternalToolOutput> = try {
+        .Some(iosmux.core.ecosystem.run_argent(.None, a_args, cwd, .Some(120u64))?)
+    } catch {
+        e => { err_opt = .Some(e.to_string()); .None }
+    }
+    if err_opt is .Some(msg) { return .Err { msg } }
+    match res_opt {
+        .Some(res) => .Ok { out: ToolOutput.json_val(tq_json_val(std.json.encode(res))) },
+        .None => .Err { msg: "argent execution failed" },
+    }
+}
+
+// =============================================================================
+// Public dispatcher entrypoint for the 9 QA tools
+// =============================================================================
+
+pub fn dispatch_qa_tool(
+    mut srv: McpServer,
+    session_id: str,
+    name: str,
+    args: std.json.Value,
+) -> Option<ToolOutcome> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } {
+    match name {
+        "iosmux_qa" => .Some(tq_qa_tool(mut srv, args)),
+        "iosmux_launch_bench" => .Some(tq_launch_bench_tool(mut srv, session_id, args)),
+        "iosmux_audit" => .Some(tq_audit_tool(mut srv, session_id, args)),
+        "iosmux_perf" => .Some(tq_perf_tool(mut srv, session_id, args)),
+        "iosmux_visual_diff" => .Some(tq_visual_diff_tool(mut srv, session_id, args)),
+        "iosmux_crawl" => .Some(tq_crawl_tool(mut srv, session_id, args)),
+        "iosmux_maestro" => .Some(tq_maestro_tool(args)),
+        "iosmux_simbox" => .Some(tq_simbox_tool(args)),
+        "iosmux_argent" => .Some(tq_argent_tool(args)),
+        _ => .None,
+    }
+}

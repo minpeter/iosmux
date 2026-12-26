@@ -1,0 +1,2029 @@
+namespace iosmux.drivers
+
+/// Unified static-dispatch iOS driver enum covering all concrete drivers and `MockDriver`
+/// (replaces Rust's `Arc<dyn IosDriver>` in Blood 0.0.22 without dynamic dispatch).
+pub enum Driver {
+    Sim { d: iosmux.driver.sim.SimDriver },
+    X86Sim { d: iosmux.driver.x86sim.X86SimDriver },
+    Usb { d: iosmux.driver.usb.UsbDriver },
+    Vphone { d: iosmux.driver.vphone.VphoneDriver },
+    Fleet { d: iosmux.driver.fleet.FleetDriver },
+    Mock { d: iosmux.drivers.mock.MockDriver },
+}
+
+pub fn Driver.from_mock(d: iosmux.drivers.mock.MockDriver) -> Driver {
+    .Mock { d: d.clone() }
+}
+
+pub fn Driver.as_mock(drv: Driver) -> Option<iosmux.drivers.mock.MockDriver> {
+    match drv {
+        .Mock { d } => .Some(d.clone()),
+        _ => .None,
+    }
+}
+
+/// Extract pure routing metadata (`DriverSummary`) from any `Driver` variant.
+pub fn Driver.summary(drv: Driver) -> iosmux.core.router.DriverSummary {
+    iosmux.core.router.DriverSummary {
+        id: drv.id(),
+        kind: drv.kind(),
+        host_name: drv.host_name(),
+        capabilities: drv.capabilities(),
+    }
+}
+
+// =============================================================================
+// Pure metadata getters
+// =============================================================================
+
+pub fn Driver.id(drv: Driver) -> str {
+    match drv {
+        .Sim { d } => d.id(),
+        .X86Sim { d } => d.id(),
+        .Usb { d } => d.id(),
+        .Vphone { d } => d.id(),
+        .Fleet { d } => d.id(),
+        .Mock { d } => d.id(),
+    }
+}
+
+pub fn Driver.kind(drv: Driver) -> iosmux.core.DeviceKind {
+    match drv {
+        .Sim { d } => d.kind(),
+        .X86Sim { d } => d.kind(),
+        .Usb { d } => d.kind(),
+        .Vphone { d } => d.kind(),
+        .Fleet { d } => d.kind(),
+        .Mock { d } => d.kind(),
+    }
+}
+
+pub fn Driver.host_name(drv: Driver) -> Option<str> {
+    match drv {
+        .Sim { d } => d.host_name(),
+        .X86Sim { d } => d.host_name(),
+        .Usb { d } => d.host_name(),
+        .Vphone { d } => d.host_name(),
+        .Fleet { d } => d.host_name(),
+        .Mock { d } => d.host_name(),
+    }
+}
+
+pub fn Driver.capabilities(drv: Driver) -> iosmux.core.DriverCapabilities {
+    match drv {
+        .Sim { d } => d.capabilities(),
+        .X86Sim { d } => d.capabilities(),
+        .Usb { d } => d.capabilities(),
+        .Vphone { d } => d.capabilities(),
+        .Fleet { d } => d.capabilities(),
+        .Mock { d } => d.capabilities(),
+    }
+}
+
+// =============================================================================
+// Core lifecycle & observation methods
+// =============================================================================
+
+pub fn Driver.health_check(
+    mut drv: Driver,
+) -> iosmux.core.HealthReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.health_check()?,
+        .X86Sim { d } => d.health_check()?,
+        .Usb { d } => d.health_check()?,
+        .Vphone { d } => d.health_check()?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.HealthReport> = try {
+                .Some(dd.health_check()?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.HealthReport> = try {
+                .Some(dd.health_check()?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.prepare(
+    mut drv: Driver,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.prepare()?,
+        .X86Sim { d } => d.prepare()?,
+        .Usb { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.prepare()? } catch { e => { err_opt = .Some(e) } }
+            drv = .Usb { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Vphone { d } => d.prepare()?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.prepare()? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.prepare()? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.install(
+    mut drv: Driver,
+    artifact: iosmux.core.AppArtifact,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.install(artifact)?,
+        .X86Sim { d } => d.install(artifact)?,
+        .Usb { d } => d.install(artifact)?,
+        .Vphone { d } => d.install(artifact)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<str> = try {
+                .Some(dd.install(artifact)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<str> = try {
+                .Some(dd.install(artifact)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.open(
+    mut drv: Driver,
+    bundle_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.open(bundle_id)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .X86Sim { d } => d.open(bundle_id)?,
+        .Usb { d } => d.open(bundle_id)?,
+        .Vphone { d } => d.open(bundle_id)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.open(bundle_id)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.open(bundle_id)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.terminate(
+    mut drv: Driver,
+    bundle_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.terminate(bundle_id)?,
+        .X86Sim { d } => d.terminate(bundle_id)?,
+        .Usb { d } => d.terminate(bundle_id)?,
+        .Vphone { d } => d.terminate(bundle_id)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.terminate(bundle_id)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.terminate(bundle_id)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.snapshot_ax(
+    mut drv: Driver,
+) -> iosmux.core.AxSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.AxSnapshot> = try {
+                .Some(dd.snapshot_ax()?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .X86Sim { d } => d.snapshot_ax()?,
+        .Usb { d } => d.snapshot_ax()?,
+        .Vphone { d } => d.snapshot_ax()?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.AxSnapshot> = try {
+                .Some(dd.snapshot_ax()?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.AxSnapshot> = try {
+                .Some(dd.snapshot_ax()?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.screenshot(
+    mut drv: Driver,
+    out_path: str,
+) -> iosmux.core.FrameMeta needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.FrameMeta> = try {
+                .Some(dd.screenshot(out_path)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .X86Sim { d } => d.screenshot(out_path)?,
+        .Usb { d } => d.screenshot(out_path)?,
+        .Vphone { d } => d.screenshot(out_path)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.FrameMeta> = try {
+                .Some(dd.screenshot(out_path)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.FrameMeta> = try {
+                .Some(dd.screenshot(out_path)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.screenshot_jpeg(
+    mut drv: Driver,
+    max_dim: u32,
+    quality: u8,
+) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Usb { d } => d.screenshot_jpeg(max_dim, quality)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<Vec<u8>> = try {
+                dd.screenshot_jpeg(max_dim, quality)?
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            res
+        }
+        _ => .None,
+    }
+}
+
+pub fn Driver.screenshot_rgb(
+    mut drv: Driver,
+) -> Option<iosmux.core.RgbFrame> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.screenshot_rgb()?,
+        .X86Sim { d } => d.screenshot_rgb()?,
+        .Usb { d } => d.screenshot_rgb()?,
+        .Vphone { d } => d.screenshot_rgb()?,
+        .Fleet { d } => d.screenshot_rgb()?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.RgbFrame> = try {
+                dd.screenshot_rgb()?
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            res
+        }
+    }
+}
+
+// =============================================================================
+// UI interaction & navigation
+// =============================================================================
+
+pub fn Driver.tap(
+    mut drv: Driver,
+    x: f32,
+    y: f32,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.tap(x, y)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .X86Sim { d } => d.tap(x, y)?,
+        .Usb { d } => d.tap(x, y)?,
+        .Vphone { d } => d.tap(x, y)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.tap(x, y)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.tap(x, y)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.tap_target(
+    mut drv: Driver,
+    target: iosmux.core.TapTarget,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.tap_target(target)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .X86Sim { d } => d.tap_target(target)?,
+        .Usb { d } => d.tap_target(target)?,
+        .Vphone { d } => d.tap_target(target)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.tap_target(target)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.tap_target(target)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.scroll(
+    mut drv: Driver,
+    dir: iosmux.core.ScrollDir,
+    distance_ratio: f32,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.scroll(dir, distance_ratio)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .X86Sim { d } => d.scroll(dir, distance_ratio)?,
+        .Usb { d } => d.scroll(dir, distance_ratio)?,
+        .Vphone { d } => d.scroll(dir, distance_ratio)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.scroll(dir, distance_ratio)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.scroll(dir, distance_ratio)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.set_appearance(
+    mut drv: Driver,
+    mode: iosmux.core.Appearance,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.set_appearance(mode)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .X86Sim { d } => d.set_appearance(mode)?,
+        .Usb { d } => d.set_appearance(mode)?,
+        .Vphone { d } => d.set_appearance(mode)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.set_appearance(mode)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.set_appearance(mode)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.park(
+    mut drv: Driver,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.park()?,
+        .X86Sim { d } => d.park()?,
+        .Usb { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.park()? } catch { e => { err_opt = .Some(e) } }
+            drv = .Usb { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Vphone { d } => d.park()?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.park()? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.park()? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.force_stop(
+    mut drv: Driver,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.force_stop()?,
+        .X86Sim { d } => d.force_stop()?,
+        .Usb { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.force_stop()? } catch { e => { err_opt = .Some(e) } }
+            drv = .Usb { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Vphone { d } => d.force_stop()?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.force_stop()? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.force_stop()? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+// =============================================================================
+// Lease lifecycle hooks
+// =============================================================================
+
+pub fn Driver.on_lease_acquired(
+    mut drv: Driver,
+    owner: str,
+    ttl_secs: u64,
+    reason: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.on_lease_acquired(owner, ttl_secs, reason)?,
+        .X86Sim { d } => d.on_lease_acquired(owner, ttl_secs)?,
+        .Usb { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.on_lease_acquired(owner, ttl_secs, reason)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Usb { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Vphone { d } => d.on_lease_acquired(owner, ttl_secs, reason),
+        .Fleet { d } => d.on_lease_acquired(owner, ttl_secs, reason),
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.on_lease_acquired(owner, ttl_secs, reason)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.on_lease_renewed(
+    mut drv: Driver,
+    owner: str,
+    ttl_secs: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.on_lease_renewed(owner, ttl_secs)?,
+        .X86Sim { d } => d.on_lease_renewed(owner, ttl_secs)?,
+        .Usb { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.on_lease_renewed(owner, ttl_secs)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Usb { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Vphone { d } => d.on_lease_renewed(owner, ttl_secs),
+        .Fleet { d } => d.on_lease_renewed(owner, ttl_secs),
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.on_lease_renewed(owner, ttl_secs)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.on_lease_released(
+    mut drv: Driver,
+    owner: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.on_lease_released(owner)?,
+        .X86Sim { d } => d.on_lease_released(owner)?,
+        .Usb { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.on_lease_released(owner)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Usb { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Vphone { d } => d.on_lease_released(owner),
+        .Fleet { d } => d.on_lease_released(owner),
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.on_lease_released(owner)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+// =============================================================================
+// Input, URLs, settling, logs, recovery & streaming
+// =============================================================================
+
+pub fn Driver.type_text(
+    mut drv: Driver,
+    text: str,
+    secret: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.type_text(text, secret)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .X86Sim { d } => d.type_text(text, secret)?,
+        .Usb { d } => d.type_text(text, secret)?,
+        .Vphone { d } => d.type_text(text, secret)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.type_text(text, secret)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.type_text(text, secret)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.press_key(
+    mut drv: Driver,
+    key: iosmux.core.KeyAction,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.press_key(key)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .X86Sim { d } => d.press_key(key)?,
+        .Usb { d } => d.press_key(key)?,
+        .Vphone { d } => d.press_key(key)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.press_key(key)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.press_key(key)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.open_url(
+    mut drv: Driver,
+    url: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.open_url(url)?,
+        .X86Sim { d } => d.open_url(url)?,
+        .Usb { d } => d.open_url(url)?,
+        .Vphone { d } => d.open_url(url)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.open_url(url)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.open_url(url)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.wait_still(
+    mut drv: Driver,
+    timeout_secs: u32,
+) -> iosmux.core.SettleResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.SettleResult> = try {
+                .Some(dd.wait_still(timeout_secs)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .X86Sim { d } => d.wait_still(timeout_secs)?,
+        .Usb { d } => d.wait_still(timeout_secs)?,
+        .Vphone { d } => d.wait_still(timeout_secs)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.SettleResult> = try {
+                .Some(dd.wait_still(timeout_secs)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.SettleResult> = try {
+                .Some(dd.wait_still(timeout_secs)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.logs(
+    mut drv: Driver,
+    bundle_id: Option<str>,
+    lines: u64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.logs(bundle_id, lines)?,
+        .X86Sim { d } => d.logs(bundle_id, lines)?,
+        .Usb { d } => d.logs(bundle_id, lines)?,
+        .Vphone { d } => d.logs(bundle_id, lines)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<str> = try {
+                .Some(dd.logs(bundle_id, lines)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<str> = try {
+                .Some(dd.logs(bundle_id, lines)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.recover(
+    mut drv: Driver,
+) -> iosmux.core.RecoverResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.recover()?,
+        .X86Sim { d } => d.recover()?,
+        .Usb { d } => d.recover()?,
+        .Vphone { d } => d.recover()?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.RecoverResult> = try {
+                .Some(dd.recover()?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.RecoverResult> = try {
+                .Some(dd.recover()?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.stream_command(
+    drv: Driver,
+    port: Option<u16>,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.stream_command(port)?,
+        .X86Sim { d } => d.stream_command(port)?,
+        .Usb { d } => d.stream_command(port)?,
+        .Vphone { d } => d.stream_command(port)?,
+        .Fleet { d } => d.stream_command(port)?,
+        .Mock { d } => d.stream_command(port)?,
+    }
+}
+
+// =============================================================================
+// Gestures, forms & controls
+// =============================================================================
+
+pub fn Driver.long_press(
+    mut drv: Driver,
+    target: iosmux.core.TapTarget,
+    duration_ms: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.long_press(target, duration_ms)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .X86Sim { d } => d.long_press(target, duration_ms)?,
+        .Usb { d } => d.long_press(target, duration_ms)?,
+        .Vphone { d } => d.long_press(target, duration_ms)?,
+        .Fleet { d } => d.long_press(target, duration_ms)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.long_press(target, duration_ms)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.drag(
+    mut drv: Driver,
+    from: iosmux.core.TapTarget,
+    to: iosmux.core.TapTarget,
+    hold_ms: u64,
+    duration_ms: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.drag(from, to, hold_ms, duration_ms)?,
+        .X86Sim { d } => d.drag(from, to, hold_ms, duration_ms)?,
+        .Usb { d } => d.drag(from, to, hold_ms, duration_ms)?,
+        .Vphone { d } => d.drag(from, to, hold_ms, duration_ms)?,
+        .Fleet { d } => d.drag(from, to, hold_ms, duration_ms)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.drag(from, to, hold_ms, duration_ms)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.pinch(
+    mut drv: Driver,
+    cx: f32,
+    cy: f32,
+    r1: f32,
+    r2: f32,
+    duration_ms: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.pinch(cx, cy, r1, r2, duration_ms)?,
+        .X86Sim { d } => d.pinch(cx, cy, r1, r2, duration_ms)?,
+        .Usb { d } => d.pinch(cx, cy, r1, r2, duration_ms)?,
+        .Vphone { d } => d.pinch(cx, cy, r1, r2, duration_ms)?,
+        .Fleet { d } => d.pinch(cx, cy, r1, r2, duration_ms)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.pinch(cx, cy, r1, r2, duration_ms)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.set_value(
+    mut drv: Driver,
+    target: iosmux.core.TapTarget,
+    value: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.set_value(target, value)?,
+        .X86Sim { d } => d.set_value(target, value)?,
+        .Usb { d } => d.set_value(target, value)?,
+        .Vphone { d } => d.set_value(target, value)?,
+        .Fleet { d } => d.set_value(target, value)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.set_value(target, value)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.fill_form(
+    mut drv: Driver,
+    fields: Vec<(str, str)>,
+    submit: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.fill_form(fields, submit)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .X86Sim { d } => d.fill_form(fields, submit)?,
+        .Usb { d } => {
+            let mapped: Vec<(iosmux.core.TapTarget, str)> = Vec.with_capacity<(iosmux.core.TapTarget, str)>(fields.len())
+            for pair in fields {
+                let target: iosmux.core.TapTarget = if pair.0.starts_with("@") {
+                    .Ref { ref_id: pair.0.clone() }
+                } else {
+                    .Text { query: pair.0.clone() }
+                }
+                mapped.push((target, pair.1.clone()))
+            }
+            d.fill_form(mapped)?
+            if submit {
+                d.press_key(.Enter)?
+            }
+        }
+        .Vphone { d } => d.fill_form(fields, submit)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.fill_form(fields, submit)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.fill_form(fields, submit)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+// =============================================================================
+// Device state, hardware, accessibility & environment
+// =============================================================================
+
+pub fn Driver.set_orientation(
+    mut drv: Driver,
+    orientation: iosmux.core.DeviceOrientation,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.set_orientation(orientation)?,
+        .X86Sim { d } => d.set_orientation(orientation)?,
+        .Usb { d } => d.set_orientation(orientation)?,
+        .Vphone { d } => d.set_orientation(orientation)?,
+        .Fleet { d } => d.set_orientation(orientation)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.set_orientation(orientation)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.hardware_action(
+    mut drv: Driver,
+    action: iosmux.core.HardwareAction,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.hardware_action(action)?,
+        .X86Sim { d } => d.hardware_action(action)?,
+        .Usb { d } => d.hardware_action(action)?,
+        .Vphone { d } => d.hardware_action(action)?,
+        .Fleet { d } => d.hardware_action(action)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.hardware_action(action)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.set_content_size(
+    mut drv: Driver,
+    size: iosmux.core.DynamicTypeSize,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.set_content_size(size)?,
+        .X86Sim { d } => d.set_content_size(size)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "set_content_size" },
+        .Vphone { d } => d.set_content_size(size)?,
+        .Fleet { d } => d.set_content_size(size)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.set_content_size(size)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.set_a11y_settings(
+    mut drv: Driver,
+    settings: iosmux.core.A11ySettings,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.set_a11y_settings(settings)?,
+        .X86Sim { d } => d.set_a11y_settings(settings)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "set_a11y_settings" },
+        .Vphone { d } => d.set_a11y_settings(settings)?,
+        .Fleet { d } => d.set_a11y_settings(settings)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.set_a11y_settings(settings)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.set_locale(
+    mut drv: Driver,
+    language: Option<str>,
+    locale: Option<str>,
+    timezone: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.set_locale(language, locale, timezone)?,
+        .X86Sim { d } => d.set_locale(language, locale, timezone)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "set_locale" },
+        .Vphone { d } => d.set_locale(language, locale, timezone)?,
+        .Fleet { d } => d.set_locale(language, locale, timezone)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.set_locale(language, locale, timezone)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.set_status_bar(
+    mut drv: Driver,
+    spec: iosmux.core.StatusBarSpec,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.set_status_bar(spec)?,
+        .X86Sim { d } => d.set_status_bar(spec)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "set_status_bar" },
+        .Vphone { d } => d.set_status_bar(spec)?,
+        .Fleet { d } => d.set_status_bar(spec)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.set_status_bar(spec)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.privacy(
+    mut drv: Driver,
+    action: iosmux.core.PrivacyAction,
+    service: str,
+    bundle_id: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.privacy(action, service, bundle_id)?,
+        .X86Sim { d } => d.privacy(action, service, bundle_id)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "privacy" },
+        .Vphone { d } => d.privacy(action, service, bundle_id)?,
+        .Fleet { d } => d.privacy(action, service, bundle_id)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.privacy(action, service, bundle_id)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.biometric(
+    mut drv: Driver,
+    action: iosmux.core.BiometricAction,
+    kind: iosmux.core.BiometricKind,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.biometric(action, kind)?,
+        .X86Sim { d } => d.biometric(action, kind)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "biometric" },
+        .Vphone { d } => d.biometric(action, kind)?,
+        .Fleet { d } => d.biometric(action, kind)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.biometric(action, kind)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.push_notification(
+    mut drv: Driver,
+    bundle_id: str,
+    payload: std.json.Value,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.push_notification(bundle_id, payload)?,
+        .X86Sim { d } => d.push_notification(bundle_id, payload)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "push_notification" },
+        .Vphone { d } => d.push_notification(bundle_id, payload)?,
+        .Fleet { d } => d.push_notification(bundle_id, payload)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.push_notification(bundle_id, payload)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.keychain_reset(
+    mut drv: Driver,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.keychain_reset()?,
+        .X86Sim { d } => d.keychain_reset()?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "keychain_reset" },
+        .Vphone { d } => d.keychain_reset()?,
+        .Fleet { d } => d.keychain_reset()?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.keychain_reset()? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.set_location(
+    mut drv: Driver,
+    spec: iosmux.core.LocationSpec,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.set_location(spec)?,
+        .X86Sim { d } => d.set_location(spec)?,
+        .Usb { d } => d.set_location(spec)?,
+        .Vphone { d } => d.set_location(spec)?,
+        .Fleet { d } => d.set_location(spec)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.set_location(spec)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.clipboard_set(
+    mut drv: Driver,
+    text: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.clipboard_set(text)?,
+        .X86Sim { d } => d.clipboard_set(text)?,
+        .Usb { d } => d.clipboard_set(text)?,
+        .Vphone { d } => d.clipboard_set(text)?,
+        .Fleet { d } => d.clipboard_set(text)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.clipboard_set(text)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.clipboard_get(
+    mut drv: Driver,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.clipboard_get()?,
+        .X86Sim { d } => d.clipboard_get()?,
+        .Usb { d } => d.clipboard_get()?,
+        .Vphone { d } => d.clipboard_get()?,
+        .Fleet { d } => d.clipboard_get()?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<str> = try {
+                .Some(dd.clipboard_get()?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.add_media(
+    mut drv: Driver,
+    paths: Vec<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.add_media(paths)?,
+        .X86Sim { d } => d.add_media(paths)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "add_media" },
+        .Vphone { d } => d.add_media(paths)?,
+        .Fleet { d } => d.add_media(paths)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.add_media(paths)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.file_push(
+    mut drv: Driver,
+    local: str,
+    remote: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.file_push(local, remote)?,
+        .X86Sim { d } => d.file_push(local, remote)?,
+        .Usb { d } => d.file_push(local, remote)?,
+        .Vphone { d } => d.file_push(local, remote)?,
+        .Fleet { d } => d.file_push(local, remote)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.file_push(local, remote)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.file_pull(
+    mut drv: Driver,
+    remote: str,
+    local: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.file_pull(remote, local)?,
+        .X86Sim { d } => d.file_pull(remote, local)?,
+        .Usb { d } => d.file_pull(remote, local)?,
+        .Vphone { d } => d.file_pull(remote, local)?,
+        .Fleet { d } => d.file_pull(remote, local)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.file_pull(remote, local)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+// =============================================================================
+// App management, diagnostics, telemetry & defaults
+// =============================================================================
+
+pub fn Driver.uninstall(
+    mut drv: Driver,
+    bundle_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.uninstall(bundle_id)?,
+        .X86Sim { d } => d.uninstall(bundle_id)?,
+        .Usb { d } => d.uninstall(bundle_id)?,
+        .Vphone { d } => d.uninstall(bundle_id)?,
+        .Fleet { d } => d.uninstall(bundle_id)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.uninstall(bundle_id)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.list_apps(
+    mut drv: Driver,
+) -> Vec<iosmux.core.InstalledApp> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.list_apps()?,
+        .X86Sim { d } => d.list_apps()?,
+        .Usb { d } => d.list_apps()?,
+        .Vphone { d } => d.list_apps()?,
+        .Fleet { d } => d.list_apps()?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<Vec<iosmux.core.InstalledApp>> = try {
+                .Some(dd.list_apps()?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.app_state(
+    mut drv: Driver,
+    bundle_id: Option<str>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.app_state(bundle_id)?,
+        .X86Sim { d } => d.app_state(bundle_id)?,
+        .Usb { d } => d.app_state(bundle_id)?,
+        .Vphone { d } => d.app_state(bundle_id)?,
+        .Fleet { d } => d.app_state(bundle_id)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<std.json.Value> = try {
+                .Some(dd.app_state(bundle_id)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.launch_app(
+    mut drv: Driver,
+    bundle_id: str,
+    opts: iosmux.core.LaunchOptions,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.launch_app(bundle_id, opts)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .X86Sim { d } => d.launch_app(bundle_id, opts)?,
+        .Usb { d } => d.launch_app(bundle_id, opts)?,
+        .Vphone { d } => d.launch_app(bundle_id, opts)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.launch_app(bundle_id, opts)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.launch_app(bundle_id, opts)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.crashes(
+    mut drv: Driver,
+    process_or_bundle: Option<str>,
+    limit: u64,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.crashes(process_or_bundle, limit)?,
+        .X86Sim { d } => d.crashes(process_or_bundle, limit)?,
+        .Usb { d } => d.crashes(process_or_bundle, limit)?,
+        .Vphone { d } => d.crashes(process_or_bundle, limit)?,
+        .Fleet { d } => d.crashes(process_or_bundle, limit)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<std.json.Value> = try {
+                .Some(dd.crashes(process_or_bundle, limit)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.ax_audit(
+    mut drv: Driver,
+    dynamic_type: bool,
+) -> iosmux.core.audit.AxAuditReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.audit.AxAuditReport> = try {
+                .Some(dd.ax_audit(dynamic_type)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .X86Sim { d } => d.ax_audit(dynamic_type)?,
+        .Usb { d } => d.ax_audit()?,
+        .Vphone { d } => d.ax_audit(dynamic_type)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.audit.AxAuditReport> = try {
+                .Some(dd.ax_audit(dynamic_type)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.audit.AxAuditReport> = try {
+                .Some(dd.ax_audit(dynamic_type)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.record_video(
+    mut drv: Driver,
+    action: iosmux.core.RecordAction,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<std.json.Value> = try {
+                .Some(dd.record_video(action)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .X86Sim { d } => d.record_video(action)?,
+        .Usb { d } => d.record_video(action)?,
+        .Vphone { d } => d.record_video(action)?,
+        .Fleet { d } => d.record_video(action)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<std.json.Value> = try {
+                .Some(dd.record_video(action)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.profile_fps(
+    mut drv: Driver,
+    duration_secs: f64,
+) -> iosmux.core.FpsProfileReport needs { std.sys.Env, std.sys.Fs, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.profile_fps(duration_secs)?,
+        .X86Sim { d } => d.profile_fps(duration_secs)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "profile_fps" },
+        .Vphone { d } => d.profile_fps(duration_secs)?,
+        .Fleet { d } => d.profile_fps(duration_secs)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<iosmux.core.FpsProfileReport> = try {
+                .Some(dd.profile_fps(duration_secs)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.network_ctl(
+    mut drv: Driver,
+    action: iosmux.core.NetworkAction,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.network_ctl(action)?,
+        .X86Sim { d } => d.network_ctl(action)?,
+        .Usb { d } => d.network_ctl(action)?,
+        .Vphone { d } => d.network_ctl(action)?,
+        .Fleet { d } => d.network_ctl(action)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<std.json.Value> = try {
+                .Some(dd.network_ctl(action)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.sensor_ctl(
+    mut drv: Driver,
+    action: iosmux.core.SensorAction,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.sensor_ctl(action)?,
+        .X86Sim { d } => d.sensor_ctl(action)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "sensor_ctl" },
+        .Vphone { d } => d.sensor_ctl(action)?,
+        .Fleet { d } => d.sensor_ctl(action)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<std.json.Value> = try {
+                .Some(dd.sensor_ctl(action)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.clone_device(
+    mut drv: Driver,
+    new_name: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.clone_device(new_name)?,
+        .X86Sim { d } => d.clone_device(new_name)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "clone_device" },
+        .Vphone { d } => d.clone_device(new_name)?,
+        .Fleet { d } => d.clone_device(new_name)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<str> = try {
+                .Some(dd.clone_device(new_name)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.erase_device(
+    mut drv: Driver,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.erase_device()?,
+        .X86Sim { d } => d.erase_device()?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "erase_device" },
+        .Vphone { d } => d.erase_device()?,
+        .Fleet { d } => d.erase_device()?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.erase_device()? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.defaults_read(
+    mut drv: Driver,
+    bundle_id: str,
+    key: Option<str>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.defaults_read(bundle_id, key)?,
+        .X86Sim { d } => d.defaults_read(bundle_id, key)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "defaults_read" },
+        .Vphone { d } => d.defaults_read(bundle_id, key)?,
+        .Fleet { d } => d.defaults_read(bundle_id, key)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<std.json.Value> = try {
+                .Some(dd.defaults_read(bundle_id, key)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.defaults_write(
+    mut drv: Driver,
+    bundle_id: str,
+    key: str,
+    value: str,
+    value_type: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.defaults_write(bundle_id, key, value, value_type)?,
+        .X86Sim { d } => d.defaults_write(bundle_id, key, value, value_type)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "defaults_write" },
+        .Vphone { d } => d.defaults_write(bundle_id, key, value, value_type)?,
+        .Fleet { d } => d.defaults_write(bundle_id, key, iosmux.core.json_str(value))?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.defaults_write(bundle_id, key, value, value_type)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.defaults_delete(
+    mut drv: Driver,
+    bundle_id: str,
+    key: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.defaults_delete(bundle_id, key)?,
+        .X86Sim { d } => d.defaults_delete(bundle_id, key)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "defaults_delete" },
+        .Vphone { d } => d.defaults_delete(bundle_id, key)?,
+        .Fleet { d } => d.defaults_delete(bundle_id, key)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.defaults_delete(bundle_id, key)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.trust_cert(
+    mut drv: Driver,
+    cert_path: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.trust_cert(cert_path)?,
+        .X86Sim { d } => d.trust_cert(cert_path)?,
+        .Usb { d } => fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "trust_cert" },
+        .Vphone { d } => d.trust_cert(cert_path)?,
+        .Fleet { d } => d.trust_cert(cert_path)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.trust_cert(cert_path)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.set_condition(
+    mut drv: Driver,
+    cond: iosmux.core.DeviceCondition,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => d.set_condition(cond)?,
+        .X86Sim { d } => d.set_condition(cond)?,
+        .Usb { d } => d.set_condition(cond)?,
+        .Vphone { d } => d.set_condition(cond)?,
+        .Fleet { d } => d.set_condition(cond)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.set_condition(cond)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.edge_swipe(
+    mut drv: Driver,
+    edge: iosmux.core.EdgeSwipeKind,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.edge_swipe(edge)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .X86Sim { d } => d.edge_swipe(edge)?,
+        .Usb { d } => d.edge_swipe(edge)?,
+        .Vphone { d } => d.edge_swipe(edge)?,
+        .Fleet { d } => d.edge_swipe(edge)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.edge_swipe(edge)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.key_combo(
+    mut drv: Driver,
+    keys: Vec<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.key_combo(keys)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .X86Sim { d } => d.key_combo(keys)?,
+        .Usb { d } => d.key_combo(keys)?,
+        .Vphone { d } => d.key_combo(keys)?,
+        .Fleet { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.key_combo(keys)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Fleet { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            try { dd.key_combo(keys)? } catch { e => { err_opt = .Some(e) } }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+        }
+    }
+}
+
+pub fn Driver.handle_alert(
+    mut drv: Driver,
+    action: str,
+    label: Option<str>,
+    confirm_risky: bool,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<std.json.Value> = try {
+                .Some(dd.handle_alert(action, label, confirm_risky)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .X86Sim { d } => d.handle_alert(action, label, confirm_risky)?,
+        .Usb { d } => d.handle_alert(action, label, confirm_risky)?,
+        .Vphone { d } => d.handle_alert(action, label, confirm_risky)?,
+        .Fleet { d } => d.handle_alert(action)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<std.json.Value> = try {
+                .Some(dd.handle_alert(action, label, confirm_risky)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+pub fn Driver.ax_action(
+    mut drv: Driver,
+    target: iosmux.core.TapTarget,
+    action: str,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Sim { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<std.json.Value> = try {
+                .Some(dd.ax_action(target, action)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Sim { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+        .X86Sim { d } => d.ax_action(target, action)?,
+        .Usb { d } => d.ax_action(target, action)?,
+        .Vphone { d } => d.ax_action(target, action)?,
+        .Fleet { d } => {
+            d.ax_action(target, action)?
+            fail iosmux.core.IosmuxError.Unsupported { driver: d.id(), op: "ax_action" }
+        }
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<std.json.Value> = try {
+                .Some(dd.ax_action(target, action)?)
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            match res { .Some(v) => v, .None => fail iosmux.core.IosmuxError.Io { msg: "dispatch error" } }
+        }
+    }
+}
+
+// =============================================================================
+// Driver registry factories & doctor probe helpers
+// =============================================================================
+
+/// Construct a concrete `Driver` variant for `dev` using host definitions from `cfg`.
+pub fn build_driver(
+    dev: iosmux.core.DeviceConfig,
+    cfg: iosmux.core.IosmuxConfig,
+) -> Driver fails { iosmux.core.IosmuxError } {
+    let kind_name = iosmux.core.ascii_lower(dev.driver.trim())
+    match kind_name {
+        "sim" => {
+            let host = match dev.host {
+                .Some(h) => match cfg.hosts.lookup(h) {
+                    .Some(hc) => hc,
+                    .None => iosmux.core.HostConfig.default(),
+                },
+                .None => iosmux.core.HostConfig.default(),
+            }
+            .Sim { d: iosmux.driver.sim.SimDriver.new(dev.clone(), host) }
+        }
+        "x86sim" => .X86Sim { d: iosmux.driver.x86sim.X86SimDriver.new(dev.clone()) },
+        "fleet" => .Fleet { d: iosmux.driver.fleet.FleetDriver.new(dev.clone()) },
+        "vphone" => {
+            let host_opt: Option<iosmux.core.HostConfig> = match dev.host {
+                .Some(h) => cfg.hosts.lookup(h),
+                .None => .None,
+            }
+            .Vphone { d: iosmux.driver.vphone.VphoneDriver.new_with_host(dev.clone(), host_opt) }
+        }
+        "usb" => .Usb { d: iosmux.driver.usb.UsbDriver.new(dev.clone()) },
+        "mock" => .Mock { d: iosmux.drivers.mock.MockDriver.new(dev.id.clone(), dev.kind) },
+        _ => fail iosmux.core.IosmuxError.Config {
+            msg: "unknown driver `${dev.driver}` for device `${dev.id}`",
+        },
+    }
+}
+
+/// Build all configured drivers from `cfg`, optionally skipping disabled devices.
+pub fn build_drivers(
+    cfg: iosmux.core.IosmuxConfig,
+    include_disabled: bool,
+) -> Vec<Driver> fails { iosmux.core.IosmuxError } {
+    let out: Vec<Driver> = []
+    for dev in cfg.devices {
+        if !include_disabled && !dev.enabled {
+            continue
+        }
+        out.push(build_driver(dev, cfg)?)
+    }
+    out
+}
+
+/// Run `health_check` across `drivers`, preserving input order and converting driver
+/// errors into `HealthReport.unavailable(...)` entries so one broken target never aborts doctor.
+pub fn run_doctor_reports(
+    mut drivers: Vec<Driver>,
+) -> Vec<iosmux.core.HealthReport> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let reports: Vec<iosmux.core.HealthReport> = Vec.with_capacity<iosmux.core.HealthReport>(drivers.len())
+    for i in 0u64..drivers.len() {
+        let drv = drivers[i].clone()
+        let dev_id = drv.id()
+        let dev_kind = drv.kind()
+        let rep = try {
+            drv.health_check()?
+        } catch {
+            e => iosmux.core.HealthReport.unavailable(dev_id, dev_kind, e.to_string())
+        }
+        drivers[i] = move drv
+        reports.push(move rep)
+    }
+    reports
+}

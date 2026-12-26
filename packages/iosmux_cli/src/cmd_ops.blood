@@ -1,0 +1,3790 @@
+namespace iosmux.cli.cmd_ops
+
+// Build, archive, dev loop, ship, artifact, lock, ephemeral, host, lease, farm,
+// proxy, service, xtool, ecosystem, UI, MCP, usage, init, and serve subcommands
+// ported from `crates/iosmux-cli/src/cmd_ops.rs`.
+
+const SERVE_MAX_LINE_BYTES: u64 = 1_048_576u64
+
+// ---------------------------------------------------------------------------
+// Output & JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+            msg: "failed to write stdout: $kind",
+        }
+    }
+}
+
+priv fn println_out(text: str) needs { std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    write_stdout("$text\n")?
+}
+
+priv fn print_json<T: std.Json>(val: T) needs { std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    println_out(std.json.encode_pretty<T>(val))?
+}
+
+priv fn print_json_value(val: std.json.Value) needs { std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    println_out(std.json.encode_pretty<std.json.Value>(val))?
+}
+
+priv fn to_json_value<T: std.Json>(item: T) -> std.json.Value {
+    let encoded = std.json.encode<T>(item)
+    iosmux.core.json_parse_opt(encoded) ?? std.json.Value.Null
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn path_exists_quiet(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { _ => false }
+}
+
+priv fn non_blank(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn resolve_bearer_token_from_env(env_name: str) -> str needs { std.sys.Env } fails { iosmux.core.IosmuxError } {
+    let key = env_name.trim()
+    if key.is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "--bearer-token-env must specify a non-empty environment variable name",
+        }
+    }
+    let .Some(val) = std.sys.Env.var(key) else {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "bearer token environment variable `$key` is not set",
+        }
+    }
+    let trimmed = val.trim()
+    if trimmed.is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "bearer token environment variable `$key` is empty",
+        }
+    }
+    trimmed
+}
+
+priv fn dev_heartbeat_max_idle_secs(has_preview: bool) -> u64 needs { std.sys.Env } {
+    let fallback: u64 = if has_preview { 1800u64 } else { 600u64 }
+    match std.sys.Env.var("IOSMUX_LEASE_HEARTBEAT_MAX_IDLE_SECS") {
+        .Some(raw) => {
+            let parsed: u64 = try { std.num.parse_u64(raw.trim())? } catch { _ => fallback }
+            if parsed < 30u64 { 30u64 } else { parsed }
+        }
+        .None => fallback,
+    }
+}
+
+priv fn elapsed_ms_since(started_ns: i64) -> u64 needs { iosmux.sys.Native } {
+    let delta = iosmux.sys.now_monotonic_ns() - started_ns
+    if delta <= 0i64 { 0u64 } else { (delta / 1_000_000i64).to_u64() }
+}
+
+priv fn release_build_permit(
+    move permit: iosmux.core.phase_lock.BuildPermit,
+    mut guard: iosmux.core.phase_lock.HostPhaseGuard,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    match guard.remote_lock {
+        .Some(rl) => {
+            let remote = rl.clone()
+            try {
+                permit.release_with_remote(mut remote)?
+            } catch {
+                _ => {}
+            }
+            guard.remote_lock = .Some(remote)
+        }
+        .None => {
+            permit.release()
+        }
+    }
+}
+
+priv fn find_device_cfg(
+    cfg: iosmux.core.IosmuxConfig,
+    dev_id: str,
+) -> Option<iosmux.core.DeviceConfig> {
+    for d in cfg.devices {
+        if d.id == dev_id {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_host_names(cfg: iosmux.core.IosmuxConfig, explicit: Option<str>) -> Vec<str> {
+    match non_blank(explicit) {
+        .Some(h) => [h],
+        .None => {
+            let names: Vec<str> = []
+            for k in cfg.hosts.keys_view() {
+                names.push(k.clone())
+            }
+            if names.is_empty() {
+                names.push("local")
+            } else {
+                iosmux.core.sort_strings(mut names)
+            }
+            names
+        }
+    }
+}
+
+priv fn notify_driver_lease_acquired(
+    cfg: iosmux.core.IosmuxConfig,
+    device_id: str,
+    owner: str,
+    ttl_secs: u64,
+    reason: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    if find_device_cfg(cfg, device_id) is .Some(dcfg) {
+        try {
+            let drv = iosmux.cli.drivers.build_driver(dcfg, cfg)?
+            drv.on_lease_acquired(owner, ttl_secs, reason)?
+        } catch {
+            _ => {}
+        }
+    }
+}
+
+priv fn notify_driver_lease_renewed(
+    cfg: iosmux.core.IosmuxConfig,
+    device_id: str,
+    owner: str,
+    ttl_secs: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    if find_device_cfg(cfg, device_id) is .Some(dcfg) {
+        try {
+            let drv = iosmux.cli.drivers.build_driver(dcfg, cfg)?
+            drv.on_lease_renewed(owner, ttl_secs)?
+        } catch {
+            _ => {}
+        }
+    }
+}
+
+priv fn notify_driver_lease_released(
+    cfg: iosmux.core.IosmuxConfig,
+    device_id: str,
+    owner: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    if find_device_cfg(cfg, device_id) is .Some(dcfg) {
+        try {
+            let drv = iosmux.cli.drivers.build_driver(dcfg, cfg)?
+            drv.on_lease_released(owner)?
+        } catch {
+            _ => {}
+        }
+    }
+}
+
+priv fn build_router_leases(
+    leases: Vec<iosmux.core.lease.DeviceLease>,
+) -> Vec<iosmux.core.router.RouterLease> needs { iosmux.sys.Native } {
+    let out: Vec<iosmux.core.router.RouterLease> = []
+    for l in leases {
+        out.push(iosmux.core.router.RouterLease {
+            lease_id: l.lease_id.clone(),
+            device_id: l.device_id.clone(),
+            owner: l.owner.clone(),
+            remaining_secs: l.remaining_secs_now(),
+        })
+    }
+    out
+}
+
+priv fn resolve_archive_options(
+    cfg: iosmux.core.IosmuxConfig,
+    phase_mgr: iosmux.core.phase_lock.HostPhaseManager,
+    args: iosmux.cli.args.ArchiveArgs,
+) -> iosmux.core.ship.ArchiveOptions fails { iosmux.core.IosmuxError } {
+    let host_name: str = match non_blank(args.host) {
+        .Some(h) => h,
+        .None => {
+            let picked: str = "local"
+            let names: Vec<str> = []
+            for k in cfg.hosts.keys_view() {
+                names.push(k.clone())
+            }
+            iosmux.core.sort_strings(mut names)
+            for k in names {
+                if cfg.hosts.get_view(k) is .Some(hc) {
+                    if hc.transport is .Ssh {
+                        picked = k.clone()
+                        break
+                    }
+                }
+            }
+            picked
+        }
+    }
+
+    let hcfg: iosmux.core.HostConfig = match cfg.hosts.lookup(host_name) {
+        .Some(h) => h,
+        .None => {
+            if host_name == "local" {
+                iosmux.core.HostConfig.default()
+            } else {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "archive host `$host_name` not found in `[hosts]`",
+                }
+            }
+        }
+    }
+
+    let opts = iosmux.core.ship.ArchiveOptions.from_host_config(
+        args.project,
+        args.out,
+        host_name,
+        hcfg,
+    )
+    opts.scheme = non_blank(args.scheme)
+    opts.configuration = args.configuration.clone()
+    opts.sdk = args.sdk.clone()
+    opts.destination = match non_blank(args.destination) {
+        .Some(d) => .Some(d),
+        .None => opts.destination,
+    }
+    opts.export_options_plist = non_blank(args.export_options_plist)
+    opts.export_path = non_blank(args.export_path)
+    opts.phase_manager = .Some(phase_mgr.clone())
+    if args.lock_timeout_secs is .Some(lt) {
+        opts.lock_timeout_secs = .Some(lt)
+    }
+    if args.timeout_secs is .Some(bt) {
+        opts.build_timeout_secs = .Some(bt)
+    }
+    if args.skip_sim_shutdown {
+        opts.enforce_two_phase = false
+    }
+    opts.extra_args = args.extra_args.clone()
+    opts.execute = args.execute
+    opts
+}
+
+priv fn format_bytes_human(bytes: u64) -> str {
+    if bytes >= 1_048_576u64 {
+        let mb = bytes.to_f64() / 1_048_576.0f64
+        let s: str = ""
+        std.text.push_f64(mut s, mb, 2u8)
+        "$s MB"
+    } else if bytes >= 1024u64 {
+        let kb = bytes.to_f64() / 1024.0f64
+        let s: str = ""
+        std.text.push_f64(mut s, kb, 1u8)
+        "$s KB"
+    } else {
+        "$bytes B"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. `iosmux init`
+// ---------------------------------------------------------------------------
+
+priv fn discover_sim_pair_from_json(raw: str) -> (Option<(str, str)>, Option<(str, str)>) {
+    let found_iphone: Option<(str, str)> = .None
+    let found_ipad: Option<(str, str)> = .None
+    let .Some(root) = iosmux.core.json_parse_opt(raw) else {
+        return (found_iphone, found_ipad)
+    }
+    let .Some(devices_val) = root.get_view("devices") else {
+        return (found_iphone, found_ipad)
+    }
+    match devices_val {
+        .Object { keys, values } => {
+            for kidx in 0u64..keys.len() {
+                let runtime = keys[kidx]
+                if !runtime.contains("iOS") {
+                    continue
+                }
+                match values[kidx] {
+                    .List { items } => {
+                        for idx in 0u64..items.len() {
+                            let item = items[idx]
+                            let name = iosmux.core.json_get_str(item, "name") ?? ""
+                            let udid = iosmux.core.json_get_str(item, "udid") ?? ""
+                            if udid.is_empty() {
+                                continue
+                            }
+                            if name.contains("iPhone") && found_iphone is .None {
+                                found_iphone = .Some((name, udid))
+                            } else if name.contains("iPad") && found_ipad is .None {
+                                found_ipad = .Some((name, udid))
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    (found_iphone, found_ipad)
+}
+
+pub fn cmd_init(
+    out: str,
+    force: bool,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if path_exists_quiet(out) && !force {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "`$out` already exists; pass --force to overwrite",
+        }
+    }
+
+    let sections: Vec<str> = [
+        "# Generated by `iosmux init`",
+        "# Review and customize device IDs, UDIDs, and host tuning as needed.",
+        "",
+    ]
+    let discovered: Vec<str> = []
+
+    // 1. Probe macbox SSH host (fast check over shared ControlMaster)
+    let init_control_dir = iosmux.core.shell.ensure_ssh_control_dir()
+    let macbox_probe_args = iosmux.core.shell.build_ssh_multiplex_args(
+        init_control_dir,
+        "macbox",
+        "echo ok",
+        2u64,
+    )
+    let macbox_ok: bool = try {
+        let res = iosmux.core.shell.run_cmd_timeout("ssh", macbox_probe_args, [], .None, 3u64)?
+        res.exit_code == 0i32
+    } catch {
+        _ => false
+    }
+
+    if macbox_ok {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let default_qmp = "$home/.local/share/macbox/home/.local/share/reims-ctl/vms/mac/qmp.sock"
+        let has_qmp = !home.is_empty() && path_exists_quiet(default_qmp)
+        let has_docker_macbox: bool = try {
+            let res = iosmux.core.shell.run_cmd_timeout(
+                "docker",
+                ["inspect", "-f", "{{.State.Status}}", "macbox"],
+                [],
+                .None,
+                3u64,
+            )?
+            res.exit_code == 0i32
+        } catch {
+            _ => false
+        }
+
+        let host_block: str = "[hosts.macbox]\ntransport = \"ssh\"\nssh_target = \"macbox\"\n"
+        if has_docker_macbox || has_qmp {
+            host_block.push("provider = \"macbox\"\ncontainer_name = \"macbox\"\n")
+            if has_qmp {
+                let qmp_toml = iosmux.cli.drivers.toml_quote(default_qmp)
+                host_block.push("qmp_socket = $qmp_toml\n")
+            }
+        }
+        host_block.push("memory_budget_gb = 16\nenforce_two_phase = true\nbuild_jobs = 2\nmax_concurrent_sims = 2\nsimslim_mode = \"auto\"\nsimslim_except = [\"pim\", \"apps\", \"search\"]\nanimation_drag_coefficient = 0.01\n")
+        sections.push(host_block)
+        if has_docker_macbox || has_qmp {
+            discovered.push("host:macbox (ssh reachable, provider=macbox KVM/QMP)")
+        } else {
+            discovered.push("host:macbox (ssh reachable)")
+        }
+
+        let sim_list_args = iosmux.core.shell.build_ssh_multiplex_args(
+            init_control_dir,
+            "macbox",
+            "xcrun simctl list devices available -j",
+            3u64,
+        )
+        let sim_json_opt: Option<str> = try {
+            let res = iosmux.core.shell.run_cmd_timeout("ssh", sim_list_args, [], .None, 6u64)?
+            if res.exit_code == 0i32 { .Some(res.stdout) } else { .None }
+        } catch {
+            _ => .None
+        }
+        if sim_json_opt is .Some(raw_sim) {
+            let (found_iphone, found_ipad) = discover_sim_pair_from_json(raw_sim)
+            if found_iphone is .Some(pair) {
+                let udid_toml = iosmux.cli.drivers.toml_quote(pair.1)
+                sections.push(
+                    "[[devices]]\nid = \"sim-iphone\"\ndriver = \"sim\"\nhost = \"macbox\"\nkind = \"iphone_sim\"\nudid = $udid_toml\npixel_density = 2\nagent_device_cmd = \"agent-device\"\nsim_backend = \"agent-device\"\ntimeout_secs = 90\nenabled = true\n",
+                )
+                discovered.push("sim-iphone (${pair.0}, ${pair.1})")
+            }
+            if found_ipad is .Some(pair) {
+                let udid_toml = iosmux.cli.drivers.toml_quote(pair.1)
+                sections.push(
+                    "[[devices]]\nid = \"sim-ipad\"\ndriver = \"sim\"\nhost = \"macbox\"\nkind = \"ipad_sim\"\nudid = $udid_toml\npixel_density = 1\nagent_device_cmd = \"agent-device\"\nsim_backend = \"agent-device\"\nsplit_view_detail_x_ratio = 0.34\nsplit_view_min_diff = 0.65\ntimeout_secs = 90\nenabled = true\n",
+                )
+                discovered.push("sim-ipad (${pair.0}, ${pair.1})")
+            }
+        }
+    }
+
+    // 1b. Local macOS Simulator discovery if running on macOS
+    if std.os.macos() {
+        let local_sim_opt: Option<str> = try {
+            let res = iosmux.core.shell.run_cmd_timeout(
+                "xcrun",
+                ["simctl", "list", "devices", "available", "-j"],
+                [],
+                .None,
+                6u64,
+            )?
+            if res.exit_code == 0i32 { .Some(res.stdout) } else { .None }
+        } catch {
+            _ => .None
+        }
+        if local_sim_opt is .Some(raw_sim) {
+            let (found_iphone, found_ipad) = discover_sim_pair_from_json(raw_sim)
+            if found_iphone is .Some(_) || found_ipad is .Some(_) {
+                sections.push(
+                    "[hosts.local]\ntransport = \"local\"\nmemory_budget_gb = 16\nenforce_two_phase = true\nbuild_jobs = 2\nmax_concurrent_sims = 2\n",
+                )
+                discovered.push("host:local (macOS CoreSimulator)")
+            }
+            if found_iphone is .Some(pair) {
+                let udid_toml = iosmux.cli.drivers.toml_quote(pair.1)
+                sections.push(
+                    "[[devices]]\nid = \"local-iphone\"\ndriver = \"sim\"\nhost = \"local\"\nkind = \"iphone_sim\"\nudid = $udid_toml\npixel_density = 2\nagent_device_cmd = \"agent-device\"\nsim_backend = \"agent-device\"\ntimeout_secs = 90\nenabled = true\n",
+                )
+                discovered.push("local-iphone (${pair.0}, ${pair.1})")
+            }
+            if found_ipad is .Some(pair) {
+                let udid_toml = iosmux.cli.drivers.toml_quote(pair.1)
+                sections.push(
+                    "[[devices]]\nid = \"local-ipad\"\ndriver = \"sim\"\nhost = \"local\"\nkind = \"ipad_sim\"\nudid = $udid_toml\npixel_density = 1\nagent_device_cmd = \"agent-device\"\nsim_backend = \"agent-device\"\nsplit_view_detail_x_ratio = 0.34\nsplit_view_min_diff = 0.65\ntimeout_secs = 90\nenabled = true\n",
+                )
+                discovered.push("local-ipad (${pair.0}, ${pair.1})")
+            }
+        }
+    }
+
+    // 2. Probe local x86sim devices
+    let x86_out_opt: Option<str> = try {
+        let res = iosmux.core.shell.run_cmd_timeout("x86sim", ["device", "list"], [], .None, 5u64)?
+        if res.exit_code == 0i32 { .Some(res.stdout) } else { .None }
+    } catch {
+        _ => .None
+    }
+    if x86_out_opt is .Some(text) {
+        let x86_entries: Vec<(str, iosmux.core.DeviceKind)> = []
+        for l in text.split("\n") {
+            let t = l.trim()
+            if t.is_empty() || t.starts_with("NAME") || t.starts_with("-") {
+                continue
+            }
+            let parts = iosmux.core.split_whitespace(t)
+            if parts.is_empty() {
+                continue
+            }
+            let raw_name = parts[0u64].clone()
+            let clean = iosmux.core.strip_prefix_str(raw_name, "device-a64-") ?? raw_name
+            let name = if clean.is_empty() { "default" } else { clean }
+            let kind = iosmux.driver.x86sim.commands.classify_x86sim_device_kind(t, t)
+            x86_entries.push((name, kind))
+        }
+        if x86_entries.is_empty() {
+            x86_entries.push(("default", iosmux.core.DeviceKind.X86Sim))
+        }
+        let ios_count: u64 = 0u64
+        let watch_count: u64 = 0u64
+        let vision_count: u64 = 0u64
+        let tv_count: u64 = 0u64
+        let duo_count: u64 = 0u64
+        let next_port: u16 = 7070u16
+        for entry in x86_entries {
+            let name = entry.0
+            let kind = entry.1
+            let dev_id: str = ""
+            let kind_str: str = "x86sim"
+            let density: u8 = 3u8
+            let skip_entry = false
+            match kind {
+                .X86SimWatch => {
+                    watch_count = watch_count + 1u64
+                    dev_id = if watch_count == 1u64 { "x86sim-watch" } else { "x86sim-watch-$watch_count" }
+                    kind_str = "x86sim_watch"
+                    density = 2u8
+                }
+                .X86SimVision => {
+                    vision_count = vision_count + 1u64
+                    dev_id = if vision_count == 1u64 { "x86sim-vision" } else { "x86sim-vision-$vision_count" }
+                    kind_str = "x86sim_vision"
+                    density = 2u8
+                }
+                .X86SimTv => {
+                    tv_count = tv_count + 1u64
+                    dev_id = if tv_count == 1u64 { "x86sim-tv" } else { "x86sim-tv-$tv_count" }
+                    kind_str = "x86sim_tv"
+                    density = 2u8
+                }
+                .X86SimDuo => {
+                    duo_count = duo_count + 1u64
+                    dev_id = if duo_count == 1u64 { "x86sim-duo" } else { "x86sim-duo-$duo_count" }
+                    kind_str = "x86sim_duo"
+                    density = 3u8
+                }
+                _ => {
+                    ios_count = ios_count + 1u64
+                    if ios_count > 1u64 {
+                        skip_entry = true
+                    } else {
+                        dev_id = "x86sim-local"
+                        kind_str = "x86sim"
+                        density = 3u8
+                    }
+                }
+            }
+            if skip_entry {
+                continue
+            }
+            let stream_port = next_port
+            next_port = next_port + 1u16
+            let dev_id_toml = iosmux.cli.drivers.toml_quote(dev_id)
+            let name_toml = iosmux.cli.drivers.toml_quote(name)
+            sections.push(
+                "[[devices]]\nid = $dev_id_toml\ndriver = \"x86sim\"\nkind = \"$kind_str\"\nudid = $name_toml\npixel_density = $density\nbinary = \"x86sim\"\nfidelity = \"fast\"\npark_mode = \"pause\"\nstream_port = $stream_port\ntimeout_secs = 90\nenabled = true\n",
+            )
+            discovered.push("$dev_id ($kind_str, $name)")
+        }
+    }
+
+    // 3. Probe local vphone QMP socket
+    let vphone_qmp = "/tmp/vphone.qmp"
+    if path_exists_quiet(vphone_qmp) {
+        let qmp_toml = iosmux.cli.drivers.toml_quote(vphone_qmp)
+        sections.push(
+            "[[devices]]\nid = \"vphone-local\"\ndriver = \"vphone\"\nkind = \"vphone\"\nqmp_socket = $qmp_toml\nvphone_cli = \"vphone-cli\"\npregrant_tcc = true\npark_with_qmp_stop = true\nenabled = true\n",
+        )
+        discovered.push("vphone-local ($vphone_qmp)")
+    }
+
+    // 4. Probe local USB devices via pymobiledevice3
+    let usb_json_opt: Option<str> = try {
+        let res = iosmux.core.shell.run_cmd_timeout(
+            "pymobiledevice3",
+            ["usbmux", "list"],
+            [],
+            .None,
+            4u64,
+        )?
+        if res.exit_code == 0i32 { .Some(res.stdout) } else { .None }
+    } catch {
+        _ => .None
+    }
+    if usb_json_opt is .Some(raw_usb) {
+        if iosmux.core.json_parse_opt(raw_usb) is .Some(val) {
+            match val {
+                .List { items } => {
+                    let usb_idx: u64 = 0u64
+                    for idx in 0u64..items.len() {
+                        let item = items[idx]
+                        let udid = iosmux.core.json_get_str(item, "UniqueDeviceID")
+                            ?? iosmux.core.json_get_str(item, "Identifier")
+                            ?? ""
+                        if udid.is_empty() {
+                            continue
+                        }
+                        usb_idx = usb_idx + 1u64
+                        let dev_name = iosmux.core.json_get_str(item, "DeviceName") ?? "iPhone"
+                        let product_type = iosmux.core.json_get_str(item, "ProductType") ?? ""
+                        let is_ipad = product_type.contains("iPad") || dev_name.contains("iPad")
+                        let kind_str = if is_ipad { "physical_ipad" } else { "physical_iphone" }
+                        let dev_id = if usb_idx == 1u64 {
+                            if is_ipad { "usb-ipad" } else { "usb-iphone" }
+                        } else {
+                            "usb-device-$usb_idx"
+                        }
+                        let id_toml = iosmux.cli.drivers.toml_quote(dev_id)
+                        let udid_toml = iosmux.cli.drivers.toml_quote(udid)
+                        sections.push(
+                            "[[devices]]\nid = $id_toml\ndriver = \"usb\"\nkind = \"$kind_str\"\nudid = $udid_toml\nagent_iphone_cmd = \"agent-iphone\"\nenabled = true\n",
+                        )
+                        discovered.push("$dev_id ($dev_name, $udid)")
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if discovered.is_empty() {
+        sections.push(
+            "[hosts.local]\ntransport = \"local\"\nmemory_budget_gb = 16\nenforce_two_phase = true\nbuild_jobs = 2\nmax_concurrent_sims = 2\n\n# No live simulators/x86sim/USB devices were auto-discovered.\n# Add [[devices]] blocks here and run `iosmux doctor`.\n",
+        )
+    }
+
+    let body: str = ""
+    for i in 0u64..sections.len() {
+        if i > 0u64 {
+            body.push("\n")
+        }
+        body.push(sections[i])
+    }
+    if !body.ends_with("\n") {
+        body.push("\n")
+    }
+
+    let parent_opt: Option<str> = try { .Some(std.path.parent(out)?) } catch { _ => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+                    msg: "failed to create parent directory `$parent`: $kind",
+                }
+            }
+        }
+    }
+    try {
+        std.sys.Fs.write(out, str_to_vec_u8(body))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+            msg: "failed to write `$out`: $kind",
+        }
+    }
+
+    if json_mode {
+        let disc_json: Vec<std.json.Value> = []
+        for d in discovered {
+            disc_json.push(iosmux.core.json_str(d))
+        }
+        let b = std.json.object()
+        b.push("ok", std.json.Value.Bool { value: true })
+        b.push("path", iosmux.core.json_str(out))
+        b.push("discovered", iosmux.core.json_arr(disc_json))
+        print_json_value(b.finish())?
+    } else {
+        println_out("Wrote $out (${discovered.len()} discovered):")?
+        for d in discovered {
+            println_out("  - $d")?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `iosmux usage`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_usage(
+    dirs: Vec<str>,
+    days: u32,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let roots = if dirs.is_empty() {
+        iosmux.core.trajectory.default_usage_roots()
+    } else {
+        dirs
+    }
+    let report = iosmux.core.trajectory.aggregate_usage(roots, days)
+    if json_mode {
+        print_json_value(iosmux.core.trajectory.usage_summary_json(report))?
+    } else {
+        println_out(
+            "iosmux usage (last ${report.days}d): ${report.sessions} sessions, ${report.total_calls} calls (${report.total_errors} err, avg ${report.avg_duration_ms}ms, p95 ${report.p95_duration_ms}ms)",
+        )?
+        if !report.by_tool.is_empty() {
+            println_out("Top tools:")?
+            let limit = if report.by_tool.len() < 15u64 { report.by_tool.len() } else { 15u64 }
+            for i in 0u64..limit {
+                let t = report.by_tool[i]
+                println_out(
+                    "  - ${t.tool}: ${t.calls} calls (${t.errors} err, avg ${t.avg_ms}ms, p95 ${t.p95_ms}ms)",
+                )?
+            }
+        }
+        if !report.by_device.is_empty() {
+            println_out("Devices:")?
+            for d in report.by_device {
+                println_out("  - ${d.device_id}: ${d.calls} calls (${d.errors} err)")?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `iosmux build`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_build(
+    cfg: iosmux.core.IosmuxConfig,
+    phase_mgr: iosmux.core.phase_lock.HostPhaseManager,
+    args: iosmux.cli.args.BuildArgs,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let pm = phase_mgr.clone()
+    let host = args.host
+    let host_cfg: iosmux.core.HostConfig = match cfg.hosts.lookup(host) {
+        .Some(hc) => hc,
+        .None => {
+            if host == "local" {
+                iosmux.core.HostConfig.default()
+            } else {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "host `$host` not found in `[hosts]`",
+                }
+            }
+        }
+    }
+
+    let effective_lock_timeout = args.lock_timeout_secs ?? host_cfg.effective_lock_timeout_secs()
+    let effective_timeout = args.timeout_secs ?? host_cfg.effective_build_timeout_secs()
+
+    let guard = pm.guard_for(host)
+    let permit = guard.acquire_build_for_op("build", effective_lock_timeout * 1000u64)?
+
+    if !args.skip_sim_shutdown && host_cfg.enforce_two_phase {
+        try {
+            iosmux.driver.sim.commands.shutdown_all_simulators(host_cfg)?
+        } catch {
+            e => {
+                release_build_permit(move permit, mut guard)
+                fail e
+            }
+        }
+    }
+
+    let build_res: Result<str, iosmux.core.IosmuxError> = try {
+        .Ok(iosmux.driver.sim.commands.run_host_shell_with_timeout_secs(
+            host_cfg,
+            args.cmd,
+            effective_timeout,
+        )?)
+    } catch {
+        e => .Err(e)
+    }
+    release_build_permit(move permit, mut guard)
+
+    let out = match build_res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+
+    if json_mode {
+        let b = std.json.object()
+        b.push("ok", std.json.Value.Bool { value: true })
+        b.push("host", iosmux.core.json_str(host))
+        b.push("build_jobs", std.json.Value.from_u64(host_cfg.build_jobs.to_u64()))
+        b.push("timeout_secs", std.json.Value.from_u64(effective_timeout))
+        b.push("lock_timeout_secs", std.json.Value.from_u64(effective_lock_timeout))
+        b.push("output", iosmux.core.json_str(out))
+        print_json_value(b.finish())?
+    } else {
+        write_stdout(out)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `iosmux archive`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_archive(
+    cfg: iosmux.core.IosmuxConfig,
+    phase_mgr: iosmux.core.phase_lock.HostPhaseManager,
+    args: iosmux.cli.args.ArchiveArgs,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let opts = resolve_archive_options(cfg, phase_mgr, args)?
+    let rep = iosmux.core.ship.run_archive_pipeline(opts)?
+    if json_mode {
+        print_json(rep)?
+    } else {
+        let mode_lbl = if rep.dry_run { "DRY-RUN" } else { "EXECUTE" }
+        println_out(
+            "iosmux archive [$mode_lbl] archive=${rep.archive_path} ok=${rep.ok} (${rep.elapsed_ms}ms)",
+        )?
+        if rep.scheme is .Some(s) {
+            println_out("  scheme: $s")?
+        }
+        if rep.export_path is .Some(exp) {
+            println_out("  export: $exp")?
+        }
+        if rep.host_lock is .Some(lk) {
+            let remote_part = match lk.remote_lock_id {
+                .Some(rid) => " remote_lock_id=$rid",
+                .None => "",
+            }
+            println_out(
+                "  lock  : host=${lk.host} phase=${lk.phase} acquired=${lk.acquired}$remote_part",
+            )?
+        }
+        for st in rep.stages {
+            let tag = if st.ok {
+                if st.executed { "DONE" } else { "PLAN" }
+            } else {
+                "FAIL"
+            }
+            println_out("  [$tag] ${st.stage}  ${st.detail}")?
+            if st.command is .Some(c) {
+                println_out("       cmd: $c")?
+            }
+        }
+    }
+    if !rep.ok {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "iosmux archive",
+            stderr: "iosmux archive reported one or more failing stages",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `iosmux lock`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_lock(
+    cfg: iosmux.core.IosmuxConfig,
+    phase_mgr: iosmux.core.phase_lock.HostPhaseManager,
+    action: iosmux.cli.args.LockAction,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match action {
+        .Status { host } => {
+            let targets = resolve_host_names(cfg, host)
+            let rows: Vec<std.json.Value> = []
+            for h in targets {
+                let insp = phase_mgr.inspect_host_locks(h)?
+                let remote_holders: Vec<std.json.Value> = []
+                let remote_enabled = false
+                if cfg.hosts.get_view(h) is .Some(hc) {
+                    if iosmux.core.HostConfig.uses_remote_lock(hc) {
+                        if hc.ssh_target is .Some(target) {
+                            remote_enabled = true
+                            let rl = iosmux.core.remote_lock.RemoteHostLock.for_ssh(h, target)
+                            let holders: Vec<iosmux.core.remote_lock.RemoteLockMetadata> = try {
+                                rl.inspect()?
+                            } catch {
+                                _ => []
+                            }
+                            for mh in holders {
+                                remote_holders.push(to_json_value(mh))
+                            }
+                        }
+                    }
+                }
+                let row = std.json.object()
+                row.push("host", iosmux.core.json_str(h))
+                row.push("local", to_json_value(insp))
+                row.push("remote_lock_enabled", std.json.Value.Bool { value: remote_enabled })
+                row.push("remote_holders", iosmux.core.json_arr(remote_holders))
+                rows.push(row.finish())
+
+                if !json_mode {
+                    println_out(
+                        "host=$h phase=${insp.phase_state} cold_boot=${insp.cold_boot_state} upload=${insp.upload_state} crawl_slots=${insp.active_crawl_slots.len()} remote_enabled=$remote_enabled remote_holders=${remote_holders.len()}",
+                    )?
+                    for lf in insp.locks {
+                        let holder_txt = match lf.holder {
+                            .Some(hi) => hi.summary(),
+                            .None => "none",
+                        }
+                        println_out(
+                            "  - ${lf.lock_name}: active=${lf.active_flock} stale=${lf.stale} holder=$holder_txt",
+                        )?
+                    }
+                }
+            }
+            if json_mode {
+                print_json_value(iosmux.core.json_arr(rows))?
+            }
+        }
+        .Break { host, stale_only } => {
+            let targets = resolve_host_names(cfg, host)
+            let rows: Vec<std.json.Value> = []
+            for h in targets {
+                let report = phase_mgr.break_stale_locks(h)?
+                let force_removed: Vec<str> = []
+                if !stale_only {
+                    // When --force / !stale_only, also unlink any remaining lock files in lock_dir.
+                    let insp = phase_mgr.inspect_host_locks(h)?
+                    for lf in insp.locks {
+                        if path_exists_quiet(lf.path) {
+                            try {
+                                std.sys.Fs.remove(lf.path)?
+                                force_removed.push(lf.lock_name.clone())
+                            } catch {
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let remote_cleared: u64 = 0u64
+                if cfg.hosts.get_view(h) is .Some(hc) {
+                    if iosmux.core.HostConfig.uses_remote_lock(hc) {
+                        if hc.ssh_target is .Some(target) {
+                            let rl = iosmux.core.remote_lock.RemoteHostLock.for_ssh(h, target)
+                            remote_cleared = try {
+                                rl.break_stale(!stale_only)?
+                            } catch {
+                                _ => 0u64
+                            }
+                        }
+                    }
+                }
+                let force_arr: Vec<std.json.Value> = []
+                for fr in force_removed {
+                    force_arr.push(iosmux.core.json_str(fr))
+                }
+                let row = std.json.object()
+                row.push("host", iosmux.core.json_str(h))
+                row.push("stale_only", std.json.Value.Bool { value: stale_only })
+                row.push("local", to_json_value(report))
+                row.push("force_removed", iosmux.core.json_arr(force_arr))
+                row.push("remote_cleared", std.json.Value.from_u64(remote_cleared))
+                rows.push(row.finish())
+
+                if !json_mode {
+                    println_out(
+                        "host=$h cleared_stale=${report.cleared_files.len()} force_removed=${force_removed.len()} skipped_active=${report.skipped_active_files.len()} remote_cleared=$remote_cleared",
+                    )?
+                }
+            }
+            if json_mode {
+                print_json_value(iosmux.core.json_arr(rows))?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `iosmux ephemeral`
+// ---------------------------------------------------------------------------
+
+priv fn resolve_ephemeral_template_udid(
+    cfg: iosmux.core.IosmuxConfig,
+    host_name: str,
+    host_cfg: iosmux.core.HostConfig,
+    explicit: Option<str>,
+) -> str fails { iosmux.core.IosmuxError } {
+    if non_blank(explicit) is .Some(u) {
+        return u
+    }
+    if non_blank(host_cfg.ephemeral_template_udid) is .Some(u) {
+        return u
+    }
+    for d in cfg.devices {
+        if d.driver == "sim" {
+            if d.host is .Some(dh) {
+                if dh == host_name {
+                    if non_blank(d.udid) is .Some(u) {
+                        return u
+                    }
+                }
+            }
+        }
+    }
+    fail iosmux.core.IosmuxError.Config {
+        msg: "no template simulator UDID found for host `$host_name`; pass `--template <UDID>` or set `ephemeral_template_udid` on `[hosts.$host_name]`",
+    }
+}
+
+pub fn cmd_ephemeral(
+    cfg: iosmux.core.IosmuxConfig,
+    action: iosmux.cli.args.EphemeralAction,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let pool = iosmux.driver.sim.ephemeral.EphemeralSimPool.default_store()
+    match action {
+        .Checkout {
+            host,
+            template_udid,
+            owner,
+            ttl_secs,
+            max_clones,
+            boot,
+            kind,
+            pid,
+            reconcile_orphans,
+            app_affinity,
+            warm_idle_secs,
+        } => {
+            let .Some(hcfg) = cfg.hosts.get_view(host) else {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "host `$host` not found in `[hosts]`",
+                }
+            }
+            let hcfg_copy = hcfg.clone()
+            let tmpl = resolve_ephemeral_template_udid(cfg, host, hcfg_copy, template_udid)?
+            let resolved_owner = match non_blank(owner) {
+                .Some(o) => o,
+                .None => iosmux.core.lease.LeaseManager.default_owner("ephemeral"),
+            }
+            let resolved_max = max_clones
+                ?? hcfg_copy.max_ephemeral_clones
+                ?? iosmux.driver.sim.ephemeral.DEFAULT_MAX_CLONES
+            let dev_kind = iosmux.cli.drivers.parse_ephemeral_device_kind(kind)?
+            let spec = iosmux.cli.drivers.build_cli_ephemeral_checkout_spec(
+                tmpl,
+                resolved_owner,
+                ttl_secs,
+                resolved_max,
+                boot,
+                dev_kind,
+                reconcile_orphans,
+                pid,
+            )
+            spec.app_affinity = app_affinity.clone()
+            spec.warm_idle_secs = warm_idle_secs
+            let (rec, dev_cfg) = pool.checkout(host, hcfg_copy, spec)?
+            if json_mode {
+                let b = std.json.object()
+                b.push("record", to_json_value(rec))
+                b.push("device", to_json_value(dev_cfg))
+                print_json_value(b.finish())?
+            } else {
+                println_out(
+                    "Checked out ephemeral simulator `${rec.name}` (udid=${rec.clone_udid}, host=${rec.host_name}, owner=${rec.owner}, expires=${rec.expires_at})",
+                )?
+            }
+        }
+        .Checkin {
+            host,
+            udid,
+            owner,
+            force,
+            installed_apps,
+            warm_idle_secs,
+        } => {
+            let target_host: str = match non_blank(host) {
+                .Some(h) => h,
+                .None => {
+                    let recs = pool.list(.None)?
+                    let found_host: Option<str> = .None
+                    for r in recs {
+                        if r.clone_udid == udid {
+                            found_host = .Some(r.host_name.clone())
+                            break
+                        }
+                    }
+                    match found_host {
+                        .Some(h) => h,
+                        .None => fail iosmux.core.IosmuxError.DeviceNotFound {
+                            device: "ephemeral clone `$udid` not found in registry (pass --host to delete directly)",
+                        },
+                    }
+                }
+            }
+            let .Some(hcfg) = cfg.hosts.lookup(target_host) else {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "host `$target_host` not found in `[hosts]`",
+                }
+            }
+            let owner_check: Option<str> = if force { .None } else { non_blank(owner) }
+            let checked_in = pool.checkin_with_options(
+                hcfg,
+                udid,
+                owner_check,
+                installed_apps,
+                warm_idle_secs,
+            )?
+            let warm_parked = false
+            if checked_in {
+                let host_recs: Vec<iosmux.driver.sim.ephemeral.EphemeralSimRecord> = try {
+                    pool.list(.Some(target_host.clone()))?
+                } catch {
+                    _ => []
+                }
+                for r in host_recs {
+                    if r.clone_udid == udid && r.is_warm_idle() {
+                        warm_parked = true
+                        break
+                    }
+                }
+            }
+            if json_mode {
+                let b = std.json.object()
+                b.push("ok", std.json.Value.Bool { value: true })
+                b.push("removed", std.json.Value.Bool { value: checked_in })
+                b.push("warm_parked", std.json.Value.Bool { value: warm_parked })
+                b.push("udid", iosmux.core.json_str(udid))
+                b.push("host", iosmux.core.json_str(target_host))
+                print_json_value(b.finish())?
+            } else if warm_parked {
+                println_out("[WARM IDLE] $udid (host=$target_host)")?
+            } else if checked_in {
+                println_out("[CHECKED IN] $udid (host=$target_host)")?
+            } else {
+                println_out("No tracked ephemeral simulator `$udid` found.")?
+            }
+        }
+        .List { host } => {
+            let recs = pool.list(non_blank(host))?
+            if json_mode {
+                print_json(recs)?
+            } else if recs.is_empty() {
+                println_out("No active ephemeral simulator clones.")?
+            } else {
+                let now = iosmux.sys.now_realtime_ns()
+                let header = "${iosmux.cli.drivers.pad_right("CLONE_UDID", 38u64)} ${iosmux.cli.drivers.pad_right("NAME", 24u64)} ${iosmux.cli.drivers.pad_right("STATE", 11u64)} ${iosmux.cli.drivers.pad_right("HOST", 12u64)} ${iosmux.cli.drivers.pad_right("OWNER", 18u64)} ${iosmux.cli.drivers.pad_right("PID", 8u64)} ${iosmux.cli.drivers.pad_right("REMAINING", 10u64)} TEMPLATE"
+                println_out(header)?
+                for r in recs {
+                    let pid_s: str = match r.pid {
+                        .Some(p) => "$p",
+                        .None => "-",
+                    }
+                    let state_s: str = if r.is_warm_idle() {
+                        "warm_idle"
+                    } else {
+                        "checked_out"
+                    }
+                    let rem = r.remaining_secs(now)
+                    let rem_s = "${rem}s"
+                    let row = "${iosmux.cli.drivers.pad_right(r.clone_udid, 38u64)} ${iosmux.cli.drivers.pad_right(r.name, 24u64)} ${iosmux.cli.drivers.pad_right(state_s, 11u64)} ${iosmux.cli.drivers.pad_right(r.host_name, 12u64)} ${iosmux.cli.drivers.pad_right(r.owner, 18u64)} ${iosmux.cli.drivers.pad_right(pid_s, 8u64)} ${iosmux.cli.drivers.pad_right(rem_s, 10u64)} ${r.template_udid}"
+                    println_out(row)?
+                }
+            }
+        }
+        .Gc { host, reconcile_orphans } => {
+            let targets = resolve_host_names(cfg, host)
+            let reports: Vec<iosmux.driver.sim.ephemeral.EphemeralGcReport> = []
+            for h in targets {
+                let .Some(hc) = cfg.hosts.get_view(h) else {
+                    fail iosmux.core.IosmuxError.Config {
+                        msg: "host `$h` not found in `[hosts]`",
+                    }
+                }
+                let rep = pool.gc_stale_with_options(h, hc.clone(), reconcile_orphans)?
+                if !json_mode {
+                    println_out(
+                        "host=${rep.host_name}: reaped=${rep.total_reaped()} (expired=${rep.reaped_expired.len()}, dead_pid=${rep.reaped_dead_pid.len()}, orphans=${rep.reaped_orphans.len()}), remaining=${rep.remaining_active}",
+                    )?
+                }
+                reports.push(rep)
+            }
+            if json_mode {
+                print_json(reports)?
+            }
+        }
+        .EvictWarm { host, max_evict } => {
+            let .Some(hcfg) = cfg.hosts.lookup(host) else {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "unknown host `$host` in [hosts.*]",
+                }
+            }
+            let evicted = pool.evict_warm_idle(host, hcfg, max_evict)?
+            if json_mode {
+                let b = std.json.object()
+                b.push("ok", std.json.Value.Bool { value: true })
+                b.push("host", iosmux.core.json_str(host))
+                b.push("evicted", json_str_arr(evicted))
+                print_json_value(b.finish())?
+            } else if evicted.is_empty() {
+                println_out("No warm idle ephemeral simulators to evict on `$host`.")?
+            } else {
+                let joined = std.text.join(evicted, ",")
+                println_out("[EVICTED WARM] host=$host count=${evicted.len()} udids=$joined")?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. `iosmux host`
+// ---------------------------------------------------------------------------
+
+priv fn require_host_provider(
+    cfg: iosmux.core.IosmuxConfig,
+    host_name: str,
+) -> iosmux.host.HostProvider fails { iosmux.core.IosmuxError } {
+    let .Some(hc) = cfg.hosts.get_view(host_name) else {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "host `$host_name` not found in `[hosts]`",
+        }
+    }
+    iosmux.host.build_host_provider(host_name, hc.clone())
+}
+
+pub fn cmd_host(
+    cfg: iosmux.core.IosmuxConfig,
+    action: iosmux.cli.args.HostAction,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match action {
+        .List => {
+            let names: Vec<str> = []
+            for k in cfg.hosts.keys_view() {
+                names.push(k.clone())
+            }
+            iosmux.core.sort_strings(mut names)
+            if json_mode {
+                let rows: Vec<std.json.Value> = []
+                for name in names {
+                    let .Some(hc) = cfg.hosts.get_view(name) else { continue }
+                    let row = std.json.object()
+                    row.push("id", iosmux.core.json_str(name))
+                    row.push("provider", to_json_value(hc.provider))
+                    row.push("transport", to_json_value(hc.transport))
+                    row.push("ssh_target", match hc.ssh_target { .Some(t) => iosmux.core.json_str(t.clone()), .None => std.json.Value.Null })
+                    row.push("memory_budget_gb", std.json.Value.from_u64(hc.memory_budget_gb.to_u64()))
+                    row.push("max_concurrent_sims", std.json.Value.from_u64(hc.max_concurrent_sims))
+                    rows.push(row.finish())
+                }
+                print_json_value(iosmux.core.json_arr(rows))?
+            } else if names.is_empty() {
+                println_out("No hosts configured in `[hosts]`.")?
+            } else {
+                for name in names {
+                    let .Some(hc) = cfg.hosts.get_view(name) else { continue }
+                    let ssh = hc.ssh_target ?? "-"
+                    println_out(
+                        "$name  provider=${to_json_value(hc.provider).encode()}  ssh=$ssh  ram=${hc.memory_budget_gb}GB  max_sims=${hc.max_concurrent_sims}",
+                    )?
+                }
+            }
+        }
+        .Status { host } => {
+            let names = resolve_host_names(cfg, host)
+            let reports: Vec<iosmux.host.HostStatusReport> = []
+            for name in names {
+                let prov = require_host_provider(cfg, name)?
+                let st = prov.status()?
+                if !json_mode {
+                    let ssh_txt = match st.ssh_ready {
+                        .Some(true) => "ssh=ready",
+                        .Some(false) => "ssh=down",
+                        .None => "ssh=n/a",
+                    }
+                    println_out(
+                        "${st.host_id}  state=${st.state.as_str()}  $ssh_txt  (${st.latency_ms}ms)  ${st.detail}",
+                    )?
+                }
+                reports.push(st)
+            }
+            if json_mode {
+                print_json(reports)?
+            }
+        }
+        .Up { host, no_wait } => {
+            let prov = require_host_provider(cfg, host)?
+            let res = prov.up(!no_wait)?
+            if json_mode {
+                print_json(res)?
+            } else {
+                println_out("host up ${res.host_id}: ok=${res.ok} (${res.elapsed_ms}ms) ${res.detail}")?
+            }
+        }
+        .Park { host } => {
+            let prov = require_host_provider(cfg, host)?
+            let res = prov.park()?
+            if json_mode {
+                print_json(res)?
+            } else {
+                println_out("host park ${res.host_id}: ok=${res.ok} (${res.elapsed_ms}ms) ${res.detail}")?
+            }
+        }
+        .Stop { host, force } => {
+            let prov = require_host_provider(cfg, host)?
+            let res = prov.stop(force)?
+            if json_mode {
+                print_json(res)?
+            } else {
+                println_out("host stop ${res.host_id}: ok=${res.ok} (${res.elapsed_ms}ms) ${res.detail}")?
+            }
+        }
+        .Snapshot { host, name } => {
+            let prov = require_host_provider(cfg, host)?
+            let res = prov.snapshot(name)?
+            if json_mode {
+                print_json(res)?
+            } else {
+                println_out("host snapshot ${res.host_id}: ${res.detail} (${res.elapsed_ms}ms)")?
+            }
+        }
+        .Rollback { host, name } => {
+            let prov = require_host_provider(cfg, host)?
+            let res = prov.rollback(name)?
+            if json_mode {
+                print_json(res)?
+            } else {
+                println_out("host rollback ${res.host_id}: ${res.detail} (${res.elapsed_ms}ms)")?
+            }
+        }
+        .Clone { host, new_id } => {
+            let prov = require_host_provider(cfg, host)?
+            let res = prov.clone_from_template(new_id)?
+            if json_mode {
+                print_json(res)?
+            } else {
+                println_out("host clone ${res.host_id}: ${res.detail} (${res.elapsed_ms}ms)")?
+            }
+        }
+        .Destroy { host, yes } => {
+            if !yes {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "refusing to destroy host `$host` without `--yes` confirmation",
+                }
+            }
+            let prov = require_host_provider(cfg, host)?
+            let res = prov.destroy()?
+            if json_mode {
+                print_json(res)?
+            } else {
+                println_out("host destroy ${res.host_id}: ${res.detail} (${res.elapsed_ms}ms)")?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. `iosmux lease`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_lease(
+    cfg: iosmux.core.IosmuxConfig,
+    action: iosmux.cli.args.LeaseAction,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let mgr = iosmux.core.lease.LeaseManager.default_store()
+    match action {
+        .List => {
+            let leases = mgr.list()?
+            if json_mode {
+                print_json(leases)?
+            } else if leases.is_empty() {
+                println_out("No active device leases.")?
+            } else {
+                for l in leases {
+                    let rem = l.remaining_secs_now()
+                    let note_part = match l.note {
+                        .Some(n) => " note=$n",
+                        .None => "",
+                    }
+                    println_out(
+                        "${l.device_id}  lease=${l.lease_id}  owner=${l.owner}  fence=${l.fencing_token}  remaining=${rem}s$note_part",
+                    )?
+                }
+            }
+        }
+        .Acquire {
+            device,
+            driver,
+            kind,
+            owner,
+            ttl,
+            wait_secs,
+            pid,
+            note,
+        } => {
+            let lease = match non_blank(device) {
+                .Some(dev_id) => {
+                    if find_device_cfg(cfg, dev_id) is .None {
+                        fail iosmux.core.IosmuxError.DeviceNotFound { device: dev_id }
+                    }
+                    match wait_secs {
+                        .Some(ws) if ws > 0u64 => mgr.acquire_wait_with_pid(
+                            dev_id,
+                            owner,
+                            ttl,
+                            note,
+                            ws,
+                            pid,
+                        )?,
+                        _ => mgr.acquire_with_pid(dev_id, owner, ttl, note, pid)?,
+                    }
+                }
+                .None => match wait_secs {
+                    .Some(ws) if ws > 0u64 => {
+                        let cands: Vec<str> = []
+                        let drv_f = non_blank(driver)
+                        let kind_f = non_blank(kind)
+                        for d in cfg.devices {
+                            if !d.enabled { continue }
+                            if drv_f is .Some(df) {
+                                if !iosmux.core.eq_ignore_ascii_case(d.driver, df) { continue }
+                            }
+                            if kind_f is .Some(kf) {
+                                if !iosmux.core.eq_ignore_ascii_case(d.kind.as_str(), kf) { continue }
+                            }
+                            cands.push(d.id.clone())
+                        }
+                        if cands.is_empty() {
+                            fail iosmux.core.IosmuxError.NoEligibleDriver {
+                                target: "lease-acquire",
+                                reason: "no enabled devices match the requested driver/kind filter",
+                            }
+                        }
+                        mgr.acquire_matching_wait_with_pid(cands, owner, ttl, note, ws, pid)?
+                    }
+                    _ => mgr.acquire_matching_with_pid(
+                        cfg.devices,
+                        non_blank(driver),
+                        non_blank(kind),
+                        owner,
+                        ttl,
+                        note,
+                        pid,
+                    )?,
+                },
+            }
+            let reason_str = lease.note ?? "cli-lease"
+            notify_driver_lease_acquired(cfg, lease.device_id, lease.owner, ttl, reason_str)
+            if json_mode {
+                print_json(lease)?
+            } else {
+                println_out(
+                    "Acquired lease ${lease.lease_id} on `${lease.device_id}` for `${lease.owner}` (fence=${lease.fencing_token}, expires=${lease.expires_at})",
+                )?
+            }
+        }
+        .Renew { target, owner, ttl } => {
+            let lease = mgr.renew(target, non_blank(owner), ttl)?
+            notify_driver_lease_renewed(cfg, lease.device_id, lease.owner, ttl)
+            if json_mode {
+                print_json(lease)?
+            } else {
+                println_out(
+                    "Renewed lease ${lease.lease_id} on `${lease.device_id}` for `${lease.owner}` (expires=${lease.expires_at})",
+                )?
+            }
+        }
+        .Release { target, owner, force } => {
+            let lease = mgr.release(target, non_blank(owner), force)?
+            notify_driver_lease_released(cfg, lease.device_id, lease.owner)
+            if json_mode {
+                print_json(lease)?
+            } else {
+                println_out("Released lease ${lease.lease_id} on `${lease.device_id}` (owner=${lease.owner})")?
+            }
+        }
+        .Prune => {
+            let removed = mgr.prune()?
+            if json_mode {
+                let b = std.json.object()
+                b.push("pruned", std.json.Value.from_u64(removed))
+                print_json_value(b.finish())?
+            } else {
+                println_out("Pruned $removed stale/expired device leases.")?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. `iosmux artifact`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_artifact(
+    action: iosmux.cli.args.ArtifactAction,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match action {
+        .Inspect { path } => {
+            let rep = iosmux.core.artifact.inspect_artifact_for_lanes(path)?
+            if json_mode {
+                print_json(rep)?
+            } else {
+                let bid = rep.bundle_id ?? "(unknown)"
+                println_out("Artifact: ${rep.path} (format=${rep.format}, bundle_id=$bid)")?
+                println_out(
+                    "  signed=${rep.has_code_signature}  embedded_profile=${rep.has_embedded_mobileprovision}  sc_info=${rep.has_sc_info_sinf}",
+                )?
+                if rep.macho is .Some(m) {
+                    let plat = m.platform ?? "unknown"
+                    let archs = std.text.join(m.architectures, ", ")
+                    println_out("  macho: archs=[$archs] platform=$plat fat=${m.is_fat}")?
+                }
+                if rep.provisioning is .Some(p) {
+                    let pname = p.name ?? "(unnamed)"
+                    let exp = p.expiration_date ?? "(unknown)"
+                    println_out(
+                        "  provisioning: name=$pname expired=${p.expired} expires=$exp devices=${p.provisioned_devices_count}",
+                    )?
+                }
+                for l in rep.lanes {
+                    let mark = if l.compatible { "OK" } else { "NO" }
+                    println_out("  [$mark] ${l.lane}: ${l.reason}")?
+                    if l.suggested_action is .Some(act) {
+                        println_out("       hint: $act")?
+                    }
+                }
+            }
+        }
+        .Size { path } => {
+            let rep = iosmux.core.inspect.inspect_app_artifact(path)?
+            if json_mode {
+                print_json(rep)?
+            } else {
+                let bid = rep.bundle_id ?? "(unknown)"
+                println_out(
+                    "App Size: ${rep.artifact_path} (${rep.artifact_kind}, bundle_id=$bid, ${format_bytes_human(rep.total_bytes)}, ${rep.file_count} files)",
+                )?
+                println_out(
+                    "  executable=${format_bytes_human(rep.breakdown.executable_bytes)}  frameworks=${format_bytes_human(rep.breakdown.frameworks_bytes)}  assets=${format_bytes_human(rep.breakdown.assets_car_bytes)}  plugins=${format_bytes_human(rep.breakdown.plugins_bytes)}  l10n=${format_bytes_human(rep.breakdown.localizations_bytes)}  other=${format_bytes_human(rep.breakdown.other_bytes)}",
+                )?
+                let top_n = if rep.largest_files.len() < 10u64 { rep.largest_files.len() } else { 10u64 }
+                if top_n > 0u64 {
+                    println_out("  Largest files:")?
+                    for i in 0u64..top_n {
+                        let f = rep.largest_files[i]
+                        println_out("    - ${format_bytes_human(f.bytes)}  [${f.category}]  ${f.path}")?
+                    }
+                }
+            }
+        }
+        .Pack { app_dir, out_ipa } => {
+            let out = iosmux.core.artifact.pack_app_to_ipa(app_dir, out_ipa)?
+            if json_mode {
+                let b = std.json.object()
+                b.push("ok", std.json.Value.Bool { value: true })
+                b.push("ipa", iosmux.core.json_str(out))
+                print_json_value(b.finish())?
+            } else {
+                println_out("Packed IPA: $out")?
+            }
+        }
+        .Unpack { ipa, out_dir } => {
+            let app = iosmux.core.artifact.unpack_ipa_to_app(ipa, out_dir)?
+            if json_mode {
+                let b = std.json.object()
+                b.push("ok", std.json.Value.Bool { value: true })
+                b.push("app", iosmux.core.json_str(app))
+                print_json_value(b.finish())?
+            } else {
+                println_out("Unpacked app bundle: $app")?
+            }
+        }
+        .Resign { args } => {
+            let norm_backend = iosmux.core.ascii_lower(args.backend.trim())
+            let sign_backend: iosmux.core.artifact.SignBackend = match norm_backend {
+                "" | "auto" => .Auto,
+                "codesign" => .Codesign,
+                "rxc" => .Rxc,
+                "zsign" => .Zsign,
+                other => fail iosmux.core.IosmuxError.Config {
+                    msg: "unknown --backend `$other` (expected `auto`, `codesign`, `rxc`, or `zsign`)",
+                },
+            }
+            let p12_password: Option<str> = match non_blank(args.p12_password_env) {
+                .Some(env_name) => match std.sys.Env.var(env_name) {
+                    .Some(pw) => .Some(pw),
+                    .None => fail iosmux.core.IosmuxError.Config {
+                        msg: "p12 password env var `$env_name` is not set",
+                    },
+                },
+                .None => .None,
+            }
+            let opts = iosmux.core.artifact.ResignOptions {
+                input_path: args.input.clone(),
+                output_path: args.output.clone(),
+                p12_path: non_blank(args.p12),
+                p12_password,
+                mobileprovision_path: non_blank(args.mobileprovision),
+                bundle_id_override: non_blank(args.bundle_id),
+                bundle_name_override: non_blank(args.bundle_name),
+                codesign_identity: non_blank(args.codesign_identity),
+                zsign_bin: non_blank(args.zsign_bin),
+            }
+            let res = iosmux.core.artifact.resign_artifact_with_backend(
+                opts,
+                sign_backend,
+                non_blank(args.rxc_bin),
+            )?
+            if json_mode {
+                print_json(res)?
+            } else {
+                println_out("Re-signed via ${res.tool}: ${res.output_path} (${res.detail})")?
+            }
+        }
+    }
+}
+
+pub fn parse_launch_env_pairs(raw: Vec<str>) -> Vec<(str, str)> fails { iosmux.core.IosmuxError } {
+    let pairs: Vec<(str, str)> = Vec.with_capacity<(str, str)>(raw.len())
+    for entry in raw {
+        let .Some(kv) = iosmux.core.split_once_str(entry, "=") else {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid --launch-env `$entry` (expected NAME=value)",
+            }
+        }
+        let key = kv.0.trim()
+        if key.is_empty() {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "invalid --launch-env `$entry`: variable name cannot be empty",
+            }
+        }
+        pairs.push((key, kv.1.clone()))
+    }
+    pairs
+}
+
+pub fn resolve_http3_flag(http3: bool, no_http3: bool) -> Option<bool> {
+    if http3 {
+        .Some(true)
+    } else if no_http3 {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+pub fn is_kitless_swift_package(target_dir: str) -> bool needs { std.sys.Fs } {
+    let pkg_path = std.path.join(target_dir, "Package.swift")
+    let pkg_stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(pkg_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let is_pkg_file = match pkg_stat {
+        .Some(st) => st.kind is .File,
+        .None => false,
+    }
+    if !is_pkg_file {
+        return false
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(target_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else {
+        return true
+    }
+    for ent in entries {
+        if ent.name.ends_with(".xcodeproj") || ent.name.ends_with(".xcworkspace") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn json_str_arr(items: Vec<str>) -> std.json.Value {
+    let arr: Vec<std.json.Value> = []
+    for s in items {
+        arr.push(iosmux.core.json_str(s))
+    }
+    iosmux.core.json_arr(arr)
+}
+
+priv fn override_cmd_prog(cmd: Vec<str>, bin: Option<str>) -> Vec<str> {
+    let out = cmd.clone()
+    if non_blank(bin) is .Some(b) {
+        if !out.is_empty() {
+            out[0u64] = b
+        }
+    }
+    out
+}
+
+priv fn run_foreground_command(
+    cmd: Vec<str>,
+    label: str,
+) needs { std.sys.Process } fails { iosmux.core.IosmuxError } {
+    if cmd.is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "cannot run empty command for $label",
+        }
+    }
+    let c = std.sys.command(cmd[0u64])
+    for i in 1u64..cmd.len() {
+        std.sys.arg(mut c, cmd[i])
+    }
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let out = try {
+        std.sys.Process.run_status(c)?
+    } catch {
+        err => fail iosmux.core.IosmuxError.spawn_failed(cmd[0u64], err)
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                fail iosmux.core.IosmuxError.CommandFailed {
+                    cmd: label.clone(),
+                    stderr: "$label exited with code $code",
+                }
+            }
+        }
+        .Signal { number } => {
+            fail iosmux.core.IosmuxError.CommandFailed {
+                cmd: label.clone(),
+                stderr: "$label terminated by signal $number",
+            }
+        }
+        .Unknown => {
+            fail iosmux.core.IosmuxError.CommandFailed {
+                cmd: label.clone(),
+                stderr: "$label exited with unknown status",
+            }
+        }
+    }
+}
+
+priv fn print_external_tool_output(
+    res: iosmux.core.ecosystem.ExternalToolOutput,
+    json_mode: bool,
+) needs { std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    if json_mode {
+        print_json(res)?
+    } else {
+        if !res.stdout.trim().is_empty() {
+            write_stdout(res.stdout)?
+        }
+        if !res.stderr.trim().is_empty() {
+            iosmux.cli.drivers.eprint_err(res.stderr)
+        }
+    }
+    if !res.ok {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: res.command.clone(),
+            stderr: "${res.command} exited with code ${res.exit_code}",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. `iosmux farm`
+// ---------------------------------------------------------------------------
+
+priv fn print_farm_result(
+    res: iosmux.farm.FarmCommandResult,
+    json_mode: bool,
+) needs { std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    if json_mode {
+        print_json(res)?
+    } else {
+        if !res.stdout.trim().is_empty() {
+            write_stdout(res.stdout)?
+            if !res.stdout.ends_with("\n") {
+                write_stdout("\n")?
+            }
+        }
+        if !res.stderr.trim().is_empty() {
+            std.sys.Stdio.eprintln(res.stderr.trim())
+        }
+    }
+    if !res.ok {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "${res.tool} ${res.action}",
+            stderr: if !res.stderr.trim().is_empty() { res.stderr.trim() } else { "farm command failed" },
+        }
+    }
+}
+
+priv fn resolve_ssh_target_alias(cfg: iosmux.core.IosmuxConfig, host_opt: Option<str>) -> Option<str> {
+    match non_blank(host_opt) {
+        .Some(h) => match cfg.hosts.get_view(h) {
+            .Some(hc) if hc.transport is .Ssh => match hc.ssh_target {
+                .Some(t) => .Some(t.clone()),
+                .None => .Some(h),
+            },
+            _ => .Some(h),
+        },
+        .None => .None,
+    }
+}
+
+pub fn cmd_farm(
+    cfg: iosmux.core.IosmuxConfig,
+    action: iosmux.cli.args.FarmAction,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match action {
+        .Usbip { action: sub } => match sub {
+            .ListLocal => print_farm_result(iosmux.farm.usbip_list_local()?, json_mode)?,
+            .ListRemote { host } => print_farm_result(iosmux.farm.usbip_list_remote(host)?, json_mode)?,
+            .Ports => print_farm_result(iosmux.farm.usbip_ports()?, json_mode)?,
+            .Bind { busid } => print_farm_result(iosmux.farm.usbip_bind(busid)?, json_mode)?,
+            .Attach { host, busid } => print_farm_result(iosmux.farm.usbip_attach(host, busid)?, json_mode)?,
+            .Detach { port } => print_farm_result(iosmux.farm.usbip_detach(port)?, json_mode)?,
+        },
+        .Uhubctl { ssh_host, action: sub } => {
+            let resolved_ssh = resolve_ssh_target_alias(cfg, ssh_host)
+            match sub {
+                .List => print_farm_result(iosmux.farm.uhubctl_list(resolved_ssh)?, json_mode)?,
+                .Cycle { location, port, delay } => print_farm_result(
+                    iosmux.farm.uhubctl_power_action(resolved_ssh, location, port, "cycle", delay)?,
+                    json_mode,
+                )?,
+                .Off { location, port } => print_farm_result(
+                    iosmux.farm.uhubctl_power_action(resolved_ssh, location, port, "off", 0u8)?,
+                    json_mode,
+                )?,
+                .On { location, port } => print_farm_result(
+                    iosmux.farm.uhubctl_power_action(resolved_ssh, location, port, "on", 0u8)?,
+                    json_mode,
+                )?,
+            }
+        }
+        .Netmuxd { host, port, disable_unix } => {
+            let cmd = iosmux.farm.netmuxd_command(host, port, disable_unix)
+            let cmd_str = std.text.join(cmd, " ")
+            if json_mode {
+                let arr: Vec<std.json.Value> = []
+                for c in cmd { arr.push(iosmux.core.json_str(c)) }
+                let b = std.json.object()
+                b.push("command", iosmux.core.json_arr(arr))
+                b.push("shell", iosmux.core.json_str(cmd_str))
+                print_json_value(b.finish())?
+            } else {
+                println_out(cmd_str)?
+            }
+        }
+        .Pmd3 { bin, action: sub } => match sub {
+            .List => print_farm_result(iosmux.farm.pmd3_list_devices(bin)?, json_mode)?,
+            .MountDdi { udid, replace } => print_farm_result(
+                iosmux.farm.pmd3_mount_ddi_replace(bin, udid, replace)?,
+                json_mode,
+            )?,
+            .RemotepairingHost { host_port } => {
+                let args = iosmux.farm.pmd3_remotepairing_host_args(host_port)?
+                let prog = match non_blank(bin) {
+                    .Some(b) => b,
+                    .None => "pymobiledevice3",
+                }
+                let full_cmd: Vec<str> = [prog, "remote"]
+                for a in args {
+                    full_cmd.push(a.clone())
+                }
+                let shell = iosmux.farm.format_shell_command(full_cmd.clone())
+                if json_mode {
+                    let b = std.json.object()
+                    b.push("args", json_str_arr(args))
+                    b.push("example_command", json_str_arr(full_cmd))
+                    b.push("shell", iosmux.core.json_str(shell))
+                    b.push(
+                        "recommended_min_pmd3",
+                        iosmux.core.json_str(iosmux.farm.PMD3_RECOMMENDED_MIN_VERSION),
+                    )
+                    print_json_value(b.finish())?
+                } else {
+                    println_out(shell)?
+                }
+            }
+            .Crashes { udid, out_dir } => print_farm_result(
+                iosmux.farm.pmd3_pull_crashes(bin, udid, out_dir)?,
+                json_mode,
+            )?,
+            .Recovery => print_farm_result(iosmux.farm.pmd3_detect_recovery(bin)?, json_mode)?,
+        },
+        .Tunneld {
+            host,
+            port,
+            upstream,
+            run,
+            bin,
+        } => {
+            let cmd = override_cmd_prog(
+                iosmux.farm.pmd3_tunneld_federated_command(host, port, upstream.clone())?,
+                bin,
+            )
+            let shell = iosmux.farm.format_shell_command(cmd.clone())
+            if run {
+                std.sys.Stdio.eprintln("[iosmux farm tunneld] launching: $shell")
+                run_foreground_command(cmd, "tunneld")?
+            } else if json_mode {
+                let b = std.json.object()
+                b.push("command", json_str_arr(cmd))
+                b.push("shell", iosmux.core.json_str(shell))
+                b.push("upstreams", json_str_arr(upstream))
+                b.push(
+                    "recommended_min_pmd3",
+                    iosmux.core.json_str(iosmux.farm.PMD3_RECOMMENDED_MIN_VERSION),
+                )
+                print_json_value(b.finish())?
+            } else {
+                println_out(shell)?
+            }
+        }
+        .Ddi {
+            udid,
+            replace,
+            print_only,
+            bin,
+        } => {
+            if print_only {
+                let cmd = override_cmd_prog(
+                    iosmux.farm.pmd3_mount_ddi_with_options(udid, replace)?,
+                    bin,
+                )
+                let shell = iosmux.farm.format_shell_command(cmd.clone())
+                if json_mode {
+                    let b = std.json.object()
+                    b.push("command", json_str_arr(cmd))
+                    b.push("shell", iosmux.core.json_str(shell))
+                    b.push("replace", std.json.Value.Bool { value: replace })
+                    b.push(
+                        "recommended_min_pmd3",
+                        iosmux.core.json_str(iosmux.farm.PMD3_RECOMMENDED_MIN_VERSION),
+                    )
+                    print_json_value(b.finish())?
+                } else {
+                    println_out(shell)?
+                }
+            } else {
+                print_farm_result(
+                    iosmux.farm.pmd3_mount_ddi_replace(bin, udid, replace)?,
+                    json_mode,
+                )?
+            }
+        }
+        .ScreenRecord {
+            out,
+            udid,
+            duration_secs,
+            codec,
+            cleanup,
+            run,
+            bin,
+        } => {
+            let raw_cmd: Vec<str> = if cleanup {
+                iosmux.farm.pmd3_cleanup_screen_record_command(udid)?
+            } else {
+                let .Some(out_path) = out else {
+                    fail iosmux.core.IosmuxError.Config {
+                        msg: "`--out <path>` is required unless `--cleanup` is set",
+                    }
+                }
+                iosmux.farm.pmd3_screen_record_command(udid, out_path, duration_secs, codec)?
+            }
+            let cmd = override_cmd_prog(raw_cmd, bin)
+            let shell = iosmux.farm.format_shell_command(cmd.clone())
+            if run {
+                let timeout_secs: u64 = match duration_secs {
+                    .Some(d) => if d > std.u64.MAX - 30u64 { std.u64.MAX } else { d + 30u64 },
+                    .None => 180u64,
+                }
+                let res = iosmux.core.ecosystem.run_command_vec(cmd, .None, .None, timeout_secs)?
+                print_external_tool_output(res, json_mode)?
+            } else if json_mode {
+                let b = std.json.object()
+                b.push("cleanup", std.json.Value.Bool { value: cleanup })
+                b.push("command", json_str_arr(cmd))
+                b.push("shell", iosmux.core.json_str(shell))
+                b.push(
+                    "recommended_min_pmd3",
+                    iosmux.core.json_str(iosmux.farm.PMD3_RECOMMENDED_MIN_VERSION),
+                )
+                print_json_value(b.finish())?
+            } else {
+                println_out(shell)?
+            }
+        }
+        .ThermalStandby { udid, run, bin } => {
+            let cmds = iosmux.farm.pmd3_thermal_standby_commands(udid)?
+            let battery_temperature = override_cmd_prog(cmds.battery_temperature, bin.clone())
+            let battery_monitor = override_cmd_prog(cmds.battery_monitor, bin.clone())
+            let monitor_standby_state = override_cmd_prog(cmds.monitor_standby_state, bin)
+            if run {
+                let res = iosmux.core.ecosystem.run_command_vec(
+                    battery_temperature,
+                    .None,
+                    .None,
+                    30u64,
+                )?
+                print_external_tool_output(res, json_mode)?
+            } else if json_mode {
+                let bt_shell = iosmux.farm.format_shell_command(battery_temperature.clone())
+                let bm_shell = iosmux.farm.format_shell_command(battery_monitor.clone())
+                let ms_shell = iosmux.farm.format_shell_command(monitor_standby_state.clone())
+                let b = std.json.object()
+                b.push("battery_temperature", json_str_arr(battery_temperature))
+                b.push("battery_temperature_shell", iosmux.core.json_str(bt_shell))
+                b.push("battery_monitor", json_str_arr(battery_monitor))
+                b.push("battery_monitor_shell", iosmux.core.json_str(bm_shell))
+                b.push("monitor_standby_state", json_str_arr(monitor_standby_state))
+                b.push("monitor_standby_state_shell", iosmux.core.json_str(ms_shell))
+                b.push(
+                    "recommended_min_pmd3",
+                    iosmux.core.json_str(iosmux.farm.PMD3_RECOMMENDED_MIN_VERSION),
+                )
+                print_json_value(b.finish())?
+            } else {
+                let bt_shell = iosmux.farm.format_shell_command(battery_temperature)
+                let bm_shell = iosmux.farm.format_shell_command(battery_monitor)
+                let ms_shell = iosmux.farm.format_shell_command(monitor_standby_state)
+                println_out("battery_temperature  : $bt_shell")?
+                println_out("battery_monitor      : $bm_shell")?
+                println_out("monitor_standby_state: $ms_shell")?
+            }
+        }
+        .WebinspectorCdp {
+            udid,
+            host,
+            port,
+            run,
+            bin,
+        } => {
+            let cmd = override_cmd_prog(
+                iosmux.farm.pmd3_webinspector_cdp_command(udid, host, port)?,
+                bin,
+            )
+            let shell = iosmux.farm.format_shell_command(cmd.clone())
+            if run {
+                std.sys.Stdio.eprintln("[iosmux farm webinspector-cdp] launching: $shell")
+                run_foreground_command(cmd, "webinspector cdp")?
+            } else if json_mode {
+                let min_ver = iosmux.farm.PMD3_RECOMMENDED_MIN_VERSION
+                let b = std.json.object()
+                b.push("command", json_str_arr(cmd))
+                b.push("shell", iosmux.core.json_str(shell))
+                b.push(
+                    "security_note",
+                    iosmux.core.json_str("Requires pymobiledevice3 >= $min_ver (GHSA-37x3-57cr-78rg CDP origin/DNS-rebinding hardening)"),
+                )
+                print_json_value(b.finish())?
+            } else {
+                println_out(shell)?
+            }
+        }
+        .Gps {
+            action: gps_act,
+            lat,
+            lon,
+            udid,
+            backend,
+            device,
+        } => {
+            let backends = iosmux.farm.virtual_gps_backends()
+            let gps_action = gps_act ?? "set"
+            let selected: Option<str> = match backend {
+                .Some(b) => .Some(iosmux.core.ascii_lower(b.trim())),
+                .None => .None,
+            }
+            let parsed_backend: Option<iosmux.farm.VirtualGpsBackend> = match selected.clone() {
+                .Some(s) => match s {
+                    "dvt" | "pmd3" | "pymobiledevice3" => .Some(.Pmd3SimulateLocation),
+                    "agent-iphone" => .Some(.AgentIphoneEnvSim),
+                    "go-ios" => .Some(.GoIosSetLocation),
+                    "geoport" => .Some(.GeoPort),
+                    "reloc" => .Some(.Reloc),
+                    other => fail iosmux.core.IosmuxError.Config {
+                        msg: "unknown virtual GPS backend `$other` (use dvt|pmd3|geoport|reloc, or omit to list prioritized backends)",
+                    },
+                },
+                .None => .None,
+            }
+            let diagnostic: Option<str> = match parsed_backend {
+                .Some(vb) => .Some(iosmux.farm.virtual_gps_diagnostic(vb)),
+                .None => .None,
+            }
+            let dispatched_device: Option<str> = .None
+            let generated: Option<std.json.Value> = .None
+            let gen_shell: Option<str> = .None
+            let gen_url: Option<str> = .None
+
+            if parsed_backend is .Some(vb) {
+                match vb {
+                    .Pmd3SimulateLocation => {
+                        let cmd: Vec<str> = if iosmux.core.eq_ignore_ascii_case(gps_action, "clear")
+                            || iosmux.core.eq_ignore_ascii_case(gps_action, "stop")
+                        {
+                            iosmux.farm.pmd3_clear_location_command(udid)?
+                        } else {
+                            let .Some(la) = lat else {
+                                fail iosmux.core.IosmuxError.Config {
+                                    msg: "--lat is required for `gps --backend dvt`",
+                                }
+                            }
+                            let .Some(lo) = lon else {
+                                fail iosmux.core.IosmuxError.Config {
+                                    msg: "--lon is required for `gps --backend dvt`",
+                                }
+                            }
+                            iosmux.farm.pmd3_simulate_location_command(udid, la, lo)?
+                        }
+                        let shell = iosmux.farm.format_shell_command(cmd.clone())
+                        gen_shell = .Some(shell.clone())
+                        let gb = std.json.object()
+                        gb.push("kind", iosmux.core.json_str("command"))
+                        gb.push("command", json_str_arr(cmd))
+                        gb.push("shell", iosmux.core.json_str(shell))
+                        generated = .Some(gb.finish())
+                    }
+                    .GeoPort => {
+                        let url = iosmux.farm.geoport_url_scheme(gps_action, lat, lon)?
+                        if device is .Some(dev_id) {
+                            let .Some(dcfg) = find_device_cfg(cfg, dev_id) else {
+                                fail iosmux.core.IosmuxError.DeviceNotFound { device: dev_id.clone() }
+                            }
+                            let drv = iosmux.cli.drivers.build_driver(dcfg, cfg)?
+                            drv.open_url(url)?
+                            dispatched_device = .Some(dev_id.clone())
+                        }
+                        gen_url = .Some(url.clone())
+                        let gb = std.json.object()
+                        gb.push("kind", iosmux.core.json_str("url"))
+                        gb.push("url", iosmux.core.json_str(url))
+                        gb.push(
+                            "dispatched_device",
+                            iosmux.cli.drivers.json_opt_str(dispatched_device.clone()),
+                        )
+                        generated = .Some(gb.finish())
+                    }
+                    .Reloc => {
+                        let url = iosmux.farm.reloc_url_scheme(gps_action, lat, lon)
+                        if device is .Some(dev_id) {
+                            let .Some(dcfg) = find_device_cfg(cfg, dev_id) else {
+                                fail iosmux.core.IosmuxError.DeviceNotFound { device: dev_id.clone() }
+                            }
+                            let drv = iosmux.cli.drivers.build_driver(dcfg, cfg)?
+                            drv.open_url(url)?
+                            dispatched_device = .Some(dev_id.clone())
+                        }
+                        gen_url = .Some(url.clone())
+                        let gb = std.json.object()
+                        gb.push("kind", iosmux.core.json_str("url"))
+                        gb.push("url", iosmux.core.json_str(url))
+                        gb.push(
+                            "dispatched_device",
+                            iosmux.cli.drivers.json_opt_str(dispatched_device.clone()),
+                        )
+                        gb.push(
+                            "deprecation_warning",
+                            iosmux.core.json_str(iosmux.farm.RELOC_DEPRECATION_NOTICE),
+                        )
+                        generated = .Some(gb.finish())
+                    }
+                    .AgentIphoneEnvSim | .GoIosSetLocation => {}
+                }
+            }
+
+            if json_mode {
+                let b_arr: Vec<std.json.Value> = []
+                for info in backends {
+                    b_arr.push(to_json_value(info))
+                }
+                let gen_val: std.json.Value = match generated {
+                    .Some(v) => v,
+                    .None => std.json.Value.Null,
+                }
+                let b = std.json.object()
+                b.push("backends", iosmux.core.json_arr(b_arr))
+                b.push("selected_backend", iosmux.cli.drivers.json_opt_str(selected))
+                b.push("diagnostic", iosmux.cli.drivers.json_opt_str(diagnostic))
+                b.push("generated", gen_val)
+                b.push(
+                    "reloc_deprecation_notice",
+                    iosmux.core.json_str(iosmux.farm.RELOC_DEPRECATION_NOTICE),
+                )
+                print_json_value(b.finish())?
+            } else {
+                println_out("Virtual GPS Backend Priority (iOS 16–27+):")?
+                for info in backends {
+                    let badge = if info.active { "ACTIVE" } else { "DISCONTINUED" }
+                    let badge_pad = iosmux.cli.drivers.pad_right(badge, 12u64)
+                    let ios_pad = iosmux.cli.drivers.pad_right(info.ios_support, 16u64)
+                    println_out("  #${info.priority} [$badge_pad] $ios_pad · ${info.transport}")?
+                }
+                println_out("Note: ${iosmux.farm.RELOC_DEPRECATION_NOTICE}")?
+                if diagnostic is .Some(diag) {
+                    println_out("Diagnostic: $diag")?
+                }
+                if gen_shell is .Some(sh) {
+                    println_out("Command: $sh")?
+                } else if gen_url is .Some(u) {
+                    if dispatched_device is .Some(did) {
+                        println_out("Dispatched $u -> $did")?
+                    } else {
+                        println_out("URL: $u")?
+                    }
+                }
+            }
+        }
+        .Devicectl { host, action: sub } => {
+            let resolved_ssh = resolve_ssh_target_alias(cfg, host)
+            match sub {
+                .List => print_farm_result(iosmux.farm.devicectl_list_devices(resolved_ssh)?, json_mode)?,
+                .Install { device, app } => print_farm_result(
+                    iosmux.farm.devicectl_install_app(resolved_ssh, device, app)?,
+                    json_mode,
+                )?,
+                .Launch { device, bundle_id } => print_farm_result(
+                    iosmux.farm.devicectl_launch_app(resolved_ssh, device, bundle_id)?,
+                    json_mode,
+                )?,
+            }
+        }
+        .Wda { endpoint, action: sub } => {
+            let client = iosmux.farm.WdaClient.from_endpoint(endpoint)?
+            match sub {
+                .Status => print_json_value(client.status()?)?,
+                .Tap { x, y } => print_json_value(client.tap(x, y)?)?,
+                .Home => print_json_value(client.home()?)?,
+                .Source => print_json_value(client.source_json()?)?,
+                .Screenshot { out } => {
+                    let bytes = client.screenshot_png(out)?
+                    if json_mode {
+                        let b = std.json.object()
+                        b.push("ok", std.json.Value.Bool { value: true })
+                        b.push("path", iosmux.core.json_str(out))
+                        b.push("bytes", std.json.Value.from_u64(bytes))
+                        print_json_value(b.finish())?
+                    } else {
+                        println_out("Saved WDA screenshot to $out ($bytes bytes)")?
+                    }
+                }
+            }
+        }
+        .GoIos { bin, action: sub } => match sub {
+            .List => print_farm_result(iosmux.farm.go_ios_list(bin)?, json_mode)?,
+            .Launch { bundle_id, udid } => print_farm_result(
+                iosmux.farm.go_ios_launch(bin, udid, bundle_id)?,
+                json_mode,
+            )?,
+            .Location { lat, lon, udid } => print_farm_result(
+                iosmux.farm.go_ios_set_location(bin, udid, lat, lon)?,
+                json_mode,
+            )?,
+            .TunnelCmd => {
+                let cmd = iosmux.farm.go_ios_tunnel_command(bin)
+                let cmd_str = std.text.join(cmd, " ")
+                if json_mode {
+                    let arr: Vec<std.json.Value> = []
+                    for c in cmd { arr.push(iosmux.core.json_str(c)) }
+                    let b = std.json.object()
+                    b.push("command", iosmux.core.json_arr(arr))
+                    b.push("shell", iosmux.core.json_str(cmd_str))
+                    print_json_value(b.finish())?
+                } else {
+                    println_out(cmd_str)?
+                }
+            }
+        },
+        .MaestroRunner {
+            flow,
+            udid,
+            platform,
+            launch_env,
+            bin,
+            host,
+        } => {
+            let resolved_ssh = resolve_ssh_target_alias(cfg, host)
+            let env_pairs = parse_launch_env_pairs(launch_env)?
+            let res = iosmux.farm.maestro_runner_exec_with_env(
+                resolved_ssh,
+                bin,
+                flow,
+                udid,
+                platform,
+                env_pairs,
+            )?
+            print_farm_result(res, json_mode)?
+        }
+        .Reloc {
+            action: reloc_act,
+            lat,
+            lon,
+            device,
+        } => {
+            let url = iosmux.farm.reloc_url_scheme(reloc_act, lat, lon)
+            if non_blank(device) is .Some(dev_id) {
+                let .Some(dcfg) = find_device_cfg(cfg, dev_id) else {
+                    fail iosmux.core.IosmuxError.DeviceNotFound { device: dev_id }
+                }
+                let drv = iosmux.cli.drivers.build_driver(dcfg, cfg)?
+                drv.open_url(url)?
+                if json_mode {
+                    let b = std.json.object()
+                    b.push("ok", std.json.Value.Bool { value: true })
+                    b.push("device", iosmux.core.json_str(dev_id))
+                    b.push("url", iosmux.core.json_str(url))
+                    b.push(
+                        "deprecation_warning",
+                        iosmux.core.json_str(iosmux.farm.RELOC_DEPRECATION_NOTICE),
+                    )
+                    print_json_value(b.finish())?
+                } else {
+                    std.sys.Stdio.eprintln("Warning: ${iosmux.farm.RELOC_DEPRECATION_NOTICE}")
+                    println_out("dispatched $url -> $dev_id")?
+                }
+            } else if json_mode {
+                let b = std.json.object()
+                b.push("url", iosmux.core.json_str(url))
+                b.push(
+                    "deprecation_warning",
+                    iosmux.core.json_str(iosmux.farm.RELOC_DEPRECATION_NOTICE),
+                )
+                b.push(
+                    "note",
+                    iosmux.core.json_str("Reloc is deprecated; prefer `iosmux farm gps --backend dvt` or `--backend geoport`. Pass --device <id> to dispatch via open_url."),
+                )
+                print_json_value(b.finish())?
+            } else {
+                std.sys.Stdio.eprintln("Warning: ${iosmux.farm.RELOC_DEPRECATION_NOTICE}")
+                println_out(url)?
+            }
+        }
+        .Idb { host, action: sub } => {
+            let resolved_ssh = resolve_ssh_target_alias(cfg, host)
+            match sub {
+                .List => print_farm_result(iosmux.farm.idb_list_targets(resolved_ssh)?, json_mode)?,
+                .Tap { udid, x, y } => print_farm_result(
+                    iosmux.farm.idb_tap(resolved_ssh, udid, x, y)?,
+                    json_mode,
+                )?,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. `iosmux proxy`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_proxy(
+    action: iosmux.cli.args.ProxyAction,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match action {
+        .Start {
+            lane,
+            port,
+            listen_host,
+            rules,
+            mock_url,
+            mock_status,
+            mock_body,
+            mock_delay_ms,
+            jitter_ms,
+            drop_probability,
+            reset_connection,
+            record,
+            hardump,
+            http3,
+            no_http3,
+        } => {
+            if drop_probability is .Some(prob) {
+                if !std.f64.is_finite(prob) || prob < 0.0f64 || prob > 1.0f64 {
+                    let ps: str = ""
+                    std.text.push_f64_shortest(mut ps, prob)
+                    fail iosmux.core.IosmuxError.Config {
+                        msg: "--drop-probability must be between 0.0 and 1.0 (got $ps)",
+                    }
+                }
+            }
+            let rule_list: Vec<iosmux.core.proxy.ProxyMockRule> = match non_blank(rules) {
+                .Some(path) => iosmux.core.proxy.load_mock_rules_file(path)?,
+                .None => [],
+            }
+            if non_blank(mock_url) is .Some(url_pat) {
+                rule_list.push(iosmux.core.proxy.ProxyMockRule {
+                    url_pattern: url_pat,
+                    method: .None,
+                    status: mock_status,
+                    headers: Map.new<str, str>(),
+                    body: mock_body.clone(),
+                    delay_ms: mock_delay_ms,
+                    jitter_ms,
+                    drop_probability,
+                    reset_connection,
+                })
+            }
+            let spec = iosmux.core.proxy.ProxyStartSpec {
+                lane: lane.clone(),
+                port,
+                listen_host: .Some(listen_host.clone()),
+                rules: rule_list,
+                record_flows_path: non_blank(record),
+                mitmdump_bin: .None,
+                hardump_path: non_blank(hardump),
+                http3: resolve_http3_flag(http3, no_http3),
+            }
+            let session = iosmux.core.proxy.start_proxy_sidecar(spec)?
+            if json_mode {
+                print_json(session)?
+            } else {
+                println_out(
+                    "Started proxy sidecar `${session.lane}` on ${session.host}:${session.port} (pid=${session.pid}, rules=${session.rules_count})",
+                )?
+            }
+        }
+        .Stop { lane } => {
+            let stopped = iosmux.core.proxy.stop_proxy_sidecar(lane)?
+            if json_mode {
+                let b = std.json.object()
+                b.push("lane", iosmux.core.json_str(lane))
+                b.push("stopped", std.json.Value.Bool { value: stopped })
+                print_json_value(b.finish())?
+            } else {
+                println_out("Stopped proxy sidecar `$lane` (was_running=$stopped)")?
+            }
+        }
+        .Status => {
+            let sessions = iosmux.core.proxy.list_proxy_sidecars()?
+            if json_mode {
+                print_json(sessions)?
+            } else if sessions.is_empty() {
+                println_out("No running proxy sidecars.")?
+            } else {
+                for s in sessions {
+                    println_out(
+                        "${s.lane}  ${s.host}:${s.port}  pid=${s.pid}  alive=${s.alive}  rules=${s.rules_count}",
+                    )?
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. `iosmux xtool`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_xtool(
+    bin: Option<str>,
+    cwd: Option<str>,
+    action: iosmux.cli.args.XtoolAction,
+    json_mode: bool,
+) needs { std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let args: Vec<str> = match action {
+        .Status => ["--version"],
+        .Raw { args: raw_args } => raw_args,
+    }
+    let out = iosmux.core.ecosystem.run_xtool(bin, args, cwd, .Some(300u64))?
+    if json_mode {
+        print_json(out)?
+    } else {
+        if !out.stdout.is_empty() {
+            write_stdout(out.stdout)?
+            if !out.stdout.ends_with("\n") {
+                write_stdout("\n")?
+            }
+        }
+        if !out.stderr.trim().is_empty() {
+            std.sys.Stdio.eprintln(out.stderr.trim())
+        }
+    }
+    if !out.ok {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: out.command,
+            stderr: if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "exit code ${out.exit_code}" },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. `iosmux ecosystem`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_ecosystem(
+    cfg: iosmux.core.IosmuxConfig,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } fails { iosmux.core.IosmuxError } {
+    let report = iosmux.core.ecosystem.probe_ecosystem_multi_host_parallel(cfg.hosts)
+    if json_mode {
+        print_json(report)?
+    } else {
+        println_out(
+            "iosmux ecosystem: ${report.installed_count}/${report.total} local, ${report.available_anywhere_count}/${report.total} available across hosts",
+        )?
+        for tool in report.tools {
+            let mark = if tool.available_anywhere() { "OK " } else { "MISS" }
+            let loc = match tool.resolved_path {
+                .Some(p) => p,
+                .None => if !tool.remote_paths.is_empty() {
+                    let hosts_hit: Vec<str> = []
+                    for k in tool.remote_paths.keys_view() {
+                        hosts_hit.push(k.clone())
+                    }
+                    let joined = std.text.join(hosts_hit, ",")
+                    "remote($joined)"
+                } else {
+                    tool.spec.install_hint.clone()
+                },
+            }
+            println_out("  [$mark] ${tool.spec.id} (${tool.spec.binary})  $loc")?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. `iosmux service`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_service(
+    cfg: iosmux.core.IosmuxConfig,
+    action: iosmux.cli.args.ServiceAction,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match action {
+        .Start {
+            backend,
+            id,
+            device,
+            port,
+            remote_port,
+            udid,
+            dir,
+            ssh,
+            no_tunnel,
+            log,
+            args,
+        } => {
+            let .Some(parsed_backend) = iosmux.core.sessions.ServiceBackend.parse_str(backend) else {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "unknown service backend `$backend` (use serve-sim|tapflow|peek|webkit|hub)",
+                }
+            }
+            let dcfg: Option<iosmux.core.DeviceConfig> = match non_blank(device) {
+                .Some(dev_id) => match find_device_cfg(cfg, dev_id) {
+                    .Some(d) => .Some(d),
+                    .None => fail iosmux.core.IosmuxError.DeviceNotFound { device: dev_id },
+                },
+                .None => .None,
+            }
+            let resolved_port: Option<u16> = match port {
+                .Some(p) => .Some(p),
+                .None => match dcfg { .Some(d) => d.stream_port, .None => .None },
+            }
+            let resolved_udid: Option<str> = match non_blank(udid) {
+                .Some(u) => .Some(u),
+                .None => match dcfg { .Some(d) => d.udid.clone(), .None => .None },
+            }
+            let resolved_ssh: Option<str> = match resolve_ssh_target_alias(cfg, ssh) {
+                .Some(s) => .Some(s),
+                .None => match dcfg {
+                    .Some(d) => match d.host {
+                        .Some(hname) => resolve_ssh_target_alias(cfg, .Some(hname)),
+                        .None => .None,
+                    },
+                    .None => .None,
+                },
+            }
+            let spec = iosmux.core.sessions.ServiceStartSpec {
+                backend: parsed_backend,
+                id: non_blank(id),
+                port: resolved_port,
+                remote_port,
+                udid: resolved_udid,
+                project_dir: non_blank(dir),
+                ssh_host: resolved_ssh,
+                extra_args: args.clone(),
+                log_path: non_blank(log),
+                no_tunnel,
+            }
+            let svc = iosmux.core.sessions.start_managed_service(.None, spec)?
+            if json_mode {
+                print_json(svc)?
+            } else {
+                let url_txt = svc.url ?? "(no url)"
+                println_out(
+                    "Started service `${svc.id}` (${svc.backend.as_str()}) pid=${svc.pid} url=$url_txt log=${svc.log_path}",
+                )?
+            }
+        }
+        .List { prune } => {
+            let svcs = iosmux.core.sessions.list_managed_services(.None, prune)?
+            if json_mode {
+                print_json(svcs)?
+            } else if svcs.is_empty() {
+                println_out("No managed services registered.")?
+            } else {
+                for s in svcs {
+                    let url_txt = s.url ?? "-"
+                    println_out(
+                        "${s.id}  backend=${s.backend.as_str()}  pid=${s.pid}  alive=${s.alive}  url=$url_txt",
+                    )?
+                }
+            }
+        }
+        .Stop { id } => {
+            let stopped = iosmux.core.sessions.stop_managed_service(.None, id)?
+            if json_mode {
+                let arr: Vec<std.json.Value> = []
+                for s in stopped { arr.push(iosmux.core.json_str(s)) }
+                let b = std.json.object()
+                b.push("ok", std.json.Value.Bool { value: true })
+                b.push("stopped", iosmux.core.json_arr(arr))
+                print_json_value(b.finish())?
+            } else {
+                let joined = std.text.join(stopped, ", ")
+                println_out("Stopped services: $joined")?
+            }
+        }
+        .Logs { id, tail } => {
+            let logs = iosmux.core.sessions.read_managed_service_logs(.None, id, tail)?
+            if json_mode {
+                let b = std.json.object()
+                b.push("id", iosmux.core.json_str(id))
+                b.push("logs", iosmux.core.json_str(logs))
+                print_json_value(b.finish())?
+            } else {
+                write_stdout(logs)?
+                if !logs.is_empty() && !logs.ends_with("\n") {
+                    write_stdout("\n")?
+                }
+            }
+        }
+        .Probe { id, path } => {
+            let body = iosmux.core.sessions.probe_managed_service(.None, id, non_blank(path))?
+            if json_mode {
+                let b = std.json.object()
+                b.push("id", iosmux.core.json_str(id))
+                b.push("ok", std.json.Value.Bool { value: true })
+                b.push("body", iosmux.core.json_str(body))
+                print_json_value(b.finish())?
+            } else {
+                println_out(body)?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. `iosmux dev`
+// ---------------------------------------------------------------------------
+
+priv fn cleanup_ephemeral_quiet(
+    ephemeral_ctx: Option<(iosmux.core.HostConfig, str, str)>,
+    keep_ephemeral: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    if keep_ephemeral {
+        return
+    }
+    if ephemeral_ctx is .Some(ctx) {
+        let pool = iosmux.driver.sim.ephemeral.EphemeralSimPool.default_store()
+        let owner = ctx.2.clone()
+        try {
+            let _ = pool.checkin(ctx.0, ctx.1, .Some(owner))?
+        } catch {
+            _ => {}
+        }
+    }
+}
+
+priv fn cleanup_dev_lease_quiet(
+    cfg: iosmux.core.IosmuxConfig,
+    lease_opt: Option<iosmux.core.lease.DeviceLease>,
+    keep_lease: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    if keep_lease {
+        return
+    }
+    if lease_opt is .Some(l) {
+        let mgr = iosmux.core.lease.LeaseManager.default_store()
+        try {
+            let _ = mgr.release_if_fencing_matches(l.device_id, l.owner, l.fencing_token)?
+        } catch {
+            _ => {}
+        }
+        notify_driver_lease_released(cfg, l.device_id, l.owner)
+    }
+}
+
+pub fn cmd_dev(
+    cfg: iosmux.core.IosmuxConfig,
+    phase_mgr: iosmux.core.phase_lock.HostPhaseManager,
+    args: iosmux.cli.args.DevArgs,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if non_blank(args.device) is .Some(_) {
+        if non_blank(args.ephemeral_host) is .Some(_) {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "`--device` and `--ephemeral-host` cannot be combined",
+            }
+        }
+    }
+    let started_ns = iosmux.sys.now_monotonic_ns()
+    let .Some(mode) = iosmux.core.devloop.DevLoopMode.parse_str(args.mode) else {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid dev mode `${args.mode}` (expected run|preview|plan)",
+        }
+    }
+    let target_kind = iosmux.core.devloop.classify_dev_target(args.target)
+    let notes: Vec<str> = []
+
+    let effective_cfg = cfg.clone()
+    let selected_device_override = non_blank(args.device)
+    let ephemeral_ctx: Option<(iosmux.core.HostConfig, str, str)> = .None
+    let has_preview = non_blank(args.preview) is .Some(_) || mode is .Preview
+
+    // Optional ephemeral simulator checkout on `--ephemeral-host`
+    if non_blank(args.ephemeral_host) is .Some(eph_host) {
+        if mode is .Run {
+            let .Some(hcfg_copy) = effective_cfg.hosts.lookup(eph_host) else {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "ephemeral host `$eph_host` not found in `[hosts]`",
+                }
+            }
+            let tmpl = resolve_ephemeral_template_udid(
+                effective_cfg,
+                eph_host,
+                hcfg_copy,
+                args.ephemeral_template,
+            )?
+            let eph_owner = iosmux.core.lease.LeaseManager.default_owner("dev-ephemeral")
+            let max_clones = hcfg_copy.max_ephemeral_clones
+                ?? iosmux.driver.sim.ephemeral.DEFAULT_MAX_CLONES
+            let spec = iosmux.cli.drivers.build_dev_ephemeral_checkout_spec(
+                tmpl,
+                eph_owner,
+                max_clones,
+                args.keep_ephemeral,
+                has_preview,
+            )
+            let pool = iosmux.driver.sim.ephemeral.EphemeralSimPool.default_store()
+            let (rec, eph_dev) = pool.checkout(eph_host, hcfg_copy, spec)?
+            notes.push("checked out ephemeral simulator `${rec.name}` (${rec.clone_udid}) on `$eph_host`")
+            selected_device_override = .Some(eph_dev.id.clone())
+            effective_cfg.devices.push(eph_dev)
+            ephemeral_ctx = .Some((hcfg_copy, rec.clone_udid, eph_owner))
+        } else if mode is .Plan {
+            notes.push("plan mode: skipped ephemeral simulator checkout on `$eph_host`")
+        }
+    }
+
+    // Build drivers & route target
+    let drivers = try {
+        iosmux.cli.drivers.build_drivers(effective_cfg, false)?
+    } catch {
+        e => {
+            cleanup_ephemeral_quiet(ephemeral_ctx, args.keep_ephemeral)
+            fail e
+        }
+    }
+    let lease_mgr = iosmux.core.lease.LeaseManager.default_store()
+    let owner = iosmux.core.lease.LeaseManager.default_owner("iosmux-dev")
+
+    let chosen_dev_id: Option<str> = .None
+    let chosen_lane: Option<str> = .None
+    if selected_device_override is .Some(explicit_id) {
+        chosen_dev_id = .Some(explicit_id.clone())
+        chosen_lane = .Some("explicit")
+    } else if !drivers.is_empty() {
+        let req = iosmux.core.RouteRequest {
+            artifact: .Some(iosmux.core.AppArtifact.parse(args.target)),
+            form_factors: args.form_factors.clone(),
+            driver_override: [],
+            require_native_ax: false,
+        }
+        let router = iosmux.drivers.ops.TaskRouter.from_drivers(drivers)
+        let active_leases: Vec<iosmux.core.lease.DeviceLease> = try {
+            lease_mgr.list()?
+        } catch {
+            _ => []
+        }
+        let rleases = build_router_leases(active_leases)
+        let decision_opt: Option<iosmux.core.RouteDecision> = try {
+            .Some(router.route_with_leases(req, rleases, .Some(owner.clone()))?)
+        } catch {
+            e => {
+                cleanup_ephemeral_quiet(ephemeral_ctx, args.keep_ephemeral)
+                fail e
+            }
+        }
+        if decision_opt is .Some(dec) {
+            chosen_lane = .Some(dec.lane.clone())
+            if !dec.selected.is_empty() {
+                chosen_dev_id = .Some(dec.selected[0u64].device_id.clone())
+            }
+        }
+    }
+
+    // Resolve remote build options
+    let remote_build: Option<iosmux.core.devloop.RemoteBuildOptions> = try {
+        iosmux.core.devloop.resolve_remote_build_options(
+            effective_cfg,
+            args.build_host,
+            args.scheme,
+            args.configuration,
+            args.sdk,
+            args.destination,
+        )?
+    } catch {
+        e => {
+            cleanup_ephemeral_quiet(ephemeral_ctx, args.keep_ephemeral)
+            fail e
+        }
+    }
+
+    // Acquire device lease (only in run mode, unless --no-lease)
+    let acquired_lease: Option<iosmux.core.lease.DeviceLease> = .None
+    let hb_opt: Option<iosmux.core.lease.LeaseHeartbeatState> = .None
+    if (mode is .Run) && !args.no_lease && iosmux.core.lease.LeaseManager.auto_lease_enabled() {
+        if chosen_dev_id is .Some(dev_id) {
+            let lease_ttl = iosmux.core.lease.DEFAULT_AUTO_LEASE_TTL_SECS
+            let wait_s = args.wait_secs ?? 0u64
+            let lease_res: Result<iosmux.core.lease.DeviceLease, iosmux.core.IosmuxError> = try {
+                if wait_s > 0u64 {
+                    .Ok(lease_mgr.acquire_wait(dev_id, owner, lease_ttl, .Some("iosmux dev"), wait_s)?)
+                } else {
+                    .Ok(lease_mgr.acquire(dev_id, owner, lease_ttl, .Some("iosmux dev"))?)
+                }
+            } catch {
+                e => .Err(e)
+            }
+            match lease_res {
+                .Ok(l) => {
+                    notify_driver_lease_acquired(effective_cfg, l.device_id, l.owner, lease_ttl, "iosmux dev")
+                    let max_idle = dev_heartbeat_max_idle_secs(has_preview)
+                    hb_opt = .Some(iosmux.core.lease.LeaseHeartbeatState.start(
+                        l.device_id,
+                        l.owner,
+                        l.fencing_token,
+                        lease_ttl,
+                        max_idle,
+                    ))
+                    acquired_lease = .Some(l)
+                }
+                .Err(e) => {
+                    cleanup_ephemeral_quiet(ephemeral_ctx, args.keep_ephemeral)
+                    fail e
+                }
+            }
+        }
+    }
+
+    // Build / inspect stage (with Tier 0 simless v0.8.0 Kitless SwiftPM auto-init in preview mode)
+    let kitless_preview_notes: Vec<str> = []
+    let use_kitless_simless = (mode is .Preview)
+        && (target_kind is .SwiftPackageDir)
+        && is_kitless_swift_package(args.target)
+        && (iosmux.core.ecosystem.find_binary_in_path("simless") is .Some(_))
+
+    let build_out: Result<(Option<iosmux.core.devloop.DevBuildStage>, Option<iosmux.core.artifact.ArtifactPipelineReport>, Option<iosmux.core.AppArtifact>), iosmux.core.IosmuxError> = if use_kitless_simless {
+        try {
+            let simless_cfg = std.path.join(args.target, ".simless.json")
+            let t0 = iosmux.sys.now_monotonic_ns()
+            let cfg_stat: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.stat(simless_cfg)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            let cfg_is_file = match cfg_stat {
+                .Some(st) => st.kind is .File,
+                .None => false,
+            }
+            if cfg_is_file {
+                kitless_preview_notes.push(
+                    "Tier 0 simless v0.8.0 Kitless SwiftPM workspace already initialized (.simless.json present); run `iosmux preview simless --action run` to render.",
+                )
+                .Ok((
+                    .Some(iosmux.core.devloop.DevBuildStage {
+                        tool: "simless",
+                        ok: true,
+                        elapsed_ms: elapsed_ms_since(t0),
+                        produced_artifact: .None,
+                        summary: "Tier 0 Kitless SwiftPM ready via simless (.simless.json present)",
+                    }),
+                    .None,
+                    .None,
+                ))
+            } else {
+                let init_cmd = iosmux.core.ecosystem.build_simless_command("init", [])
+                let res = iosmux.core.ecosystem.run_command_vec(
+                    init_cmd,
+                    .Some(args.target.clone()),
+                    .None,
+                    60u64,
+                )?
+                let summary: str = if res.ok {
+                    kitless_preview_notes.push(
+                        "Tier 0 simless v0.8.0 Kitless auto-init completed (`simless init`); ready for `iosmux preview simless --action run`.",
+                    )
+                    "simless init succeeded for Kitless SwiftPM package"
+                } else {
+                    let err_tail = if res.stderr.trim().is_empty() {
+                        res.stdout.trim()
+                    } else {
+                        res.stderr.trim()
+                    }
+                    "simless init failed (exit ${res.exit_code}): $err_tail"
+                }
+                .Ok((
+                    .Some(iosmux.core.devloop.DevBuildStage {
+                        tool: "simless",
+                        ok: res.ok,
+                        elapsed_ms: elapsed_ms_since(t0),
+                        produced_artifact: .None,
+                        summary,
+                    }),
+                    .None,
+                    .None,
+                ))
+            }
+        } catch {
+            e => .Err(e)
+        }
+    } else {
+        try {
+            .Ok(iosmux.core.devloop.run_dev_build_stage_with_options(
+                args.target,
+                target_kind,
+                mode,
+                remote_build,
+                .Some(phase_mgr.clone()),
+            )?)
+        } catch {
+            e => .Err(e)
+        }
+    }
+    let (build_stage, artifact_report, produced_artifact) = match build_out {
+        .Ok(triple) => triple,
+        .Err(e) => {
+            cleanup_dev_lease_quiet(effective_cfg, acquired_lease, false)
+            cleanup_ephemeral_quiet(ephemeral_ctx, args.keep_ephemeral)
+            fail e
+        }
+    }
+    let build_ok: bool = match build_stage {
+        .Some(bs) => bs.ok,
+        .None => true,
+    }
+
+    if hb_opt is .Some(hb0) {
+        let hb = hb0.clone()
+        hb.pulse()
+        let _ = hb.tick_if_due(lease_mgr)
+        hb_opt = .Some(hb)
+    }
+
+    let preview_backend_opt: Option<iosmux.core.sessions.ServiceBackend> = match non_blank(args.preview) {
+        .Some(prev_name) => match iosmux.core.sessions.ServiceBackend.parse_str(prev_name) {
+            .Some(sb) => .Some(sb),
+            .None => {
+                if hb_opt is .Some(hb0) {
+                    let hb = hb0.clone()
+                    hb.stop()
+                    hb_opt = .Some(hb)
+                }
+                cleanup_dev_lease_quiet(effective_cfg, acquired_lease, false)
+                cleanup_ephemeral_quiet(ephemeral_ctx, args.keep_ephemeral)
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "unknown --preview backend `$prev_name` (use serve-sim|tapflow|peek|webkit|x86sim-hub)",
+                }
+            }
+        },
+        .None => .None,
+    }
+
+    // Plan / Preview / failed-build modes return early before device deploy
+    if (mode is .Plan) || (mode is .Preview) || !build_ok {
+        if hb_opt is .Some(hb0) {
+            let hb = hb0.clone()
+            hb.stop()
+            hb_opt = .Some(hb)
+        }
+        cleanup_dev_lease_quiet(effective_cfg, acquired_lease, false)
+        cleanup_ephemeral_quiet(ephemeral_ctx, args.keep_ephemeral)
+
+        let preview_notes: Vec<str> = []
+        let early_preview_svc: Option<iosmux.core.sessions.ManagedService> = if mode is .Preview {
+            match preview_backend_opt {
+                .Some(sb) => {
+                    let svc_spec = iosmux.core.sessions.ServiceStartSpec {
+                        backend: sb,
+                        id: .None,
+                        port: .None,
+                        remote_port: .None,
+                        udid: .None,
+                        project_dir: .Some(args.target.clone()),
+                        ssh_host: .None,
+                        extra_args: [],
+                        log_path: .None,
+                        no_tunnel: false,
+                    }
+                    try {
+                        .Some(iosmux.core.sessions.start_managed_service(.None, svc_spec)?)
+                    } catch {
+                        e => {
+                            preview_notes.push("preview service `${sb.as_str()}` failed: ${e.to_string()}")
+                            .None
+                        }
+                    }
+                }
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+
+        if !build_ok {
+            notes.push("build stage failed before device deploy")
+        } else {
+            let mode_name: str = match mode {
+                .Run => "Run",
+                .Preview => "Preview",
+                .Plan => "Plan",
+            }
+            notes.push("completed in `$mode_name` mode")
+        }
+        for kn in kitless_preview_notes {
+            notes.push(kn.clone())
+        }
+        for pn in preview_notes {
+            notes.push(pn.clone())
+        }
+
+        let rep = iosmux.core.devloop.DevLoopReport {
+            ok: build_ok,
+            mode,
+            target: args.target.clone(),
+            target_kind,
+            device_id: chosen_dev_id,
+            lane: chosen_lane,
+            lease: .None,
+            build_stage,
+            artifact_report,
+            bundle_id: .None,
+            ax_compact: .None,
+            preview_service: early_preview_svc,
+            elapsed_ms: elapsed_ms_since(started_ns),
+            notes,
+        }
+        if json_mode {
+            print_json(rep)?
+        } else {
+            let mode_tag: str = match mode {
+                .Plan => "PLAN",
+                .Preview => "PREVIEW",
+                .Run => if build_ok { "OK" } else { "FAIL" },
+            }
+            let dev_txt = rep.device_id ?? "(none)"
+            let lane_txt = rep.lane ?? "-"
+            println_out(
+                "iosmux dev [$mode_tag] target=${rep.target} device=$dev_txt lane=$lane_txt ok=${rep.ok} (${rep.elapsed_ms}ms)",
+            )?
+            if rep.build_stage is .Some(bs) {
+                println_out("  build (${bs.tool}): ok=${bs.ok} (${bs.elapsed_ms}ms) -> ${bs.summary}")?
+            }
+            if rep.preview_service is .Some(ps) {
+                let url_txt = ps.url ?? "-"
+                println_out("  preview: ${ps.id} (${ps.backend.as_str()}) url=$url_txt")?
+            }
+            for n in rep.notes {
+                println_out("  note: $n")?
+            }
+        }
+        if !build_ok {
+            std.sys.Process.exit(1u8)
+        }
+        return
+    }
+
+    // Run / Preview mode: prepare, install, open, snapshot_ax, optional preview service
+    let bundle_id: Option<str> = .None
+    let ax_compact: Option<str> = .None
+    let preview_svc: Option<iosmux.core.sessions.ManagedService> = .None
+    let dev_err: Option<iosmux.core.IosmuxError> = .None
+
+    if chosen_dev_id is .Some(dev_id) {
+        let dcfg_opt = find_device_cfg(effective_cfg, dev_id)
+        match dcfg_opt {
+            .None => {
+                dev_err = .Some(iosmux.core.IosmuxError.DeviceNotFound { device: dev_id.clone() })
+            }
+            .Some(dcfg) => {
+                let drv_res: Result<iosmux.drivers.Driver, iosmux.core.IosmuxError> = try {
+                    .Ok(iosmux.cli.drivers.build_driver(dcfg, effective_cfg)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match drv_res {
+                    .Err(e) => {
+                        dev_err = .Some(e)
+                    }
+                    .Ok(drv) => {
+                        let run_err: Option<iosmux.core.IosmuxError> = try {
+                            drv.prepare()?
+                            if hb_opt is .Some(hb0) {
+                                let hb = hb0.clone()
+                                hb.pulse()
+                                let _ = hb.tick_if_due(lease_mgr)
+                                hb_opt = .Some(hb)
+                            }
+                            let artifact_to_install = match produced_artifact {
+                                .Some(a) => a,
+                                .None => iosmux.core.AppArtifact.parse(args.target),
+                            }
+                            match artifact_to_install {
+                                .BundleId { id: bid } => {
+                                    drv.open(bid)?
+                                    bundle_id = .Some(bid)
+                                }
+                                other => {
+                                    let installed_bid = drv.install(other)?
+                                    if !installed_bid.trim().is_empty() {
+                                        drv.open(installed_bid)?
+                                        bundle_id = .Some(installed_bid)
+                                    }
+                                }
+                            }
+                            if hb_opt is .Some(hb0) {
+                                let hb = hb0.clone()
+                                hb.pulse()
+                                let _ = hb.tick_if_due(lease_mgr)
+                                hb_opt = .Some(hb)
+                            }
+                            let snap_opt: Option<iosmux.core.AxSnapshot> = try {
+                                .Some(drv.snapshot_ax()?)
+                            } catch {
+                                _ => .None
+                            }
+                            if snap_opt is .Some(snap) {
+                                ax_compact = .Some(snap.to_compact_text(true, .Some(40u64)))
+                            }
+                            if has_preview {
+                                let backend_str = non_blank(args.preview) ?? "serve-sim"
+                                if iosmux.core.sessions.ServiceBackend.parse_str(backend_str) is .Some(sb) {
+                                    let ssh_host: Option<str> = match dcfg.host {
+                                        .Some(hn) => resolve_ssh_target_alias(effective_cfg, .Some(hn)),
+                                        .None => .None,
+                                    }
+                                    let svc_spec = iosmux.core.sessions.ServiceStartSpec {
+                                        backend: sb,
+                                        id: .Some("dev-$dev_id"),
+                                        port: dcfg.stream_port,
+                                        remote_port: .None,
+                                        udid: dcfg.udid.clone(),
+                                        project_dir: .None,
+                                        ssh_host,
+                                        extra_args: [],
+                                        log_path: .None,
+                                        no_tunnel: false,
+                                    }
+                                    let svc = iosmux.core.sessions.start_managed_service(.None, svc_spec)?
+                                    preview_svc = .Some(svc)
+                                } else {
+                                    notes.push("unknown preview backend `$backend_str`; skipped preview startup")
+                                }
+                            }
+                            .None
+                        } catch {
+                            e => .Some(e)
+                        }
+                        dev_err = run_err
+                    }
+                }
+            }
+        }
+    }
+
+    if hb_opt is .Some(hb0) {
+        let hb = hb0.clone()
+        hb.stop()
+        hb_opt = .Some(hb)
+    }
+
+    let keep_lease_after = preview_svc is .Some(_) && dev_err is .None
+    cleanup_dev_lease_quiet(effective_cfg, acquired_lease, keep_lease_after)
+    cleanup_ephemeral_quiet(ephemeral_ctx, args.keep_ephemeral || keep_lease_after)
+
+    if dev_err is .Some(e) {
+        fail e
+    }
+
+    let rep = iosmux.core.devloop.DevLoopReport {
+        ok: true,
+        mode,
+        target: args.target.clone(),
+        target_kind,
+        device_id: chosen_dev_id,
+        lane: chosen_lane,
+        lease: if keep_lease_after { acquired_lease } else { .None },
+        build_stage,
+        artifact_report,
+        bundle_id,
+        ax_compact,
+        preview_service: preview_svc,
+        elapsed_ms: elapsed_ms_since(started_ns),
+        notes,
+    }
+    if json_mode {
+        print_json(rep)?
+    } else {
+        let dev_txt = rep.device_id ?? "(none)"
+        let bid_txt = rep.bundle_id ?? "(none)"
+        println_out(
+            "iosmux dev [OK] target=${rep.target} device=$dev_txt bundle=$bid_txt (${rep.elapsed_ms}ms)",
+        )?
+        if rep.build_stage is .Some(bs) {
+            println_out("  build (${bs.tool}): ${bs.summary} (${bs.elapsed_ms}ms)")?
+        }
+        if rep.preview_service is .Some(ps) {
+            let url_txt = ps.url ?? "-"
+            println_out("  preview: ${ps.id} (${ps.backend.as_str()}) url=$url_txt")?
+        }
+        for n in rep.notes {
+            println_out("  note: $n")?
+        }
+        if rep.ax_compact is .Some(ax) {
+            if !ax.trim().is_empty() {
+                println_out("  ax:\n$ax")?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. `iosmux ship`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_ship(
+    cfg: iosmux.core.IosmuxConfig,
+    phase_mgr: iosmux.core.phase_lock.HostPhaseManager,
+    args: iosmux.cli.args.ShipArgs,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if args.usb && args.testflight {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "pass at most one of `--usb` or `--testflight` to `iosmux ship`",
+        }
+    }
+    let .Some(lock_phase) = iosmux.core.ship.ShipLockPhase.parse_str(args.lock_phase) else {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "invalid `--lock-phase` `${args.lock_phase}` (expected auto|build|upload|none)",
+        }
+    }
+
+    let resolved_host_name: Option<str> = non_blank(args.host)
+    let resolved_host_cfg: Option<iosmux.core.HostConfig> = match resolved_host_name {
+        .Some(hn) => match cfg.hosts.lookup(hn) {
+            .Some(hc) => .Some(hc),
+            .None => if hn == "local" {
+                .Some(iosmux.core.HostConfig.default())
+            } else {
+                fail iosmux.core.IosmuxError.Config {
+                    msg: "ship host `$hn` not found in `[hosts]`",
+                }
+            },
+        },
+        .None => .None,
+    }
+
+    let resolved_ssh: Option<str> = match non_blank(args.ssh) {
+        .Some(s) => .Some(s),
+        .None => match resolved_host_cfg {
+            .Some(hc) if hc.transport is .Ssh => hc.ssh_target.clone(),
+            _ => .None,
+        },
+    }
+
+    let resolved_usb_udid: Option<str> = match non_blank(args.usb_udid) {
+        .Some(u) => .Some(u),
+        .None => match non_blank(args.device) {
+            .Some(did) => match find_device_cfg(cfg, did) {
+                .Some(d) => d.udid.clone(),
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+
+    let destination = if args.testflight {
+        iosmux.core.ship.ShipDestination.TestFlight {
+            ssh_host: resolved_ssh,
+            api_key_id: non_blank(args.api_key),
+            api_issuer: non_blank(args.api_issuer),
+        }
+    } else if args.usb || resolved_usb_udid is .Some(_) || non_blank(args.device) is .Some(_) {
+        iosmux.core.ship.ShipDestination.Usb {
+            udid: resolved_usb_udid,
+        }
+    } else {
+        iosmux.core.ship.ShipDestination.LocalIpa
+    }
+
+    let opts = iosmux.core.ship.ShipOptions {
+        input: args.artifact.clone(),
+        output_ipa: non_blank(args.out),
+        p12_path: non_blank(args.p12),
+        p12_password_env: non_blank(args.p12_password_env),
+        mobileprovision_path: non_blank(args.profile),
+        bundle_id_override: non_blank(args.bundle_id),
+        codesign_identity: non_blank(args.codesign_identity),
+        destination,
+        execute: args.execute,
+        lock_phase,
+        host_name: resolved_host_name,
+        host_config: resolved_host_cfg,
+        phase_manager: .Some(phase_mgr.clone()),
+        lock_timeout_secs: args.lock_timeout_secs,
+        device_id: non_blank(args.device),
+        lease_owner: .Some(iosmux.core.lease.LeaseManager.default_owner("iosmux-ship")),
+        enforce_device_lease: true,
+        lease_fencing_token: .None,
+    }
+
+    let rep = iosmux.core.ship.run_ship_pipeline(opts)?
+    if json_mode {
+        print_json(rep)?
+    } else {
+        let mode_lbl = if rep.dry_run { "DRY-RUN" } else { "EXECUTE" }
+        let final_txt = rep.final_artifact ?? "(none)"
+        println_out("iosmux ship [$mode_lbl] input=${rep.input} final=$final_txt ok=${rep.ok}")?
+        if rep.host_lock is .Some(lk) {
+            println_out("  lock  : host=${lk.host} phase=${lk.phase} acquired=${lk.acquired}")?
+        }
+        for st in rep.stages {
+            let tag = if st.ok {
+                if st.executed { "DONE" } else { "PLAN" }
+            } else {
+                "FAIL"
+            }
+            println_out("  [$tag] ${st.stage}  ${st.detail}")?
+            if st.command is .Some(c) {
+                println_out("       cmd: $c")?
+            }
+        }
+        for ns in rep.next_steps {
+            println_out("  next: $ns")?
+        }
+    }
+    if !rep.ok {
+        fail iosmux.core.IosmuxError.CommandFailed {
+            cmd: "iosmux ship",
+            stderr: "iosmux ship reported one or more failing stages",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17. `iosmux ui`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_ui(
+    cfg: iosmux.core.IosmuxConfig,
+    bind: str,
+    port: u16,
+    bearer_token_env: Option<str>,
+    allow_insecure_remote: bool,
+    allowed_hosts: Vec<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } fails { iosmux.core.IosmuxError } {
+    let merged_hosts = allowed_hosts.clone()
+    if std.sys.Env.var("IOSMUX_UI_ALLOWED_HOSTS") is .Some(env_hosts) {
+        for part in env_hosts.split(",") {
+            let t = part.trim()
+            if !t.is_empty() {
+                merged_hosts.push(t)
+            }
+        }
+    }
+    let bearer_token: Option<str> = match non_blank(bearer_token_env) {
+        .Some(env_name) => .Some(resolve_bearer_token_from_env(env_name)?),
+        .None => .None,
+    }
+    let opts = iosmux.cli.ui_assets.UiServerOptions {
+        allow_insecure_remote,
+        bearer_token,
+        allowed_hosts: merged_hosts,
+    }
+    iosmux.cli.ui.serve_mission_control_ui(bind, port, cfg, opts)?
+}
+
+// ---------------------------------------------------------------------------
+// 18. `iosmux mcp`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_mcp(
+    cfg: iosmux.core.IosmuxConfig,
+    args: iosmux.cli.args.McpArgs,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } fails { iosmux.core.IosmuxError } {
+    let parsed_profile = iosmux.mcp.McpProfile.parse(args.profile)?
+    let drivers = iosmux.cli.drivers.build_drivers(cfg, false)?
+    let srv = iosmux.mcp.McpServer.new(cfg, drivers)
+    srv = srv.with_profile(parsed_profile)
+    if !args.tool_groups.is_empty() {
+        srv = srv.with_tool_groups(args.tool_groups)
+    }
+    srv = srv.with_record_path(args.record)
+    srv = srv.with_trajectory_dir(args.trajectory_dir)
+
+    if non_blank(args.http) is .Some(bind) {
+        let bearer_token: Option<str> = match non_blank(args.bearer_token_env) {
+            .Some(env_name) => .Some(resolve_bearer_token_from_env(env_name)?),
+            .None => .None,
+        }
+        let idle = if args.session_idle_timeout_secs < 1u64 {
+            1u64
+        } else {
+            args.session_idle_timeout_secs
+        }
+        let opts = iosmux.mcp.HttpMcpOptions {
+            bind,
+            bearer_token,
+            allow_insecure_remote: args.allow_insecure_remote,
+            session_idle_timeout_secs: idle,
+        }
+        iosmux.mcp.run_http_server(mut srv, opts)?
+    } else {
+        srv.run_stdio()?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 19. `iosmux serve` (persistent NDJSON daemon on stdin/stdout)
+// ---------------------------------------------------------------------------
+
+priv fn write_ndjson_line(val: std.json.Value) -> bool needs { std.sys.Stdio } fails { iosmux.core.IosmuxError } {
+    let line = "${val.encode()}\n"
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(line)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+            msg: "failed writing NDJSON response: $kind",
+        }
+    }
+}
+
+priv fn dispatch_serve_op(
+    mut drv: iosmux.drivers.Driver,
+    op: str,
+    req: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    if op == "ping" {
+        return iosmux.core.json_obj([
+            ("pong", std.json.Value.Bool { value: true }),
+            ("device_id", iosmux.core.json_str(drv.id())),
+        ])
+    }
+    if op == "health" {
+        return to_json_value(drv.health_check()?)
+    }
+    if op == "prepare" {
+        drv.prepare()?
+        return iosmux.core.json_obj([("prepared", std.json.Value.Bool { value: true })])
+    }
+    if op == "open" {
+        let .Some(bid) = iosmux.core.json_get_str(req, "bundle_id") else {
+            fail iosmux.core.IosmuxError.Config { msg: "`open` requires `bundle_id`" }
+        }
+        drv.open(bid)?
+        return iosmux.core.json_obj([("opened", iosmux.core.json_str(bid))])
+    }
+    if op == "terminate" {
+        let .Some(bid) = iosmux.core.json_get_str(req, "bundle_id") else {
+            fail iosmux.core.IosmuxError.Config { msg: "`terminate` requires `bundle_id`" }
+        }
+        drv.terminate(bid)?
+        return iosmux.core.json_obj([("terminated", iosmux.core.json_str(bid))])
+    }
+    if op == "ax" {
+        let interactive = iosmux.core.json_get_bool(req, "interactive") ?? false
+        let max_nodes = iosmux.core.json_get_u64(req, "limit")
+        let full = iosmux.core.json_get_bool(req, "full") ?? false
+        let snap = drv.snapshot_ax()?
+        if full {
+            return to_json_value(snap)
+        }
+        return iosmux.core.json_obj([
+            ("rev", iosmux.core.json_str(snap.rev)),
+            ("screen_identity", iosmux.core.json_str(snap.screen_identity)),
+            ("nodes", std.json.Value.from_u64(snap.nodes.len())),
+            ("compact", iosmux.core.json_str(snap.to_compact_text(interactive, max_nodes))),
+        ])
+    }
+    if op == "element_at" {
+        let .Some(xf) = iosmux.core.json_get_f64(req, "x") else {
+            fail iosmux.core.IosmuxError.Config { msg: "`element_at` requires `x`" }
+        }
+        let .Some(yf) = iosmux.core.json_get_f64(req, "y") else {
+            fail iosmux.core.IosmuxError.Config { msg: "`element_at` requires `y`" }
+        }
+        let snap = drv.snapshot_ax()?
+        let node_v = match snap.node_at_point(xf.to_f32(), yf.to_f32()) {
+            .Some(n) => to_json_value(n),
+            .None => std.json.Value.Null,
+        }
+        return iosmux.core.json_obj([("node", node_v)])
+    }
+    if op == "tap" {
+        let target: iosmux.core.TapTarget = if iosmux.core.json_get_str(req, "ref_id") is .Some(r) {
+            iosmux.core.TapTarget.Ref { ref_id: r }
+        } else if iosmux.core.json_get_str(req, "text") is .Some(t) {
+            iosmux.core.TapTarget.Text { query: t }
+        } else {
+            let .Some(xf) = iosmux.core.json_get_f64(req, "x") else {
+                fail iosmux.core.IosmuxError.Config { msg: "missing tap target (`ref_id`, `text`, or `x`/`y`)" }
+            }
+            let .Some(yf) = iosmux.core.json_get_f64(req, "y") else {
+                fail iosmux.core.IosmuxError.Config { msg: "missing `y` for point tap" }
+            }
+            iosmux.core.TapTarget.Point { x: xf.to_f32(), y: yf.to_f32() }
+        }
+        drv.tap_target(target)?
+        return iosmux.core.json_obj([("tapped", to_json_value(target))])
+    }
+    if op == "type" {
+        let .Some(txt) = iosmux.core.json_get_str(req, "text") else {
+            fail iosmux.core.IosmuxError.Config { msg: "`type` requires `text`" }
+        }
+        let secret = iosmux.core.json_get_bool(req, "secret") ?? false
+        drv.type_text(txt, secret)?
+        return iosmux.core.json_obj([
+            ("chars", std.json.Value.from_u64(txt.len())),
+            ("secret", std.json.Value.Bool { value: secret }),
+        ])
+    }
+    if op == "key" {
+        let .Some(k) = iosmux.core.json_get_str(req, "key") else {
+            fail iosmux.core.IosmuxError.Config { msg: "`key` requires `key`" }
+        }
+        drv.press_key(iosmux.core.KeyAction.parse(k))?
+        return iosmux.core.json_obj([("key", iosmux.core.json_str(k))])
+    }
+    if op == "key_combo" {
+        let keys: Vec<str> = []
+        if req.get_view("keys") is .Some(kv) {
+            match kv {
+                .List { items } => {
+                    for idx in 0u64..items.len() {
+                        match items[idx] {
+                            .Str { value } => keys.push(value.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if keys.is_empty() {
+            if iosmux.core.json_get_str(req, "combo") is .Some(combo) {
+                for p in combo.split("+") {
+                    let t = p.trim()
+                    if !t.is_empty() { keys.push(t) }
+                }
+            }
+        }
+        if keys.is_empty() {
+            fail iosmux.core.IosmuxError.Config { msg: "`key_combo` requires `keys` array or `combo` string" }
+        }
+        drv.key_combo(keys)?
+        return iosmux.core.json_obj([("ok", std.json.Value.Bool { value: true })])
+    }
+    if op == "scroll" {
+        let dir_s = iosmux.core.json_get_str(req, "direction") ?? "down"
+        let .Some(dir) = iosmux.core.ScrollDir.parse_str(dir_s) else {
+            fail iosmux.core.IosmuxError.Config { msg: "invalid scroll direction `$dir_s`" }
+        }
+        let ratio = match iosmux.core.json_get_f64(req, "ratio") {
+            .Some(v) => v.to_f32(),
+            .None => 0.45f32,
+        }
+        drv.scroll(dir, ratio)?
+        return iosmux.core.json_obj([("scrolled", iosmux.core.json_str(dir.as_str()))])
+    }
+    if op == "edge_swipe" {
+        let edge_s = iosmux.core.json_get_str(req, "edge") ?? ""
+        let .Some(edge) = iosmux.core.EdgeSwipeKind.parse_str(edge_s) else {
+            fail iosmux.core.IosmuxError.Config { msg: "invalid edge_swipe edge `$edge_s`" }
+        }
+        drv.edge_swipe(edge)?
+        return iosmux.core.json_obj([("edge", iosmux.core.json_str(edge.as_str()))])
+    }
+    if op == "screenshot" {
+        let out_path = iosmux.core.json_get_str(req, "out") ?? "/tmp/iosmux-serve.png"
+        let meta = drv.screenshot(out_path)?
+        return to_json_value(meta)
+    }
+    if op == "wait_still" {
+        let secs = match iosmux.core.json_get_u64(req, "timeout_secs") {
+            .Some(v) => v.to_u32(),
+            .None => 5u32,
+        }
+        let res = drv.wait_still(secs)?
+        return to_json_value(res)
+    }
+    if op == "appearance" {
+        let mode_s = iosmux.core.json_get_str(req, "mode") ?? ""
+        let .Some(mode) = iosmux.core.Appearance.parse_str(mode_s) else {
+            fail iosmux.core.IosmuxError.Config { msg: "invalid appearance `$mode_s` (expected light|dark)" }
+        }
+        drv.set_appearance(mode)?
+        return iosmux.core.json_obj([("appearance", iosmux.core.json_str(mode.as_str()))])
+    }
+    if op == "condition" {
+        let cond_s = iosmux.core.json_get_str(req, "condition") ?? ""
+        let .Some(cond) = iosmux.core.DeviceCondition.parse_str(cond_s) else {
+            fail iosmux.core.IosmuxError.Config { msg: "invalid condition `$cond_s`" }
+        }
+        drv.set_condition(cond)?
+        return iosmux.core.json_obj([("condition", iosmux.core.json_str(cond.as_str()))])
+    }
+    if op == "defaults_read" {
+        let .Some(bid) = iosmux.core.json_get_str(req, "bundle_id") else {
+            fail iosmux.core.IosmuxError.Config { msg: "`defaults_read` requires `bundle_id`" }
+        }
+        let key = iosmux.core.json_get_str(req, "key")
+        return drv.defaults_read(bid, key)?
+    }
+    if op == "audit" {
+        let dyn = iosmux.core.json_get_bool(req, "dynamic_type") ?? false
+        let rep = drv.ax_audit(dyn)?
+        return to_json_value(rep)
+    }
+    if op == "park" {
+        drv.park()?
+        return iosmux.core.json_obj([("parked", std.json.Value.Bool { value: true })])
+    }
+    fail iosmux.core.IosmuxError.Unsupported {
+        driver: drv.id(),
+        op: "serve:$op",
+    }
+}
+
+pub fn cmd_serve(
+    cfg: iosmux.core.IosmuxConfig,
+    device_id: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let .Some(dev) = find_device_cfg(cfg, device_id) else {
+        fail iosmux.core.IosmuxError.DeviceNotFound { device: device_id.clone() }
+    }
+    let drv = iosmux.cli.drivers.build_driver(dev, cfg)?
+
+    let ready_msg = iosmux.core.json_obj([
+        ("ready", std.json.Value.Bool { value: true }),
+        ("device_id", iosmux.core.json_str(device_id)),
+        ("driver", iosmux.core.json_str(dev.driver)),
+        ("kind", iosmux.core.json_str(dev.kind.as_str())),
+    ])
+    if !write_ndjson_line(ready_msg)? {
+        return
+    }
+
+    let reader = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: SERVE_MAX_LINE_BYTES })
+    while true {
+        let line_opt: Option<str> = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+                msg: "stdin read error in serve daemon: $kind",
+            },
+            std.Malformed { .. } => {
+                let err_val = iosmux.core.json_obj([
+                    ("ok", std.json.Value.Bool { value: false }),
+                    ("error", iosmux.core.json_str("invalid UTF-8 input line")),
+                ])
+                if !write_ndjson_line(err_val)? { break }
+                continue
+            },
+            std.io.TooLong { .. } => {
+                let err_val = iosmux.core.json_obj([
+                    ("ok", std.json.Value.Bool { value: false }),
+                    ("error", iosmux.core.json_str("input line exceeds max size")),
+                ])
+                if !write_ndjson_line(err_val)? { break }
+                continue
+            },
+        }
+        let .Some(raw_line) = line_opt else {
+            break
+        }
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let .Some(req) = iosmux.core.json_parse_opt(trimmed) else {
+            let err_val = iosmux.core.json_obj([
+                ("ok", std.json.Value.Bool { value: false }),
+                ("error", iosmux.core.json_str("invalid JSON request")),
+            ])
+            if !write_ndjson_line(err_val)? { break }
+            continue
+        }
+        let req_id: std.json.Value = match req {
+            .Object { keys, values } => {
+                let found: std.json.Value = std.json.Value.Null
+                for i in 0u64..keys.len() {
+                    if keys[i] == "id" {
+                        found = values[i].clone()
+                        break
+                    }
+                }
+                found
+            }
+            _ => std.json.Value.Null,
+        }
+        let op = iosmux.core.json_get_str(req, "op") ?? ""
+        if op == "quit" || op == "exit" {
+            let bye = iosmux.core.json_obj([
+                ("id", req_id),
+                ("ok", std.json.Value.Bool { value: true }),
+                ("result", iosmux.core.json_obj([("bye", std.json.Value.Bool { value: true })])),
+            ])
+            let _ = write_ndjson_line(bye)?
+            break
+        }
+
+        let op_res: Result<std.json.Value, str> = try {
+            .Ok(dispatch_serve_op(mut drv, op, req)?)
+        } catch {
+            e => .Err(e.to_string())
+        }
+        let resp = match op_res {
+            .Ok(result_val) => iosmux.core.json_obj([
+                ("id", req_id),
+                ("ok", std.json.Value.Bool { value: true }),
+                ("result", result_val),
+            ]),
+            .Err(err_msg) => iosmux.core.json_obj([
+                ("id", req_id),
+                ("ok", std.json.Value.Bool { value: false }),
+                ("error", iosmux.core.json_str(err_msg)),
+            ]),
+        }
+        if !write_ndjson_line(resp)? {
+            break
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests ported from `crates/iosmux-cli/src/cmd_ops.rs`
+// ---------------------------------------------------------------------------
+
+test "parses launch env pairs and rejects malformed entries" {
+    let parsed = parse_launch_env_pairs(["API_ENV=staging", "TOKEN=a=b=c"])?
+    assert(parsed.len() == 2u64)
+    assert(parsed[0u64].0 == "API_ENV" && parsed[0u64].1 == "staging")
+    assert(parsed[1u64].0 == "TOKEN" && parsed[1u64].1 == "a=b=c")
+
+    let bad_no_eq: bool = try {
+        let _ = parse_launch_env_pairs(["NO_EQUALS"])?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_no_eq)
+
+    let bad_empty_key: bool = try {
+        let _ = parse_launch_env_pairs(["=empty-key"])?
+        false
+    } catch {
+        _ => true
+    }
+    assert(bad_empty_key)
+}
+
+test "detects kitless swift package without xcode project" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("iosmux-kitless-test")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let kitless = tmp.join("pkg-only")?
+        std.sys.Fs.make_dir_all(kitless)?
+        std.sys.Fs.write(
+            std.path.join(kitless, "Package.swift"),
+            str_to_vec_u8("// swift-tools-version: 6.0\n"),
+        )?
+        assert(is_kitless_swift_package(kitless))
+
+        let with_xcodeproj = tmp.join("pkg-with-xcode")?
+        std.sys.Fs.make_dir_all(std.path.join(with_xcodeproj, "App.xcodeproj"))?
+        std.sys.Fs.write(
+            std.path.join(with_xcodeproj, "Package.swift"),
+            str_to_vec_u8("// swift-tools-version: 6.0\n"),
+        )?
+        assert(!is_kitless_swift_package(with_xcodeproj))
+    }
+}
+
+test "resolves proxy http3 tri state" {
+    assert(resolve_http3_flag(false, false) == .None)
+    assert(resolve_http3_flag(true, false) == .Some(true))
+    assert(resolve_http3_flag(false, true) == .Some(false))
+}

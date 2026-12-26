@@ -1,0 +1,1040 @@
+/// `x86sim` CLI command validation, output parsers, plist/app extraction, and file confinement.
+namespace iosmux.driver.x86sim.commands
+
+/// Runtime mode reported via the optional `"kind"` field of `x86sim device list --json`
+/// (`"kind": "retail"` introduced in `x86sim v0.20.0` `#866` for source-built retail iOS/macOS images).
+@derive(std.Eq)
+pub enum X86SimDeviceMode {
+    /// Standard simulator image with full `simctl`/AX IPC support.
+    Simulator,
+    /// Source-built retail iOS/macOS firmware (`x86sim v0.20.0` `#866`); lacks `simctl`/AX IPC.
+    Retail,
+    /// Unrecognized future `"kind"` value preserved verbatim.
+    Other { value: str },
+}
+
+/// Typed entry parsed from `x86sim device list --json`.
+@derive(std.Eq)
+pub struct X86SimListedDevice {
+    pub name: str,
+    pub kind: Option<str> = .None,
+    pub mode: X86SimDeviceMode,
+    pub os: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub state: Option<str> = .None,
+    /// Mapped `iosmux` simulator `DeviceKind`, or `.None` when the device is a retail image
+    /// lacking `simctl`/AX simulator support.
+    pub device_kind: Option<iosmux.core.DeviceKind> = .None,
+    pub supports_simctl_and_ax: bool,
+}
+
+/// Typed result parsed from `x86sim record` / `x86sim io recordVideo` output, safely accepting
+/// optional VFR `frames` / `lost_frames` counters added in `x86sim v0.20.1+` (`#911`).
+@derive(std.Eq)
+pub struct X86SimRecordResult {
+    pub ok: bool,
+    pub path: Option<str> = .None,
+    pub duration_ms: Option<u64> = .None,
+    pub frames: Option<u64> = .None,
+    pub lost_frames: Option<u64> = .None,
+    pub raw: std.json.Value,
+}
+
+/// Parse the optional `"kind"` field from `x86sim device list --json`.
+pub fn parse_x86sim_device_mode(kind: Option<str>) -> X86SimDeviceMode {
+    let .Some(raw) = kind else { return .Simulator }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Simulator
+    }
+    if iosmux.core.eq_ignore_ascii_case(trimmed, "simulator")
+        || iosmux.core.eq_ignore_ascii_case(trimmed, "sim")
+    {
+        return .Simulator
+    }
+    if iosmux.core.eq_ignore_ascii_case(trimmed, "retail") {
+        return .Retail
+    }
+    .Other { value: trimmed }
+}
+
+/// Returns `true` when an optional `x86sim` `"kind"` field denotes a retail iOS/macOS device (`#866`).
+pub fn is_x86sim_retail_kind(kind: Option<str>) -> bool {
+    parse_x86sim_device_mode(kind) is .Retail
+}
+
+/// Returns `true` when a JSON device/phone entry from `x86sim` reports `"kind": "retail"`.
+pub fn is_x86sim_retail_entry(entry: std.json.Value) -> bool {
+    is_x86sim_retail_kind(iosmux.core.json_get_str(entry, "kind"))
+}
+
+/// Infer the specific `DeviceKind` for an `x86sim` simulator from its OS/model strings.
+pub fn classify_x86sim_device_kind(os_or_platform: str, model: str) -> iosmux.core.DeviceKind {
+    let os_l = iosmux.core.ascii_lower(os_or_platform)
+    let model_l = iosmux.core.ascii_lower(model)
+    if os_l.contains("watch") || model_l.contains("watch") {
+        .X86SimWatch
+    } else if os_l.contains("vision") || os_l.contains("xros") || model_l.contains("vision") {
+        .X86SimVision
+    } else if os_l.contains("tvos") || model_l.contains("apple tv") {
+        .X86SimTv
+    } else if model_l.contains("duo") || model_l.contains("fold") {
+        .X86SimDuo
+    } else {
+        .X86Sim
+    }
+}
+
+/// Classify a device entry from `x86sim device list --json`, returning `.None` for retail
+/// iOS/macOS devices (`"kind": "retail"` in `x86sim v0.20.0` `#866`) so they are never
+/// silently misclassified as full-AX simulators lacking `simctl`/AX IPC.
+pub fn classify_x86sim_device_entry(
+    kind: Option<str>,
+    os_or_platform: str,
+    model: str,
+) -> Option<iosmux.core.DeviceKind> {
+    if is_x86sim_retail_kind(kind) {
+        return .None
+    }
+    let os_l = iosmux.core.ascii_lower(os_or_platform)
+    let model_l = iosmux.core.ascii_lower(model)
+    if os_l.contains("retail") || model_l.contains("retail") || os_l.contains("ikernel") {
+        return .None
+    }
+    .Some(classify_x86sim_device_kind(os_or_platform, model))
+}
+
+priv fn parse_x86sim_device_item(item: std.json.Value) -> Option<X86SimListedDevice> {
+    let name: str = match iosmux.core.json_get_str(item, "name") {
+        .Some(s) => s,
+        .None => match iosmux.core.json_get_str(item, "id") {
+            .Some(s) => s,
+            .None => return .None,
+        },
+    }
+    let kind: Option<str> = match iosmux.core.json_get_str(item, "kind") {
+        .Some(k) => {
+            let kt = k.trim()
+            if kt.is_empty() { .None } else { .Some(kt) }
+        }
+        .None => .None,
+    }
+    let mode = parse_x86sim_device_mode(kind)
+    let os: Option<str> = match iosmux.core.json_get_str(item, "os") {
+        .Some(s) => .Some(s),
+        .None => match iosmux.core.json_get_str(item, "runtime") {
+            .Some(s) => .Some(s),
+            .None => iosmux.core.json_get_str(item, "platform"),
+        },
+    }
+    let model: Option<str> = iosmux.core.json_get_str(item, "model")
+    let state: Option<str> = iosmux.core.json_get_str(item, "state")
+    let os_str: str = match os {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let model_str: str = match model {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let device_kind: Option<iosmux.core.DeviceKind> = classify_x86sim_device_entry(
+        kind,
+        os_str,
+        model_str,
+    )
+    let supports_simctl_and_ax = !(mode is .Retail) && device_kind.is_some()
+    .Some(X86SimListedDevice {
+        name,
+        kind,
+        mode,
+        os,
+        model,
+        state,
+        device_kind,
+        supports_simctl_and_ax,
+    })
+}
+
+priv fn parse_x86sim_device_array(arr: std.json.Value) -> Vec<X86SimListedDevice> {
+    let out: Vec<X86SimListedDevice> = []
+    if !arr.is_array() {
+        return out
+    }
+    for i in 0u64..arr.len() {
+        if arr.at_view(i) is .Some(item) {
+            if parse_x86sim_device_item(item) is .Some(dev) {
+                out.push(move dev)
+            }
+        }
+    }
+    out
+}
+
+/// Parse `x86sim device list --json` output into typed `X86SimListedDevice` entries,
+/// recognizing optional `"kind": "retail"` devices from `x86sim v0.20.0` (`#866`).
+pub fn parse_x86sim_device_list(val: std.json.Value) -> Vec<X86SimListedDevice> {
+    if val.is_array() {
+        return parse_x86sim_device_array(val)
+    }
+    if val.get_view("devices") is .Some(arr) && arr.is_array() {
+        return parse_x86sim_device_array(arr)
+    }
+    if val.get_view("phones") is .Some(arr) && arr.is_array() {
+        return parse_x86sim_device_array(arr)
+    }
+    []
+}
+
+priv fn annotate_device_item(item: std.json.Value) -> std.json.Value {
+    match item {
+        .Object { keys, values } => {
+            let kind_opt: Option<str> = iosmux.core.json_get_str(item, "kind")
+            let os_str: str = match iosmux.core.json_get_str(item, "os") {
+                .Some(s) => s,
+                .None => match iosmux.core.json_get_str(item, "runtime") {
+                    .Some(s) => s,
+                    .None => iosmux.core.json_get_str(item, "platform") ?? "",
+                },
+            }
+            let model_str: str = iosmux.core.json_get_str(item, "model") ?? ""
+
+            let is_retail = is_x86sim_retail_kind(kind_opt)
+            let classified: Option<iosmux.core.DeviceKind> = classify_x86sim_device_entry(
+                kind_opt,
+                os_str,
+                model_str,
+            )
+            let supports_sim = !is_retail && classified.is_some()
+            let iosmux_kind_val: std.json.Value = match classified {
+                .Some(k) => iosmux.core.json_str(k.as_str()),
+                .None => std.json.Value.Null,
+            }
+
+            let b = std.json.object()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "is_retail"
+                    || k == "supports_simctl"
+                    || k == "supports_ax"
+                    || k == "iosmux_kind"
+                {
+                    continue
+                }
+                b.push(k, values[i])
+            }
+            b.push("is_retail", std.json.Value.Bool { value: is_retail })
+            b.push("supports_simctl", std.json.Value.Bool { value: supports_sim })
+            b.push("supports_ax", std.json.Value.Bool { value: supports_sim })
+            b.push("iosmux_kind", iosmux_kind_val)
+            b.finish()
+        }
+        _ => item.clone(),
+    }
+}
+
+priv fn annotate_device_array(arr: std.json.Value) -> std.json.Value {
+    match arr {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                let tagged = annotate_device_item(items[i])
+                out.push(move tagged)
+            }
+            std.json.Value.List { items: out }
+        }
+        _ => arr.clone(),
+    }
+}
+
+/// Non-destructively tag entries in `x86sim device list --json` so retail devices (`#866`)
+/// are explicitly marked (`is_retail: true`, `supports_simctl: false`, `supports_ax: false`,
+/// `iosmux_kind: null`) rather than silently treated as full-AX simulators.
+pub fn annotate_x86sim_device_list(val: std.json.Value) -> std.json.Value {
+    match val {
+        .List { .. } => annotate_device_array(val),
+        .Object { keys, values } => {
+            let b = std.json.object()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if (k == "devices" || k == "phones") && values[i].is_array() {
+                    b.push(k, annotate_device_array(values[i]))
+                } else {
+                    b.push(k, values[i])
+                }
+            }
+            b.finish()
+        }
+        _ => val.clone(),
+    }
+}
+
+/// Parse `x86sim record` / `x86sim io recordVideo` output into `X86SimRecordResult`,
+/// safely accepting optional `frames` and `lost_frames` fields introduced in `x86sim v0.20.1+` (`#911`).
+pub fn parse_x86sim_record_output(raw: str) -> X86SimRecordResult {
+    let val_opt: Option<std.json.Value> = try {
+        .Some(parse_json_tolerant(raw, "x86sim record")?)
+    } catch {
+        _ => .None
+    }
+    match val_opt {
+        .Some(val) => {
+            let ok = iosmux.core.json_get_bool(val, "ok") ?? true
+            let path: Option<str> = match iosmux.core.json_get_str(val, "path") {
+                .Some(s) => .Some(s),
+                .None => match iosmux.core.json_get_str(val, "output") {
+                    .Some(s) => .Some(s),
+                    .None => iosmux.core.json_get_str(val, "file"),
+                },
+            }
+            let duration_ms: Option<u64> = match iosmux.core.json_get_u64(val, "duration_ms") {
+                .Some(ms) => .Some(ms),
+                .None => {
+                    let secs_opt: Option<f64> = match iosmux.core.json_get_f64(val, "duration_secs") {
+                        .Some(d) => .Some(d),
+                        .None => iosmux.core.json_get_f64(val, "duration"),
+                    }
+                    match secs_opt {
+                        .Some(d) => if std.f64.is_finite(d) && d >= 0.0 {
+                            .Some(round_nonneg_f64_u64(d * 1000.0))
+                        } else {
+                            .None
+                        },
+                        .None => .None,
+                    }
+                }
+            }
+            let frames: Option<u64> = iosmux.core.json_get_u64(val, "frames")
+            let lost_frames: Option<u64> = iosmux.core.json_get_u64(val, "lost_frames")
+            X86SimRecordResult {
+                ok,
+                path,
+                duration_ms,
+                frames,
+                lost_frames,
+                raw: val.clone(),
+            }
+        }
+        .None => {
+            let fallback = iosmux.core.json_obj([
+                ("ok", std.json.Value.Bool { value: true }),
+                ("raw", iosmux.core.json_str(raw.trim())),
+            ])
+            X86SimRecordResult {
+                ok: true,
+                path: .None,
+                duration_ms: .None,
+                frames: .None,
+                lost_frames: .None,
+                raw: fallback,
+            }
+        }
+    }
+}
+
+/// Parse `x86sim record` / `x86sim io recordVideo` output as a JSON `Value`, preserving
+/// optional `frames` / `lost_frames` (`v0.20.1+` `#911`) when emitted by `x86sim`.
+pub fn parse_x86sim_record_json(raw: str) -> std.json.Value {
+    parse_x86sim_record_output(raw).raw
+}
+
+pub fn is_sensitive_or_ref_form_key(key: str) -> bool {
+    let trimmed = key.trim()
+    trimmed.starts_with("@") || iosmux.core.is_secure_role_or_label("", trimmed)
+}
+
+pub fn form_requires_secure_stdin_fallback(fields: Vec<(str, str)>) -> bool {
+    for kv in fields {
+        if is_sensitive_or_ref_form_key(kv.0) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn validate_x86sim_bundle_id(bundle_id: str) -> str fails { iosmux.core.IosmuxError } {
+    let bid = bundle_id.trim()
+    if bid.is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "defaults_read requires non-empty bundle_id",
+        }
+    }
+    let has_ctrl = false
+    let bs: [u8] = bid
+    for b in bs {
+        if b == 0u8 || iosmux.core.is_ascii_control(b) {
+            has_ctrl = true
+            break
+        }
+    }
+    if bid.contains("/") || bid.contains("\\") || bid.contains("..") || has_ctrl {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "defaults_read bundle_id `$bid` contains forbidden path or control characters",
+        }
+    }
+    bid
+}
+
+pub fn validate_remote_pull_path(remote: str) -> str fails { iosmux.core.IosmuxError } {
+    let bs: [u8] = remote
+    for b in bs {
+        if b == 0u8 || b == 92u8 {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "file_pull remote path `$remote` contains forbidden characters",
+            }
+        }
+    }
+    // Reject any `..` path segment before stripping leading slashes.
+    for seg in remote.split("/") {
+        if seg == ".." {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "file_pull remote path `$remote` must not contain parent-directory traversal (`..`)",
+            }
+        }
+    }
+
+    let start: u64 = 0u64
+    while start < bs.len && bs[start] == 47u8 {
+        start = start + 1u64
+    }
+    let rel_view: view str = remote[start..bs.len]
+    let rel_str: str = ""
+    rel_str.push(rel_view)
+    if rel_str.trim().is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "file_pull remote path must not be empty",
+        }
+    }
+
+    let parts: Vec<str> = []
+    for seg in rel_str.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            fail iosmux.core.IosmuxError.Config {
+                msg: "file_pull remote path `$remote` contains invalid path component",
+            }
+        }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() {
+        fail iosmux.core.IosmuxError.Config {
+            msg: "file_pull remote path must not be empty",
+        }
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn path_is_confined_within(cand: str, base: str) -> bool {
+    if cand == base { return true }
+    if base == "/" { return cand.starts_with("/") }
+    cand.starts_with("$base/")
+}
+
+pub fn resolve_safe_file_pull_path(
+    base: str,
+    remote: str,
+) -> str needs { std.sys.Fs } fails { iosmux.core.IosmuxError } {
+    let rel = validate_remote_pull_path(remote)?
+    let canon_base = try {
+        std.sys.Fs.resolve(base)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail iosmux.core.IosmuxError.CommandFailed {
+                cmd: "x86sim:file_pull($remote)",
+                stderr: "device path `$base` is not accessible: $kind",
+            }
+        }
+    }
+    let candidates: Vec<str> = [
+        std.path.join(std.path.join(canon_base, "data/Containers/Shared/AppGroup"), rel),
+        std.path.join(std.path.join(canon_base, "data"), rel),
+    ]
+    for cand in candidates {
+        let canon_opt: Option<str> = try {
+            .Some(std.sys.Fs.resolve(cand)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(canon_cand) = canon_opt else { continue }
+        if !path_is_confined_within(canon_cand, canon_base) { continue }
+        let is_file = try {
+            let st = std.sys.Fs.stat(canon_cand)?
+            st.kind is std.sys.FileKind.File
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if is_file {
+            return canon_cand
+        }
+    }
+    fail iosmux.core.IosmuxError.CommandFailed {
+        cmd: "x86sim:file_pull($remote)",
+        stderr: "remote file `$remote` not found under $canon_base",
+    }
+}
+
+pub fn parse_simple_xml_plist_map(xml: str) -> std.json.Value {
+    let obj = std.json.object()
+    let cursor = xml.clone()
+    while true {
+        let ks_opt: Option<u64> = try { .Some(cursor.find("<key>")?) } catch { std.NotFound { .. } => .None }
+        let .Some(ks) = ks_opt else { break }
+        let after_v: view str = cursor[(ks + 5u64)..cursor.len()]
+        let after: str = ""
+        after.push(after_v)
+        let ke_opt: Option<u64> = try { .Some(after.find("</key>")?) } catch { std.NotFound { .. } => .None }
+        let .Some(ke) = ke_opt else { break }
+
+        let key_v: view str = after[0u64..ke]
+        let key_raw: str = ""
+        key_raw.push(key_v)
+        let key = key_raw.trim()
+
+        let rest_v: view str = after[(ke + 6u64)..after.len()]
+        let rest: str = ""
+        rest.push(rest_v)
+
+        let next_key = try { rest.find("<key>")? } catch { std.NotFound { .. } => rest.len() }
+        let win_v: view str = rest[0u64..next_key]
+        let win_raw: str = ""
+        win_raw.push(win_v)
+        let win = win_raw.trim()
+
+        if extract_xml_tag(win, "<string>", "</string>") is .Some(sv) {
+            obj.push(key, iosmux.core.json_str(sv.trim()))
+        } else if extract_xml_tag(win, "<integer>", "</integer>") is .Some(iv) {
+            let n_opt: Option<i64> = try { .Some(std.num.parse_i64(iv.trim())?) } catch { _ => .None }
+            if n_opt is .Some(n) {
+                obj.push(key, std.json.Value.from_i64(n))
+            }
+        } else if extract_xml_tag(win, "<real>", "</real>") is .Some(rv) {
+            let f_opt: Option<f64> = try { .Some(std.num.parse_f64(rv.trim())?) } catch { std.Malformed { .. } => .None }
+            if f_opt is .Some(f) {
+                obj.push(key, std.json.Value.from_f64(f))
+            }
+        } else if win.contains("<true/>") {
+            obj.push(key, std.json.Value.Bool { value: true })
+        } else if win.contains("<false/>") {
+            obj.push(key, std.json.Value.Bool { value: false })
+        }
+        cursor = rest
+    }
+    obj.finish()
+}
+
+priv fn extract_xml_tag(s: str, open_tag: str, close_tag: str) -> Option<str> {
+    let ss = try { s.find(open_tag)? } catch { std.NotFound { .. } => return .None }
+    let body_start = ss + open_tag.len()
+    let after_v: view str = s[body_start..s.len()]
+    let after: str = ""
+    after.push(after_v)
+    let se = try { after.find(close_tag)? } catch { std.NotFound { .. } => return .None }
+    let inner_v: view str = after[0u64..se]
+    let inner: str = ""
+    inner.push(inner_v)
+    .Some(inner)
+}
+
+/// Parse `x86sim saved list --json` output into typed `SavedStateInfo` entries.
+pub fn parse_x86sim_saved_list(val: std.json.Value) -> Vec<iosmux.core.SavedStateInfo> {
+    let out: Vec<iosmux.core.SavedStateInfo> = []
+    if val.get_view("saved") is .Some(arr) && arr.is_array() {
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                if parse_saved_state_item(item) is .Some(info) {
+                    out.push(move info)
+                }
+            }
+        }
+    } else if val.is_array() {
+        for i in 0u64..val.len() {
+            if val.at_view(i) is .Some(item) {
+                if parse_saved_state_item(item) is .Some(info) {
+                    out.push(move info)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_saved_state_item(item: std.json.Value) -> Option<iosmux.core.SavedStateInfo> {
+    let name = match iosmux.core.json_get_str(item, "name") {
+        .Some(s) => s,
+        .None => match iosmux.core.json_get_str(item, "id") {
+            .Some(s) => s,
+            .None => return .None,
+        },
+    }
+    .Some(iosmux.core.SavedStateInfo {
+        name,
+        from: iosmux.core.json_get_str(item, "from"),
+        model: iosmux.core.json_get_str(item, "model"),
+        runtime: iosmux.core.json_get_str(item, "runtime"),
+        home_reached: iosmux.core.json_get_bool(item, "home_reached") ?? false,
+        size_mb: iosmux.core.json_get_u64(item, "size_mb"),
+        path: iosmux.core.json_get_str(item, "path"),
+    })
+}
+
+pub fn parse_x86sim_listapps(val: std.json.Value) -> Vec<iosmux.core.InstalledApp> {
+    let apps: Vec<iosmux.core.InstalledApp> = []
+    if val.is_array() {
+        for i in 0u64..val.len() {
+            let .Some(item) = val.at_view(i) else { continue }
+            let bundle_id = match iosmux.core.json_get_str(item, "bundle_id") {
+                .Some(s) => s,
+                .None => match iosmux.core.json_get_str(item, "CFBundleIdentifier") {
+                    .Some(s) => s,
+                    .None => iosmux.core.json_get_str(item, "id") ?? "",
+                },
+            }
+            if bundle_id.is_empty() { continue }
+            apps.push(build_installed_app(bundle_id, item))
+        }
+    } else if val is .Object { keys, values } {
+        if val.get_view("apps") is .Some(apps_val) {
+            if apps_val.is_array() || apps_val.is_object() {
+                return parse_x86sim_listapps(apps_val)
+            }
+        }
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let item = values[i]
+            if !item.is_object() { continue }
+            let bundle_id = match iosmux.core.json_get_str(item, "bundle_id") {
+                .Some(s) => s,
+                .None => match iosmux.core.json_get_str(item, "bundleId") {
+                    .Some(s) => s,
+                    .None => match iosmux.core.json_get_str(item, "CFBundleIdentifier") {
+                        .Some(s) => s,
+                        .None => k.clone(),
+                    },
+                },
+            }
+            apps.push(build_installed_app(bundle_id, item))
+        }
+    }
+    sort_installed_apps(mut apps)
+    apps
+}
+
+priv fn build_installed_app(bundle_id: str, item: std.json.Value) -> iosmux.core.InstalledApp {
+    let name = match iosmux.core.json_get_str(item, "name") {
+        .Some(s) => s,
+        .None => match iosmux.core.json_get_str(item, "display_name") {
+            .Some(s) => s,
+            .None => match iosmux.core.json_get_str(item, "CFBundleDisplayName") {
+                .Some(s) => s,
+                .None => iosmux.core.json_get_str(item, "CFBundleName") ?? "",
+            },
+        },
+    }
+    let app_type = match iosmux.core.json_get_str(item, "type") {
+        .Some(s) => s,
+        .None => iosmux.core.json_get_str(item, "ApplicationType") ?? "User",
+    }
+    let version: Option<str> = match iosmux.core.json_get_str(item, "version") {
+        .Some(s) => .Some(s),
+        .None => iosmux.core.json_get_str(item, "CFBundleShortVersionString"),
+    }
+    let bundle_path: Option<str> = match iosmux.core.json_get_str(item, "path") {
+        .Some(s) => .Some(s),
+        .None => iosmux.core.json_get_str(item, "Path"),
+    }
+    iosmux.core.InstalledApp {
+        bundle_id: bundle_id.clone(),
+        name,
+        app_type,
+        version,
+        bundle_path,
+    }
+}
+
+priv fn sort_installed_apps(mut apps: Vec<iosmux.core.InstalledApp>) {
+    let n = apps.len()
+    if n < 2u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && apps[j - 1u64].bundle_id > apps[j].bundle_id {
+            apps.swap(j - 1u64, j)
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+/// Find the end byte offset (exclusive) of the first balanced JSON object/array starting at index 0.
+priv fn find_first_balanced_json_end(s: str) -> Option<u64> {
+    let bs: [u8] = s
+    if bs.len == 0u64 { return .None }
+    let open = bs[0u64]
+    if open != 123u8 && open != 91u8 { return .None }
+    let depth: u64 = 0u64
+    let in_str = false
+    let escaped = false
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == 123u8 || b == 91u8 {
+            depth = depth + 1u64
+        } else if b == 125u8 || b == 93u8 {
+            if depth == 0u64 { return .None }
+            depth = depth - 1u64
+            if depth == 0u64 {
+                return .Some(i + 1u64)
+            }
+        }
+    }
+    .None
+}
+
+/// Parse JSON from command stdout even when surrounded by warning lines or trailing text.
+pub fn parse_json_tolerant(raw: str, context: str) -> std.json.Value fails { iosmux.core.IosmuxError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail iosmux.core.IosmuxError.Parse {
+            context: context.clone(),
+            detail: "empty output",
+        }
+    }
+    if iosmux.core.json_parse_opt(trimmed) is .Some(v) {
+        if v.is_object() || v.is_array() {
+            return v
+        }
+    }
+
+    let first_obj: Option<u64> = try { .Some(trimmed.find("{")?) } catch { std.NotFound { .. } => .None }
+    let first_arr: Option<u64> = try { .Some(trimmed.find("[")?) } catch { std.NotFound { .. } => .None }
+    let start_opt: Option<u64> = match first_obj {
+        .Some(a) => match first_arr {
+            .Some(b) => .Some(if a < b { a } else { b }),
+            .None => .Some(a),
+        },
+        .None => first_arr,
+    }
+    let .Some(start) = start_opt else {
+        let snippet = iosmux.core.take_chars(trimmed, 160u64)
+        fail iosmux.core.IosmuxError.Parse {
+            context: context.clone(),
+            detail: "no JSON object/array found in output: $snippet",
+        }
+    }
+
+    let cand_v: view str = trimmed[start..trimmed.len()]
+    let candidate: str = ""
+    candidate.push(cand_v)
+
+    if iosmux.core.json_parse_opt(candidate) is .Some(v) {
+        if v.is_object() || v.is_array() {
+            return v
+        }
+    }
+
+    if find_first_balanced_json_end(candidate) is .Some(end_pos) {
+        let slice_v: view str = candidate[0u64..end_pos]
+        let slice_s: str = ""
+        slice_s.push(slice_v)
+        if iosmux.core.json_parse_opt(slice_s) is .Some(v) {
+            if v.is_object() || v.is_array() {
+                return v
+            }
+        }
+    }
+
+    let snippet = iosmux.core.take_chars(candidate, 160u64)
+    fail iosmux.core.IosmuxError.Parse {
+        context: context.clone(),
+        detail: "failed to parse JSON payload: $snippet",
+    }
+}
+
+pub fn parse_wait_still_output(raw: str, wall_ms: u64) -> iosmux.core.SettleResult {
+    let trimmed = raw.trim()
+    if iosmux.core.json_parse_opt(trimmed) is .Some(v) {
+        let settled = match iosmux.core.json_get_bool(v, "settled") {
+            .Some(b) => b,
+            .None => iosmux.core.json_get_bool(v, "still") ?? true,
+        }
+        let elapsed_ms = iosmux.core.json_get_u64(v, "elapsed_ms") ?? wall_ms
+        let moved = match iosmux.core.json_get_bool(v, "moved") {
+            .Some(b) => b,
+            .None => elapsed_ms > 250u64,
+        }
+        return iosmux.core.SettleResult {
+            moved,
+            settled,
+            elapsed_ms,
+            detail: trimmed,
+        }
+    }
+
+    let lower = iosmux.core.ascii_lower(trimmed)
+    let settled = !lower.contains("still changing")
+        && !lower.contains("timed out")
+        && !lower.contains("not settled")
+    let elapsed_ms = extract_duration_ms(lower) ?? wall_ms
+    let moved = if lower.contains("already still")
+        || lower.contains("did not move")
+        || lower.contains("nothing moved")
+        || lower.contains("was still")
+    {
+        false
+    } else {
+        elapsed_ms > 250u64 || !settled
+    }
+
+    iosmux.core.SettleResult {
+        moved,
+        settled,
+        elapsed_ms,
+        detail: trimmed,
+    }
+}
+
+priv fn trim_non_alnum_dot(s: str) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    let end = bs.len
+    while start < end && !(iosmux.core.is_ascii_alnum(bs[start]) || bs[start] == 46u8) {
+        start = start + 1u64
+    }
+    while end > start && !(iosmux.core.is_ascii_alnum(bs[end - 1u64]) || bs[end - 1u64] == 46u8) {
+        end = end - 1u64
+    }
+    let sub: view str = s[start..end]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+priv fn trim_non_alpha(s: str) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    let end = bs.len
+    while start < end && !is_ascii_alpha(bs[start]) {
+        start = start + 1u64
+    }
+    while end > start && !is_ascii_alpha(bs[end - 1u64]) {
+        end = end - 1u64
+    }
+    let sub: view str = s[start..end]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn round_nonneg_f64_u64(v: f64) -> u64 {
+    if v <= 0.0 { 0u64 } else { std.f64.round(v).to_u64() }
+}
+
+priv fn extract_duration_ms(lower: str) -> Option<u64> {
+    let tokens = iosmux.core.split_whitespace(lower)
+    for i in 0u64..tokens.len() {
+        let clean = trim_non_alnum_dot(tokens[i])
+        if iosmux.core.strip_suffix_str(clean, "ms") is .Some(num) {
+            let v_opt: Option<f64> = try { .Some(std.num.parse_f64(num)?) } catch { std.Malformed { .. } => .None }
+            if v_opt is .Some(v) {
+                return .Some(round_nonneg_f64_u64(v))
+            }
+        }
+        if iosmux.core.strip_suffix_str(clean, "s") is .Some(num) {
+            if !num.is_empty() {
+                let v_opt: Option<f64> = try { .Some(std.num.parse_f64(num)?) } catch { std.Malformed { .. } => .None }
+                if v_opt is .Some(v) {
+                    return .Some(round_nonneg_f64_u64(v * 1000.0))
+                }
+            }
+        }
+        let v_opt: Option<f64> = try { .Some(std.num.parse_f64(clean)?) } catch { std.Malformed { .. } => .None }
+        if v_opt is .Some(v) && (i + 1u64) < tokens.len() {
+            let unit = trim_non_alpha(tokens[i + 1u64])
+            if unit == "ms" {
+                return .Some(round_nonneg_f64_u64(v))
+            }
+            if unit == "s" || unit == "sec" || unit == "secs" {
+                return .Some(round_nonneg_f64_u64(v * 1000.0))
+            }
+        }
+    }
+    .None
+}
+
+priv fn trim_bundle_token_punct(s: str, extra_delim: bool) -> str {
+    let bs: [u8] = s
+    let start: u64 = 0u64
+    let end = bs.len
+    while start < end && is_token_punct(bs[start], extra_delim) {
+        start = start + 1u64
+    }
+    while end > start && is_token_punct(bs[end - 1u64], extra_delim) {
+        end = end - 1u64
+    }
+    let sub: view str = s[start..end]
+    let out: str = ""
+    out.push(sub)
+    out
+}
+
+priv fn is_token_punct(b: u8, extra_delim: bool) -> bool {
+    let base = b == 34u8 || b == 39u8 || b == 44u8 || b == 40u8 || b == 41u8
+    if extra_delim {
+        base || b == 59u8 || b == 58u8 || b == 91u8 || b == 93u8
+    } else {
+        base
+    }
+}
+
+/// Extract clean bundle ID from `x86sim install` stdout or fallback to `.app/Info.plist`.
+pub fn extract_bundle_id(stdout: str, artifact_path: str) -> str needs { std.sys.Fs } {
+    let trimmed = stdout.trim()
+    if iosmux.core.json_parse_opt(trimmed) is .Some(v) {
+        let bid_opt: Option<str> = match iosmux.core.json_get_str(v, "bundle_id") {
+            .Some(s) => .Some(s),
+            .None => match iosmux.core.json_get_str(v, "bundleId") {
+                .Some(s) => .Some(s),
+                .None => iosmux.core.json_get_str(v, "CFBundleIdentifier"),
+            },
+        }
+        if bid_opt is .Some(bid) {
+            let bt = bid.trim()
+            if !bt.is_empty() { return bt }
+        }
+    }
+
+    let lines = trimmed.lines()
+    let li = lines.len()
+    while li > 0u64 {
+        li = li - 1u64
+        let l = lines[li].trim()
+        if l.is_empty() { continue }
+
+        let rhs_opt: Option<str> = match iosmux.core.split_once_str(l, "bundle_id=") {
+            .Some(p) => .Some(p.1),
+            .None => match iosmux.core.split_once_str(l, "bundle id:") {
+                .Some(p) => .Some(p.1),
+                .None => .None,
+            },
+        }
+        if rhs_opt is .Some(rhs) {
+            let toks = iosmux.core.split_whitespace(rhs)
+            if !toks.is_empty() {
+                let clean = trim_bundle_token_punct(toks[0u64], false)
+                if is_probable_bundle_id(clean) {
+                    return clean
+                }
+            }
+        }
+
+        let toks = iosmux.core.split_whitespace(l)
+        let ti = toks.len()
+        while ti > 0u64 {
+            ti = ti - 1u64
+            let clean = trim_bundle_token_punct(toks[ti], true)
+            if is_probable_bundle_id(clean) {
+                return clean
+            }
+        }
+    }
+
+    if read_bundle_id_from_app_plist(artifact_path) is .Some(bid) {
+        return bid
+    }
+
+    let ri = lines.len()
+    while ri > 0u64 {
+        ri = ri - 1u64
+        let lt = lines[ri].trim()
+        if !lt.is_empty() {
+            return lt
+        }
+    }
+
+    let fname = try { std.path.file_name(artifact_path)? } catch { std.NotFound { .. } => return "" }
+    match iosmux.core.rsplit_once_byte(fname, 46u8) {
+        .Some(p) => if !p.0.is_empty() { p.0 } else { fname },
+        .None => fname,
+    }
+}
+
+priv fn is_probable_bundle_id(token: str) -> bool {
+    if token.len() < 3u64 || token.contains("/") || token.contains("\\") || token.contains("=") {
+        return false
+    }
+    let lower = iosmux.core.ascii_lower(token)
+    if lower.ends_with(".app")
+        || lower.ends_with(".ipa")
+        || lower.ends_with(".zip")
+        || lower.ends_with(".plist")
+        || lower.ends_with(".xcarchive")
+        || lower.ends_with(".png")
+    {
+        return false
+    }
+    let parts = token.split(".")
+    if parts.len() < 2u64 { return false }
+    let first = parts[0u64]
+    if first.is_empty() { return false }
+    let fb: [u8] = first
+    for b in fb {
+        if !(is_ascii_alpha(b) || b == 45u8) {
+            return false
+        }
+    }
+    for i in 1u64..parts.len() {
+        let p = parts[i]
+        if p.is_empty() { return false }
+        let pb: [u8] = p
+        for b in pb {
+            if !(iosmux.core.is_ascii_alnum(b) || b == 45u8 || b == 95u8) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn read_bundle_id_from_app_plist(artifact_path: str) -> Option<str> needs { std.sys.Fs } {
+    let is_dir = try {
+        let st = std.sys.Fs.stat(artifact_path)?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !is_dir { return .None }
+    let plist_path = std.path.join(artifact_path, "Info.plist")
+    let raw = try {
+        std.sys.Fs.read_text(plist_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let key_tag = "<key>CFBundleIdentifier</key>"
+    let key_idx = try { raw.find(key_tag)? } catch { std.NotFound { .. } => return .None }
+    let after_v: view str = raw[(key_idx + key_tag.len())..raw.len()]
+    let after: str = ""
+    after.push(after_v)
+    let bid_raw = extract_xml_tag(after, "<string>", "</string>")
+    match bid_raw {
+        .Some(b) => {
+            let t = b.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}

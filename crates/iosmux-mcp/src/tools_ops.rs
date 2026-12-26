@@ -2433,6 +2433,23 @@ impl McpServer {
                 ));
             }
             let build_fut = async {
+                if host_cfg.min_free_disk_gb > 0
+                    && let Ok(disk_out) = iosmux_driver_sim::run_host_shell_with_timeout_secs(
+                        &host_cfg,
+                        iosmux_core::POSIX_DISK_PROBE_SHELL,
+                        15,
+                    )
+                    .await
+                    && let Some(disk) = iosmux_core::parse_df_disk_probe(&disk_out)
+                {
+                    let gate = iosmux_core::evaluate_disk_gate(&disk, host_cfg.min_free_disk_gb);
+                    if !gate.allowed {
+                        return Err(format!(
+                            "build on `{host}` blocked by host disk headroom gate: {}",
+                            gate.reason
+                        ));
+                    }
+                }
                 if host_cfg.enforce_two_phase && !skip_sim_shutdown {
                     iosmux_driver_sim::shutdown_all_simulators(&host_cfg)
                         .await

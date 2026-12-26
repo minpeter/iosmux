@@ -118,6 +118,28 @@ describe('format helpers', () => {
       used: 92,
       hot: true,
     });
+
+    const diskPosixOk = meterOf({
+      k: 'disk',
+      v: '/dev/disk1s1 167772160 125829120 41943040 75% /System/Volumes/Data',
+    });
+    expect(diskPosixOk).toMatchObject({
+      name: 'Disk',
+      text: '40 GiB of 160 GiB free',
+      used: 75,
+      hot: false,
+    });
+
+    const diskPosixLow = meterOf({
+      k: 'disk',
+      v: '/dev/disk1s1 167772160 166700000 939008 99% /System/Volumes/Data',
+    });
+    expect(diskPosixLow).toMatchObject({
+      name: 'Disk',
+      text: '917 MiB of 160 GiB free',
+      used: 99,
+      hot: true,
+    });
   });
 
   it('parses compact accessibility trees including multiline labels and truncation', () => {

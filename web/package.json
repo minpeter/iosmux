@@ -1,6 +1,6 @@
 {
   "name": "@iosmux/web",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -27,7 +27,7 @@
     "typescript": "^5.9.3",
     "vite": "^7.1.9",
     "vite-plugin-singlefile": "^2.3.0",
-    "vitest": "^3.2.4"
+    "vitest": "^4.1.12"
   },
   "engines": {
     "node": ">=22.0.0"

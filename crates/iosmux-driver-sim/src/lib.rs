@@ -13,10 +13,11 @@ use iosmux_core::{
     DaemonLogDiagnosis, DeviceConfig, DeviceKind, DriverCapabilities, DynamicTypeSize, FrameMeta,
     HealthReport, HealthStatus, HostConfig, HostPhaseManager, HostTransport, InstalledApp,
     IosDriver, IosmuxError, KeyAction, LaunchOptions, LocationSpec,
-    MACOS_DYLD_CACHE_FILES_PROBE_SHELL, MACOS_MEMORY_PROBE_SHELL, PrivacyAction, RecoverResult,
-    Result, RgbFrame, ScrollDir, SettleResult, SimBackend, SimslimMode, StatusBarSpec, TapTarget,
-    diagnose_disabled_daemon_logs, evaluate_memory_gate, is_ssh_mux_error_stderr,
-    parse_macos_memory_probe, reset_ssh_control_master, scrub_secret_in_error, validate_ssh_host,
+    MACOS_DYLD_CACHE_FILES_PROBE_SHELL, MACOS_MEMORY_PROBE_SHELL, POSIX_DISK_PROBE_SHELL,
+    PrivacyAction, RecoverResult, Result, RgbFrame, ScrollDir, SettleResult, SimBackend,
+    SimslimMode, StatusBarSpec, TapTarget, diagnose_disabled_daemon_logs, evaluate_disk_gate,
+    evaluate_memory_gate, is_ssh_mux_error_stderr, parse_df_disk_probe, parse_macos_memory_probe,
+    reset_ssh_control_master, scrub_secret_in_error, validate_ssh_host,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -181,9 +182,10 @@ fn build_sim_health_full_probe() -> String {
     format!(
         "{REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; \
          (which simslim >/dev/null 2>&1 && simslim --version 2>/dev/null || echo 'simslim:missing'); echo '---IOSMUX_SEP---'; \
-         df -h / | tail -n 1; echo '---IOSMUX_SEP---'; \
+         {disk_probe}; echo '---IOSMUX_SEP---'; \
          {mem_probe}; echo '---IOSMUX_SEP---'; \
          {dyld_probe}",
+        disk_probe = POSIX_DISK_PROBE_SHELL,
         mem_probe = MACOS_MEMORY_PROBE_SHELL,
         dyld_probe = MACOS_DYLD_CACHE_FILES_PROBE_SHELL,
     )
@@ -192,8 +194,9 @@ fn build_sim_health_full_probe() -> String {
 fn build_sim_health_dynamic_probe() -> String {
     format!(
         "{REMOTE_PATH_PREFIX}xcrun simctl list devices || true; echo '---IOSMUX_SEP---'; \
-         df -h / | tail -n 1; echo '---IOSMUX_SEP---'; \
-         vm_stat 2>/dev/null || true"
+         {disk_probe}; echo '---IOSMUX_SEP---'; \
+         vm_stat 2>/dev/null || true",
+        disk_probe = POSIX_DISK_PROBE_SHELL,
     )
 }
 
@@ -1564,16 +1567,37 @@ impl IosDriver for SimDriver {
 
         let boot_result: Result<()> = async {
             if !already_booted
-                && self.host.min_free_ram_pct > 0
-                && let Ok(mem_out) = self.run_host_shell(MACOS_MEMORY_PROBE_SHELL).await
-                && let Some(snap) = parse_macos_memory_probe(&mem_out)
+                && (self.host.min_free_ram_pct > 0 || self.host.min_free_disk_gb > 0)
             {
-                let gate = evaluate_memory_gate(&snap, self.host.min_free_ram_pct);
-                if !gate.allowed {
-                    return Err(IosmuxError::CommandFailed {
-                        cmd: format!("prepare({udid}): pre-boot RAM headroom gate"),
-                        stderr: gate.reason,
-                    });
+                let probe = format!(
+                    "{MACOS_MEMORY_PROBE_SHELL}; echo '---IOSMUX_DISK_SEP---'; {POSIX_DISK_PROBE_SHELL}"
+                );
+                if let Ok(out) = self.run_host_shell(&probe).await {
+                    let mut parts = out.split("---IOSMUX_DISK_SEP---");
+                    let mem_part = parts.next().unwrap_or("");
+                    let disk_part = parts.next().unwrap_or("");
+                    if self.host.min_free_ram_pct > 0
+                        && let Some(snap) = parse_macos_memory_probe(mem_part)
+                    {
+                        let gate = evaluate_memory_gate(&snap, self.host.min_free_ram_pct);
+                        if !gate.allowed {
+                            return Err(IosmuxError::CommandFailed {
+                                cmd: format!("prepare({udid}): pre-boot RAM headroom gate"),
+                                stderr: gate.reason,
+                            });
+                        }
+                    }
+                    if self.host.min_free_disk_gb > 0
+                        && let Some(disk) = parse_df_disk_probe(disk_part)
+                    {
+                        let gate = evaluate_disk_gate(&disk, self.host.min_free_disk_gb);
+                        if !gate.allowed {
+                            return Err(IosmuxError::CommandFailed {
+                                cmd: format!("prepare({udid}): pre-boot disk headroom gate"),
+                                stderr: gate.reason,
+                            });
+                        }
+                    }
                 }
             }
 
@@ -3398,7 +3422,7 @@ Pages speculative: 10000.
         // Verify dynamic probe omits static checks (`simslim`, `hw.memsize`, `dyld_sim_shared_cache`).
         let dyn_script = build_sim_health_dynamic_probe();
         assert!(dyn_script.contains("xcrun simctl list devices"));
-        assert!(dyn_script.contains("df -h /"));
+        assert!(dyn_script.contains("df -Pk"));
         assert!(dyn_script.contains("vm_stat"));
         assert!(!dyn_script.contains("simslim"));
         assert!(!dyn_script.contains("hw.memsize"));

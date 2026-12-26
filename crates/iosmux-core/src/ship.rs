@@ -1453,6 +1453,22 @@ pub async fn run_archive_pipeline(opts: &ArchiveOptions) -> Result<ArchiveReport
     // Wrap the entire locked archive execution so EVERY `?` / early return awaits `permit.release().await`,
     // and race execution against remote SSH lock loss so archives abort if the remote lock drops.
     let archive_fut = async {
+        // 0. Pre-archive host disk headroom gate (`min_free_disk_gb` > 0) before staging or archiving.
+        if host_cfg.min_free_disk_gb > 0
+            && let Ok(disk_out) =
+                run_host(crate::sim_guard::POSIX_DISK_PROBE_SHELL.to_string(), 15).await
+            && disk_out.ok
+            && let Some(snap) = crate::sim_guard::parse_df_disk_probe(&disk_out.stdout)
+        {
+            let gate = crate::sim_guard::evaluate_disk_gate(&snap, host_cfg.min_free_disk_gb);
+            if !gate.allowed {
+                return Err(IosmuxError::CommandFailed {
+                    cmd: format!("archive({}): pre-build disk headroom gate", opts.host_name),
+                    stderr: gate.reason,
+                });
+            }
+        }
+
         // 1. Stage source onto remote Mac INSIDE Phase A lock if SSH host.
         let (build_root, target_archive, target_dd) = if let Some(ref ssh) = opts.ssh_target {
             let out_parent = format!("/tmp/iosmux-archive-out/{slug}");

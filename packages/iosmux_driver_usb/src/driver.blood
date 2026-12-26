@@ -838,70 +838,73 @@ pub fn UsbDriver.health_check(
     let configured_udid = non_empty_trimmed(d.cfg.udid)
     let status_budget_ms: u64 = if configured_host is .Some(_) { 3500u64 } else { 2500u64 }
 
-    // Fast-path: if the local `agent-iphone daemon` socket answers `status` directly,
-    // avoid spawning `devices` + `status` subprocesses altogether.
-    let daemon_ipc_state = d.probe_daemon_ipc()
-    if daemon_ipc_state == "connected" {
-        let daemon_status_budget_ms = if status_budget_ms < 4000u64 { 4000u64 } else { status_budget_ms }
-        if d.try_daemon_rpc_with_timeout("status", iosmux.core.json_obj([]), daemon_status_budget_ms) is .Some(res) {
-            match res {
-                .Ok(val) => {
-                    let raw_status = val.encode()
-                    if iosmux.driver.usb.commands.parse_status_rsd_capabilities(raw_status) is .Some(caps) {
-                        let details: Vec<str> = [
-                            "usbmuxd_socket=$usbmux_exists",
-                            "daemon_ipc=connected",
-                            "prefer_zero_wda_ios27=${d.cfg.prefer_zero_wda_ios27}",
-                        ]
-                        if usbmux_path_detail is .Some(up) {
-                            details.push(up.clone())
-                        }
-                        if resolved_sock is .Some(sock) {
-                            details.push("daemon_socket=$sock")
-                        }
-                        let udid = match caps.udid {
-                            .Some(u) => u.clone(),
-                            .None => match configured_udid { .Some(cu) => cu.clone(), .None => "?" },
-                        }
-                        details.push("udid=$udid")
-                        if configured_host is .Some(host) {
-                            details.push("endpoint=$host")
-                        }
-                        let transport = match caps.transport { .Some(t) => t.clone(), .None => "wifi" }
-                        return d.build_status_health_report(caps, udid, transport, move details)
-                    }
+    // Fast-path: call `status` directly on the local `agent-iphone daemon` socket instead
+    // of burning a redundant `ping` RTT beforehand. `try_daemon_rpc_with_timeout` returns
+    // `.None` when the socket is missing/refused (or non-standard binary), preserving the
+    // `cli_fallback` path while saving one Unix socket round-trip on every healthy poll.
+    let daemon_status_budget_ms = if status_budget_ms < 4000u64 { 4000u64 } else { status_budget_ms }
+    let daemon_ipc_state: str = match d.try_daemon_rpc_with_timeout(
+        "status",
+        iosmux.core.json_obj([]),
+        daemon_status_budget_ms,
+    ) {
+        .Some(.Ok(val)) => {
+            let raw_status = val.encode()
+            if iosmux.driver.usb.commands.parse_status_rsd_capabilities(raw_status) is .Some(caps) {
+                let details: Vec<str> = [
+                    "usbmuxd_socket=$usbmux_exists",
+                    "daemon_ipc=connected",
+                    "prefer_zero_wda_ios27=${d.cfg.prefer_zero_wda_ios27}",
+                ]
+                if usbmux_path_detail is .Some(up) {
+                    details.push(up.clone())
                 }
-                .Err(err) => {
-                    let err_str = err.to_string()
-                    let details: Vec<str> = [
-                        "usbmuxd_socket=$usbmux_exists",
-                        "daemon_ipc=connected",
-                        "prefer_zero_wda_ios27=${d.cfg.prefer_zero_wda_ios27}",
-                        "daemon_status_error=$err_str",
-                    ]
-                    if usbmux_path_detail is .Some(up) {
-                        details.push(up.clone())
-                    }
-                    if resolved_sock is .Some(sock) {
-                        details.push("daemon_socket=$sock")
-                    }
-                    if configured_udid is .Some(u) {
-                        details.push("udid=$u")
-                    }
-                    if configured_host is .Some(host) {
-                        details.push("endpoint=$host")
-                    }
-                    return iosmux.core.HealthReport {
-                        device_id: d.cfg.id.clone(),
-                        kind: d.cfg.kind,
-                        status: .Degraded,
-                        summary: "agent-iphone daemon reachable, but device status probe failed: $err_str",
-                        details,
-                        checked_at: iosmux.core.now_rfc3339_utc(),
-                    }
+                if resolved_sock is .Some(sock) {
+                    details.push("daemon_socket=$sock")
                 }
+                let udid = match caps.udid {
+                    .Some(u) => u.clone(),
+                    .None => match configured_udid { .Some(cu) => cu.clone(), .None => "?" },
+                }
+                details.push("udid=$udid")
+                if configured_host is .Some(host) {
+                    details.push("endpoint=$host")
+                }
+                let transport = match caps.transport { .Some(t) => t.clone(), .None => "wifi" }
+                return d.build_status_health_report(caps, udid, transport, move details)
+            }
+            "connected"
+        }
+        .Some(.Err(err)) => {
+            let err_str = err.to_string()
+            let details: Vec<str> = [
+                "usbmuxd_socket=$usbmux_exists",
+                "daemon_ipc=connected",
+                "prefer_zero_wda_ios27=${d.cfg.prefer_zero_wda_ios27}",
+                "daemon_status_error=$err_str",
+            ]
+            if usbmux_path_detail is .Some(up) {
+                details.push(up.clone())
+            }
+            if resolved_sock is .Some(sock) {
+                details.push("daemon_socket=$sock")
+            }
+            if configured_udid is .Some(u) {
+                details.push("udid=$u")
+            }
+            if configured_host is .Some(host) {
+                details.push("endpoint=$host")
+            }
+            return iosmux.core.HealthReport {
+                device_id: d.cfg.id.clone(),
+                kind: d.cfg.kind,
+                status: .Degraded,
+                summary: "agent-iphone daemon reachable, but device status probe failed: $err_str",
+                details,
+                checked_at: iosmux.core.now_rfc3339_utc(),
             }
         }
+        .None => "cli_fallback",
     }
 
     // Direct explicit host (e.g. Tailscale WAN IP) probe.
@@ -1357,6 +1360,84 @@ pub fn UsbDriver.screenshot(
         height,
         bytes,
         captured_at: iosmux.core.now_rfc3339_utc(),
+    }
+}
+
+/// Zero-reencode hardware JPEG fast-path: requests a sized JPEG directly from
+/// `agent-iphone` (`observe` RPC or `screenshot --fast --max-dim`) and returns the
+/// verbatim JPEG bytes after verifying the `FF D8 FF` SOI header. Returns `.None`
+/// for non-JPEG payloads so callers cleanly fall back to `screenshot_rgb()`.
+pub fn UsbDriver.screenshot_jpeg(
+    d: UsbDriver,
+    max_dim: u32,
+    quality: u8,
+) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let clamped_dim = if max_dim < 64u32 {
+        64u32
+    } else if max_dim > 4096u32 {
+        4096u32
+    } else {
+        max_dim
+    }
+    let clamped_quality = if quality < 1u8 {
+        1u8
+    } else if quality > 100u8 {
+        100u8
+    } else {
+        quality
+    }
+    let file_name = iosmux.driver.usb.commands.unique_capture_filename("jpg")
+    let observe_params = iosmux.core.json_obj([
+        ("output_path", iosmux.core.json_str(file_name)),
+        ("elements_mode", iosmux.core.json_str("none")),
+        ("max_dim", std.json.Value.from_u64(clamped_dim.to_u64())),
+        ("include_image", std.json.Value.Bool { value: false }),
+        ("image_format", iosmux.core.json_str("jpeg")),
+        ("image_quality", std.json.Value.from_u64(clamped_quality.to_u64())),
+    ])
+    let v: std.json.Value = if d.try_daemon_rpc("observe", observe_params) is .Some(res) {
+        match res {
+            .Ok(val) => val,
+            .Err(e) => fail e,
+        }
+    } else {
+        let raw = d.run_cli_ro([
+            "screenshot",
+            "--fast",
+            "--max-dim",
+            "$clamped_dim",
+            "--output",
+            file_name,
+        ])?
+        try { std.json.Value.parse(raw.trim())? } catch {
+            std.json.Bad { .. } => fail iosmux.core.IosmuxError.Parse {
+                context: "agent-iphone screenshot --fast",
+                detail: "malformed JSON",
+            }
+        }
+    }
+
+    let sp_v = first_some_val(obj_get(v, "screenshot_path"), obj_get(v, "path"))
+    let saved_path_opt: Option<str> = match sp_v {
+        .Some(spv) => spv.as_str(),
+        .None => .None,
+    }
+    let .Some(saved_path) = saved_path_opt else { return .None }
+    if !(std.sys.Fs.exists(saved_path) ?? false) {
+        return .None
+    }
+
+    let bytes = try { std.sys.Fs.read(saved_path)? } catch {
+        std.sys.IoError { kind, .. } => fail iosmux.core.IosmuxError.Io {
+            msg: "failed reading screenshot `$saved_path`: $kind",
+        }
+    }
+    try { std.sys.Fs.remove(saved_path)? } catch { std.sys.IoError { .. } => {} }
+
+    if bytes.len() >= 3u64 && bytes[0u64] == 0xffu8 && bytes[1u64] == 0xd8u8 && bytes[2u64] == 0xffu8 {
+        .Some(bytes)
+    } else {
+        .None
     }
 }
 

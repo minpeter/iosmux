@@ -207,6 +207,42 @@ pub fn ResilientDriver.screenshot(
     fail iosmux.core.IosmuxError.Io { msg: "unreachable" }
 }
 
+pub fn ResilientDriver.screenshot_jpeg(
+    mut r: ResilientDriver,
+    max_dim: u32,
+    quality: u8,
+) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    r.breaker.check_circuit("screenshot_jpeg")?
+    r.breaker.record_op()
+    let max_attempts = r.config.max_retries + 1u64
+    let attempt: u64 = 1u64
+    while true {
+        let err_opt: Option<iosmux.core.IosmuxError> = .None
+        let ok = false
+        let val: Option<Vec<u8>> = try {
+            let f = r.inner.screenshot_jpeg(max_dim, quality)?
+            ok = true
+            f
+        } catch {
+            e => { err_opt = .Some(e); .None }
+        }
+        if ok {
+            r.breaker.record_success()
+            return val
+        }
+        let err = match err_opt {
+            .Some(e) => e,
+            .None => iosmux.core.IosmuxError.Io { msg: "screenshot_jpeg failed" },
+        }
+        r.on_failure(err.clone())
+        if !r.should_retry_read(attempt, max_attempts, err.clone()) {
+            fail err
+        }
+        attempt += 1u64
+    }
+    fail iosmux.core.IosmuxError.Io { msg: "unreachable" }
+}
+
 pub fn ResilientDriver.screenshot_rgb(
     mut r: ResilientDriver,
 ) -> Option<iosmux.core.RgbFrame> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {

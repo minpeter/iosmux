@@ -337,6 +337,29 @@ pub fn Driver.screenshot(
     }
 }
 
+pub fn Driver.screenshot_jpeg(
+    mut drv: Driver,
+    max_dim: u32,
+    quality: u8,
+) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    match drv {
+        .Usb { d } => d.screenshot_jpeg(max_dim, quality)?,
+        .Mock { d } => {
+            let dd = d.clone()
+            let err_opt: Option<iosmux.core.IosmuxError> = .None
+            let res: Option<Vec<u8>> = try {
+                dd.screenshot_jpeg(max_dim, quality)?
+            } catch {
+                e => { err_opt = .Some(e); .None }
+            }
+            drv = .Mock { d: move dd }
+            if err_opt is .Some(e) { fail e }
+            res
+        }
+        _ => .None,
+    }
+}
+
 pub fn Driver.screenshot_rgb(
     mut drv: Driver,
 ) -> Option<iosmux.core.RgbFrame> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {

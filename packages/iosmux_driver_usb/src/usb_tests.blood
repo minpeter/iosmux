@@ -1322,3 +1322,132 @@ test "default omitted bridge_control_lock bridges usb and surfaces strict not_he
         assert(!lines[2u64].contains("\"session_key\""))
     }
 }
+
+test "health_check calls daemon status directly without redundant ping rpc" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let pid = iosmux.sys.getpid()
+        let seq = std.sync.next_unique_id()
+        let dir = "/tmp/im-usb-noping-$pid-$seq"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+
+        let sock_path = std.path.join(dir, "daemon.sock")
+        let rec_path = std.path.join(dir, "methods.txt")
+
+        let py_script = "import json, os, socket, sys\nsock_p, rec_p = sys.argv[1], sys.argv[2]\nif os.path.exists(sock_p): os.unlink(sock_p)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sock_p)\nsrv.listen(8)\nc, _ = srv.accept()\nf = c.makefile('rwb', buffering=0)\nline = f.readline()\nif line:\n    req = json.loads(line.decode().strip())\n    req_id = req.get('id', 1)\n    method = req.get('method', '')\n    with open(rec_p, 'a') as rf:\n        rf.write(method + '\\n')\n        rf.flush()\n    result = {'ok': True, 'connected': True, 'udid': '00008140-DIRECT', 'product_type': 'iPhone17,3', 'ios_version': '27.2.1', 'transport': 'wifi', 'rsd_services': ['com.apple.coredevice.displayservice']} if method == 'status' else {'ok': True}\n    resp = {'jsonrpc': '2.0', 'id': req_id, 'result': result}\n    f.write((json.dumps(resp) + '\\n').encode())\nc.close()\nsrv.close()\n"
+
+        let srv_pid = iosmux.sys.spawn_background(
+            ["python3", "-c", py_script, sock_path.clone(), rec_path.clone()],
+            ".",
+            "/dev/null",
+            "/dev/null",
+        )
+        assert(srv_pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(srv_pid, iosmux.sys.SIGTERM) }
+
+        let ready = false
+        for _ in 0u64..200u64 {
+            if std.sys.Fs.exists(sock_path) ?? false {
+                ready = true
+                break
+            }
+            iosmux.sys.sleep_ms(50u64)
+        }
+        assert(ready)
+
+        let cfg = iosmux.core.DeviceConfig {
+            id: "usb-direct-status",
+            driver: "usb",
+            kind: .PhysicalIphone,
+            udid: .Some("00008140-DIRECT"),
+            agent_iphone_runtime_dir: .Some(dir.clone()),
+        }
+        let drv = iosmux.driver.usb.UsbDriver.new(cfg)
+        let report = drv.health_check()?
+        assert(report.status == .Ready)
+        let has_connected = false
+        for det in report.details {
+            if det == "daemon_ipc=connected" {
+                has_connected = true
+            }
+        }
+        assert(has_connected)
+
+        let raw_methods = std.sys.Fs.read_text(rec_path)?
+        let methods = raw_methods.lines()
+        assert(methods.len() == 1u64)
+        assert(methods[0u64] == "status")
+    }
+}
+
+test "screenshot_jpeg passthrough returns verbatim jpeg and rejects non_jpeg" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let pid = iosmux.sys.getpid()
+        let seq = std.sync.next_unique_id()
+        let dir = "/tmp/im-usb-jpg-$pid-$seq"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => {} } }
+
+        let sock_path = std.path.join(dir, "daemon.sock")
+        let rec_path = std.path.join(dir, "recorded.jsonl")
+        let jpeg_path = std.path.join(dir, "hw_frame.jpg")
+        let png_path = std.path.join(dir, "non_jpeg.png")
+
+        let expected_jpeg: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0x00u8, 0x10u8, 74u8, 70u8, 0xffu8, 0xd9u8]
+        let fake_png: Vec<u8> = [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+        std.sys.Fs.write(jpeg_path, expected_jpeg.clone())?
+        std.sys.Fs.write(png_path, fake_png.clone())?
+
+        let py_script = "import json, os, socket, sys\nsock_p, rec_p, jp, pp = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\nif os.path.exists(sock_p): os.unlink(sock_p)\nsrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sock_p)\nsrv.listen(8)\nfor idx in range(2):\n    c, _ = srv.accept()\n    f = c.makefile('rwb', buffering=0)\n    line = f.readline()\n    if line:\n        req = json.loads(line.decode().strip())\n        req_id = req.get('id', 1)\n        method = req.get('method', '')\n        params = req.get('params', {})\n        with open(rec_p, 'a') as rf:\n            rf.write(json.dumps({'method': method, 'params': params}) + '\\n')\n            rf.flush()\n        resp = {'jsonrpc': '2.0', 'id': req_id, 'result': {'ok': True, 'screenshot_path': jp if idx == 0 else pp}}\n        f.write((json.dumps(resp) + '\\n').encode())\n    c.close()\nsrv.close()\n"
+
+        let srv_pid = iosmux.sys.spawn_background(
+            ["python3", "-c", py_script, sock_path.clone(), rec_path.clone(), jpeg_path.clone(), png_path.clone()],
+            ".",
+            "/dev/null",
+            "/dev/null",
+        )
+        assert(srv_pid > 0i32)
+        defer { let _ = iosmux.sys.kill_pid(srv_pid, iosmux.sys.SIGTERM) }
+
+        let ready = false
+        for _ in 0u64..200u64 {
+            if std.sys.Fs.exists(sock_path) ?? false {
+                ready = true
+                break
+            }
+            iosmux.sys.sleep_ms(50u64)
+        }
+        assert(ready)
+
+        let cfg = iosmux.core.DeviceConfig {
+            id: "usb-jpeg-pass",
+            driver: "usb",
+            kind: .PhysicalIphone,
+            udid: .Some("00008140-JPEG"),
+            agent_iphone_runtime_dir: .Some(dir.clone()),
+        }
+        let drv = iosmux.driver.usb.UsbDriver.new(cfg)
+
+        let pass_opt = drv.screenshot_jpeg(640u32, 72u8)?
+        let .Some(got_jpeg) = pass_opt else { assert(false); return }
+        assert(got_jpeg.len() == expected_jpeg.len())
+        for i in 0u64..expected_jpeg.len() {
+            assert(got_jpeg[i] == expected_jpeg[i])
+        }
+        assert(!(std.sys.Fs.exists(jpeg_path) ?? false))
+
+        let non_jpeg = drv.screenshot_jpeg(640u32, 72u8)?
+        assert(non_jpeg is .None)
+        assert(!(std.sys.Fs.exists(png_path) ?? false))
+
+        let raw_rec = std.sys.Fs.read_text(rec_path)?
+        let lines = raw_rec.lines()
+        assert(lines.len() == 2u64)
+        assert(lines[0u64].contains("\"method\": \"observe\""))
+        assert(lines[0u64].contains("\"max_dim\": 640"))
+        assert(lines[0u64].contains("\"image_quality\": 72"))
+        assert(lines[0u64].contains("\"image_format\": \"jpeg\""))
+        assert(lines[0u64].contains("\"elements_mode\": \"none\""))
+        assert(lines[0u64].contains("\"include_image\": false"))
+    }
+}

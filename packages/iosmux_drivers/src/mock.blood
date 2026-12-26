@@ -12,6 +12,7 @@ pub struct MockDriver {
     pub ax_cursor: u64 = 0u64,
     pub last_ax: Option<iosmux.core.AxSnapshot> = .None,
     pub frame_meta: iosmux.core.FrameMeta,
+    pub jpeg_frame: Option<Vec<u8>> = .None,
     pub rgb_frame: Option<iosmux.core.RgbFrame> = .None,
     pub rgb_queue: Vec<iosmux.core.RgbFrame> = [],
     pub rgb_cursor: u64 = 0u64,
@@ -67,6 +68,7 @@ pub fn MockDriver.new(id: str, kind: iosmux.core.DeviceKind) -> MockDriver {
         ax_cursor: 0u64,
         last_ax: .None,
         frame_meta,
+        jpeg_frame: .None,
         rgb_frame: .None,
         rgb_queue: [],
         rgb_cursor: 0u64,
@@ -367,6 +369,18 @@ pub fn MockDriver.screenshot(
         }
     }
     meta
+}
+
+pub fn MockDriver.screenshot_jpeg(
+    mut d: MockDriver,
+    max_dim: u32,
+    quality: u8,
+) -> Option<Vec<u8>> fails { iosmux.core.IosmuxError } {
+    d.check_op("screenshot_jpeg", "screenshot_jpeg:$max_dim:$quality")?
+    match d.jpeg_frame {
+        .Some(bs) => .Some(bs.clone()),
+        .None => .None,
+    }
 }
 
 pub fn MockDriver.screenshot_rgb(

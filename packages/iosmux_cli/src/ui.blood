@@ -750,6 +750,19 @@ priv fn capture_jpeg_frame(
     max_width: u32,
     quality: u8,
 ) -> Result<Vec<u8>, (bool, iosmux.core.IosmuxError)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let jpeg_res: Result<Option<Vec<u8>>, iosmux.core.IosmuxError> = try {
+        .Ok(drv.screenshot_jpeg(max_width, quality)?)
+    } catch {
+        e => .Err(e)
+    }
+    match jpeg_res {
+        .Ok(.Some(bytes)) => return .Ok(bytes),
+        .Ok(.None) => {}
+        .Err(e) => {
+            return .Err((is_fatal_mjpeg_error(e), e))
+        }
+    }
+
     let rgb_res: Result<Option<iosmux.core.RgbFrame>, iosmux.core.IosmuxError> = try {
         .Ok(drv.screenshot_rgb()?)
     } catch {
@@ -1005,6 +1018,36 @@ priv fn capture_screen_once(
     let (pw, ph) = match cached_dims {
         .Some(pt) => pt,
         .None => iosmux.cli.ui_assets.default_point_size_for_kind(kind),
+    }
+
+    // Zero-reencode fast-path for drivers whose backend already returns a sized hardware JPEG
+    // (e.g. `UsbDriver` via `agent-iphone observe --max-dim 720 --image-format jpeg`).
+    let jpeg_res: Result<Option<Vec<u8>>, iosmux.core.IosmuxError> = try {
+        .Ok(drv.screenshot_jpeg(SCREEN_MAX_DIM, SCREEN_JPEG_QUALITY.to_u8())?)
+    } catch {
+        e => .Err(e)
+    }
+    match jpeg_res {
+        .Ok(.Some(bytes)) => {
+            if cached_dims is .None {
+                maybe_spawn_point_dims_warmup(ctx, dev_id)
+            }
+            return .Image {
+                content_type: "image/jpeg",
+                bytes,
+                point_width: pw,
+                point_height: ph,
+            }
+        }
+        .Ok(.None) => {}
+        .Err(e) => match e {
+            .PhaseViolation { .. } | .Unsupported { .. } | .Timeout { .. } => {
+                return .ErrorResponse {
+                    response: iosmux.cli.ui_assets.driver_error_response(e),
+                }
+            }
+            _ => {}
+        },
     }
 
     let rgb_res: Result<Option<iosmux.core.RgbFrame>, iosmux.core.IosmuxError> = try {

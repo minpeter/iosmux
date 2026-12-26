@@ -134,6 +134,12 @@ pub fn MockDriver.clear_recorded_ops(mut d: MockDriver) {
 }
 
 priv fn build_scripted_error(driver_id: str, op: str, spec: str) -> iosmux.core.IosmuxError {
+    if iosmux.core.strip_prefix_str(spec, "phase:") is .Some(detail) {
+        return iosmux.core.IosmuxError.PhaseViolation {
+            host: driver_id.clone(),
+            detail,
+        }
+    }
     if iosmux.core.strip_prefix_str(spec, "timeout:") is .Some(detail) {
         return iosmux.core.IosmuxError.Timeout {
             cmd: "$driver_id:$op ($detail)",

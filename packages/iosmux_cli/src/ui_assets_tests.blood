@@ -938,3 +938,127 @@ test "large json responses gzip compress with vary header and small payloads ski
         assert(!shead.contains("Vary: Accept-Encoding"))
     }
 }
+
+priv fn ax_sf_worker(
+    move inflight: std.sync.Shared<std.sync.Mutex<iosmux.cli.ui.AxInflightState>>,
+    move calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    dev_id: str,
+    raw_http_req: str,
+) -> Vec<u8> needs { iosmux.sys.Native } {
+    defer std.sync.Shared.release_mutex(move inflight)
+    defer std.sync.Shared.release_atomic(move calls)
+    let out = iosmux.cli.ui.run_ax_singleflight_with(inflight, dev_id, { =>
+        let seq = std.sync.Shared.with(calls, { a => std.sync.Atomic.fetch_add(a, 1u64, .SeqCst) }) + 1u64
+        iosmux.sys.sleep_ms(120u64)
+        let lines = std.bytes.Bytes.with_capacity(2048u64)
+        for i in 0u64..32u64 {
+            lines.push_str("@e${i + 1u64} AXButton \"Action Button $seq-$i with descriptive text\"\n")
+        }
+        let compact = try { lines.to_str()? } catch { _ => "" }
+        let b = std.json.object()
+        b.push("device_id", iosmux.core.json_str(dev_id))
+        b.push("point_width", std.json.Value.from_f64(1032.0f64))
+        b.push("point_height", std.json.Value.from_f64(1376.0f64))
+        b.push("node_count", std.json.Value.from_u64(32u64))
+        b.push("compact", iosmux.core.json_str("com.example.seq$seq\n$compact"))
+        let encoded = std.json.Value.encode(b.finish())
+        let enc_bs: [u8] = encoded
+        let body: Vec<u8> = Vec.with_capacity<u8>(enc_bs.len)
+        for byte in enc_bs {
+            body.push(byte)
+        }
+        iosmux.cli.ui.AxCaptureOutcome.Json { body }
+    })
+    let .Some(req) = iosmux.cli.ui_assets.parse_http_request(raw_http_req) else {
+        return []
+    }
+    iosmux.cli.ui.render_ax_outcome(req, out)
+}
+
+test "ax singleflight coalesces concurrent requests and warmup while preserving per-request gzip and fresh sequential reads" {
+    provide { iosmux.sys.Native, std.tasks.PoolTasks } {
+        let inflight = std.sync.Shared.new_mutex<iosmux.cli.ui.AxInflightState>(
+            iosmux.cli.ui.AxInflightState {},
+        )
+        let calls = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move calls)
+        defer std.sync.Shared.release_mutex(move inflight)
+
+        let req_gzip = "GET /api/devices/sim-ax-sf/ax HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAccept-Encoding: gzip\r\n\r\n"
+        let req_plain = "GET /api/devices/sim-ax-sf/ax HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n"
+
+        // 1. Concurrent warmup + gzip + plain requests coalesce into 1 snapshot_ax() invocation.
+        let (r_warm, r_gzip, r_plain) = scope {
+            let t1 = fork {
+                ax_sf_worker(
+                    std.sync.Shared.share(inflight),
+                    std.sync.Shared.share(calls),
+                    "sim-ax-sf",
+                    req_plain,
+                )
+            }
+            let t2 = fork {
+                ax_sf_worker(
+                    std.sync.Shared.share(inflight),
+                    std.sync.Shared.share(calls),
+                    "sim-ax-sf",
+                    req_gzip,
+                )
+            }
+            let t3 = fork {
+                ax_sf_worker(
+                    std.sync.Shared.share(inflight),
+                    std.sync.Shared.share(calls),
+                    "sim-ax-sf",
+                    req_plain,
+                )
+            }
+            (
+                std.tasks.Task.join_ok(move t1),
+                std.tasks.Task.join_ok(move t2),
+                std.tasks.Task.join_ok(move t3),
+            )
+        }
+        assert(std.sync.Shared.with(calls, { a => std.sync.Atomic.load(a, .SeqCst) }) == 1u64)
+        assert(r_warm == r_plain)
+
+        let sep: [u8; 4] = b"\r\n\r\n"
+        let s_gz = std.bytes.find(r_gzip.view_of(), 0u64, r_gzip.len(), sep)
+        let h_gz = std.text.from_utf8_slice(r_gzip.view_of()[0u64..(s_gz + 2u64)])?
+        assert(h_gz.contains("HTTP/1.1 200 OK\r\n"))
+        assert(h_gz.contains("Content-Encoding: gzip\r\n"))
+        assert(h_gz.contains("Vary: Accept-Encoding\r\n"))
+        let .Some(gunzipped) = iosmux.sys.gzip_decompress(r_gzip.view_of()[(s_gz + 4u64)..r_gzip.len()]) else {
+            assert(false)
+            return
+        }
+        let body_gz = std.text.from_utf8_slice(gunzipped.view_of())?
+
+        let s_pl = std.bytes.find(r_plain.view_of(), 0u64, r_plain.len(), sep)
+        let h_pl = std.text.from_utf8_slice(r_plain.view_of()[0u64..(s_pl + 2u64)])?
+        assert(h_pl.contains("HTTP/1.1 200 OK\r\n"))
+        assert(!h_pl.contains("Content-Encoding: gzip"))
+        assert(h_pl.contains("Vary: Accept-Encoding\r\n"))
+        let body_pl = std.text.from_utf8_slice(r_plain.view_of()[(s_pl + 4u64)..r_plain.len()])?
+
+        assert(body_gz == body_pl)
+        assert(body_pl.contains("com.example.seq1"))
+
+        let cleaned = std.sync.Shared.with_mutex(inflight, { mut st =>
+            st.active.is_empty() && st.outcomes.is_empty()
+        })
+        assert(cleaned)
+
+        // 2. Subsequent sequential request performs a fresh capture (no stale AX caching).
+        let r_seq = ax_sf_worker(
+            std.sync.Shared.share(inflight),
+            std.sync.Shared.share(calls),
+            "sim-ax-sf",
+            req_plain,
+        )
+        assert(std.sync.Shared.with(calls, { a => std.sync.Atomic.load(a, .SeqCst) }) == 2u64)
+        let s_sq = std.bytes.find(r_seq.view_of(), 0u64, r_seq.len(), sep)
+        let body_sq = std.text.from_utf8_slice(r_seq.view_of()[(s_sq + 4u64)..r_seq.len()])?
+        assert(body_sq.contains("com.example.seq2"))
+    }
+}

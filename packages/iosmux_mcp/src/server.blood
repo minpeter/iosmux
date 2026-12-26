@@ -340,8 +340,55 @@ priv fn sanitize_filename_segment(raw: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "dev" }
 }
 
+/// O(1) JPEG header scanner reading `(width, height)` from the SOF marker without decoding pixels.
+pub fn parse_jpeg_dimensions(bytes: [u8]) -> (u32, u32) {
+    if bytes.len < 4u64 || bytes[0u64] != 0xffu8 || bytes[1u64] != 0xd8u8 {
+        return (0u32, 0u32)
+    }
+    let pos: u64 = 2u64
+    while pos + 1u64 < bytes.len {
+        if bytes[pos] != 0xffu8 {
+            pos += 1u64
+            continue
+        }
+        while pos < bytes.len && bytes[pos] == 0xffu8 {
+            pos += 1u64
+        }
+        if pos >= bytes.len {
+            break
+        }
+        let marker = bytes[pos]
+        pos += 1u64
+        if marker == 0x00u8 || marker == 0xd9u8 || marker == 0xdau8 {
+            break
+        }
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd8u8) {
+            continue
+        }
+        if pos + 2u64 > bytes.len {
+            break
+        }
+        let seg_len = (bytes[pos].to_u64() << 8u64) | bytes[pos + 1u64].to_u64()
+        if seg_len < 2u64 || pos + seg_len > bytes.len {
+            break
+        }
+        let is_sof = (marker >= 0xc0u8 && marker <= 0xc3u8)
+            || (marker >= 0xc5u8 && marker <= 0xc7u8)
+            || (marker >= 0xc9u8 && marker <= 0xcbu8)
+            || (marker >= 0xcdu8 && marker <= 0xcfu8)
+        if is_sof && seg_len >= 7u64 {
+            let h = (bytes[pos + 3u64].to_u32() << 8u32) | bytes[pos + 4u64].to_u32()
+            let w = (bytes[pos + 5u64].to_u32() << 8u32) | bytes[pos + 6u64].to_u32()
+            return (w, h)
+        }
+        pos += seg_len
+    }
+    (0u32, 0u32)
+}
+
 /// Capture an inline downscaled JPEG (base64 + mime + dims) directly from `drv`,
-/// optionally burning Set-of-Mark (`@eN`) overlays from `annotate_snap`.
+/// preferring hardware JPEG passthrough (zero pixel decode/re-encode) for unannotated
+/// captures, falling back to zero-copy RGB SHM and temp PNG only when needed.
 pub fn capture_inline_image_for_mcp(
     mut drv: iosmux.drivers.Driver,
     dev_id: str,
@@ -356,15 +403,51 @@ pub fn capture_inline_image_for_mcp(
         max_width
     }
 
+    if annotate_snap is .None && max_width > 0u32 {
+        let jpeg_res: Result<Option<Vec<u8>>, iosmux.core.IosmuxError> = try {
+            .Ok(drv.screenshot_jpeg(clamped_max, 80u8)?)
+        } catch {
+            e => .Err(e)
+        }
+        match jpeg_res {
+            .Ok(.Some(jpeg)) => {
+                let (w, h) = parse_jpeg_dimensions(jpeg.view_of())
+                let b64 = iosmux.core.base64.encode(jpeg)
+                return (b64, "image/jpeg", w, h)
+            }
+            .Ok(.None) => {}
+            .Err(e) => match e {
+                .PhaseViolation { .. } | .Timeout { .. } => fail e,
+                _ => {}
+            },
+        }
+    }
+
+    let got_rgb = false
     let src_w: u32 = 0u32
     let src_h: u32 = 0u32
     let src_rgb: Vec<u8> = []
 
-    if drv.screenshot_rgb()? is .Some(frame) {
-        src_w = frame.width
-        src_h = frame.height
-        src_rgb = move frame.rgb
-    } else {
+    let rgb_res: Result<Option<iosmux.core.RgbFrame>, iosmux.core.IosmuxError> = try {
+        .Ok(drv.screenshot_rgb()?)
+    } catch {
+        e => .Err(e)
+    }
+    match rgb_res {
+        .Ok(.Some(frame)) => {
+            src_w = frame.width
+            src_h = frame.height
+            src_rgb = move frame.rgb
+            got_rgb = true
+        }
+        .Ok(.None) => {}
+        .Err(e) => match e {
+            .PhaseViolation { .. } | .Timeout { .. } => fail e,
+            _ => {}
+        },
+    }
+
+    if !got_rgb {
         let tmp_dir = match std.sys.Env.var("TMPDIR") {
             .Some(d) if !d.trim().is_empty() => d.trim(),
             _ => "/tmp",

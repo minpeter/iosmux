@@ -1504,3 +1504,98 @@ test "mcp_2026_simbox_mutation_classification" {
     assert(iosmux.mcp.classify_tool_mutation("iosmux_simbox", parse_json_must(r#"{"action":"driver","driver_action":"reconcile"}"#)) == .HostLevel)
     assert(iosmux.mcp.classify_tool_mutation("iosmux_simbox", parse_json_must(r#"{"action":"chaos"}"#)) == .HostLevel)
 }
+
+test "mcp_inline_image_uses_hardware_jpeg_passthrough_and_fast_fails_parked" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        // Build a real 32x48 JPEG to verify O(1) SOF header dimension parsing + verbatim passthrough.
+        let rgba: Vec<u8> = Vec.with_capacity<u8>(32u64 * 48u64 * 4u64)
+        for _ in 0u64..(32u64 * 48u64) {
+            rgba.push(128u8)
+            rgba.push(128u8)
+            rgba.push(128u8)
+            rgba.push(255u8)
+        }
+        let jpg_bytes = image.jpeg_encode(image.Image { w: 32u32, h: 48u32, pixels: move rgba }, 80u32)?
+        assert(iosmux.mcp.parse_jpeg_dimensions(jpg_bytes.view_of()) == (32u32, 48u32))
+
+        let rgb_pixels: Vec<u8> = Vec.with_capacity<u8>(16u64 * 24u64 * 3u64)
+        for _ in 0u64..(16u64 * 24u64 * 3u64) {
+            rgb_pixels.push(64u8)
+        }
+        let rgb_frame = iosmux.core.RgbFrame {
+            width: 16u32,
+            height: 24u32,
+            rgb: move rgb_pixels,
+        }
+
+        // 1. Unannotated capture uses hardware JPEG passthrough without RGB/file calls.
+        let mock = iosmux.drivers.mock.MockDriver.new("usb-mcp-jpeg", .PhysicalIphone)
+        mock.jpeg_frame = .Some(jpg_bytes.clone())
+        mock.rgb_frame = .Some(rgb_frame.clone())
+        mock.set_fail("screenshot", "should not reach temp-file fallback")
+        let drv = iosmux.drivers.Driver.from_mock(mock)
+        let (b64, mime, w, h) = iosmux.mcp.capture_inline_image_for_mcp(
+            mut drv,
+            "usb-mcp-jpeg",
+            720u32,
+            .None,
+        )?
+        assert(mime == "image/jpeg")
+        assert(w == 32u32 && h == 48u32)
+        assert(b64 == iosmux.core.base64.encode(jpg_bytes.clone()))
+        match drv {
+            .Mock { d } => {
+                assert(d.recorded_ops.len() == 1u64)
+                assert(d.recorded_ops[0u64] == "screenshot_jpeg:720:80")
+            }
+            _ => assert(false),
+        }
+
+        // 2. Annotated capture (SoM overlay) bypasses JPEG passthrough and uses RGB path (16x24).
+        let (_, mime_ann, w_ann, h_ann) = iosmux.mcp.capture_inline_image_for_mcp(
+            mut drv,
+            "usb-mcp-jpeg",
+            720u32,
+            .Some(make_sample_ax()),
+        )?
+        assert(mime_ann == "image/jpeg")
+        assert(w_ann == 16u32 && h_ann == 24u32)
+        match drv {
+            .Mock { d } => {
+                assert(d.recorded_ops.len() == 2u64)
+                assert(d.recorded_ops[1u64] == "screenshot_rgb")
+            }
+            _ => assert(false),
+        }
+
+        // 3. PhaseViolation from screenshot_jpeg must fail fast without falling through to screenshot_rgb or screenshot.
+        let mock_parked = iosmux.drivers.mock.MockDriver.new("usb-mcp-parked", .PhysicalIphone)
+        mock_parked.jpeg_frame = .Some(jpg_bytes)
+        mock_parked.rgb_frame = .Some(rgb_frame)
+        mock_parked.set_fail("screenshot_jpeg", "phase:DEVICE_PARKED: locked")
+        mock_parked.set_fail("screenshot", "should not reach temp-file fallback")
+        let drv_parked = iosmux.drivers.Driver.from_mock(mock_parked)
+        let err_opt: Option<iosmux.core.IosmuxError> = try {
+            let _ = iosmux.mcp.capture_inline_image_for_mcp(
+                mut drv_parked,
+                "usb-mcp-parked",
+                720u32,
+                .None,
+            )?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        match err_opt {
+            .Some(.PhaseViolation { detail, .. }) => assert(detail.contains("DEVICE_PARKED")),
+            _ => assert(false),
+        }
+        match drv_parked {
+            .Mock { d } => {
+                assert(d.recorded_ops.len() == 1u64)
+                assert(d.recorded_ops[0u64].starts_with("screenshot_jpeg:"))
+            }
+            _ => assert(false),
+        }
+    }
+}

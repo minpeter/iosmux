@@ -21,6 +21,7 @@ const SCREEN_MAX_DIM: u32 = 720u32
 const SCREEN_JPEG_QUALITY: u32 = 78u32
 const RECV_CHUNK_BYTES: u64 = 8192u64
 const SCREEN_SINGLEFLIGHT_SLOTS: u64 = 16u64
+const AX_SINGLEFLIGHT_SLOTS: u64 = 16u64
 
 /// Concurrent HTTP/MJPEG connection worker pool size (accommodates 8 simultaneous
 /// MJPEG streams plus 24 concurrent API/overview/tap/ax/SSE requests without blocking).
@@ -53,6 +54,25 @@ pub struct ScreenOutcomeSlot {
 pub struct ScreenInflightState {
     pub active: Map<str, (u64, u64)> = Map.new<str, (u64, u64)>(),
     pub outcomes: Map<u64, ScreenOutcomeSlot> = Map.new<u64, ScreenOutcomeSlot>(),
+}
+
+pub enum AxCaptureOutcome {
+    Json {
+        body: Vec<u8>,
+    },
+    ErrorResponse {
+        response: Vec<u8>,
+    },
+}
+
+pub struct AxOutcomeSlot {
+    pub waiters: u64 = 0u64,
+    pub outcome: Option<AxCaptureOutcome> = .None,
+}
+
+pub struct AxInflightState {
+    pub active: Map<str, (u64, u64)> = Map.new<str, (u64, u64)>(),
+    pub outcomes: Map<u64, AxOutcomeSlot> = Map.new<u64, AxOutcomeSlot>(),
 }
 
 pub enum CachedEcosystem {
@@ -92,6 +112,7 @@ priv struct UiWorkerCtx {
     point_dims_warmup_attempts: std.sync.Shared<std.sync.Mutex<Map<str, i64>>>,
     point_dims_warmup_queue: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     screen_inflight: std.sync.Shared<std.sync.Mutex<ScreenInflightState>>,
+    ax_inflight: std.sync.Shared<std.sync.Mutex<AxInflightState>>,
     index_html_gzip: std.sync.Shared<Vec<u8>>,
     mjpeg_stream_slots: std.sync.Shared<std.sync.Semaphore>,
     conn_slots: std.sync.Shared<std.sync.Semaphore>,
@@ -111,6 +132,7 @@ priv fn release_ui_worker_ctx(move ctx: UiWorkerCtx) {
     std.sync.Shared.release_mutex(move ctx.point_dims_warmup_attempts)
     std.sync.Shared.release_mutex(move ctx.point_dims_warmup_queue)
     std.sync.Shared.release_mutex(move ctx.screen_inflight)
+    std.sync.Shared.release_mutex(move ctx.ax_inflight)
     std.sync.Shared.release(move ctx.index_html_gzip)
     std.sync.Shared.release(move ctx.mjpeg_stream_slots)
     std.sync.Shared.release(move ctx.conn_slots)
@@ -1141,17 +1163,191 @@ priv fn handle_device_screen(
     render_screen_outcome(outcome)
 }
 
-priv fn handle_device_ax(
-    ctx: UiWorkerCtx,
+priv fn clone_ax_outcome(outcome: AxCaptureOutcome) -> AxCaptureOutcome {
+    match outcome {
+        .Json { body } => .Json { body: body.clone() },
+        .ErrorResponse { response } => .ErrorResponse { response: response.clone() },
+    }
+}
+
+pub fn render_ax_outcome(
     req: iosmux.cli.ui_assets.ParsedHttpRequest,
+    outcome: AxCaptureOutcome,
+) -> Vec<u8> needs { iosmux.sys.Native } {
+    match outcome {
+        .Json { body } => iosmux.cli.ui_assets.json_bytes_response_for_request(
+            req,
+            200u16,
+            "OK",
+            body.view_of(),
+        ),
+        .ErrorResponse { response } => response.clone(),
+    }
+}
+
+priv fn ax_singleflight_wait(
+    inflight: std.sync.Shared<std.sync.Mutex<AxInflightState>>,
+    gen: u64,
+    slot: u64,
+) -> Option<AxCaptureOutcome> needs { iosmux.sys.Native } {
+    let lock_handle = iosmux.sys.key_lock("ax_sf_$slot")
+    iosmux.sys.key_unlock(lock_handle)
+    std.sync.Shared.with_mutex(inflight, { mut st =>
+        let entry_opt: Option<AxOutcomeSlot> = try {
+            .Some(st.outcomes.get(gen)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        match entry_opt {
+            .Some(entry) => {
+                let res = match entry.outcome {
+                    .Some(o) => .Some(clone_ax_outcome(o)),
+                    .None => .None,
+                }
+                if entry.waiters <= 1u64 {
+                    let _ = st.outcomes.remove(gen)
+                } else {
+                    st.outcomes.insert(
+                        gen,
+                        AxOutcomeSlot {
+                            waiters: entry.waiters - 1u64,
+                            outcome: entry.outcome,
+                        },
+                    )
+                }
+                res
+            }
+            .None => .None,
+        }
+    })
+}
+
+/// Coalesce concurrent in-flight `snapshot_ax()` requests (both `GET /api/devices/:id/ax` and
+/// background `point_dims_cache` warmup) for the same device into a single RPC without caching
+/// across sequential requests (so post-tap AX reads always inspect fresh UI state).
+pub fn run_ax_singleflight_with(
+    inflight: std.sync.Shared<std.sync.Mutex<AxInflightState>>,
     dev_id: str,
-) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
-    let .Some(drv) = clone_driver_by_id(ctx.drivers, dev_id) else {
-        return iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", "device `$dev_id` not found")
+    capture_fn: () -> AxCaptureOutcome from { capture_fn },
+) -> AxCaptureOutcome needs { iosmux.sys.Native } {
+    let existing_opt: Option<(u64, u64)> = std.sync.Shared.with_mutex(inflight, { mut st =>
+        let active_opt: Option<(u64, u64)> = try {
+            .Some(st.active.get(dev_id)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        match active_opt {
+            .Some(pair) => {
+                let gen = pair.0
+                let slot = pair.1
+                let cur_slot = try {
+                    st.outcomes.get(gen)?
+                } catch {
+                    std.NotFound { .. } => AxOutcomeSlot {}
+                }
+                st.outcomes.insert(
+                    gen,
+                    AxOutcomeSlot {
+                        waiters: cur_slot.waiters + 1u64,
+                        outcome: cur_slot.outcome,
+                    },
+                )
+                .Some((gen, slot))
+            }
+            .None => .None,
+        }
+    })
+    if existing_opt is .Some(pair) {
+        if ax_singleflight_wait(inflight, pair.0, pair.1) is .Some(out) {
+            return out
+        }
+        return capture_fn()
     }
-    if cached_parked_conflict_response(ctx, dev_id) is .Some(resp) {
-        return resp
+
+    let my_gen = std.sync.next_unique_id()
+    let my_slot = my_gen % AX_SINGLEFLIGHT_SLOTS
+    let my_lock_handle = iosmux.sys.key_lock("ax_sf_$my_slot")
+
+    let beaten_opt: Option<(u64, u64)> = std.sync.Shared.with_mutex(inflight, { mut st =>
+        let active_opt: Option<(u64, u64)> = try {
+            .Some(st.active.get(dev_id)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        match active_opt {
+            .Some(pair) => {
+                let gen = pair.0
+                let slot = pair.1
+                let cur_slot = try {
+                    st.outcomes.get(gen)?
+                } catch {
+                    std.NotFound { .. } => AxOutcomeSlot {}
+                }
+                st.outcomes.insert(
+                    gen,
+                    AxOutcomeSlot {
+                        waiters: cur_slot.waiters + 1u64,
+                        outcome: cur_slot.outcome,
+                    },
+                )
+                .Some((gen, slot))
+            }
+            .None => {
+                st.active.insert(dev_id.clone(), (my_gen, my_slot))
+                st.outcomes.insert(my_gen, AxOutcomeSlot {})
+                .None
+            }
+        }
+    })
+    if beaten_opt is .Some(pair) {
+        iosmux.sys.key_unlock(my_lock_handle)
+        if ax_singleflight_wait(inflight, pair.0, pair.1) is .Some(out) {
+            return out
+        }
+        return capture_fn()
     }
+
+    let out = capture_fn()
+    std.sync.Shared.with_mutex(inflight, { mut st =>
+        let cur_active: Option<(u64, u64)> = try {
+            .Some(st.active.get(dev_id)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if cur_active is .Some(p) {
+            if p.0 == my_gen {
+                let _ = st.active.remove(dev_id)
+            }
+        }
+        let cur_slot_opt: Option<AxOutcomeSlot> = try {
+            .Some(st.outcomes.get(my_gen)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        match cur_slot_opt {
+            .Some(cur_slot) if cur_slot.waiters > 0u64 => {
+                st.outcomes.insert(
+                    my_gen,
+                    AxOutcomeSlot {
+                        waiters: cur_slot.waiters,
+                        outcome: .Some(clone_ax_outcome(out)),
+                    },
+                )
+            }
+            _ => {
+                let _ = st.outcomes.remove(my_gen)
+            }
+        }
+    })
+    iosmux.sys.key_unlock(my_lock_handle)
+    out
+}
+
+priv fn capture_ax_once(
+    ctx: UiWorkerCtx,
+    mut drv: iosmux.drivers.Driver,
+    dev_id: str,
+) -> AxCaptureOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
     let snap_res: Result<iosmux.core.AxSnapshot, iosmux.core.IosmuxError> = try {
         .Ok(drv.snapshot_ax()?)
     } catch {
@@ -1167,10 +1363,43 @@ priv fn handle_device_ax(
                 })
             }
             let payload = iosmux.cli.ui_assets.build_ax_response_json(dev_id, snap)
-            iosmux.cli.ui_assets.json_response_for_request(req, 200u16, "OK", payload)
+            let encoded = std.json.Value.encode(payload)
+            let enc_bs: [u8] = encoded
+            let body: Vec<u8> = Vec.with_capacity<u8>(enc_bs.len)
+            for b in enc_bs {
+                body.push(b)
+            }
+            .Json { body }
         }
-        .Err(e) => iosmux.cli.ui_assets.driver_error_response(e),
+        .Err(e) => .ErrorResponse {
+            response: iosmux.cli.ui_assets.driver_error_response(e),
+        },
     }
+}
+
+priv fn capture_ax_singleflight_outcome(
+    ctx: UiWorkerCtx,
+    mut drv: iosmux.drivers.Driver,
+    dev_id: str,
+) -> AxCaptureOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    run_ax_singleflight_with(ctx.ax_inflight, dev_id, { =>
+        capture_ax_once(ctx, mut drv, dev_id)
+    })
+}
+
+priv fn handle_device_ax(
+    ctx: UiWorkerCtx,
+    req: iosmux.cli.ui_assets.ParsedHttpRequest,
+    dev_id: str,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let .Some(drv) = clone_driver_by_id(ctx.drivers, dev_id) else {
+        return iosmux.cli.ui_assets.json_error_response(404u16, "Not Found", "device `$dev_id` not found")
+    }
+    if cached_parked_conflict_response(ctx, dev_id) is .Some(resp) {
+        return resp
+    }
+    let outcome = capture_ax_singleflight_outcome(ctx, mut drv, dev_id)
+    render_ax_outcome(req, outcome)
 }
 
 priv fn handle_device_tap(
@@ -1709,20 +1938,7 @@ priv fn ui_dims_warmup_worker_loop(
             let .Some(drv) = clone_driver_by_id(ctx.drivers, dev_id) else {
                 continue
             }
-            let snap_opt: Option<iosmux.core.AxSnapshot> = try {
-                .Some(drv.snapshot_ax()?)
-            } catch {
-                _ => .None
-            }
-            if snap_opt is .Some(snap) {
-                if snap.point_width > 0.0f32 && snap.point_height > 0.0f32 {
-                    let pw = snap.point_width
-                    let ph = snap.point_height
-                    std.sync.Shared.with_mutex(ctx.point_dims_cache, { mut m =>
-                        m.insert(dev_id.clone(), (pw, ph))
-                    })
-                }
-            }
+            let _ = capture_ax_singleflight_outcome(ctx, mut drv, dev_id)
         }
     }
 }
@@ -1743,6 +1959,7 @@ priv fn run_ui_accept_pool(
     point_dims_warmup_attempts: std.sync.Shared<std.sync.Mutex<Map<str, i64>>>,
     point_dims_warmup_queue: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     screen_inflight: std.sync.Shared<std.sync.Mutex<ScreenInflightState>>,
+    ax_inflight: std.sync.Shared<std.sync.Mutex<AxInflightState>>,
     index_html_gzip: std.sync.Shared<Vec<u8>>,
     mjpeg_stream_slots: std.sync.Shared<std.sync.Semaphore>,
     conn_slots: std.sync.Shared<std.sync.Semaphore>,
@@ -1771,6 +1988,7 @@ priv fn run_ui_accept_pool(
                 point_dims_warmup_attempts: std.sync.Shared.share(point_dims_warmup_attempts),
                 point_dims_warmup_queue: std.sync.Shared.share(point_dims_warmup_queue),
                 screen_inflight: std.sync.Shared.share(screen_inflight),
+                ax_inflight: std.sync.Shared.share(ax_inflight),
                 index_html_gzip: std.sync.Shared.share(index_html_gzip),
                 mjpeg_stream_slots: std.sync.Shared.share(mjpeg_stream_slots),
                 conn_slots: std.sync.Shared.share(conn_slots),
@@ -1797,6 +2015,7 @@ priv fn run_ui_accept_pool(
                 point_dims_warmup_attempts: std.sync.Shared.share(point_dims_warmup_attempts),
                 point_dims_warmup_queue: std.sync.Shared.share(point_dims_warmup_queue),
                 screen_inflight: std.sync.Shared.share(screen_inflight),
+                ax_inflight: std.sync.Shared.share(ax_inflight),
                 index_html_gzip: std.sync.Shared.share(index_html_gzip),
                 mjpeg_stream_slots: std.sync.Shared.share(mjpeg_stream_slots),
                 conn_slots: std.sync.Shared.share(conn_slots),
@@ -1828,6 +2047,7 @@ priv fn run_ui_accept_pool(
                     point_dims_warmup_attempts: std.sync.Shared.share(point_dims_warmup_attempts),
                     point_dims_warmup_queue: std.sync.Shared.share(point_dims_warmup_queue),
                     screen_inflight: std.sync.Shared.share(screen_inflight),
+                    ax_inflight: std.sync.Shared.share(ax_inflight),
                     index_html_gzip: std.sync.Shared.share(index_html_gzip),
                     mjpeg_stream_slots: std.sync.Shared.share(mjpeg_stream_slots),
                     conn_slots: std.sync.Shared.share(conn_slots),
@@ -1942,6 +2162,7 @@ pub fn serve_mission_control_ui(
     let point_dims_warmup_attempts = std.sync.Shared.new_mutex<Map<str, i64>>(Map.new<str, i64>())
     let point_dims_warmup_queue = std.sync.Shared.new_mutex<Vec<str>>([])
     let screen_inflight = std.sync.Shared.new_mutex<ScreenInflightState>(ScreenInflightState {})
+    let ax_inflight = std.sync.Shared.new_mutex<AxInflightState>(AxInflightState {})
     let precompressed_html: Vec<u8> = match iosmux.sys.gzip_compress(iosmux.cli.ui_assets.index_html()) {
         .Some(gz) => move gz,
         .None => [],
@@ -1963,6 +2184,7 @@ pub fn serve_mission_control_ui(
     defer std.sync.Shared.release(move conn_slots)
     defer std.sync.Shared.release(move mjpeg_stream_slots)
     defer std.sync.Shared.release(move index_html_gzip)
+    defer std.sync.Shared.release_mutex(move ax_inflight)
     defer std.sync.Shared.release_mutex(move screen_inflight)
     defer std.sync.Shared.release_mutex(move point_dims_warmup_queue)
     defer std.sync.Shared.release_mutex(move point_dims_warmup_attempts)
@@ -1994,6 +2216,7 @@ pub fn serve_mission_control_ui(
                     point_dims_warmup_attempts,
                     point_dims_warmup_queue,
                     screen_inflight,
+                    ax_inflight,
                     index_html_gzip,
                     mjpeg_stream_slots,
                     conn_slots,

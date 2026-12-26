@@ -288,11 +288,21 @@ pub fn parse_sim_ax(
 
     let ctx = "${ax_source_label(source)} AX snapshot"
     let val = iosmux.driver.sim.commands.parse_sim_json_tolerant(trimmed, ctx)?
+    parse_sim_ax_value(val, source, default_w, default_h)?
+}
+
+pub fn parse_sim_ax_value(
+    val: std.json.Value,
+    source: iosmux.core.AxSource,
+    default_w: f32,
+    default_h: f32,
+) -> iosmux.core.AxSnapshot fails { iosmux.core.IosmuxError } {
+    let ctx = "${ax_source_label(source)} AX snapshot"
 
     if !val.is_object() && !val.is_array() {
         fail iosmux.core.IosmuxError.Parse {
             context: ctx,
-            detail: "expected JSON object or array, got `$trimmed`",
+            detail: "expected JSON object or array, got `${val.encode()}`",
         }
     }
 

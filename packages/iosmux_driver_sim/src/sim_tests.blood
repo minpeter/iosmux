@@ -198,14 +198,33 @@ test "axe serve lines and envelope parsing work" {
     )
     assert type_line == .Some("type \"hello world\"")
 
-    let ok_out = iosmux.driver.sim.backend.parse_axe_serve_envelope(
-        "{\"didError\":false,\"data\":{\"result\":{\"status\":\"ready\"}}}",
-        "axe serve (ready)",
+    let ok_env = "{\"command\":\"describe-ui\",\"data\":{\"result\":[{\"AXLabel\":\"Settings\",\"children\":[]}]},\"didError\":false}"
+    let ok_out = iosmux.driver.sim.backend.parse_axe_serve_envelope(ok_env, "axe serve")?
+    let snap = iosmux.driver.sim.ax.parse_sim_ax(ok_out, .Axe, 402.0f32, 874.0f32)?
+    let direct_val = iosmux.driver.sim.backend.parse_axe_serve_envelope_value(ok_env, "axe serve")?
+    let direct_snap = iosmux.driver.sim.ax.parse_sim_ax_value(direct_val, .Axe, 402.0f32, 874.0f32)?
+    assert snap.nodes.len() == 1u64
+    assert snap.nodes[0u64].label == "Settings"
+    assert direct_snap.nodes.len() == snap.nodes.len()
+    assert direct_snap.nodes[0u64].label == snap.nodes[0u64].label
+    assert direct_snap.rev == snap.rev
+    assert direct_snap.screen_identity == snap.screen_identity
+    assert direct_snap.front_bundle_id == snap.front_bundle_id
+
+    let data_only = iosmux.driver.sim.backend.parse_axe_serve_envelope_value(
+        "{\"command\":\"tap\",\"data\":{\"ok\":true},\"didError\":false}",
+        "axe serve",
     )?
-    assert ok_out.contains("ready")
+    assert iosmux.core.json_get_bool(data_only, "ok") == .Some(true)
+
+    let no_data = iosmux.driver.sim.backend.parse_axe_serve_envelope_value(
+        "{\"ready\":true,\"didError\":false}",
+        "axe serve",
+    )?
+    assert iosmux.core.json_get_bool(no_data, "ready") == .Some(true)
 
     let err_ok = try {
-        let _ = iosmux.driver.sim.backend.parse_axe_serve_envelope(
+        let _ = iosmux.driver.sim.backend.parse_axe_serve_envelope_value(
             "{\"didError\":true,\"error\":{\"message\":\"No translation object\"}}",
             "axe serve: describe-ui",
         )?

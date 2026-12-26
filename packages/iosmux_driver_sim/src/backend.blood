@@ -1062,7 +1062,7 @@ pub fn build_axe_serve_line(op: UiOp, dw: f32, dh: f32) -> Option<str> {
     }
 }
 
-pub fn parse_axe_serve_envelope(line: str, display_cmd: str) -> str fails { iosmux.core.IosmuxError } {
+pub fn parse_axe_serve_envelope_value(line: str, display_cmd: str) -> std.json.Value fails { iosmux.core.IosmuxError } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         fail iosmux.core.IosmuxError.Parse {
@@ -1093,14 +1093,17 @@ pub fn parse_axe_serve_envelope(line: str, display_cmd: str) -> str fails { iosm
             stderr: msg,
         }
     }
-    let payload = match iosmux.driver.sim.ax.json_get(val, "data") {
+    match iosmux.driver.sim.ax.json_get(val, "data") {
         .Some(d) => match iosmux.driver.sim.ax.json_get(d, "result") {
             .Some(r) => r,
             .None => d,
         },
         .None => val,
     }
-    payload.encode()
+}
+
+pub fn parse_axe_serve_envelope(line: str, display_cmd: str) -> str fails { iosmux.core.IosmuxError } {
+    parse_axe_serve_envelope_value(line, display_cmd)?.encode()
 }
 
 pub fn parse_auto_backend_probe(output: str) -> Option<iosmux.core.SimBackend> {

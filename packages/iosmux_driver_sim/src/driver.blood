@@ -686,11 +686,16 @@ pub fn SimDriver.resolve_backend(
 // Single-request `axe serve` runner (keeps `SimDriver` non-linear)
 // -----------------------------------------------------------------------------
 
+priv enum UiOpOutput {
+    Text { raw: str },
+    Json { val: std.json.Value },
+}
+
 priv fn SimDriver.run_axe_serve_once(
     d: SimDriver,
     cmd_line: str,
     display_cmd: str,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let udid = d.udid()?
     let timeout_secs = d.cmd_timeout_secs()
     let ssh_target: Option<str> = match d.host.transport {
@@ -731,7 +736,7 @@ priv fn SimDriver.run_axe_serve_once(
     let carry: str = ""
     let stderr_acc: str = ""
 
-    let res: Result<str, iosmux.core.IosmuxError> = try {
+    let res: Result<std.json.Value, iosmux.core.IosmuxError> = try {
         let ready_opt = read_line_from_pipe(
             mut child,
             mut carry,
@@ -760,7 +765,7 @@ priv fn SimDriver.run_axe_serve_once(
                 }
             }
         }
-        let _ = iosmux.driver.sim.backend.parse_axe_serve_envelope(ready_line, "axe serve (ready)")?
+        let _ = iosmux.driver.sim.backend.parse_axe_serve_envelope_value(ready_line, "axe serve (ready)")?
 
         let payload = "$cmd_line\n"
         let payload_bytes: [u8] = payload
@@ -796,7 +801,7 @@ priv fn SimDriver.run_axe_serve_once(
                 }
             }
         }
-        .Ok(iosmux.driver.sim.backend.parse_axe_serve_envelope(resp_line, display_cmd)?)
+        .Ok(iosmux.driver.sim.backend.parse_axe_serve_envelope_value(resp_line, display_cmd)?)
     } catch {
         e => .Err(e)
     }
@@ -815,13 +820,13 @@ priv fn SimDriver.run_axe_serve(
     display_cmd: str,
     secret: Option<str>,
     retry_on_ax_cold: bool,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    let res: Result<str, iosmux.core.IosmuxError> = try {
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+    let res: Result<std.json.Value, iosmux.core.IosmuxError> = try {
         .Ok(d.run_axe_serve_once(cmd_line, display_cmd)?)
     } catch {
         e => .Err(e)
     }
-    let final_res: Result<str, iosmux.core.IosmuxError> = match res {
+    let final_res: Result<std.json.Value, iosmux.core.IosmuxError> = match res {
         .Err(iosmux.core.IosmuxError.CommandFailed { stderr, .. })
             if (retry_on_ax_cold && stderr.contains("No translation object"))
                 || stderr.contains("The input was refused") => {
@@ -835,7 +840,7 @@ priv fn SimDriver.run_axe_serve(
         other => other,
     }
     match final_res {
-        .Ok(s) => s,
+        .Ok(val) => val,
         .Err(err) => match secret {
             .Some(sec) if !sec.is_empty() => fail iosmux.driver.sim.commands.scrub_secret_in_error(err, sec),
             _ => fail err,
@@ -851,7 +856,7 @@ priv fn SimDriver.run_ui_op(
     mut d: SimDriver,
     op: iosmux.driver.sim.backend.UiOp,
     secret: Option<str>,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+) -> UiOpOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let primary = d.resolve_backend()
     let chain: Vec<iosmux.core.SimBackend> = [primary]
     if d.cfg.sim_backend == iosmux.core.SimBackend.Auto {
@@ -873,7 +878,7 @@ priv fn SimDriver.run_ui_op(
     let last_err: Option<iosmux.core.IosmuxError> = .None
     for idx in 0u64..chain.len() {
         let backend = chain[idx]
-        let attempt: Result<str, iosmux.core.IosmuxError> = try {
+        let attempt: Result<UiOpOutput, iosmux.core.IosmuxError> = try {
             .Ok(d.run_ui_op_with_backend(backend, op, secret)?)
         } catch {
             e => .Err(e)
@@ -912,7 +917,7 @@ priv fn SimDriver.run_ui_op_with_backend(
     backend: iosmux.core.SimBackend,
     op: iosmux.driver.sim.backend.UiOp,
     secret: Option<str>,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+) -> UiOpOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let viewport = d.default_point_size()
 
     if backend is .Axe | .SimUse | .Baguette {
@@ -983,7 +988,8 @@ priv fn SimDriver.run_ui_op_with_backend(
                     .None => "axe serve: $cmd_line",
                 }
                 let retry_ax = op is iosmux.driver.sim.backend.UiOp.Snapshot
-                return d.run_axe_serve(cmd_line, display_cmd, secret, retry_ax)?
+                let val = d.run_axe_serve(cmd_line, display_cmd, secret, retry_ax)?
+                return .Json { val }
             }
         }
     }
@@ -1042,7 +1048,7 @@ priv fn SimDriver.run_ui_op_with_backend(
     }
 
     match res {
-        .Ok(out) => out,
+        .Ok(out) => .Text { raw: out },
         .Err(err) => match secret {
             .Some(sec) if !sec.is_empty() => fail iosmux.driver.sim.commands.scrub_secret_in_error(err, sec),
             _ => fail err,
@@ -1053,9 +1059,11 @@ priv fn SimDriver.run_ui_op_with_backend(
 priv fn SimDriver.snapshot_ax_once(
     mut d: SimDriver,
 ) -> iosmux.core.AxSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    let raw = d.run_ui_op(.Snapshot, .None)?
     let vp = d.default_point_size()
-    iosmux.driver.sim.ax.parse_sim_ax(raw, d.ax_source(), vp.0, vp.1)?
+    match d.run_ui_op(.Snapshot, .None)? {
+        .Json { val } => iosmux.driver.sim.ax.parse_sim_ax_value(val, d.ax_source(), vp.0, vp.1)?,
+        .Text { raw } => iosmux.driver.sim.ax.parse_sim_ax(raw, d.ax_source(), vp.0, vp.1)?,
+    }
 }
 
 priv fn SimDriver.resolve_front_bundle_id(
@@ -1461,7 +1469,7 @@ pub fn SimDriver.open(
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let backend = d.resolve_backend()
     if backend == iosmux.core.SimBackend.AgentDevice {
-        let res: Result<str, iosmux.core.IosmuxError> = try {
+        let res: Result<UiOpOutput, iosmux.core.IosmuxError> = try {
             .Ok(d.run_ui_op_with_backend(backend, .Open { bundle_id: bundle_id.clone() }, .None)?)
         } catch {
             e => .Err(e)
@@ -1514,7 +1522,7 @@ pub fn SimDriver.open(
         }
     }
 
-    let ui_res: Result<str, iosmux.core.IosmuxError> = try {
+    let ui_res: Result<UiOpOutput, iosmux.core.IosmuxError> = try {
         .Ok(d.run_ui_op(.Open { bundle_id: bundle_id.clone() }, .None)?)
     } catch {
         e => .Err(e)

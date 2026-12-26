@@ -524,6 +524,21 @@ test "probe ecosystem counts are consistent and plans installs for missing tools
     }
 }
 
+test "probe_ecosystem_multi_host returns consistent local report with empty hosts" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Snapshot, std.tasks.PoolTasks, iosmux.sys.Native } {
+            let rep = iosmux.core.ecosystem.probe_ecosystem_multi_host_parallel(Map.new<str, iosmux.core.HostConfig>())
+            assert(rep.probed_hosts == ["local"])
+            assert(rep.total == rep.tools.len())
+            let installed: u64 = 0u64
+            for t in rep.tools {
+                if t.installed { installed += 1u64 }
+            }
+            assert(rep.available_anywhere_count == installed)
+        }
+    }
+}
+
 // =============================================================================
 // 4. DevLoop tests
 // =============================================================================

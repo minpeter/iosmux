@@ -643,13 +643,10 @@ priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Resolve an executable on `PATH` without spawning a shell.
-pub fn find_binary_in_path(binary: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+priv fn find_binary_in_dirs(binary: str, dirs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
     if binary.contains("/") {
         return if is_regular_file(binary) { .Some(binary.clone()) } else { .None }
     }
-    let .Some(path_var) = std.sys.Env.var("PATH") else { return .None }
-    let dirs = std.path.split_paths(path_var)
     for dir in dirs {
         if dir.is_empty() { continue }
         let candidate = std.path.join(dir, binary)
@@ -660,12 +657,27 @@ pub fn find_binary_in_path(binary: str) -> Option<str> needs { std.sys.Env, std.
     .None
 }
 
-/// Probe every tool in the ecosystem catalog against the current host `PATH`.
-pub fn probe_ecosystem() -> EcosystemReport needs { std.sys.Env, std.sys.Fs } {
-    let tools: Vec<EcosystemToolProbe> = []
+/// Resolve an executable on `PATH` without spawning a shell.
+pub fn find_binary_in_path(binary: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if binary.contains("/") {
+        return if is_regular_file(binary) { .Some(binary.clone()) } else { .None }
+    }
+    let .Some(path_var) = std.sys.Env.var("PATH") else { return .None }
+    let dirs = std.path.split_paths(path_var)
+    find_binary_in_dirs(binary, dirs)
+}
+
+priv fn probe_ecosystem_with_catalog(
+    catalog: Vec<EcosystemToolSpec>,
+) -> EcosystemReport needs { std.sys.Env, std.sys.Fs } {
+    let path_dirs: Vec<str> = match std.sys.Env.var("PATH") {
+        .Some(path_var) => std.path.split_paths(path_var),
+        .None => [],
+    }
+    let tools: Vec<EcosystemToolProbe> = Vec.with_capacity<EcosystemToolProbe>(catalog.len())
     let installed_count: u64 = 0u64
-    for spec in ecosystem_catalog() {
-        let resolved = find_binary_in_path(spec.binary)
+    for spec in catalog {
+        let resolved = find_binary_in_dirs(spec.binary, path_dirs)
         let installed = resolved is .Some(_)
         if installed { installed_count = installed_count + 1u64 }
         tools.push(EcosystemToolProbe {
@@ -684,12 +696,87 @@ pub fn probe_ecosystem() -> EcosystemReport needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-/// Probe every tool in the ecosystem catalog locally AND across all configured SSH hosts
-/// (e.g. `macbox`), using one batched SSH command per host.
-pub fn probe_ecosystem_multi_host(
-    hosts: Map<str, iosmux.core.HostConfig>,
-) -> EcosystemReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
-    let report = probe_ecosystem()
+/// Probe every tool in the ecosystem catalog against the current host `PATH`.
+pub fn probe_ecosystem() -> EcosystemReport needs { std.sys.Env, std.sys.Fs } {
+    probe_ecosystem_with_catalog(ecosystem_catalog())
+}
+
+priv struct RemoteEcosystemProbeResult {
+    host_id: str,
+    reachable: bool,
+    found: Map<str, str>,
+}
+
+priv fn probe_single_ssh_host_ecosystem(
+    control_dir: str,
+    host_id: str,
+    target: str,
+    probe_script: str,
+) -> RemoteEcosystemProbeResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let valid_opt: Option<str> = try { .Some(iosmux.core.shell.validate_ssh_host(target)?) } catch {
+        _ => .None
+    }
+    let .Some(valid_target) = valid_opt else {
+        return RemoteEcosystemProbeResult {
+            host_id: host_id.clone(),
+            reachable: false,
+            found: Map.new<str, str>(),
+        }
+    }
+    let ssh_args = iosmux.core.shell.build_ssh_multiplex_args(control_dir, valid_target, probe_script, 5u64)
+    let out_opt: Option<iosmux.core.shell.CmdOutput> = try {
+        .Some(iosmux.core.shell.run_cmd_timeout("ssh", ssh_args, [], .None, 8u64)?)
+    } catch {
+        _ => .None
+    }
+    let found = Map.new<str, str>()
+    let reachable = false
+    if out_opt is .Some(out) {
+        if out.exit_code == 0i32 {
+            reachable = true
+            for line in out.stdout.split("\n") {
+                if iosmux.core.split_once_str(line, "\t") is .Some(kv) {
+                    let b = kv.0.trim()
+                    let p = kv.1.trim()
+                    if !b.is_empty() && !p.is_empty() {
+                        found.insert(b, p)
+                    }
+                }
+            }
+        }
+    }
+    RemoteEcosystemProbeResult {
+        host_id: host_id.clone(),
+        reachable,
+        found,
+    }
+}
+
+priv fn merge_remote_ecosystem_results(
+    mut report: EcosystemReport,
+    remote_results: Vec<RemoteEcosystemProbeResult>,
+) {
+    for res in remote_results {
+        if res.reachable {
+            report.probed_hosts.push(res.host_id.clone())
+            for i in 0u64..report.tools.len() {
+                if res.found.lookup_str(report.tools[i].spec.binary) is .Some(rp) {
+                    report.tools[i].remote_paths.insert(res.host_id.clone(), rp)
+                }
+            }
+        }
+    }
+
+    let avail: u64 = 0u64
+    for t in report.tools {
+        if EcosystemToolProbe.available_anywhere(t) {
+            avail = avail + 1u64
+        }
+    }
+    report.available_anywhere_count = avail
+}
+
+priv fn collect_ssh_ecosystem_hosts(hosts: Map<str, iosmux.core.HostConfig>) -> Vec<(str, str)> {
     let ssh_hosts: Vec<(str, str)> = []
     for entry in hosts.entries() {
         let host_id = entry.0
@@ -703,60 +790,80 @@ pub fn probe_ecosystem_multi_host(
             }
         }
     }
-    if ssh_hosts.is_empty() {
-        return report
-    }
+    ssh_hosts
+}
 
+priv fn build_remote_ecosystem_probe_script(catalog: Vec<EcosystemToolSpec>) -> str {
     let joined_bins: str = ""
-    for i in 0u64..report.tools.len() {
+    for i in 0u64..catalog.len() {
         if i > 0u64 { joined_bins.push(" ") }
-        joined_bins.push(report.tools[i].spec.binary)
+        joined_bins.push(catalog[i].binary)
     }
-    let probe_script = "export PATH=\"/usr/local/bin:$$HOME/.local/bin:$$HOME/go/bin:/opt/homebrew/bin:$$PATH\"; for b in $joined_bins; do p=$$(command -v \"$$b\" 2>/dev/null || true); if [ -n \"$$p\" ]; then printf '%s\\t%s\\n' \"$$b\" \"$$p\"; fi; done"
+    "export PATH=\"/usr/local/bin:$$HOME/.local/bin:$$HOME/go/bin:/opt/homebrew/bin:$$PATH\"; for b in $joined_bins; do p=$$(command -v \"$$b\" 2>/dev/null || true); if [ -n \"$$p\" ]; then printf '%s\\t%s\\n' \"$$b\" \"$$p\"; fi; done"
+}
 
+/// Probe every tool in the ecosystem catalog locally AND across all configured SSH hosts
+/// (e.g. `macbox`), parsing `PATH` once.
+pub fn probe_ecosystem_multi_host(
+    hosts: Map<str, iosmux.core.HostConfig>,
+) -> EcosystemReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+    let catalog = ecosystem_catalog()
+    let ssh_hosts = collect_ssh_ecosystem_hosts(hosts)
+    if ssh_hosts.is_empty() {
+        return probe_ecosystem_with_catalog(catalog)
+    }
+
+    let probe_script = build_remote_ecosystem_probe_script(catalog)
+    let report = probe_ecosystem_with_catalog(catalog)
     let control_dir = iosmux.core.shell.ensure_ssh_control_dir()
+    let remote_results: Vec<RemoteEcosystemProbeResult> = []
     for pair in ssh_hosts {
-        let host_id = pair.0
-        let target = pair.1
-        let valid_opt: Option<str> = try { .Some(iosmux.core.shell.validate_ssh_host(target)?) } catch {
-            _ => .None
-        }
-        let .Some(valid_target) = valid_opt else { continue }
-        let ssh_args = iosmux.core.shell.build_ssh_multiplex_args(control_dir, valid_target, probe_script, 5u64)
-        let out_opt: Option<iosmux.core.shell.CmdOutput> = try {
-            .Some(iosmux.core.shell.run_cmd_timeout("ssh", ssh_args, [], .None, 8u64)?)
-        } catch {
-            _ => .None
-        }
-        if out_opt is .Some(out) {
-            if out.exit_code == 0i32 {
-                let found = Map.new<str, str>()
-                for line in out.stdout.split("\n") {
-                    if iosmux.core.split_once_str(line, "\t") is .Some(kv) {
-                        let b = kv.0.trim()
-                        let p = kv.1.trim()
-                        if !b.is_empty() && !p.is_empty() {
-                            found.insert(b, p)
-                        }
-                    }
-                }
-                report.probed_hosts.push(host_id.clone())
-                for i in 0u64..report.tools.len() {
-                    if found.lookup_str(report.tools[i].spec.binary) is .Some(rp) {
-                        report.tools[i].remote_paths.insert(host_id.clone(), rp)
-                    }
-                }
-            }
-        }
+        remote_results.push(probe_single_ssh_host_ecosystem(
+            control_dir,
+            pair.0,
+            pair.1,
+            probe_script,
+        ))
+    }
+    merge_remote_ecosystem_results(mut report, remote_results)
+    report
+}
+
+/// Parallel variant of `probe_ecosystem_multi_host` that runs the local `PATH` `stat`
+/// scan concurrently with all remote SSH host probes on `std.tasks.Tasks` (`PoolTasks`).
+pub fn probe_ecosystem_multi_host_parallel(
+    hosts: Map<str, iosmux.core.HostConfig>,
+) -> EcosystemReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native, std.tasks.Tasks } {
+    let catalog = ecosystem_catalog()
+    let ssh_hosts = collect_ssh_ecosystem_hosts(hosts)
+    if ssh_hosts.is_empty() {
+        return probe_ecosystem_with_catalog(catalog)
     }
 
-    let avail: u64 = 0u64
-    for t in report.tools {
-        if EcosystemToolProbe.available_anywhere(t) {
-            avail = avail + 1u64
+    let probe_script = build_remote_ecosystem_probe_script(catalog)
+    let control_dir = iosmux.core.shell.ensure_ssh_control_dir()
+    let remote_results: Vec<RemoteEcosystemProbeResult> = []
+    let report = scope {
+        let local_task = fork {
+            probe_ecosystem_with_catalog(catalog)
         }
+        let ssh_tasks = Vec.new_linear<std.tasks.Task<RemoteEcosystemProbeResult, std.tasks.NoError>>()
+        let ssh_count = ssh_hosts.len()
+        for idx in 0u64..ssh_count {
+            let t = fork {
+                let pair = ssh_hosts[idx]
+                probe_single_ssh_host_ecosystem(control_dir, pair.0, pair.1, probe_script)
+            }
+            ssh_tasks.push_linear(move t)
+        }
+        let local_rep = std.tasks.Task.join_ok(move local_task)
+        ssh_tasks.drain_with({ move t =>
+            remote_results.push(std.tasks.Task.join_ok(move t))
+        })
+        local_rep
     }
-    report.available_anywhere_count = avail
+
+    merge_remote_ecosystem_results(mut report, remote_results)
     report
 }
 

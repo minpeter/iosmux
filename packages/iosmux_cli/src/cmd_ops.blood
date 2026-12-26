@@ -2474,8 +2474,8 @@ pub fn cmd_xtool(
 pub fn cmd_ecosystem(
     cfg: iosmux.core.IosmuxConfig,
     json_mode: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
-    let report = iosmux.core.ecosystem.probe_ecosystem_multi_host(cfg.hosts)
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } fails { iosmux.core.IosmuxError } {
+    let report = iosmux.core.ecosystem.probe_ecosystem_multi_host_parallel(cfg.hosts)
     if json_mode {
         print_json(report)?
     } else {

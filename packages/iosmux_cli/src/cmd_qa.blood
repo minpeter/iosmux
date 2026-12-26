@@ -342,40 +342,8 @@ pub fn cmd_matrix(
                 let contrast_failures: u64 = 0u64
                 let som_written: Option<str> = .None
 
-                if snap_opt is .Some(snap) {
-                    let audit = iosmux.core.audit.audit_ax_snapshot(snap)
-                    a11y_errors = audit.error_count
-                    a11y_warnings = audit.warning_count
-                    total_errors = total_errors + a11y_errors
-                    total_warnings = total_warnings + a11y_warnings
-
-                    let contrast = iosmux.core.vision.estimate_ax_contrast(
-                        frame.width,
-                        frame.height,
-                        frame.rgb.view_of(),
-                        snap,
-                        4.5,
-                    )
-                    contrast_failures = contrast.len()
-
-                    let som_buf = frame.rgb.clone()
-                    iosmux.core.som.render_som_overlay(frame.width, frame.height, mut som_buf, snap, false)
-                    let som_bytes = iosmux.cli.drivers.encode_rgb_png(frame.width, frame.height, som_buf.view_of())?
-                    let wrote_som = try {
-                        std.sys.Fs.write(som_png, som_bytes)?
-                        true
-                    } catch {
-                        _ => false
-                    }
-                    if wrote_som {
-                        som_written = .Some(som_png.clone())
-                    }
-                }
-
                 let norm_app = iosmux.core.ascii_lower(app_raw.trim())
-                if norm_app == "light" {
-                    light_frames.insert(pair_key.clone(), frame)
-                } else if norm_app == "dark" {
+                if norm_app == "dark" {
                     if light_frames.lookup(pair_key) is .Some(light_rgb) {
                         let (diff_rep, _) = iosmux.core.diff.compare_rgb_frames(
                             light_rgb,
@@ -398,6 +366,50 @@ pub fn cmd_matrix(
                             ("dark_mode_adapted", iosmux.cli.drivers.json_bool(adapted)),
                         ]))
                     }
+                }
+
+                let keep_light = norm_app == "light"
+                let fw = frame.width
+                let fh = frame.height
+
+                if snap_opt is .Some(snap) {
+                    let audit = iosmux.core.audit.audit_ax_snapshot(snap)
+                    a11y_errors = audit.error_count
+                    a11y_warnings = audit.warning_count
+                    total_errors = total_errors + a11y_errors
+                    total_warnings = total_warnings + a11y_warnings
+
+                    let contrast = iosmux.core.vision.estimate_ax_contrast(
+                        fw,
+                        fh,
+                        frame.rgb.view_of(),
+                        snap,
+                        4.5,
+                    )
+                    contrast_failures = contrast.len()
+
+                    // Dark / non-Light cells mutate `frame.rgb` in-place (zero clone),
+                    // while Light cells clone once so the clean baseline can be stored.
+                    let som_buf = if keep_light {
+                        let cloned = frame.rgb.clone()
+                        light_frames.insert(pair_key.clone(), move frame)
+                        cloned
+                    } else {
+                        move frame.rgb
+                    }
+                    iosmux.core.som.render_som_overlay(fw, fh, mut som_buf, snap, false)
+                    let som_bytes = iosmux.cli.drivers.encode_rgb_png(fw, fh, som_buf.view_of())?
+                    let wrote_som = try {
+                        std.sys.Fs.write(som_png, som_bytes)?
+                        true
+                    } catch {
+                        _ => false
+                    }
+                    if wrote_som {
+                        som_written = .Some(som_png.clone())
+                    }
+                } else if keep_light {
+                    light_frames.insert(pair_key.clone(), move frame)
                 }
 
                 cell_vals.push(iosmux.core.json_obj([

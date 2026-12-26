@@ -12,6 +12,7 @@ pub struct MockDriver {
     pub ax_cursor: u64 = 0u64,
     pub last_ax: Option<iosmux.core.AxSnapshot> = .None,
     pub frame_meta: iosmux.core.FrameMeta,
+    pub screenshot_raw_bytes: Option<Vec<u8>> = .None,
     pub jpeg_frame: Option<Vec<u8>> = .None,
     pub rgb_frame: Option<iosmux.core.RgbFrame> = .None,
     pub rgb_queue: Vec<iosmux.core.RgbFrame> = [],
@@ -355,7 +356,18 @@ pub fn MockDriver.screenshot(
     let meta = d.frame_meta.clone()
     if !out_path.is_empty() {
         meta.path = out_path.clone()
-        if d.peek_rgb() is .Some(frame) {
+        if d.screenshot_raw_bytes is .Some(raw_bytes) {
+            let parent_opt: Option<str> = try { .Some(std.path.parent(out_path)?) } catch { std.NotFound { .. } => .None }
+            if parent_opt is .Some(parent) {
+                if !parent.is_empty() {
+                    let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
+                }
+            }
+            let _ = try { std.sys.Fs.write(out_path, raw_bytes)? } catch { std.sys.IoError { .. } => () }
+            meta.width = 0u32
+            meta.height = 0u32
+            meta.bytes = raw_bytes.len()
+        } else if d.peek_rgb() is .Some(frame) {
             let written = write_png_from_rgb(out_path, frame.width, frame.height, frame.rgb)
             if written > 0u64 {
                 meta.width = frame.width

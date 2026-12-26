@@ -455,10 +455,10 @@ pub fn cmd_doctor(
     phase_mgr: iosmux.core.phase_lock.HostPhaseManager,
     args: iosmux.cli.args.DoctorArgs,
     json_mode: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, iosmux.sys.Native, std.tasks.Tasks } fails { iosmux.core.IosmuxError } {
     // 1. Remediation mode (`--fix`, optionally `--apply` / `--tools ...`)
     if args.fix {
-        let eco = iosmux.core.ecosystem.probe_ecosystem_multi_host(cfg.hosts)
+        let eco = iosmux.core.ecosystem.probe_ecosystem_multi_host_parallel(cfg.hosts)
         let preflight = collect_and_evaluate_preflight(cfg, args.all)
         let host_remediations = preflight.host_remediation_actions()
         let planned = iosmux.core.ecosystem.plan_ecosystem_installs(

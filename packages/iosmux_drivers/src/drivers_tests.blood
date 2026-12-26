@@ -747,3 +747,35 @@ test "build_drivers constructs all driver variants, filters disabled, and run_do
         assert(reports[1u64].summary.contains("timed out"))
     }
 }
+
+test "grab_rgb_frame fallback cleans temp file on decode error" {
+    provide { std.sys.Host, iosmux.sys.Native } {
+        let m = iosmux.drivers.mock.MockDriver.new("bad-png-mock", .IphoneSim)
+        let bad: Vec<u8> = [110u8, 111u8, 116u8, 45u8, 97u8, 45u8, 112u8, 110u8, 103u8]
+        m.screenshot_raw_bytes = .Some(bad)
+        let drv = iosmux.drivers.Driver.from_mock(m)
+        let err_ok = try {
+            let _ = iosmux.drivers.ops.grab_rgb_frame(mut drv)?
+            false
+        } catch {
+            iosmux.core.IosmuxError.Parse { context, .. } => context.contains("launch screenshot decode")
+            _ => false
+        }
+        assert(err_ok)
+
+        // Extract the recorded screenshot path from MockDriver and verify it was cleaned up.
+        let recorded_path: Option<str> = .None
+        if drv is .Mock { d } {
+            for op in d.recorded_ops {
+                if iosmux.core.strip_prefix_str(op, "screenshot:") is .Some(p) {
+                    recorded_path = .Some(p)
+                }
+            }
+        }
+        let .Some(created) = recorded_path else {
+            assert(false)
+            return
+        }
+        assert(!(std.sys.Fs.exists(created) ?? false))
+    }
+}

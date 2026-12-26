@@ -495,7 +495,7 @@ priv fn peek_ecosystem_cache(
 priv fn refresh_ecosystem_report_locked(
     ctx: UiWorkerCtx,
     force_refresh: bool,
-) -> iosmux.core.ecosystem.EcosystemReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+) -> iosmux.core.ecosystem.EcosystemReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native, std.tasks.Tasks } {
     std.sync.Shared.with_mutex(ctx.ecosystem_refresh_lock, { mut _guard =>
         if !force_refresh {
             let now_check = iosmux.sys.now_monotonic_ns()
@@ -503,7 +503,7 @@ priv fn refresh_ecosystem_report_locked(
                 return report
             }
         }
-        let probed = iosmux.core.ecosystem.probe_ecosystem_multi_host(ctx.config.hosts)
+        let probed = iosmux.core.ecosystem.probe_ecosystem_multi_host_parallel(ctx.config.hosts)
         let now_done = iosmux.sys.now_monotonic_ns()
         std.sync.Shared.with_mutex(ctx.ecosystem_cache, { mut slot =>
             slot.report = .Some(probed.clone())
@@ -1840,12 +1840,12 @@ priv fn bg_refresh_health_if_stale(
 
 priv fn bg_refresh_ecosystem_if_stale(
     ctx: UiWorkerCtx,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native, std.tasks.Tasks } {
     let _ = std.sync.Shared.try_with_mutex(ctx.ecosystem_refresh_lock, { mut _guard =>
         let now_check = iosmux.sys.now_monotonic_ns()
         let still_stale = !(peek_ecosystem_cache(ctx.ecosystem_cache, now_check, false) is .Fresh { .. })
         if still_stale {
-            let fresh = iosmux.core.ecosystem.probe_ecosystem_multi_host(ctx.config.hosts)
+            let fresh = iosmux.core.ecosystem.probe_ecosystem_multi_host_parallel(ctx.config.hosts)
             let now_done = iosmux.sys.now_monotonic_ns()
             std.sync.Shared.with_mutex(ctx.ecosystem_cache, { mut slot =>
                 slot.report = .Some(fresh)

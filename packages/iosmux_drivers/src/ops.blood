@@ -72,7 +72,7 @@ priv fn write_rgb_png_file(
     }
 }
 
-priv fn grab_rgb_frame(
+pub fn grab_rgb_frame(
     mut drv: iosmux.drivers.Driver,
 ) -> iosmux.core.RgbFrame needs { std.sys.Env, std.sys.Fs, std.sys.Process, iosmux.sys.Native } fails { iosmux.core.IosmuxError } {
     let fast_opt: Option<iosmux.core.RgbFrame> = try {
@@ -86,7 +86,14 @@ priv fn grab_rgb_frame(
     let pid = iosmux.sys.getpid()
     let ts = iosmux.sys.now_realtime_ns()
     let tmp = std.path.join(std.sys.temp_dir(), "iosmux-rgb-$pid-$ts.png")
-    let meta = drv.screenshot(tmp)?
+    let meta = try {
+        drv.screenshot(tmp)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () }
+            fail e
+        }
+    }
     let read_path = if meta.path.is_empty() { tmp.clone() } else { meta.path.clone() }
     let raw = try {
         std.sys.Fs.read(read_path)?
@@ -101,7 +108,7 @@ priv fn grab_rgb_frame(
         image.decode(raw, image.Caps.default())?
     } catch {
         _ => fail iosmux.core.IosmuxError.Parse {
-            context: "screenshot PNG decode",
+            context: "launch screenshot decode",
             detail: "failed to decode PNG frame at `$read_path`",
         }
     }

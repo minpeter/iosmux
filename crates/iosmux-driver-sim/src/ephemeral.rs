@@ -21,8 +21,8 @@ use iosmux_core::sessions::{
 };
 use iosmux_core::{
     DeviceConfig, DeviceKind, HostConfig, HostMemorySnapshot, HostPhaseManager, IosmuxError,
-    Result, SimBackend, SimslimMode, evaluate_memory_gate, parse_linux_meminfo,
-    parse_macos_memory_probe,
+    POSIX_DISK_PROBE_SHELL, Result, SimBackend, SimslimMode, evaluate_disk_gate,
+    evaluate_memory_gate, parse_df_disk_probe, parse_linux_meminfo, parse_macos_memory_probe,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -533,11 +533,11 @@ impl EphemeralSimPool {
                 .await?;
         }
 
-        // Pre-boot RAM headroom admission gate (`min_free_ram_pct` > 0).
-        // When free RAM is below threshold, attempt soft eviction of oldest `WarmIdle` clones
-        // on this host and re-check before rejecting.
-        if spec.boot && host.min_free_ram_pct > 0 {
-            self.enforce_boot_ram_gate(host_name, host).await?;
+        // Pre-boot RAM and disk headroom admission gates (`min_free_ram_pct` / `min_free_disk_gb` > 0).
+        // When free RAM or writable disk falls below threshold, attempt soft eviction of oldest
+        // `WarmIdle` clones on this host and re-check before rejecting.
+        if spec.boot && (host.min_free_ram_pct > 0 || host.min_free_disk_gb > 0) {
+            self.enforce_boot_headroom_gate(host_name, host).await?;
         }
 
         let clone_host_prefix = resolved_host_machine
@@ -981,31 +981,64 @@ impl EphemeralSimPool {
         Ok(evicted)
     }
 
-    async fn enforce_boot_ram_gate(&self, host_name: &str, host: &HostConfig) -> Result<()> {
+    async fn enforce_boot_headroom_gate(&self, host_name: &str, host: &HostConfig) -> Result<()> {
+        let check_ram = host.min_free_ram_pct > 0;
+        let check_disk = host.min_free_disk_gb > 0;
+        if !check_ram && !check_disk {
+            return Ok(());
+        }
+        let probe_script = match (check_ram, check_disk) {
+            (true, true) => format!(
+                "{HOST_MEMORY_PROBE_SHELL}; echo '---IOSMUX_DISK_SEP---'; {POSIX_DISK_PROBE_SHELL}"
+            ),
+            (true, false) => HOST_MEMORY_PROBE_SHELL.to_string(),
+            (false, true) => POSIX_DISK_PROBE_SHELL.to_string(),
+            (false, false) => unreachable!(),
+        };
+
         loop {
             let Ok(raw) = self
                 .runner
-                .run(
-                    host,
-                    HOST_MEMORY_PROBE_SHELL,
-                    DEFAULT_HOST_SHELL_TIMEOUT_SECS,
-                )
+                .run(host, &probe_script, DEFAULT_HOST_SHELL_TIMEOUT_SECS)
                 .await
             else {
                 return Ok(());
             };
-            let Some(snap) = parse_host_memory_probe(&raw) else {
+            let (mem_part, disk_part) = match (check_ram, check_disk) {
+                (true, true) => {
+                    let mut parts = raw.split("---IOSMUX_DISK_SEP---");
+                    (parts.next().unwrap_or(""), parts.next().unwrap_or(""))
+                }
+                (true, false) => (raw.as_str(), ""),
+                (false, true) => ("", raw.as_str()),
+                (false, false) => unreachable!(),
+            };
+
+            let mut block_reason: Option<(&'static str, String)> = None;
+            if check_ram && let Some(snap) = parse_host_memory_probe(mem_part) {
+                let gate = evaluate_memory_gate(&snap, host.min_free_ram_pct);
+                if !gate.allowed {
+                    block_reason = Some(("RAM", gate.reason));
+                }
+            }
+            if block_reason.is_none()
+                && check_disk
+                && let Some(disk) = parse_df_disk_probe(disk_part)
+            {
+                let gate = evaluate_disk_gate(&disk, host.min_free_disk_gb);
+                if !gate.allowed {
+                    block_reason = Some(("disk", gate.reason));
+                }
+            }
+
+            let Some((kind, reason)) = block_reason else {
                 return Ok(());
             };
-            let gate = evaluate_memory_gate(&snap, host.min_free_ram_pct);
-            if gate.allowed {
-                return Ok(());
-            }
             let evicted = self.evict_warm_idle(host_name, host, Some(1)).await?;
             if evicted.is_empty() {
                 return Err(IosmuxError::CommandFailed {
-                    cmd: format!("ephemeral checkout({host_name}): pre-boot RAM headroom gate"),
-                    stderr: gate.reason,
+                    cmd: format!("ephemeral checkout({host_name}): pre-boot {kind} headroom gate"),
+                    stderr: reason,
                 });
             }
         }
@@ -1926,6 +1959,7 @@ mod tests {
         let (dir, pool) = temp_pool("happy", mock.clone());
         let host = HostConfig {
             min_free_ram_pct: 0,
+            min_free_disk_gb: 0,
             ..Default::default()
         };
         let spec = EphemeralCheckoutSpec {
@@ -2078,6 +2112,7 @@ mod tests {
         let (dir, pool) = temp_pool("rollback-boot", mock.clone());
         let host = HostConfig {
             min_free_ram_pct: 0,
+            min_free_disk_gb: 0,
             ..Default::default()
         };
         let spec = EphemeralCheckoutSpec {
@@ -3011,6 +3046,7 @@ mod tests {
             serialize_cold_boots: true,
             lock_timeout_secs: Some(1),
             min_free_ram_pct: 0,
+            min_free_disk_gb: 0,
             ..Default::default()
         };
         let blocked_udid = "44444444-1111-2222-3333-444444444444";
@@ -3168,6 +3204,7 @@ MemAvailable:    4096000 kB
         let (dir1, pool1) = temp_pool("ram-block", mock_block.clone());
         let host = HostConfig {
             min_free_ram_pct: 20,
+            min_free_disk_gb: 0,
             ..Default::default()
         };
         let spec = EphemeralCheckoutSpec {
@@ -3234,6 +3271,74 @@ MemAvailable:    4096000 kB
         let remaining = pool2.list(Some("macbox")).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].clone_udid, fresh_udid);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test]
+    async fn min_free_disk_gb_gate_evicts_warm_idle_or_blocks_with_actionable_error() {
+        let low_disk_pk = "/dev/disk1s1 167772160 166700000 939008 100% /System/Volumes/Data\n";
+        let ok_disk_pk = "/dev/disk1s1 167772160 120000000 47772160 72% /System/Volumes/Data\n";
+
+        // Case 1: Low disk with no warm idle clones blocks before cloning
+        let mock_block = MockSimctlRunner::new();
+        mock_block.push_ok(low_disk_pk);
+        let (dir1, pool1) = temp_pool("disk-block", mock_block.clone());
+        let host = HostConfig {
+            min_free_ram_pct: 0,
+            min_free_disk_gb: 5,
+            ..Default::default()
+        };
+        let spec = EphemeralCheckoutSpec {
+            template_udid: "11111111-2222-3333-4444-555555555555".into(),
+            owner: "agent-disk".into(),
+            boot: true,
+            ..Default::default()
+        };
+        let err = pool1.checkout("macbox", &host, &spec).await.unwrap_err();
+        assert!(
+            err.to_string().contains("min_free_disk_gb"),
+            "error must mention min_free_disk_gb: {err}"
+        );
+        assert_eq!(mock_block.scripts().len(), 1);
+        assert!(mock_block.scripts()[0].contains("df -Pk"));
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // Case 2: Low disk evicts WarmIdle clone, re-probes, recovers, and boots
+        let warm_udid = "CCCCCCCC-0000-0000-0000-000000000010";
+        let fresh_udid = "DDDDDDDD-0000-0000-0000-000000000020";
+        let mock_evict = MockSimctlRunner::new();
+        mock_evict.push_ok(low_disk_pk);
+        mock_evict.push_ok(""); // evict warm clone
+        mock_evict.push_ok(ok_disk_pk);
+        mock_evict.push_ok(format!("{fresh_udid}\n"));
+        mock_evict.push_ok(""); // boot
+        let (dir2, pool2) = temp_pool("disk-evict-recover", mock_evict.clone());
+        let now = Utc::now();
+        pool2
+            .with_exclusive_registry(true, |reg, _| {
+                reg.records.push(EphemeralSimRecord {
+                    clone_udid: warm_udid.into(),
+                    name: "iosmux-ephemeral-warmdisk1".into(),
+                    host_name: "macbox".into(),
+                    template_udid: "99999999-2222-3333-4444-555555555555".into(),
+                    owner: "prev-agent".into(),
+                    pid: None,
+                    proc_start_ticks: None,
+                    host_machine: current_host_machine(),
+                    created_at: now - Duration::seconds(120),
+                    expires_at: now + Duration::seconds(300),
+                    state: EphemeralSlotState::WarmIdle,
+                    warm_until: Some(now + Duration::seconds(300)),
+                    installed_apps: vec![],
+                    warm_idle_secs: Some(300),
+                });
+                Ok(())
+            })
+            .unwrap();
+        let (rec, _) = pool2.checkout("macbox", &host, &spec).await.unwrap();
+        assert_eq!(rec.clone_udid, fresh_udid);
+        assert_eq!(mock_evict.scripts().len(), 5);
+        assert!(mock_evict.scripts()[1].contains(&format!("simctl delete {warm_udid}")));
         let _ = std::fs::remove_dir_all(&dir2);
     }
 

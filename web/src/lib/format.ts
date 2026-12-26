@@ -156,6 +156,16 @@ export function parseDetail(line: string): DetailEntry[] {
   return whole ? [whole] : [{ k: '', v: text }];
 }
 
+function formatDfSize(tok: string): { label: string; gib: number | null } {
+  if (/^\d+$/.test(tok)) {
+    const kib = Number(tok);
+    const gib = kib / (1024 * 1024);
+    if (gib >= 1) return { label: `${num(gib)} GiB`, gib };
+    return { label: `${Math.round(kib / 1024)} MiB`, gib };
+  }
+  return { label: tok, gib: null };
+}
+
 export function meterOf(e: DetailEntry): MeterSpec | null {
   let m: RegExpExecArray | null;
   if (
@@ -176,12 +186,15 @@ export function meterOf(e: DetailEntry): MeterSpec | null {
     };
   }
   if (e.k === 'disk' && (m = /^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d+)%/.exec(e.v))) {
+    const total = formatDfSize(m[2]);
+    const avail = formatDfSize(m[4]);
+    const used = Number(m[5]);
     return {
       name: 'Disk',
-      text: `${m[4]} of ${m[2]} free`,
-      used: Number(m[5]),
+      text: `${avail.label} of ${total.label} free`,
+      used,
       mark: null,
-      hot: Number(m[5]) >= 90,
+      hot: used >= 90 || (avail.gib != null && avail.gib < 5),
       foot: `${m[5]}% capacity used on ${m[1]}`,
     };
   }

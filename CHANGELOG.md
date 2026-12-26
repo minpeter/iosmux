@@ -2,6 +2,24 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.17.0] — 2026-12-27
+
+### Highlights — Linux-First `paron` Fast Path (#9), Rust Single-SSOT Consolidation (#10), Release Binary & MCP Efficiency Overhaul (#11), and Host Disk Headroom Guard
+
+- **Linux-First `paron` Build Fast Path with Automatic `xcodebuild` Fallback (`iosmux-core`, `iosmux-cli`, `iosmux-mcp`, #9)**:
+  - Integrated [`paron`](https://github.com/x86sim/paron) as the default Linux-first iOS Simulator build backend (`--build-backend auto|paron|xcodebuild`, `iosmux_dev`) when targeting ARM64 `x86sim` lanes with `iphonesimulator`, transparently falling back to remote Mac `xcodebuild` when unavailable or incompatible.
+  - Added `paron` SDK/toolchain readiness detection to `iosmux doctor --preflight` and `iosmux ecosystem`.
+- **Host Writable Disk Headroom Guard (`HostConfig::min_free_disk_gb`, `iosmux-core`, `iosmux-driver-sim`, `iosmux-cli`, `iosmux-mcp`)**:
+  - Added POSIX `df -Pk "${HOME:-/}"` disk headroom probing (`POSIX_DISK_PROBE_SHELL`, `parse_df_disk_probe`, `evaluate_disk_gate`, default `min_free_disk_gb = 5` GiB, `0` disables) measuring macOS `/System/Volumes/Data` rather than the sealed `/` system snapshot.
+  - Wired fail-fast disk headroom gates into remote `xcodebuild` (`iosmux dev`), `iosmux archive`, `iosmux build` / `iosmux_build`, `SimDriver::prepare`, and `EphemeralSimPool::checkout` (with soft eviction of oldest `WarmIdle` clones before rejecting), plus `disk_free` telemetry and `[low host disk]` `Degraded` surfacing in `iosmux doctor`, `iosmux host list --json`, and `/api/overview`.
+- **Release Binary Size, MCP `tools/list` Cache & Runtime Efficiency (`Cargo.toml`, `iosmux-mcp`, `iosmux-cli`, `iosmux-driver-*`, #11)**:
+  - Enabled `[profile.release]` (`strip = "symbols"`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`), cutting the Linux x86_64 release binary by ~48% (`35.08 MiB` → `18.35 MiB`).
+  - Cached pre-serialized canonical `tools/list` JSON per `(profile, tool_groups)` in `iosmux-mcp` (**7.83×** faster 500-call CPU) and switched stdio MCP to a lightweight single-worker Tokio runtime (**-37% PSS** across 12 idle sessions).
+  - Offloaded blocking `x86sim`/`sim` I/O, deduplicated AX tree finalization, coalesced app label & `darlingserver` `/proc` scans, cached USB daemon socket discovery off-thread, and async-ified farm filesystem checks.
+- **Rust Single-SSOT Architecture & Maintenance Hygiene (#10, `web/`)**:
+  - Permanently froze the experimental Blood `0.0.22` port at tag `v0.16.0` (`2d3fa4f`), removing dual-language maintenance overhead from `main` while recording invariants in `AGENTS.md`.
+  - Upgraded `web/` `vitest` to `^4.1.12` (resolving all 5 Dependabot advisories in `web/package-lock.json` with zero production bundle impact) and stopped emitting deprecated `simfb_copy_threads` in `iosmux init` and `iosmux.example.toml`.
+
 ## [0.16.0] — 2026-12-26
 
 ### Highlights — React + Tailwind Mission Control UI, End-to-End Runtime Performance Overhaul, USB Socket Auto-Discovery & Parallel Blood 0.0.22 Workspace (#8)

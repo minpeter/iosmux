@@ -242,6 +242,8 @@ pub fn build_host_locks_json(
                 "transport": hc.transport,
                 "ssh_target": hc.ssh_target,
                 "memory_budget_gb": hc.memory_budget_gb,
+                "min_free_ram_pct": hc.min_free_ram_pct,
+                "min_free_disk_gb": hc.min_free_disk_gb,
                 "enforce_two_phase": hc.enforce_two_phase,
                 "max_concurrent_sims": hc.max_concurrent_sims,
                 "remote_lock": HostConfig::uses_remote_lock(hc),

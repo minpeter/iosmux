@@ -1712,6 +1712,30 @@ pub async fn run_remote_xcodebuild_bridge(
     // `permit.release().await` instead of stranding remote SSH locks until TTL expiry, and race
     // execution against remote SSH lock loss so builds abort immediately if the remote lock drops.
     let locked_fut = async {
+        // 1b. Pre-build disk headroom admission gate (`min_free_disk_gb` > 0) so we fail fast
+        //     before burning rsync/xcodebuild on a nearly-full macOS APFS volume.
+        if host_cfg.min_free_disk_gb > 0
+            && let Ok(disk_out) =
+                run_host(crate::sim_guard::POSIX_DISK_PROBE_SHELL.to_string(), 15).await
+            && disk_out.ok
+            && let Some(snap) = crate::sim_guard::parse_df_disk_probe(&disk_out.stdout)
+        {
+            let gate = crate::sim_guard::evaluate_disk_gate(&snap, host_cfg.min_free_disk_gb);
+            if !gate.allowed {
+                return Ok((
+                    Some(DevBuildStage {
+                        tool: format!("xcodebuild-bridge ({})", opts.host_name),
+                        ok: false,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        produced_artifact: None,
+                        summary: gate.reason,
+                    }),
+                    None,
+                    None,
+                ));
+            }
+        }
+
         // 2. Incremental rsync push inside the Phase A build lock so no second agent can clobber files mid-build.
         let build_root = if let Some(ref ssh) = opts.ssh_target {
             let mk = run_host(

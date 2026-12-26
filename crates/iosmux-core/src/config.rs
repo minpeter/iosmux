@@ -139,6 +139,10 @@ pub struct HostConfig {
     /// Minimum free/available host RAM percentage required before cold-booting a simulator (0 disables gate).
     #[serde(default = "default_min_free_ram_pct")]
     pub min_free_ram_pct: u8,
+    /// Minimum free host disk space in GiB required before remote `xcodebuild`/`archive` builds
+    /// or ephemeral simulator clones (`0` disables gate, default `5`).
+    #[serde(default = "default_min_free_disk_gb")]
+    pub min_free_disk_gb: u32,
     /// Serialize cold simulator boots on this host via cross-process lock to prevent boot storms.
     #[serde(default = "default_true")]
     pub serialize_cold_boots: bool,
@@ -232,6 +236,7 @@ impl Default for HostConfig {
             simslim_except: default_simslim_except(),
             animation_drag_coefficient: default_anim_drag(),
             min_free_ram_pct: default_min_free_ram_pct(),
+            min_free_disk_gb: default_min_free_disk_gb(),
             serialize_cold_boots: true,
             lock_timeout_secs: None,
             remote_lock: None,
@@ -568,6 +573,9 @@ fn default_anim_drag() -> f32 {
 }
 fn default_min_free_ram_pct() -> u8 {
     crate::sim_guard::DEFAULT_MIN_FREE_RAM_PCT
+}
+fn default_min_free_disk_gb() -> u32 {
+    crate::sim_guard::DEFAULT_MIN_FREE_DISK_GB
 }
 fn default_true() -> bool {
     true
@@ -1341,6 +1349,10 @@ vphone_socket = "/tmp/vphone.sock"
             Some("/etc/iosmux/simslim-ci.json")
         );
         assert_eq!(macbox.warm_idle_secs, Some(600));
+        assert_eq!(
+            macbox.min_free_disk_gb,
+            crate::sim_guard::DEFAULT_MIN_FREE_DISK_GB
+        );
 
         // USB device without bridge_control_lock defaults to true for agent-iphone >= 0.4.33 strict mode.
         assert_eq!(cfg.devices[0].bridge_control_lock, None);

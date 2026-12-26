@@ -14,6 +14,26 @@ use crate::shell::shell_escape;
 /// Default minimum percentage of free/available host RAM required before cold-booting a simulator.
 pub const DEFAULT_MIN_FREE_RAM_PCT: u8 = 15;
 
+/// Default minimum free disk space in GiB required on a build/simulator host before
+/// remote `xcodebuild`/`archive` builds or ephemeral simulator clones (`0` disables gate).
+pub const DEFAULT_MIN_FREE_DISK_GB: u32 = 5;
+
+/// Portable POSIX shell snippet to probe writable host disk headroom (`df -Pk` 1K-blocks)
+/// on `$HOME` (measuring macOS `/System/Volumes/Data` rather than the sealed `/` snapshot)
+/// with automatic fallback to `/`.
+pub const POSIX_DISK_PROBE_SHELL: &str =
+    "df -Pk \"${HOME:-/}\" 2>/dev/null | tail -n 1 || df -Pk / 2>/dev/null | tail -n 1";
+
+/// Build a POSIX `df -Pk` disk headroom probe targeting a specific directory on the host.
+pub fn build_posix_disk_probe_shell(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return POSIX_DISK_PROBE_SHELL.to_string();
+    }
+    let escaped = shell_escape(trimmed);
+    format!("df -Pk {escaped} 2>/dev/null | tail -n 1 || {POSIX_DISK_PROBE_SHELL}")
+}
+
 /// Lightweight macOS shell snippet to collect total RAM + `vm_stat` page counts in a single exec.
 pub const MACOS_MEMORY_PROBE_SHELL: &str =
     "sysctl -n hw.memsize 2>/dev/null || true; vm_stat 2>/dev/null || true";
@@ -314,6 +334,234 @@ pub fn evaluate_memory_gate(
         min_free_ram_pct,
         available_mb,
         total_mb,
+        reason,
+    }
+}
+
+/// Snapshot of host disk headroom (typically probed via POSIX `df -Pk` or `df -h`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostDiskSnapshot {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_pct: f64,
+    pub mount_point: String,
+    pub source: String,
+}
+
+impl HostDiskSnapshot {
+    pub fn available_mb(&self) -> u64 {
+        self.available_bytes / (1024 * 1024)
+    }
+
+    pub fn available_gb(&self) -> f64 {
+        self.available_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+    }
+
+    pub fn total_gb(&self) -> f64 {
+        self.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+    }
+}
+
+/// Evaluation result of the host free-disk headroom admission gate (`min_free_disk_gb`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskGateResult {
+    pub allowed: bool,
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+    pub available_gb: f64,
+    pub total_gb: f64,
+    pub used_pct: f64,
+    pub min_free_disk_gb: u32,
+    pub mount_point: String,
+    pub reason: String,
+}
+
+fn parse_human_size_bytes(tok: &str) -> Option<u64> {
+    let s = tok.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let split_idx = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (num_part, suffix) = s.split_at(split_idx);
+    let val: f64 = num_part.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let unit = suffix.trim().to_ascii_lowercase();
+    let mult: f64 = match unit.as_str() {
+        "" | "b" | "bi" => 1.0,
+        "k" | "kb" | "ki" | "kib" => 1024.0,
+        "m" | "mb" | "mi" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gi" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "ti" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "p" | "pb" | "pi" | "pib" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((val * mult).round() as u64)
+}
+
+fn parse_pct_token(tok: &str) -> Option<f64> {
+    let num = tok.trim().strip_suffix('%')?;
+    let pct: f64 = num.parse().ok()?;
+    if pct.is_finite() && (0.0..=100.0).contains(&pct) {
+        Some(pct)
+    } else {
+        None
+    }
+}
+
+/// Parse `df -Pk` (POSIX 1K-blocks) or `df -h` (macOS/Linux human units, including macOS
+/// `iused/ifree/%iused` columns and wrapped 2-line device paths) into a [`HostDiskSnapshot`].
+pub fn parse_df_disk_probe(raw: &str) -> Option<HostDiskSnapshot> {
+    let mut pending_fs: Option<String> = None;
+    let mut parsed: Option<HostDiskSnapshot> = None;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("filesystem ")
+            || lower.contains("1024-blocks")
+            || lower.contains("1k-blocks")
+            || lower.contains("mounted on")
+        {
+            pending_fs = None;
+            continue;
+        }
+
+        let combined;
+        let line = if let Some(fs) = pending_fs.take() {
+            combined = format!("{fs} {trimmed}");
+            combined.as_str()
+        } else {
+            let mut ws = trimmed.split_whitespace();
+            if ws.next().is_some() && ws.next().is_none() {
+                pending_fs = Some(trimmed.to_string());
+                continue;
+            }
+            trimmed
+        };
+
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let Some(pct_idx) = cols.iter().position(|c| parse_pct_token(c).is_some()) else {
+            continue;
+        };
+        if pct_idx < 3 {
+            continue;
+        }
+        let Some(used_pct) = parse_pct_token(cols[pct_idx]) else {
+            continue;
+        };
+
+        let total_tok = cols[pct_idx - 3];
+        let used_tok = cols[pct_idx - 2];
+        let avail_tok = cols[pct_idx - 1];
+
+        let (total_bytes, available_bytes, source) =
+            if let (Ok(total_k), Ok(_used_k), Ok(avail_k)) = (
+                total_tok.parse::<u64>(),
+                used_tok.parse::<u64>(),
+                avail_tok.parse::<u64>(),
+            ) {
+                (
+                    total_k.saturating_mul(1024),
+                    avail_k.saturating_mul(1024),
+                    "df:posix-1k".to_string(),
+                )
+            } else {
+                let Some(t) = parse_human_size_bytes(total_tok) else {
+                    continue;
+                };
+                let Some(_u) = parse_human_size_bytes(used_tok) else {
+                    continue;
+                };
+                let Some(a) = parse_human_size_bytes(avail_tok) else {
+                    continue;
+                };
+                (t, a, "df:human".to_string())
+            };
+
+        if total_bytes == 0 {
+            continue;
+        }
+
+        // macOS `df -h` appends `iused ifree %iused` between `Capacity` and `Mounted on`.
+        let mount_start = cols[pct_idx + 1..]
+            .iter()
+            .position(|c| parse_pct_token(c).is_some())
+            .map(|offset| pct_idx + 1 + offset + 1)
+            .unwrap_or(pct_idx + 1);
+        let mount_point = if mount_start < cols.len() {
+            cols[mount_start..].join(" ")
+        } else {
+            "/".to_string()
+        };
+
+        parsed = Some(HostDiskSnapshot {
+            total_bytes,
+            available_bytes: available_bytes.min(total_bytes),
+            used_pct,
+            mount_point,
+            source,
+        });
+    }
+
+    parsed
+}
+
+/// Evaluate whether a host has enough free disk space under `min_free_disk_gb`.
+pub fn evaluate_disk_gate(snapshot: &HostDiskSnapshot, min_free_disk_gb: u32) -> DiskGateResult {
+    let available_gb = snapshot.available_gb();
+    let total_gb = snapshot.total_gb();
+    if min_free_disk_gb == 0 {
+        return DiskGateResult {
+            allowed: true,
+            available_bytes: snapshot.available_bytes,
+            total_bytes: snapshot.total_bytes,
+            available_gb,
+            total_gb,
+            used_pct: snapshot.used_pct,
+            min_free_disk_gb,
+            mount_point: snapshot.mount_point.clone(),
+            reason: format!(
+                "disk gate disabled (min_free_disk_gb=0); {} has {:.2}/{:.1} GiB free ({:.0}% used)",
+                snapshot.mount_point, available_gb, total_gb, snapshot.used_pct
+            ),
+        };
+    }
+
+    let required_bytes = u64::from(min_free_disk_gb).saturating_mul(1024 * 1024 * 1024);
+    let allowed = snapshot.available_bytes >= required_bytes;
+    let reason = if allowed {
+        format!(
+            "disk headroom ok on {}: {:.2}/{:.1} GiB free ({:.0}% used, >= {} GiB min)",
+            snapshot.mount_point, available_gb, total_gb, snapshot.used_pct, min_free_disk_gb
+        )
+    } else {
+        format!(
+            "disk headroom gate blocked operation on {}: only {:.2} GiB ({} MiB) free of {:.1} GiB ({:.0}% used < {} GiB `min_free_disk_gb`); clean stale Xcode DerivedData (`~/Library/Developer/Xcode/DerivedData`), `xcrun simctl delete unavailable`, or adjust `min_free_disk_gb`",
+            snapshot.mount_point,
+            available_gb,
+            snapshot.available_mb(),
+            total_gb,
+            snapshot.used_pct,
+            min_free_disk_gb
+        )
+    };
+
+    DiskGateResult {
+        allowed,
+        available_bytes: snapshot.available_bytes,
+        total_bytes: snapshot.total_bytes,
+        available_gb,
+        total_gb,
+        used_pct: snapshot.used_pct,
+        min_free_disk_gb,
+        mount_point: snapshot.mount_point.clone(),
         reason,
     }
 }
@@ -1151,5 +1399,54 @@ Error: com.apple.linkd XPC connection invalidated
             diag.recommended_x86sim_needs
                 .contains(&"bgtask".to_string())
         );
+    }
+
+    #[test]
+    fn parses_posix_and_macos_df_disk_probes_and_evaluates_gate() {
+        // 1. macOS `df -Pk` on /System/Volumes/Data (~917 MiB free of ~160 GiB -> blocked at 5 GiB)
+        let mac_posix = "\
+Filesystem     1024-blocks      Used Available Capacity Mounted on
+/dev/disk1s1     167567320 149981592    939008     100% /System/Volumes/Data
+";
+        let low = parse_df_disk_probe(mac_posix).expect("valid macOS df -Pk");
+        assert_eq!(low.source, "df:posix-1k");
+        assert_eq!(low.mount_point, "/System/Volumes/Data");
+        assert_eq!(low.available_mb(), 917);
+        assert!((low.used_pct - 100.0).abs() < 0.01);
+
+        let blocked = evaluate_disk_gate(&low, DEFAULT_MIN_FREE_DISK_GB);
+        assert!(!blocked.allowed);
+        assert!(blocked.reason.contains("min_free_disk_gb"));
+        assert!(blocked.reason.contains("DerivedData"));
+
+        let disabled = evaluate_disk_gate(&low, 0);
+        assert!(disabled.allowed);
+
+        // 2. macOS `df -h` with iused/ifree/%iused columns
+        let mac_human = "/dev/disk1s1     160Gi   143Gi   910Mi   100%    1.3M  9.4M   12%   /System/Volumes/Data";
+        let parsed_h = parse_df_disk_probe(mac_human).expect("valid macOS df -h");
+        assert_eq!(parsed_h.source, "df:human");
+        assert_eq!(parsed_h.mount_point, "/System/Volumes/Data");
+        assert_eq!(parsed_h.available_mb(), 910);
+        assert!(!evaluate_disk_gate(&parsed_h, 5).allowed);
+
+        // 3. Linux/macOS healthy `df -h` + wrapped 2-line `df -Pk` with space in mount point
+        let linux_h = "/dev/disk3s1 228Gi 110Gi 100Gi 53% /";
+        let ok_snap = parse_df_disk_probe(linux_h).expect("valid df -h");
+        assert!(evaluate_disk_gate(&ok_snap, 5).allowed);
+
+        let wrapped = "\
+/dev/mapper/vg0-root
+  52428800 20971520 31457280 40% /Volumes/Mac Build
+";
+        let wrapped_snap = parse_df_disk_probe(wrapped).expect("valid wrapped df -Pk");
+        assert_eq!(wrapped_snap.mount_point, "/Volumes/Mac Build");
+        assert!((wrapped_snap.available_gb() - 30.0).abs() < 0.01);
+        assert!(evaluate_disk_gate(&wrapped_snap, 5).allowed);
+        assert!(!evaluate_disk_gate(&wrapped_snap, 40).allowed);
+
+        // 4. Unparseable / empty returns None (fail-open for mock outputs)
+        assert!(parse_df_disk_probe("").is_none());
+        assert!(parse_df_disk_probe("not a df line").is_none());
     }
 }

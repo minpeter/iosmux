@@ -9,9 +9,9 @@ use iosmux_core::{
     DaemonLogDiagnosis, DeviceConfig, DyldCacheStatus, HealthStatus, HostConfig, HostTransport,
     InstalledApp, IosmuxError, LaunchOptions, LocationSpec, PrivacyAction, Result, SimslimMode,
     StatusBarSpec, analyze_dyld_shared_cache_probe, build_ssh_multiplex_args,
-    ensure_ssh_control_dir as core_ensure_ssh_control_dir, evaluate_memory_gate,
-    is_ssh_mux_error_stderr, parse_macos_memory_probe, reset_ssh_control_master, shell_escape,
-    validate_ssh_host,
+    ensure_ssh_control_dir as core_ensure_ssh_control_dir, evaluate_disk_gate,
+    evaluate_memory_gate, is_ssh_mux_error_stderr, parse_df_disk_probe, parse_macos_memory_probe,
+    reset_ssh_control_master, shell_escape, validate_ssh_host,
 };
 use serde_json::{Value, json};
 
@@ -966,6 +966,21 @@ pub(crate) fn parse_sim_health_probe(
         format!("disk={disk_line}"),
     ];
 
+    if let Some(disk) = parse_df_disk_probe(disk_line) {
+        let gate = evaluate_disk_gate(&disk, host.min_free_disk_gb);
+        details.push(format!(
+            "disk_free={:.2} GiB ({:.0}% used, gate>={} GiB)",
+            gate.available_gb, gate.used_pct, gate.min_free_disk_gb
+        ));
+        if !gate.allowed {
+            details.push(format!("WARN: {}", gate.reason));
+            if status == HealthStatus::Ready {
+                status = HealthStatus::Degraded;
+                summary.push_str(" [low host disk]");
+            }
+        }
+    }
+
     if let Some(mem) = parse_macos_memory_probe(mem_section) {
         let gate = evaluate_memory_gate(&mem, host.min_free_ram_pct);
         details.push(format!(
@@ -1618,6 +1633,38 @@ DYLD_CACHE_FILES=present
         let (st2, sum2, _) = parse_sim_health_probe(raw_multi, "UDID-2", &dcfg, &host);
         assert_eq!(st2, HealthStatus::Parked);
         assert!(sum2.contains("iPad Pro 13-inch (M5) (UDID-2) (Shutdown)"));
+
+        // Case 4: Low host disk headroom (POSIX `df -Pk` and macOS `df -h`) degrades Ready -> Degraded
+        let raw_low_disk_pk = raw_ok.replace(
+            "/dev/disk3s1 228Gi 110Gi 100Gi 53% /",
+            "/dev/disk1s1 167772160 150000000 939008 100% /System/Volumes/Data",
+        );
+        let (st_disk, sum_disk, det_disk) =
+            parse_sim_health_probe(&raw_low_disk_pk, "UDID-1", &dcfg, &host);
+        assert_eq!(st_disk, HealthStatus::Degraded);
+        assert!(sum_disk.contains("[low host disk]"));
+        assert!(det_disk.iter().any(|d| d.starts_with("disk_free=0.90 GiB")));
+        assert!(det_disk.iter().any(|d| d.contains("min_free_disk_gb")));
+
+        let raw_low_disk_mac_h = raw_ok.replace(
+            "/dev/disk3s1 228Gi 110Gi 100Gi 53% /",
+            "/dev/disk1s1 160Gi 143Gi 917Mi 100% 1.3M 9.4M 12% /System/Volumes/Data",
+        );
+        let (st_disk_h, sum_disk_h, _) =
+            parse_sim_health_probe(&raw_low_disk_mac_h, "UDID-1", &dcfg, &host);
+        assert_eq!(st_disk_h, HealthStatus::Degraded);
+        assert!(sum_disk_h.contains("[low host disk]"));
+
+        // Disabling `min_free_disk_gb = 0` keeps low-disk host Ready (advisory telemetry only).
+        let host_no_disk_gate = HostConfig {
+            min_free_ram_pct: 15,
+            min_free_disk_gb: 0,
+            ..Default::default()
+        };
+        let (st_disabled, sum_disabled, _) =
+            parse_sim_health_probe(&raw_low_disk_pk, "UDID-1", &dcfg, &host_no_disk_gate);
+        assert_eq!(st_disabled, HealthStatus::Ready);
+        assert!(!sum_disabled.contains("[low host disk]"));
 
         let (st_missing, sum_missing, _) =
             parse_sim_health_probe(raw_multi, "UDID-MISSING", &dcfg, &host);

@@ -23,8 +23,9 @@ xctest_timeout_secs = 900
 simslim_mode = "auto"
 simslim_except = ["pim", "apps", "search"]
 animation_drag_coefficient = 0.01
-# Pre-boot RAM headroom gate (0 disables) & serialized cold-boot lock:
+# Pre-boot RAM & writable disk headroom gates (0 disables) & serialized cold-boot lock:
 min_free_ram_pct = 15
+min_free_disk_gb = 5
 serialize_cold_boots = true
 
 # Optional Proxmox VE macOS KVM / Linux x86sim VM host:
@@ -91,7 +92,6 @@ park_mode = "pause"      # pause (cgroup v2 0% CPU, ~0.6s resume) | stop
 simfb_max_inflight = 1
 darling_rpc_spin = 256
 simfb_surface_lock = false
-simfb_copy_threads = 4
 io_boot_max = "400M"     # matches x86sim v0.19.0+ default (#825); lifts <0.19.0's 40M cap
 max_uptime_secs = 82800  # 23h auto-rotation (< upstream 24h timeout #763)
 # darling_max_mem_mb = 256 # auto-rotate bloated darlingserver (PSS + SwapPss MiB; 0 disables)

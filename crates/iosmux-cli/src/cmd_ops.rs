@@ -10,12 +10,13 @@ use iosmux_core::lease::{DEFAULT_AUTO_LEASE_TTL_SECS, LeaseHeartbeatGuard};
 use iosmux_core::{
     AppArtifact, Appearance, BuildBackend, DevBuildStage, DevLoopMode, DevLoopReport,
     DevTargetKind, DeviceConfig, HostConfig, HostPhaseManager, HostTransport, IosDriver,
-    IosmuxConfig, IosmuxError, KeyAction, LeaseManager, ParonBuildOptions, ProxyMockRule,
-    ProxyStartSpec, RemoteHostLock, ResignOptions, RouteRequest, ScrollDir, ServiceBackend,
-    ServiceStartSpec, ShipDestination, ShipLockPhase, ShipOptions, SignBackend, TapTarget,
-    TaskRouter, build_simless_command, classify_dev_target, decide_xcode_build_backend_local,
-    find_binary_in_path, inspect_artifact_for_lanes, list_managed_services, list_proxy_sidecars,
-    load_mock_rules_file, pack_app_to_ipa, preferred_driver_override_for_paron_artifact,
+    IosmuxConfig, IosmuxError, KeyAction, LeaseManager, POSIX_DISK_PROBE_SHELL, ParonBuildOptions,
+    ProxyMockRule, ProxyStartSpec, RemoteHostLock, ResignOptions, RouteRequest, ScrollDir,
+    ServiceBackend, ServiceStartSpec, ShipDestination, ShipLockPhase, ShipOptions, SignBackend,
+    TapTarget, TaskRouter, build_simless_command, classify_dev_target,
+    decide_xcode_build_backend_local, evaluate_disk_gate, find_binary_in_path,
+    inspect_artifact_for_lanes, list_managed_services, list_proxy_sidecars, load_mock_rules_file,
+    pack_app_to_ipa, parse_df_disk_probe, preferred_driver_override_for_paron_artifact,
     probe_ecosystem_multi_host, probe_managed_service, read_managed_service_logs,
     resign_artifact_with_backend, resolve_remote_build_options, run_archive_pipeline,
     run_command_vec, run_dev_build_stage_with_backend, run_ship_pipeline, run_xtool,
@@ -124,6 +125,8 @@ max_concurrent_sims = 2
 simslim_mode = "auto"
 simslim_except = ["pim", "apps", "search"]
 animation_drag_coefficient = 0.01
+min_free_ram_pct = 15
+min_free_disk_gb = 5
 "#,
         );
         sections.push(host_block);
@@ -310,7 +313,6 @@ park_mode = "pause"
 simfb_max_inflight = 1
 darling_rpc_spin = 256
 simfb_surface_lock = false
-simfb_copy_threads = 4
 io_boot_max = "400M"
 max_uptime_secs = 82800
 ignore_load_limit = true
@@ -941,6 +943,19 @@ pub async fn cmd_build(
         .acquire_build_for_op("build", Duration::from_secs(effective_lock_timeout))
         .await?;
     let out = run_with_permit(permit, "build", async {
+        if host_cfg.min_free_disk_gb > 0
+            && let Ok(disk_out) =
+                run_host_shell_with_timeout_secs(&host_cfg, POSIX_DISK_PROBE_SHELL, 15).await
+            && let Some(disk) = parse_df_disk_probe(&disk_out)
+        {
+            let gate = evaluate_disk_gate(&disk, host_cfg.min_free_disk_gb);
+            if !gate.allowed {
+                bail!(
+                    "build on `{host}` blocked by host disk headroom gate: {}",
+                    gate.reason
+                );
+            }
+        }
         if host_cfg.enforce_two_phase && !skip_sim_shutdown {
             eprintln!("[iosmux phase-a] shutting down simulators on `{host}` before build...");
             shutdown_all_simulators(&host_cfg).await?;
@@ -1510,6 +1525,8 @@ pub async fn cmd_host(cfg: &IosmuxConfig, action: HostAction, json_mode: bool) -
                                 "vm_name": h.vm_name,
                                 "qmp_socket": h.qmp_socket,
                                 "memory_budget_gb": h.memory_budget_gb,
+                                "min_free_ram_pct": h.min_free_ram_pct,
+                                "min_free_disk_gb": h.min_free_disk_gb,
                                 "enforce_two_phase": h.enforce_two_phase,
                             })
                         })

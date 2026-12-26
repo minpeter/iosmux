@@ -53,11 +53,16 @@ pub use crawler::{
     render_mermaid_graph,
 };
 pub use devloop::{
-    DevBuildStage, DevLoopMode, DevLoopReport, DevTargetKind, RemoteBuildOptions,
-    build_rsync_push_command, classify_dev_target, extract_default_scheme_from_list_json,
-    project_build_slug, remote_build_slug, resolve_remote_build_options,
-    resolve_remote_staging_paths, resolve_xcode_project_layout, run_dev_build_stage,
-    run_dev_build_stage_with_options, run_remote_xcodebuild_bridge, summarize_xcodebuild_errors,
+    BuildBackend, DevBuildOutcome, DevBuildStage, DevLoopMode, DevLoopReport, DevTargetKind,
+    ParonBuildOptions, RemoteBuildOptions, SelectedXcodeBackend, XcodeBuildDecision,
+    build_paron_xcodebuild_command, build_rsync_push_command, classify_dev_target,
+    decide_xcode_build_backend, decide_xcode_build_backend_local,
+    default_local_paron_derived_data_dir, extract_default_scheme_from_list_json,
+    extract_default_scheme_from_list_text, is_paron_supported_sdk,
+    preferred_driver_override_for_paron_artifact, project_build_slug, remote_build_slug,
+    resolve_remote_build_options, resolve_remote_staging_paths, resolve_xcode_project_layout,
+    run_dev_build_stage, run_dev_build_stage_with_backend, run_dev_build_stage_with_options,
+    run_paron_xcodebuild_bridge, run_remote_xcodebuild_bridge, summarize_xcodebuild_errors,
 };
 pub use diff::{
     DiffMask, VisualDiffOptions, VisualDiffReport, compare_rgb_frames, resize_rgb_bilinear,
@@ -91,14 +96,15 @@ pub use phase_lock::{
 };
 pub use preflight::{
     HostPreflightProbe, HostPreflightReport, HostRemediationAction, LinuxSwapSummary,
-    MIN_RECOMMENDED_INOTIFY_INSTANCES, MIN_RECOMMENDED_INOTIFY_WATCHES, PreflightCategory,
-    PreflightCheck, PreflightSeverity, PreflightStatus, RunningX86SimProcess,
+    MIN_RECOMMENDED_INOTIFY_INSTANCES, MIN_RECOMMENDED_INOTIFY_WATCHES, ParonReadiness,
+    PreflightCategory, PreflightCheck, PreflightSeverity, PreflightStatus, RunningX86SimProcess,
     STUCK_X86SIM_BOOT_SECS, TARGET_INOTIFY_INSTANCES, X86SimScopeInspection,
     check_macos_coresimulator_permissions, check_mitmdump_version, check_xtool_rsvg_convert,
-    collect_local_preflight_probe, compute_process_age_secs, evaluate_host_preflight,
-    extract_x86sim_version_from_argv0, format_stale_jetsam_mark_diagnostic, parse_linux_swaps,
-    parse_x86sim_proc_cmdline, parse_x86sim_scope_pid, probe_host_preflight,
-    scan_running_x86sim_processes, scan_x86sim_systemd_scopes, should_warn_stale_jetsam_marks,
+    collect_local_preflight_probe, compute_process_age_secs, detect_paron_local_readiness,
+    detect_paron_readiness_with, evaluate_host_preflight, extract_x86sim_version_from_argv0,
+    format_stale_jetsam_mark_diagnostic, parse_linux_swaps, parse_x86sim_proc_cmdline,
+    parse_x86sim_scope_pid, probe_host_preflight, scan_running_x86sim_processes,
+    scan_x86sim_systemd_scopes, should_warn_stale_jetsam_marks,
 };
 pub use proxy::{
     ProxyMockRule, ProxySession, ProxyStartSpec, build_mitmdump_args, generate_mitm_addon_py,

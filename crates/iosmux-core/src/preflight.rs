@@ -5,7 +5,7 @@
 //! OS branch, and remediation hint is deterministically unit-testable without mutating host state.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -139,6 +139,158 @@ pub struct HostRemediationAction {
     pub remediation: String,
 }
 
+/// Local readiness snapshot for the `paron` Linux-native `.xcodeproj`/`.xcworkspace` builder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParonReadiness {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    pub has_swift_build: bool,
+    pub has_iphone_simulator_sdk: bool,
+    pub has_iphoneos_sdk: bool,
+}
+
+impl ParonReadiness {
+    /// True if `paron`, its bundled `swbuild` (`swift-build`), and the SDK required for `sdk` exist.
+    pub fn ready_for_sdk(&self, sdk: &str) -> bool {
+        if self.binary_path.is_none() || !self.has_swift_build {
+            return false;
+        }
+        match sdk.trim().to_ascii_lowercase().as_str() {
+            "iphonesimulator" => self.has_iphone_simulator_sdk,
+            "iphoneos" => self.has_iphoneos_sdk,
+            _ => false,
+        }
+    }
+
+    /// True if `paron` + `swift-build` + at least one prepared iOS SDK are available.
+    pub fn is_ready(&self) -> bool {
+        self.binary_path.is_some()
+            && self.has_swift_build
+            && (self.has_iphone_simulator_sdk || self.has_iphoneos_sdk)
+    }
+
+    /// Human-readable summary of available prepared SDK names.
+    pub fn available_sdk_labels(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.has_iphone_simulator_sdk {
+            out.push("iPhoneSimulator");
+        }
+        if self.has_iphoneos_sdk {
+            out.push("iPhoneOS");
+        }
+        out
+    }
+}
+
+/// Pure, testable detector for `paron` readiness (`binary`, `swift-build/swbuild`, and prepared SDKs).
+pub fn detect_paron_readiness_with(
+    binary_path: Option<&str>,
+    env_swift_build: Option<&Path>,
+    env_sim_sdk: Option<&Path>,
+    env_os_sdk: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> ParonReadiness {
+    let resolved_bin = binary_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let has_swift_build = env_swift_build.is_some_and(|dir| dir.join("swbuild").is_file())
+        || resolved_bin.as_deref().is_some_and(|bin_str| {
+            let p = Path::new(bin_str);
+            let canonical = std::fs::canonicalize(p).ok();
+            let check_candidate = |cand: &Path| {
+                let Some(bin_dir) = cand.parent() else {
+                    return false;
+                };
+                bin_dir
+                    .parent()
+                    .is_some_and(|prefix| prefix.join("lib/paron/swift-build/swbuild").is_file())
+                    || bin_dir.join("swift-build/swbuild").is_file()
+            };
+            check_candidate(p) || canonical.as_deref().is_some_and(check_candidate)
+        });
+
+    let has_sdk = |env_override: Option<&Path>, sdk_dir_name: &str| -> bool {
+        if let Some(p) = env_override
+            && p.join("SDKSettings.json").is_file()
+        {
+            return true;
+        }
+        if let Some(xdg) = xdg_data_home
+            && xdg
+                .join("paron")
+                .join("sdks")
+                .join(sdk_dir_name)
+                .join("SDKSettings.json")
+                .is_file()
+        {
+            return true;
+        }
+        if let Some(home) = home_dir
+            && home
+                .join(".local/share/paron/sdks")
+                .join(sdk_dir_name)
+                .join("SDKSettings.json")
+                .is_file()
+        {
+            return true;
+        }
+        false
+    };
+
+    ParonReadiness {
+        binary_path: resolved_bin,
+        has_swift_build,
+        has_iphone_simulator_sdk: has_sdk(env_sim_sdk, "iPhoneSimulator.sdk"),
+        has_iphoneos_sdk: has_sdk(env_os_sdk, "iPhoneOS.sdk"),
+    }
+}
+
+/// Detect local `paron` readiness using standard environment variables and XDG/HOME paths.
+pub fn detect_paron_local_readiness(explicit_bin: Option<&str>) -> ParonReadiness {
+    let resolved = match explicit_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(bin) => {
+            let p = Path::new(bin);
+            if p.components().count() > 1 {
+                p.is_file().then(|| bin.to_string())
+            } else {
+                find_binary_in_path(bin)
+            }
+        }
+        None => find_binary_in_path("paron"),
+    };
+    detect_paron_readiness_for_binary(resolved.as_deref())
+}
+
+fn detect_paron_readiness_for_binary(resolved_bin: Option<&str>) -> ParonReadiness {
+    let env_swift_build = std::env::var_os("PARON_SWIFT_BUILD")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let env_sim_sdk = std::env::var_os("IPHONESIMULATOR_SDK")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let env_os_sdk = std::env::var_os("IPHONEOS_SDK")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    detect_paron_readiness_with(
+        resolved_bin,
+        env_swift_build.as_deref(),
+        env_sim_sdk.as_deref(),
+        env_os_sdk.as_deref(),
+        xdg_data_home.as_deref(),
+        home_dir.as_deref(),
+    )
+}
+
 /// Pure data snapshot collected from the local host and fed into [`evaluate_host_preflight`].
 #[derive(Debug, Clone, Default)]
 pub struct HostPreflightProbe {
@@ -159,6 +311,8 @@ pub struct HostPreflightProbe {
     pub xtool_version: Option<String>,
     /// Optional installed `mitmdump --version` output string.
     pub mitmdump_version_output: Option<String>,
+    /// Optional local `paron` Linux-native `.xcodeproj` builder readiness snapshot.
+    pub paron_readiness: Option<ParonReadiness>,
     pub binaries: BTreeMap<String, Option<String>>,
 }
 
@@ -484,6 +638,7 @@ fn collect_config_binaries(cfg: &IosmuxConfig, include_disabled: bool) -> Vec<St
     let mut bins = vec![
         "zsign".to_string(),
         "xtool".to_string(),
+        "paron".to_string(),
         "x86sim".to_string(),
         "agent-iphone".to_string(),
         "pymobiledevice3".to_string(),
@@ -557,6 +712,14 @@ pub fn collect_local_preflight_probe(
         None
     };
 
+    let paron_readiness = if is_linux {
+        Some(detect_paron_readiness_for_binary(
+            binaries.get("paron").and_then(Option::as_deref),
+        ))
+    } else {
+        None
+    };
+
     HostPreflightProbe {
         host_os,
         host_arch,
@@ -592,6 +755,7 @@ pub fn collect_local_preflight_probe(
         macos_coresimulator_stat: None,
         xtool_version: None,
         mitmdump_version_output: None,
+        paron_readiness,
         binaries,
     }
 }
@@ -1241,6 +1405,7 @@ pub fn evaluate_host_preflight(
             "Install xtool from https://github.com/xtool-org/xtool/releases",
             None,
         ));
+        checks.push(check_paron_preflight(probe));
     } else if is_macos {
         checks.push(check_binary(
             probe,
@@ -1420,6 +1585,75 @@ pub fn probe_host_preflight(cfg: &IosmuxConfig, include_disabled: bool) -> HostP
     evaluate_host_preflight(cfg, include_disabled, &probe)
 }
 
+fn check_paron_preflight(probe: &HostPreflightProbe) -> PreflightCheck {
+    let requirement =
+        "`paron` + `swift-build` + prepared iOS SDK (optional Linux `.xcodeproj` fast path)";
+    if let Some(ref pr) = probe.paron_readiness {
+        match pr.binary_path.as_deref() {
+            None => PreflightCheck {
+                id: "tool.paron".into(),
+                category: PreflightCategory::Toolchain,
+                severity: PreflightSeverity::Optional,
+                status: PreflightStatus::Missing,
+                current: "`paron` not found in PATH".into(),
+                requirement: requirement.into(),
+                impact: Some(
+                    "Linux-native `.xcodeproj`/`.xcworkspace` builds (`iosmux dev --build-backend auto|paron`) unavailable; falls back to remote macOS xcodebuild".into(),
+                ),
+                remediation: Some(
+                    "Install paron from https://github.com/matinzd/paron/releases and run `paron sdk prepare --sdk <path> --out ~/.local/share/paron/sdks/iPhoneSimulator.sdk`".into(),
+                ),
+                fix_tool_id: None,
+            },
+            Some(path) if pr.is_ready() => PreflightCheck {
+                id: "tool.paron".into(),
+                category: PreflightCategory::Toolchain,
+                severity: PreflightSeverity::Optional,
+                status: PreflightStatus::Ok,
+                current: format!("{} (sdks: {})", path, pr.available_sdk_labels().join(", ")),
+                requirement: requirement.into(),
+                impact: None,
+                remediation: None,
+                fix_tool_id: None,
+            },
+            Some(path) => {
+                let mut missing = Vec::new();
+                if !pr.has_swift_build {
+                    missing.push("bundled `swift-build/swbuild`");
+                }
+                if !pr.has_iphone_simulator_sdk && !pr.has_iphoneos_sdk {
+                    missing.push("prepared iOS SDK (`iPhoneSimulator.sdk` or `iPhoneOS.sdk`)");
+                }
+                PreflightCheck {
+                    id: "tool.paron".into(),
+                    category: PreflightCategory::Toolchain,
+                    severity: PreflightSeverity::Optional,
+                    status: PreflightStatus::Warn,
+                    current: format!("{path} (missing {})", missing.join(" and ")),
+                    requirement: requirement.into(),
+                    impact: Some(
+                        "`paron` binary is installed but cannot run local `.xcodeproj` builds until `swift-build` and an iOS SDK are prepared (`iosmux dev` will fall back to macOS xcodebuild)".into(),
+                    ),
+                    remediation: Some(
+                        "Run `paron doctor` and `paron sdk prepare --sdk <path> --out ~/.local/share/paron/sdks/iPhoneSimulator.sdk`".into(),
+                    ),
+                    fix_tool_id: None,
+                }
+            }
+        }
+    } else {
+        check_binary(
+            probe,
+            "tool.paron",
+            "paron",
+            PreflightSeverity::Optional,
+            "Linux-native `.xcodeproj`/`.xcworkspace` builds (`iosmux dev --build-backend auto|paron`) unavailable; falls back to remote macOS xcodebuild",
+            "Install paron from https://github.com/matinzd/paron/releases and run `paron sdk prepare --sdk <path> --out ~/.local/share/paron/sdks/iPhoneSimulator.sdk`",
+            None,
+        )
+    }
+}
+
 fn check_binary(
     probe: &HostPreflightProbe,
     id: &str,
@@ -1465,6 +1699,7 @@ mod tests {
         for b in [
             "zsign",
             "xtool",
+            "paron",
             "x86sim",
             "agent-iphone",
             "pymobiledevice3",
@@ -1513,6 +1748,12 @@ mod tests {
             macos_coresimulator_stat: None,
             xtool_version: None,
             mitmdump_version_output: None,
+            paron_readiness: Some(ParonReadiness {
+                binary_path: Some("/usr/local/bin/paron".into()),
+                has_swift_build: true,
+                has_iphone_simulator_sdk: true,
+                has_iphoneos_sdk: true,
+            }),
             binaries: bins,
         }
     }
@@ -1878,5 +2119,90 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
         // mitmdump 12.3.2 passes
         let mitm_ok = check_mitmdump_version("Mitmproxy: 12.3.2").unwrap();
         assert_eq!(mitm_ok.status, PreflightStatus::Ok);
+    }
+
+    #[test]
+    fn paron_preflight_reports_ready_partial_warn_and_optional_missing() {
+        let cfg = full_linux_config();
+
+        // 1. Ready state with both SDKs
+        let probe_ready = linux_probe_base();
+        let rep_ready = evaluate_host_preflight(&cfg, false, &probe_ready);
+        let p_ready = rep_ready
+            .checks
+            .iter()
+            .find(|c| c.id == "tool.paron")
+            .unwrap();
+        assert_eq!(p_ready.severity, PreflightSeverity::Optional);
+        assert_eq!(p_ready.status, PreflightStatus::Ok);
+        assert!(p_ready.current.contains("iPhoneSimulator"));
+        assert!(p_ready.current.contains("iPhoneOS"));
+
+        // 2. Installed binary but missing SDKs -> Warn (never a required failure)
+        let mut probe_partial = linux_probe_base();
+        probe_partial.paron_readiness = Some(ParonReadiness {
+            binary_path: Some("/home/u/.local/bin/paron".into()),
+            has_swift_build: true,
+            has_iphone_simulator_sdk: false,
+            has_iphoneos_sdk: false,
+        });
+        let rep_partial = evaluate_host_preflight(&cfg, false, &probe_partial);
+        assert_eq!(rep_partial.required_failures, 0);
+        let p_partial = rep_partial
+            .checks
+            .iter()
+            .find(|c| c.id == "tool.paron")
+            .unwrap();
+        assert_eq!(p_partial.status, PreflightStatus::Warn);
+        assert!(p_partial.current.contains("prepared iOS SDK"));
+        assert!(
+            p_partial
+                .remediation
+                .as_deref()
+                .unwrap()
+                .contains("paron sdk prepare")
+        );
+
+        // 3. Missing binary -> Optional Missing (never breaks required_failures)
+        let mut probe_missing = linux_probe_base();
+        probe_missing.binaries.insert("paron".into(), None);
+        probe_missing.paron_readiness = Some(ParonReadiness::default());
+        let rep_missing = evaluate_host_preflight(&cfg, false, &probe_missing);
+        assert_eq!(rep_missing.required_failures, 0);
+        let p_missing = rep_missing
+            .checks
+            .iter()
+            .find(|c| c.id == "tool.paron")
+            .unwrap();
+        assert_eq!(p_missing.status, PreflightStatus::Missing);
+        assert_eq!(p_missing.severity, PreflightSeverity::Optional);
+
+        // 4. Filesystem detection via detect_paron_readiness_with
+        let root = std::env::temp_dir().join(format!("iosmux-paron-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin_dir = root.join("bin");
+        let swb_dir = root.join("lib/paron/swift-build");
+        let sim_sdk = root.join("share/paron/sdks/iPhoneSimulator.sdk");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&swb_dir).unwrap();
+        std::fs::create_dir_all(&sim_sdk).unwrap();
+        let paron_bin = bin_dir.join("paron");
+        std::fs::write(&paron_bin, "").unwrap();
+        std::fs::write(swb_dir.join("swbuild"), "").unwrap();
+        std::fs::write(sim_sdk.join("SDKSettings.json"), "{}").unwrap();
+
+        let detected = detect_paron_readiness_with(
+            Some(&paron_bin.display().to_string()),
+            None,
+            None,
+            None,
+            Some(&root.join("share")),
+            None,
+        );
+        assert!(detected.has_swift_build);
+        assert!(detected.ready_for_sdk("iphonesimulator"));
+        assert!(!detected.ready_for_sdk("iphoneos"));
+        assert!(detected.is_ready());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

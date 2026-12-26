@@ -1812,3 +1812,113 @@ async fn mcp_async_image_encoders_offload_to_blocking_pool() {
     assert_eq!((w_path, h_path), (50, 100));
     assert!(!b64_path.is_empty());
 }
+
+#[tokio::test]
+async fn mcp_dev_build_backend_schema_and_plan_routing() {
+    let cfg: IosmuxConfig = serde_json::from_value(json!({
+        "hosts": {
+            "macbox": {
+                "transport": "ssh",
+                "ssh_target": "macbox"
+            }
+        },
+        "devices": [
+            {
+                "id": "sim-iphone",
+                "driver": "sim",
+                "kind": "iphone_sim",
+                "host": "macbox",
+                "enabled": true
+            },
+            {
+                "id": "x86sim-local",
+                "driver": "x86sim",
+                "kind": "x86sim",
+                "enabled": true
+            }
+        ]
+    }))
+    .unwrap();
+    let router = Arc::new(TaskRouter::new(vec![]));
+    let srv = McpServer::new(cfg, router).with_profile(McpProfile::Agent);
+
+    let proj_dir =
+        std::env::temp_dir().join(format!("iosmux-mcp-paron-plan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&proj_dir);
+    std::fs::create_dir_all(proj_dir.join("Demo.xcodeproj")).unwrap();
+
+    // 1. Valid `build_backend: "paron"` in plan mode selects paron xcodebuild
+    let res_paron = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_dev",
+                "arguments": {
+                    "target": proj_dir.display().to_string(),
+                    "mode": "plan",
+                    "build_backend": "paron"
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(res_paron["result"]["isError"], false);
+    let body_paron: Value =
+        serde_json::from_str(res_paron["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        body_paron["build_stage"]["tool"]
+            .as_str()
+            .unwrap()
+            .contains("paron xcodebuild")
+    );
+
+    // 2. Valid `build_backend: "xcodebuild"` bypasses paron
+    let res_xb = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_dev",
+                "arguments": {
+                    "target": proj_dir.display().to_string(),
+                    "mode": "plan",
+                    "build_backend": "xcodebuild"
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(res_xb["result"]["isError"], false);
+    let body_xb: Value =
+        serde_json::from_str(res_xb["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        body_xb["build_stage"]["tool"]
+            .as_str()
+            .unwrap()
+            .contains("xcodebuild-bridge")
+    );
+
+    // 3. Invalid `build_backend` enum rejected by runtime schema validator
+    let res_bad = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 203,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_dev",
+                "arguments": {
+                    "target": proj_dir.display().to_string(),
+                    "mode": "plan",
+                    "build_backend": "bazel"
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(res_bad["result"]["isError"], true);
+
+    let _ = std::fs::remove_dir_all(&proj_dir);
+}

@@ -398,6 +398,11 @@ pub fn tool_schemas() -> Value {
                         "type": "string",
                         "minLength": 1
                     },
+                    "build_backend": {
+                        "type": "string",
+                        "enum": ["auto", "paron", "xcodebuild"],
+                        "default": "auto"
+                    },
                     "scheme": {
                         "type": "string",
                         "minLength": 1

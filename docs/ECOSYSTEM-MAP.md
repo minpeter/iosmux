@@ -31,6 +31,7 @@ All external tools are invoked **strictly out-of-process** over CLI / SSH / QMP 
 
 | Tool | Repo | Stars (2026-12-25) | License | Host OS | Role | `iosmux` Integration |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
+| **`paron`** | `matinzd/paron` | — | MIT (bundled `swift-build`: Apache-2.0) | Linux / macOS | Linux-native `.xcodeproj`/`.xcworkspace` & SwiftPM iOS builder (`paron xcodebuild`, `paron build`) powered by Apple `swift-build` (ARM64 simulator & device `.app` without a Mac) | `iosmux dev --build-backend auto\|paron` (Linux-first fast path + auto `macbox` fallback) |
 | **`xtool`** | `xtool-org/xtool` | ★19,655 | MIT | Linux / macOS / Win | `1.26.0` / `2.0.0-beta.5` — Cross-platform Xcode replacement: build, sign & deploy SwiftPM iOS apps on Linux (`2.0.0-beta.5` bundles Linux `actool` + `xcstringstool`) | `iosmux xtool`, `iosmux_xtool` MCP |
 | **`AssetKit`** | `xtool-org/AssetKit` | — | MIT | Linux / macOS | Linux-native `.xcassets` → `Assets.car` (`actool`) & `xcstringstool` compiler powering `xtool 2.0` (requires `rsvg-convert`) | Bundled via `xtool 2.0` |
 | **`iloader`** | `nab138/iloader` | ★6,240 | MIT | Linux / macOS / Win | `v2.4.5` — De facto cross-platform iOS sideloader & provisioning CLI/GUI; supersedes `khcrysalis/Impactor` (**archived 2026-11-17**) | Cataloged in `iosmux ecosystem` |
@@ -169,6 +170,6 @@ All external tools are invoked **strictly out-of-process** over CLI / SSH / QMP 
 ## Phase 2 Optimization Roadmap (Post-Exploration)
 
 1. **Unified Multi-OS E2E Pipelines**: One `iosmux flow` targeting `iphone + ipad + watch + vision` in parallel (including `x86sim pair` companion sync tests and iPhone Duo `XCUIHinge` states).
-2. **Linux Inner-Loop Acceleration**: Chain `iosmux xtool` (`2.0` + `AssetKit`) → `iosmux simbox v0.5.0` (state snapshot + fault injection) → `iosmux crawl`/`matrix` (visual & a11y QA) with zero `macbox` round-trips for pure SwiftUI apps.
+2. **Linux Inner-Loop Acceleration**: Chain `paron` (Linux-native `.xcodeproj`/`.xcworkspace` builds via `iosmux dev --build-backend auto`) and `iosmux xtool` (`2.0` + `AssetKit`) → `x86sim` + `iosmux simbox v0.5.0` (state snapshot + fault injection) → `iosmux crawl`/`matrix` (visual & a11y QA) with zero `macbox` round-trips for compatible SwiftUI/UIKit iOS apps (and automatic `macbox` fallback when Xcode-only phases are needed).
 3. **Real-Device Instant Preview**: Wire `peek dev` + `agent-iphone v0.4.33` so edits on Linux hot-reload onto a plugged-in USB iPhone in ~1.5s while `iosmux` captures live screenshots & logs.
 4. **Unified Web Preview Hub**: Consolidate native `iosmux ui` MJPEG streaming (`x86sim` SHM + x86_64 `macbox`), `serve-sim` (Apple Silicon macOS), `tapflow` (`:4000`), and `ios_webkit_debug_proxy` (`:9221`) behind one `iosmux dashboard` multiplexer and future MCP App (`ext-apps`) widget.

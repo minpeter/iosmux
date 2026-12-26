@@ -79,7 +79,7 @@ test "builds valid http responses, healthz, and sse frames" {
     assert(hz_text.starts_with("HTTP/1.1 200 OK\r\n"))
     assert(hz_text.contains("\"status\":\"ok\""))
     assert(hz_text.contains("\"service\":\"iosmux-ui\""))
-    assert(hz_text.contains("\"version\":\"0.15.0\""))
+    assert(hz_text.contains("\"version\":\"0.16.0\""))
 
     let sse_hdr = iosmux.cli.ui_assets.build_sse_headers([("X-Stream", "1")])
     let sse_hdr_text = try { std.text.from_utf8(sse_hdr)? } catch { std.Malformed { .. } => "" }
@@ -305,7 +305,7 @@ test "route matching, post payload parsers, and overview json builders" {
     assert(iosmux.core.json_get_bool(devs[1u64], "serve_sim_supported") == .Some(false))
 
     let ov = iosmux.cli.ui_assets.build_overview_json(devs, [], [], [], .None)
-    assert((iosmux.core.json_get_str(ov, "version") ?? "") == "0.15.0")
+    assert((iosmux.core.json_get_str(ov, "version") ?? "") == "0.16.0")
 
     let snap = iosmux.core.AxSnapshot {
         source: .Axe,

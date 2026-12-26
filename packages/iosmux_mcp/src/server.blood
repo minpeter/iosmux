@@ -1,7 +1,7 @@
 namespace iosmux.mcp
 
 pub const MCP_SERVER_NAME: str = "iosmux"
-pub const MCP_SERVER_VERSION: str = "0.15.0"
+pub const MCP_SERVER_VERSION: str = "0.16.0"
 
 /// Baseline MCP protocol version preserved as default for full backward compatibility.
 pub const MCP_PROTOCOL_VERSION_2025_11_25: str = "2025-11-25"

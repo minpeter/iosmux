@@ -3,7 +3,7 @@ namespace iosmux.cli.args
 // CLI argument definitions and zero-dependency parser ported from `crates/iosmux-cli/src/cli.rs`.
 
 pub const CLI_NAME: str = "iosmux"
-pub const CLI_VERSION: str = "0.15.0"
+pub const CLI_VERSION: str = "0.16.0"
 pub const CLI_ABOUT: str = "Unified Rust iOS device multiplexer, 2-phase host guard, parallel QA gate, and MCP server"
 pub const DEFAULT_EPHEMERAL_TTL_SECS: u64 = 1800u64
 

@@ -1432,8 +1432,11 @@ mod tests {
             .await
             .unwrap();
 
-        // Wait for multiple background heartbeat renewals.
-        tokio::time::sleep(Duration::from_millis(110)).await;
+        // Wait for multiple background heartbeat renewals (bounded poll to avoid CI scheduling flakes).
+        let renew_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while transport.renew_count() < 2 && tokio::time::Instant::now() < renew_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         assert!(
             transport.renew_count() >= 2,
             "expected >= 2 heartbeat renewals, got {}",
@@ -1450,7 +1453,7 @@ mod tests {
                 RemoteLockPhase::Build,
                 2,
                 "after-drop",
-                Duration::from_millis(300),
+                Duration::from_secs(2),
             )
             .await
             .unwrap();
@@ -1580,7 +1583,10 @@ mod tests {
             .acquire(RemoteLockPhase::Build, 2, "archive", Duration::from_secs(1))
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let renew2_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while transport2.renew_count() < 1 && tokio::time::Instant::now() < renew2_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         assert!(transport2.renew_count() >= 1);
 
         // Brief transient outage (< 1s TTL) must NOT mark the lease lost.

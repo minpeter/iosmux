@@ -111,7 +111,7 @@ test "mcp_initialize_ping_notifications_and_jsonrpc_validation" {
             return
         }
         assert(iosmux.mcp.json_get_str(info, "name") == .Some("iosmux"))
-        assert(iosmux.mcp.json_get_str(info, "version") == .Some("0.15.0"))
+        assert(iosmux.mcp.json_get_str(info, "version") == .Some("0.16.0"))
         let .Some(caps) = iosmux.mcp.json_get_val(res, "capabilities") else {
             assert(false)
             return
@@ -768,7 +768,7 @@ test "mcp_2026_server_discover_works_without_initialize_or_session_on_stdio_and_
             return
         }
         assert(iosmux.mcp.json_get_str(info, "name") == .Some("iosmux"))
-        assert(iosmux.mcp.json_get_str(info, "version") == .Some("0.15.0"))
+        assert(iosmux.mcp.json_get_str(info, "version") == .Some("0.16.0"))
         assert(iosmux.mcp.json_get_str(res, "profile") == .Some("full"))
         assert(iosmux.mcp.json_get_u64(res, "toolCount") == .Some(49u64))
         assert(iosmux.mcp.json_get_bool(res, "statelessSupported") == .Some(true))

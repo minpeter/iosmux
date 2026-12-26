@@ -3,13 +3,13 @@ namespace iosmux.cli.args_tests
 test "version and help outcomes match crate metadata" {
     let v1 = iosmux.cli.args.parse_cli(["iosmux", "--version"])
     match v1 {
-        .Version { text } => assert(text == "iosmux 0.15.0"),
+        .Version { text } => assert(text == "iosmux 0.16.0"),
         _ => assert(false),
     }
 
     let v2 = iosmux.cli.args.parse_cli(["-V"])
     match v2 {
-        .Version { text } => assert(text == "iosmux 0.15.0"),
+        .Version { text } => assert(text == "iosmux 0.16.0"),
         _ => assert(false),
     }
 

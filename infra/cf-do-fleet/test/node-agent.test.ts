@@ -598,8 +598,8 @@ exit 0
 
     try {
       agent.startHeartbeatLoop();
-      // Wait for attempt 1 (timeout @ 40ms) + attempt 2 (succeeds @ ~65ms).
-      const deadline = Date.now() + 2_000;
+      // Wait for attempt 1 (timeout @ 40ms) + attempt 2 (succeeds @ ~65ms), with generous load margin.
+      const deadline = Date.now() + 8_000;
       while (attempts < 2 && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 20));
       }

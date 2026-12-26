@@ -5,7 +5,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-38bdf8.svg?style=flat-square" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/rust-Edition%202024-f59e0b.svg?style=flat-square" alt="Rust Edition 2024" />
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.15.0-34d399.svg?style=flat-square" alt="Version v0.15.0" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.16.0-34d399.svg?style=flat-square" alt="Version v0.16.0" /></a>
   <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/minpeter/iosmux/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
   <img src="https://img.shields.io/badge/MCP-15%20Core%20%2F%2049%20Full-a78bfa.svg?style=flat-square" alt="MCP Tools" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-94a3b8.svg?style=flat-square" alt="Linux and macOS" />

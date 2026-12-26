@@ -2,6 +2,23 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.16.0] — 2026-12-26
+
+### Highlights — React + Tailwind Mission Control UI, End-to-End Runtime Performance Overhaul, USB Socket Auto-Discovery & Parallel Blood 0.0.22 Workspace (#8)
+
+- **Mission Control Web UI React + Tailwind Migration (`web/`, `iosmux-cli`)**:
+  - Migrated the embedded Mission Control UI to a modular React 19 + TypeScript + Tailwind v4 single-file Vite bundle (`crates/iosmux-cli/assets/index.html`) with URL-persisted state (`nuqs`), `@tanstack/react-query`, structural loading skeletons, true-proportion Apple hardware mockups (titanium device frames, Dark Mode lighting), Live MJPEG palette polish, bottom-right brand footer, RFC 9110 gzip negotiation + `ETag`/`304`, and `/favicon.ico` `204`.
+- **UI, MCP & Driver Performance & Concurrency Optimizations (`iosmux-cli`, `iosmux-mcp`, `iosmux-driver-sim`, `iosmux-driver-usb`, `iosmux-driver-x86sim`, `iosmux-core`)**:
+  - **Singleflight Coalescing & SWR**: Added singleflight coalescing for `/api/devices/:id/screen.jpg`, `/api/devices/:id/ax` (shared with `point_dims` warmup), and remote sim host health probes (`3s` positive / `2s` negative TTL, `300s`/`30s` split static sim host probe cache), plus unbounded SWR overview cache with serialized ecosystem refresh and transient timeout grace.
+  - **Zero-Reencode Hardware JPEG Passthrough & Async Image Offloading**: Streamed raw binary SSH screenshots (fixing BSD `mktemp` races), added zero-reencode hardware JPEG passthrough (`screenshot_jpeg`) for UI and unannotated MCP frames, eliminated `axe serve` AX JSON double-serialization round-trips, offloaded async vision/QA/MCP image pipelines to `spawn_blocking`, added dynamic gzip (`>= 1024 B`, `Vary: Accept-Encoding`) for `/api/overview` & `/api/devices/:id/ax`, parallelized local/SSH ecosystem probing with single-split `PATH`, and switched dark matrix SoM cells to zero-clone in-place rendering.
+  - **Fast-Fail & State Guards**: Prechecked `device.plist` `SimDeviceState` before `simctl`/SSH/`axe serve` UI ops, fast-failed missing `x86sim` SIMFB rings, mapped parked `x86sim`/`sim` and lease-lock errors to HTTP `409 Conflict`, and preflighted MJPEG streams before switching to multipart framing.
+- **Physical USB Socket Auto-Discovery & Direct Daemon RPC (`iosmux-driver-usb`)**:
+  - Auto-discovered per-UDID `agent-iphone` `daemon.sock` and userspace `usbmuxd.sock`, and switched `UsbDriver::health_check` and `tap_target` to direct daemon RPCs (`status`, `read -> act`) to eliminate redundant ping RTTs.
+- **Parallel Blood 0.0.22 Workspace Port (#8)**:
+  - Added a complete 13-package native Blood 0.0.22 port (`workspace.blood`, `packages/**`, `scripts/sync_blood_ui_assets.py`) alongside the Rust workspace (zero changes to `crates/**` or `web/**`) with 100% feature parity verified via side-by-side parity (`40/40`) and concurrency (`10/10`) suites.
+- **Cross-Platform CI & Release Hardening (`.github/workflows/ci.yml`, `iosmux-core`, `iosmux-driver-x86sim`)**:
+  - Gated Linux-only inotify imports in `iosmux-driver-x86sim` and kept Unix socket test paths under macOS `SUN_LEN`, replaced fixed-sleep assertions in `remote_lock` heartbeat tests with bounded polling to eliminate macOS CI flakes, and added automated `Cargo.toml` / `server.json` / Blood version-parity verification to CI.
+
 ## [0.15.0] — 2026-12-25
 
 ### Highlights — Ecosystem Catch-Up, Dual-Transport `VphoneDriver`, MCP `2026-07-28`, Warm Clone Pools & Native MJPEG Mission Control

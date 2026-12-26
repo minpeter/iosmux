@@ -4,7 +4,7 @@ namespace iosmux.cli.ui_assets
 // Host/Origin/Bearer security middleware, and overview/lock JSON builders
 // ported from `crates/iosmux-cli/src/ui.rs`.
 
-pub const UI_VERSION: str = "0.15.0"
+pub const UI_VERSION: str = "0.16.0"
 pub const MAX_HEADER_BYTES: u64 = 32768u64
 pub const MAX_BODY_BYTES: u64 = 2097152u64
 pub const MAX_HEADERS: u64 = 64u64

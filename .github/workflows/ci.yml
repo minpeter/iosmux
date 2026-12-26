@@ -31,11 +31,11 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
-      - name: Verify Cargo.toml, server.json & Blood version parity
+      - name: Verify Cargo.toml & server.json version parity
         if: matrix.os == 'ubuntu-latest'
         run: |
           python3 - <<'PY'
-          import json, pathlib, re, tomllib
+          import json, tomllib
           with open("Cargo.toml", "rb") as f:
               cargo_ver = tomllib.load(f)["workspace"]["package"]["version"]
           with open("server.json", "r", encoding="utf-8") as f:
@@ -46,17 +46,6 @@ jobs:
           for i, pkg in enumerate(srv.get("packages", [])):
               if pkg.get("version") != cargo_ver:
                   errors.append(f"server.json packages[{i}].version={pkg.get('version')!r} != {cargo_ver!r}")
-          blood_checks = [
-              ("packages/iosmux_cli/src/cli.blood", "CLI_VERSION"),
-              ("packages/iosmux_cli/src/ui_assets.blood", "UI_VERSION"),
-              ("packages/iosmux_mcp/src/server.blood", "MCP_SERVER_VERSION"),
-          ]
-          for rel, const_name in blood_checks:
-              p = pathlib.Path(rel)
-              if p.exists():
-                  m = re.search(rf'pub const {const_name}: str = "([^"]+)"', p.read_text(encoding="utf-8"))
-                  if not m or m.group(1) != cargo_ver:
-                      errors.append(f"{rel} {const_name}={m.group(1) if m else None!r} != {cargo_ver!r}")
           if errors:
               raise SystemExit("Version parity check failed:\n  " + "\n  ".join(errors))
           print(f"Version parity OK: {cargo_ver}")

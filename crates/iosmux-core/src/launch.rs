@@ -3,6 +3,7 @@
 //! and Time to Full Display (first settled frame with no further visual churn or spinner)
 //! purely from the display pipeline (`screenshot_rgb` SHM or `screenshot` PNG) — no app SDK required.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -57,19 +58,33 @@ async fn grab_rgb(drv: &dyn IosDriver) -> Result<RgbFrame> {
             .unwrap_or_default()
             .as_nanos()
     ));
-    let meta = drv.screenshot(&tmp).await?;
-    let img = image::open(&meta.path)
-        .map_err(|e| crate::error::IosmuxError::Parse {
+    let meta = match drv.screenshot(&tmp).await {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+    };
+    let decode_path = meta.path;
+    let cleanup_path = tmp;
+    tokio::task::spawn_blocking(move || {
+        let decode_res = image::open(&decode_path).map(|img| img.to_rgb8());
+        let _ = std::fs::remove_file(&cleanup_path);
+        let img = decode_res.map_err(|e| crate::error::IosmuxError::Parse {
             context: "launch screenshot decode".into(),
             detail: e.to_string(),
-        })?
-        .to_rgb8();
-    let _ = std::fs::remove_file(&tmp);
-    Ok(RgbFrame {
-        width: img.width(),
-        height: img.height(),
-        rgb: img.into_raw(),
+        })?;
+        Ok(RgbFrame {
+            width: img.width(),
+            height: img.height(),
+            rgb: img.into_raw(),
+        })
     })
+    .await
+    .map_err(|e| crate::error::IosmuxError::Parse {
+        context: "launch screenshot decode join".into(),
+        detail: e.to_string(),
+    })?
 }
 
 /// Fast stride-sampled mean L1 pixel difference over the body (skipping top 6% status bar).
@@ -134,8 +149,21 @@ pub async fn measure_cold_launch(
         let _ = drv.terminate(bundle_id).await;
         tokio::time::sleep(Duration::from_millis(450)).await;
 
-        let base_frame = grab_rgb(drv).await?;
-        let base_dhash = dhash64(base_frame.width, base_frame.height, &base_frame.rgb, true);
+        let base_frame = Arc::new(grab_rgb(drv).await?);
+        let base_for_hash = Arc::clone(&base_frame);
+        let base_dhash = tokio::task::spawn_blocking(move || {
+            dhash64(
+                base_for_hash.width,
+                base_for_hash.height,
+                &base_for_hash.rgb,
+                true,
+            )
+        })
+        .await
+        .map_err(|e| crate::error::IosmuxError::Parse {
+            context: "launch baseline hash join".into(),
+            detail: e.to_string(),
+        })?;
 
         let t0 = Instant::now();
         drv.open(bundle_id).await?;
@@ -143,22 +171,40 @@ pub async fn measure_cold_launch(
 
         let mut ttid_ms: Option<u64> = None;
         let mut ttfd_ms: Option<u64> = None;
-        let mut prev_frame: Option<RgbFrame> = None;
+        let mut prev_frame: Option<Arc<RgbFrame>> = None;
         let mut quiet_since: Option<(Instant, u64)> = None;
         let mut quiet_streak: usize = 0;
         let mut frames_sampled = 0usize;
         let mut last_dhash = base_dhash;
 
         while poll_start.elapsed() < budget {
-            let cur = grab_rgb(drv).await?;
+            let cur = Arc::new(grab_rgb(drv).await?);
             let now = Instant::now();
             let elapsed = t0.elapsed().as_millis() as u64;
             frames_sampled += 1;
 
-            let health = analyze_screen_health(cur.width, cur.height, &cur.rgb);
-            let cur_dhash = u64::from_str_radix(&health.dhash_hex, 16).unwrap_or(0);
+            let cur_bg = Arc::clone(&cur);
+            let base_bg = Arc::clone(&base_frame);
+            let prev_bg = if ttid_ms.is_some() {
+                prev_frame.as_ref().map(Arc::clone)
+            } else {
+                None
+            };
+            let (health, cur_dhash, diff_from_base, step_l1) =
+                tokio::task::spawn_blocking(move || {
+                    let health = analyze_screen_health(cur_bg.width, cur_bg.height, &cur_bg.rgb);
+                    let cur_dhash = u64::from_str_radix(&health.dhash_hex, 16).unwrap_or(0);
+                    let diff_from_base = body_mean_l1(&base_bg, &cur_bg);
+                    let step_l1 = prev_bg.as_deref().map(|prev| body_mean_l1(prev, &cur_bg));
+                    (health, cur_dhash, diff_from_base, step_l1)
+                })
+                .await
+                .map_err(|e| crate::error::IosmuxError::Parse {
+                    context: "launch frame analysis join".into(),
+                    detail: e.to_string(),
+                })?;
+
             last_dhash = cur_dhash;
-            let diff_from_base = body_mean_l1(&base_frame, &cur);
             let hdist = hamming_distance(base_dhash, cur_dhash);
 
             // TTID: first non-blank frame visually distinct from pre-launch SpringBoard
@@ -167,10 +213,7 @@ pub async fn measure_cold_launch(
             }
 
             // TTFD: first moment after TTID when consecutive frames settle cleanly for >= 250ms
-            if ttid_ms.is_some()
-                && let Some(ref prev) = prev_frame
-            {
-                let step_l1 = body_mean_l1(prev, &cur);
+            if let Some(step_l1) = step_l1 {
                 if step_l1 <= 1.2 && !health.likely_loading_spinner && !health.likely_blank {
                     quiet_streak += 1;
                     let (q_inst, q_ms) = *quiet_since.get_or_insert((now, elapsed));
@@ -357,5 +400,99 @@ mod tests {
         assert!(rep.ttfd_p50_ms.is_some());
         assert!(rep.ttfd_p50_ms.unwrap() >= rep.ttid_p50_ms.unwrap());
         assert!(rep.samples.iter().all(|s| !s.timed_out));
+    }
+
+    struct BadPngFallbackDriver {
+        last_path: std::sync::Mutex<Option<std::path::PathBuf>>,
+    }
+
+    #[async_trait]
+    impl IosDriver for BadPngFallbackDriver {
+        fn id(&self) -> &str {
+            "bad-png-mock"
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::IphoneSim
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+        async fn health_check(&self) -> Result<HealthReport> {
+            Ok(HealthReport::unavailable(
+                "bad-png-mock",
+                DeviceKind::IphoneSim,
+                "mock",
+            ))
+        }
+        async fn prepare(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn install(&self, _: &AppArtifact) -> Result<String> {
+            Ok("com.test".into())
+        }
+        async fn open(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn terminate(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn snapshot_ax(&self) -> Result<AxSnapshot> {
+            Ok(AxSnapshot {
+                source: AxSource::X86Sim,
+                point_width: 393.0,
+                point_height: 852.0,
+                front_bundle_id: None,
+                rev: String::new(),
+                screen_identity: String::new(),
+                nodes: vec![],
+            }
+            .finalize())
+        }
+        async fn screenshot(&self, out_path: &Path) -> Result<FrameMeta> {
+            std::fs::write(out_path, b"not-a-valid-png").unwrap();
+            *self.last_path.lock().unwrap() = Some(out_path.to_path_buf());
+            Ok(FrameMeta {
+                path: out_path.to_path_buf(),
+                width: 0,
+                height: 0,
+                bytes: 15,
+                captured_at: chrono::Utc::now(),
+            })
+        }
+        async fn screenshot_rgb(&self) -> Result<Option<RgbFrame>> {
+            Ok(None)
+        }
+        async fn tap(&self, _: f32, _: f32) -> Result<()> {
+            Ok(())
+        }
+        async fn scroll(&self, _: ScrollDir, _: f32) -> Result<()> {
+            Ok(())
+        }
+        async fn set_appearance(&self, _: Appearance) -> Result<()> {
+            Ok(())
+        }
+        async fn park(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn grab_rgb_fallback_cleans_temp_file_on_decode_error() {
+        let drv = BadPngFallbackDriver {
+            last_path: std::sync::Mutex::new(None),
+        };
+        let err = grab_rgb(&drv).await.unwrap_err();
+        assert!(err.to_string().contains("launch screenshot decode"));
+        let created = drv
+            .last_path
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("path recorded");
+        assert!(
+            !created.exists(),
+            "temp PNG should be removed even when decode fails: {}",
+            created.display()
+        );
     }
 }

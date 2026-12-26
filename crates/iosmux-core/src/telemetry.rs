@@ -184,7 +184,24 @@ pub async fn capture_telemetry_snapshot(
     }
 
     let snap = ax_res.ok();
-    let a11y_audit = snap.as_ref().map(audit_ax_snapshot);
+    let rgb = rgb_res.ok().flatten();
+    let (a11y_audit, screen_health, contrast_findings) = if snap.is_some() || rgb.is_some() {
+        tokio::task::spawn_blocking(move || {
+            let a11y_audit = snap.as_ref().map(audit_ax_snapshot);
+            let screen_health = rgb
+                .as_ref()
+                .map(|f| analyze_screen_health(f.width, f.height, &f.rgb));
+            let contrast_findings = match (rgb.as_ref(), snap.as_ref()) {
+                (Some(f), Some(s)) => estimate_ax_contrast(f.width, f.height, &f.rgb, s, 4.5),
+                _ => Vec::new(),
+            };
+            (a11y_audit, screen_health, contrast_findings)
+        })
+        .await
+        .unwrap_or((None, None, Vec::new()))
+    } else {
+        (None, None, Vec::new())
+    };
     if let Some(ref a) = a11y_audit
         && a.error_count > 0
     {
@@ -193,11 +210,6 @@ pub async fn capture_telemetry_snapshot(
             a.error_count, a.screen_identity
         ));
     }
-
-    let rgb = rgb_res.ok().flatten();
-    let screen_health = rgb
-        .as_ref()
-        .map(|f| analyze_screen_health(f.width, f.height, &f.rgb));
     if let Some(ref h) = screen_health {
         if h.likely_blank {
             alerts.push(format!(
@@ -208,11 +220,6 @@ pub async fn capture_telemetry_snapshot(
             alerts.push("Screen appears stuck on a centered loading spinner".into());
         }
     }
-
-    let contrast_findings = match (rgb.as_ref(), snap.as_ref()) {
-        (Some(f), Some(s)) => estimate_ax_contrast(f.width, f.height, &f.rgb, s, 4.5),
-        _ => Vec::new(),
-    };
     if !contrast_findings.is_empty() {
         alerts.push(format!(
             "WCAG 2.1 contrast check flagged {} low-contrast element(s)",

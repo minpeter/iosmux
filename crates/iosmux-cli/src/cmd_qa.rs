@@ -43,7 +43,7 @@ async fn run_matrix_for_device(
     let _ = drv.wait_still(5).await;
 
     let mut cells = Vec::new();
-    let mut light_frames: HashMap<(String, String), RgbFrame> = HashMap::new();
+    let mut light_frames: HashMap<(String, String), Arc<RgbFrame>> = HashMap::new();
     let mut dark_mode_checks = Vec::new();
     let t0 = Instant::now();
 
@@ -78,83 +78,119 @@ async fn run_matrix_for_device(
 
                 let (snap_res, rgb_res) = tokio::join!(drv.snapshot_ax(), drv.screenshot_rgb());
                 let snap = snap_res?;
-                let audit = iosmux_core::audit_ax_snapshot(&snap);
-
-                let frame = if let Ok(Some(f)) = rgb_res {
-                    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-                    let file = std::fs::File::create(&raw_path)?;
-                    PngEncoder::new_with_quality(
-                        std::io::BufWriter::new(file),
-                        CompressionType::Fast,
-                        FilterType::Sub,
-                    )
-                    .write_image(
-                        &f.rgb,
-                        f.width,
-                        f.height,
-                        ExtendedColorType::Rgb8,
-                    )?;
-                    f
+                let rgb_opt = rgb_res.ok().flatten();
+                let fallback_path = if rgb_opt.is_none() {
+                    Some(drv.screenshot(&raw_path).await?.path)
                 } else {
-                    let meta = drv.screenshot(&raw_path).await?;
-                    let img = image::open(&meta.path)?.to_rgb8();
-                    RgbFrame {
-                        width: img.width(),
-                        height: img.height(),
-                        rgb: img.into_raw(),
-                    }
+                    None
                 };
 
-                let mut som_rgb = frame.rgb.clone();
-                render_som_overlay(frame.width, frame.height, &mut som_rgb, &snap, false);
-                {
-                    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-                    let file = std::fs::File::create(&som_path)?;
-                    PngEncoder::new_with_quality(
-                        std::io::BufWriter::new(file),
-                        CompressionType::Fast,
-                        FilterType::Sub,
-                    )
-                    .write_image(
-                        &som_rgb,
-                        frame.width,
-                        frame.height,
-                        ExtendedColorType::Rgb8,
-                    )?;
-                }
-
-                let health =
-                    iosmux_core::analyze_screen_health(frame.width, frame.height, &frame.rgb);
-                let contrast_findings = iosmux_core::estimate_ax_contrast(
-                    frame.width,
-                    frame.height,
-                    &frame.rgb,
-                    &snap,
-                    4.5,
-                );
-
                 let key = (orient_str.clone(), cs.as_simctl_arg().to_string());
-                if matches!(mode, Appearance::Light) {
-                    light_frames.insert(key, frame);
-                } else if let Some(light_f) = light_frames.get(&key) {
-                    let (diff_rep, _) = compare_rgb_frames(
-                        light_f,
-                        &frame,
-                        &VisualDiffOptions {
-                            tolerance: 12,
-                            threshold_pct: 5.0,
-                            mask_status_bar: true,
-                            masks: vec![],
-                            resize_to_baseline: false,
-                        },
-                        false,
-                    );
+                let keep_light_frame = matches!(mode, Appearance::Light);
+                let light_baseline = if keep_light_frame {
+                    None
+                } else {
+                    light_frames.get(&key).cloned()
+                };
+                let raw_path_bg = raw_path.clone();
+                let som_path_bg = som_path.clone();
+                let snap_rev = snap.rev.clone();
+                let snap_screen_id = snap.screen_identity.clone();
+                let snap_nodes_len = snap.nodes.len();
+
+                let (audit, health, contrast_findings, dark_diff, saved_light) =
+                    tokio::task::spawn_blocking(move || -> Result<_> {
+                        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+
+                        let audit = iosmux_core::audit_ax_snapshot(&snap);
+                        let frame = if let Some(f) = rgb_opt {
+                            let file = std::fs::File::create(&raw_path_bg)?;
+                            PngEncoder::new_with_quality(
+                                std::io::BufWriter::new(file),
+                                CompressionType::Fast,
+                                FilterType::Sub,
+                            )
+                            .write_image(
+                                &f.rgb,
+                                f.width,
+                                f.height,
+                                ExtendedColorType::Rgb8,
+                            )?;
+                            f
+                        } else {
+                            let p = fallback_path.expect("fallback screenshot path");
+                            let img = image::open(&p)?.to_rgb8();
+                            RgbFrame {
+                                width: img.width(),
+                                height: img.height(),
+                                rgb: img.into_raw(),
+                            }
+                        };
+
+                        let health = iosmux_core::analyze_screen_health(
+                            frame.width,
+                            frame.height,
+                            &frame.rgb,
+                        );
+                        let contrast_findings = iosmux_core::estimate_ax_contrast(
+                            frame.width,
+                            frame.height,
+                            &frame.rgb,
+                            &snap,
+                            4.5,
+                        );
+                        let dark_diff = light_baseline.as_deref().map(|light_f| {
+                            let (diff_rep, _) = compare_rgb_frames(
+                                light_f,
+                                &frame,
+                                &VisualDiffOptions {
+                                    tolerance: 12,
+                                    threshold_pct: 5.0,
+                                    mask_status_bar: true,
+                                    masks: vec![],
+                                    resize_to_baseline: false,
+                                },
+                                false,
+                            );
+                            (diff_rep.changed_pct, diff_rep.mean_l1)
+                        });
+
+                        let (width, height) = (frame.width, frame.height);
+                        let (mut som_rgb, saved_light) = if keep_light_frame {
+                            let cloned = frame.rgb.clone();
+                            (cloned, Some(Arc::new(frame)))
+                        } else {
+                            (frame.rgb, None)
+                        };
+                        render_som_overlay(width, height, &mut som_rgb, &snap, false);
+                        {
+                            let file = std::fs::File::create(&som_path_bg)?;
+                            PngEncoder::new_with_quality(
+                                std::io::BufWriter::new(file),
+                                CompressionType::Fast,
+                                FilterType::Sub,
+                            )
+                            .write_image(
+                                &som_rgb,
+                                width,
+                                height,
+                                ExtendedColorType::Rgb8,
+                            )?;
+                        }
+                        Ok((audit, health, contrast_findings, dark_diff, saved_light))
+                    })
+                    .await
+                    .context("matrix cell image pipeline task panicked")??;
+
+                if let Some(light_arc) = saved_light {
+                    light_frames.insert(key, light_arc);
+                } else if let Some((changed_pct, mean_l1)) = dark_diff {
                     dark_mode_checks.push(json!({
                         "orientation": orient_str,
                         "content_size": cs.as_simctl_arg(),
-                        "changed_pct": diff_rep.changed_pct,
-                        "mean_l1": diff_rep.mean_l1,
-                        "dark_mode_adapted": diff_rep.changed_pct >= 5.0,
+                        "changed_pct": changed_pct,
+                        "mean_l1": mean_l1,
+                        "dark_mode_adapted": changed_pct >= 5.0,
                     }));
                 }
 
@@ -163,13 +199,13 @@ async fn run_matrix_for_device(
                     "appearance": app_str,
                     "content_size": cs.as_simctl_arg(),
                     "orientation": orient_str,
-                    "rev": snap.rev,
+                    "rev": snap_rev,
                     "dhash_hex": health.dhash_hex,
                     "body_luma_std": health.body_luma_std,
                     "likely_blank": health.likely_blank,
                     "likely_loading_spinner": health.likely_loading_spinner,
-                    "screen_identity": snap.screen_identity,
-                    "nodes": snap.nodes.len(),
+                    "screen_identity": snap_screen_id,
+                    "nodes": snap_nodes_len,
                     "raw_png": raw_path,
                     "som_png": som_path,
                     "a11y_passed": audit.passed,
@@ -201,14 +237,21 @@ async fn run_matrix_for_device(
         "report_path": out_dir.join("matrix-report.json"),
         "html_path": out_dir.join("matrix-report.html"),
     });
-    std::fs::write(
-        out_dir.join("matrix-report.json"),
-        serde_json::to_string_pretty(&report)?,
-    )?;
-    let _ = std::fs::write(
-        out_dir.join("matrix-report.html"),
-        iosmux_core::render_matrix_html(&report),
-    );
+    let out_dir_bg = out_dir.to_path_buf();
+    let report_bg = report.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        std::fs::write(
+            out_dir_bg.join("matrix-report.json"),
+            serde_json::to_string_pretty(&report_bg)?,
+        )?;
+        let _ = std::fs::write(
+            out_dir_bg.join("matrix-report.html"),
+            iosmux_core::render_matrix_html(&report_bg),
+        );
+        Ok(())
+    })
+    .await
+    .context("matrix report write task panicked")??;
     Ok(report)
 }
 
@@ -997,11 +1040,15 @@ pub async fn cmd_crawl(cfg: &IosmuxConfig, args: Box<CrawlArgs>, json_mode: bool
         allow_destructive,
         ..iosmux_core::CrawlOptions::default()
     };
-    let report = iosmux_core::crawl_app(drv.as_ref(), &opts).await?;
+    let report = Arc::new(iosmux_core::crawl_app(drv.as_ref(), &opts).await?);
     let html_path = out_dir.join("crawl-report.html");
-    let _ = std::fs::write(&html_path, iosmux_core::render_crawl_html(&report));
+    let report_bg = Arc::clone(&report);
+    let _ = tokio::task::spawn_blocking(move || {
+        std::fs::write(&html_path, iosmux_core::render_crawl_html(&report_bg))
+    })
+    .await;
     if json_mode {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string_pretty(report.as_ref())?);
     } else {
         println!(
             "Crawl finished in {:.1}s: {} unique screens, {} steps, {} HIG errors, {} contrast failures, {} exits",

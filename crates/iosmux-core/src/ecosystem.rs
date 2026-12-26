@@ -4,7 +4,7 @@
 //! and alternative runners (`maestro-runner`, `go-ios`, `argent`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -625,6 +625,24 @@ fn tool(
     }
 }
 
+fn find_binary_in_dirs(binary: &str, dirs: &[PathBuf]) -> Option<String> {
+    if binary.contains('/') {
+        let p = Path::new(binary);
+        return if p.is_file() {
+            Some(p.display().to_string())
+        } else {
+            None
+        };
+    }
+    for dir in dirs {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate.display().to_string());
+        }
+    }
+    None
+}
+
 /// Resolve an executable on `PATH` without spawning a shell.
 pub fn find_binary_in_path(binary: &str) -> Option<String> {
     if binary.contains('/') {
@@ -645,12 +663,14 @@ pub fn find_binary_in_path(binary: &str) -> Option<String> {
     None
 }
 
-/// Probe every tool in the ecosystem catalog against the current host `PATH`.
-pub fn probe_ecosystem() -> EcosystemReport {
-    let mut tools = Vec::new();
+fn probe_ecosystem_with_catalog(catalog: Vec<EcosystemToolSpec>) -> EcosystemReport {
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let mut tools = Vec::with_capacity(catalog.len());
     let mut installed_count = 0usize;
-    for spec in ecosystem_catalog() {
-        let resolved = find_binary_in_path(&spec.binary);
+    for spec in catalog {
+        let resolved = find_binary_in_dirs(&spec.binary, &path_dirs);
         let installed = resolved.is_some();
         if installed {
             installed_count += 1;
@@ -671,10 +691,15 @@ pub fn probe_ecosystem() -> EcosystemReport {
     }
 }
 
+/// Probe every tool in the ecosystem catalog against the current host `PATH`.
+pub fn probe_ecosystem() -> EcosystemReport {
+    probe_ecosystem_with_catalog(ecosystem_catalog())
+}
+
 /// Probe every tool in the ecosystem catalog locally AND concurrently across all
 /// configured SSH hosts (e.g. `macbox`), using one batched SSH command per host.
 pub async fn probe_ecosystem_multi_host(hosts: &HashMap<String, HostConfig>) -> EcosystemReport {
-    let mut report = probe_ecosystem();
+    let catalog = ecosystem_catalog();
     let ssh_hosts: Vec<(String, String)> = hosts
         .iter()
         .filter(|(_, h)| h.transport == HostTransport::Ssh)
@@ -686,10 +711,12 @@ pub async fn probe_ecosystem_multi_host(hosts: &HashMap<String, HostConfig>) -> 
         })
         .collect();
     if ssh_hosts.is_empty() {
-        return report;
+        return tokio::task::spawn_blocking(move || probe_ecosystem_with_catalog(catalog))
+            .await
+            .unwrap_or_else(|_| probe_ecosystem());
     }
 
-    let binaries: Vec<String> = report.tools.iter().map(|t| t.spec.binary.clone()).collect();
+    let binaries: Vec<String> = catalog.iter().map(|t| t.binary.clone()).collect();
     let joined_bins = binaries.join(" ");
     let probe_script = format!(
         "export PATH=\"/usr/local/bin:$HOME/.local/bin:$HOME/go/bin:/opt/homebrew/bin:$PATH\"; \
@@ -698,6 +725,10 @@ pub async fn probe_ecosystem_multi_host(hosts: &HashMap<String, HostConfig>) -> 
            if [ -n \"$p\" ]; then printf '%s\\t%s\\n' \"$b\" \"$p\"; fi; \
          done"
     );
+
+    // Offload the local PATH `stat` sweep to a blocking thread while remote SSH probes
+    // run concurrently so local filesystem probes overlap with SSH RTT and never stall Tokio.
+    let local_probe = tokio::task::spawn_blocking(move || probe_ecosystem_with_catalog(catalog));
 
     let mut handles = Vec::new();
     for (host_id, target) in ssh_hosts {
@@ -739,6 +770,8 @@ pub async fn probe_ecosystem_multi_host(hosts: &HashMap<String, HostConfig>) -> 
             (host_id, reachable, found)
         }));
     }
+
+    let mut report = local_probe.await.unwrap_or_else(|_| probe_ecosystem());
 
     for h in handles {
         if let Ok((host_id, reachable, found)) = h.await
@@ -1837,6 +1870,17 @@ mod tests {
         assert_eq!(rep.total, rep.tools.len());
         assert_eq!(
             rep.installed_count,
+            rep.tools.iter().filter(|t| t.installed).count()
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_ecosystem_multi_host_offloads_local_probe() {
+        let rep = probe_ecosystem_multi_host(&HashMap::new()).await;
+        assert_eq!(rep.probed_hosts, vec!["local"]);
+        assert_eq!(rep.total, rep.tools.len());
+        assert_eq!(
+            rep.available_anywhere_count,
             rep.tools.iter().filter(|t| t.installed).count()
         );
     }

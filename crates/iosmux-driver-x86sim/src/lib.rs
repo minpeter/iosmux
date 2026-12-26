@@ -70,11 +70,25 @@ fn x86sim_check_cache_slot(binary: &str) -> X86SimCheckCacheEntry {
     )
 }
 
-fn detect_x86sim_version_cached(bin: &str) -> Option<X86SimVersion> {
+fn x86sim_version_cache() -> &'static StdMutex<HashMap<X86SimCheckCacheKey, Option<X86SimVersion>>>
+{
     static VERSION_CACHE: OnceLock<StdMutex<HashMap<X86SimCheckCacheKey, Option<X86SimVersion>>>> =
         OnceLock::new();
+    VERSION_CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn try_get_cached_x86sim_version(bin: &str) -> Option<Option<X86SimVersion>> {
     let key = x86sim_binary_cache_key(bin);
-    let map = VERSION_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    x86sim_version_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+fn detect_x86sim_version_cached(bin: &str) -> Option<X86SimVersion> {
+    let key = x86sim_binary_cache_key(bin);
+    let map = x86sim_version_cache();
     if let Some(cached) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return cached.clone();
     }
@@ -98,6 +112,18 @@ fn detect_x86sim_version_cached(bin: &str) -> Option<X86SimVersion> {
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, detected.clone());
     detected
+}
+
+struct X86SimHealthLocalProbe {
+    binary_detail: String,
+    udmabuf_rw: bool,
+    detected_ver: Option<X86SimVersion>,
+    mtlvk_states: Vec<String>,
+    uptime_secs: Option<u64>,
+    darling_mem: Option<(u32, u64)>,
+    jetsam_mark_count: usize,
+    #[cfg(target_os = "linux")]
+    inotify_max_inst: Option<u64>,
 }
 
 fn dir_mtime(path: &Path) -> Option<SystemTime> {
@@ -155,13 +181,15 @@ use commands::{
     parse_x86sim_listapps, resolve_safe_file_pull_path, validate_remote_pull_path,
     validate_x86sim_bundle_id,
 };
+#[cfg(test)]
+use pool::extract_phone_runtime_info;
 #[cfg(target_os = "linux")]
 use pool::read_linux_inotify_max_user_instances;
 use pool::{
-    PhoneRuntimeInfo, default_x86sim_scratch_dir, extract_phone_runtime_info, find_matched_phone,
+    PhoneRuntimeInfo, default_x86sim_scratch_dir, extract_phone_runtime_json, find_matched_phone,
     format_binary_detail, inspect_mtlvk_state_files, is_appimage_path, is_executable_file,
-    prepend_dir_to_path, raw_launcher_context, resolve_preferred_x86sim_binary_with_data_home,
-    resolve_x86sim_scratch_dir, xdg_data_home,
+    prepend_dir_to_path, process_uptime_secs, raw_launcher_context,
+    resolve_preferred_x86sim_binary_with_data_home, resolve_x86sim_scratch_dir, xdg_data_home,
 };
 
 /// Process-isolated adapter for Linux x86_64 VM-less `x86sim` iOS 27.x Simulators
@@ -335,13 +363,30 @@ impl X86SimDriver {
         pairs
     }
 
+    /// Detect the installed `x86sim` version without blocking Tokio workers on cache miss.
+    async fn detected_version_async(&self, bin: &str) -> Option<X86SimVersion> {
+        if let Some(cached) = try_get_cached_x86sim_version(bin) {
+            return cached;
+        }
+        let bin_owned = bin.to_string();
+        tokio::task::spawn_blocking(move || detect_x86sim_version_cached(&bin_owned))
+            .await
+            .unwrap_or(None)
+    }
+
     /// Build Linux x86_64 performance tuning env vars (Polaris/RDNA Vulkan + Darling RPC + I/O cap).
     pub fn tuned_env_pairs(&self) -> Vec<(&'static str, String)> {
         let version = self.detected_version();
         self.tuned_env_pairs_for_version(version.as_ref())
     }
 
-    fn build_cli_command(&self, bin: &str, args: &[&str], has_stdin: bool) -> Command {
+    fn build_cli_command(
+        &self,
+        bin: &str,
+        detected_version: Option<&X86SimVersion>,
+        args: &[&str],
+        has_stdin: bool,
+    ) -> Command {
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .stdout(Stdio::piped())
@@ -376,7 +421,7 @@ impl X86SimDriver {
                 cmd.env("PATH", new_path);
             }
         }
-        for (k, v) in self.tuned_env_pairs() {
+        for (k, v) in self.tuned_env_pairs_for_version(detected_version) {
             if matches!(k, "X86SIM_A64_JITCACHE_AUTOSAVE" | "X86SIM_A64_AOT_LIVE")
                 && std::env::var_os(k).is_some()
             {
@@ -395,7 +440,9 @@ impl X86SimDriver {
         cmd_desc: &str,
     ) -> Result<Output> {
         let mut bin = self.bin();
-        let mut cmd = self.build_cli_command(&bin, args, stdin_bytes.is_some());
+        let detected_version = self.detected_version_async(&bin).await;
+        let mut cmd =
+            self.build_cli_command(&bin, detected_version.as_ref(), args, stdin_bytes.is_some());
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -405,7 +452,13 @@ impl X86SimDriver {
                 let retry_bin = self.bin();
                 if retry_bin != bin {
                     bin = retry_bin;
-                    let mut retry_cmd = self.build_cli_command(&bin, args, stdin_bytes.is_some());
+                    let retry_ver = self.detected_version_async(&bin).await;
+                    let mut retry_cmd = self.build_cli_command(
+                        &bin,
+                        retry_ver.as_ref(),
+                        args,
+                        stdin_bytes.is_some(),
+                    );
                     retry_cmd
                         .spawn()
                         .map_err(|retry_err| IosmuxError::spawn_failed(&bin, retry_err))?
@@ -563,7 +616,18 @@ impl X86SimDriver {
             .run_cli_json_tolerant(&["check", "--json", "--no-aot"])
             .await
             .ok()?;
-        extract_phone_runtime_info(&parsed, self.phone_name())
+        let (state, pid, json_uptime_secs) =
+            extract_phone_runtime_json(&parsed, self.phone_name())?;
+        let uptime_secs = match json_uptime_secs {
+            Some(secs) => Some(secs),
+            None => match pid {
+                Some(p) => tokio::task::spawn_blocking(move || process_uptime_secs(p))
+                    .await
+                    .unwrap_or(None),
+                None => None,
+            },
+        };
+        Some(PhoneRuntimeInfo { state, uptime_secs })
     }
 
     async fn query_phone_state(&self) -> Option<String> {
@@ -880,21 +944,24 @@ impl IosDriver for X86SimDriver {
     }
 
     async fn health_check(&self) -> Result<HealthReport> {
-        let bin = self.bin();
-        let binary_detail = format_binary_detail(&bin);
         let parsed = match self.run_check_json_coalesced().await {
             Ok(v) => v,
             Err(err) => {
+                let bin = self.bin();
+                let bin_for_detail = bin.clone();
+                let binary_detail =
+                    tokio::task::spawn_blocking(move || format_binary_detail(&bin_for_detail))
+                        .await
+                        .unwrap_or_else(|_| format!("binary={bin}"));
                 return Ok(HealthReport {
                     device_id: self.cfg.id.clone(),
                     kind: self.cfg.kind,
                     status: HealthStatus::Unavailable,
                     summary: format!(
-                        "`{}` not found or check failed (Linux x86_64 VM-less iOS 27.x lane)",
-                        self.bin()
+                        "`{bin}` not found or check failed (Linux x86_64 VM-less iOS 27.x lane)"
                     ),
                     details: vec![
-                        format_binary_detail(&self.bin()),
+                        binary_detail,
                         err.to_string(),
                         "install: https://github.com/x86sim/x86sim".into(),
                     ],
@@ -903,24 +970,86 @@ impl IosDriver for X86SimDriver {
             }
         };
 
+        let bin = self.bin();
         let ready = parsed
             .get("ready")
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let udmabuf_rw = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/udmabuf")
-            .is_ok();
+        let target_phone = self.phone_name();
+        let matched = find_matched_phone(&parsed, target_phone);
+        let runtime_json = extract_phone_runtime_json(&parsed, target_phone);
+        let runtime_pid = runtime_json.as_ref().and_then(|(_, pid, _)| *pid);
+        let runtime_json_uptime = runtime_json.as_ref().and_then(|(_, _, up)| *up);
 
-        let detected_ver = self.detected_version();
+        // Batch all synchronous local filesystem / `/proc` / `/dev/udmabuf` / version probes
+        // into a single `spawn_blocking` call, overlapped with any fallback `limits --json` CLI call.
+        let bin_for_probe = bin.clone();
+        let phone_for_probe = target_phone.map(ToOwned::to_owned);
+        let local_probe_fut = tokio::task::spawn_blocking(move || {
+            let binary_detail = format_binary_detail(&bin_for_probe);
+            let udmabuf_rw = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/udmabuf")
+                .is_ok();
+            let detected_ver = detect_x86sim_version_cached(&bin_for_probe);
+            let mtlvk_states = inspect_mtlvk_state_files();
+            let uptime_secs =
+                runtime_json_uptime.or_else(|| runtime_pid.and_then(process_uptime_secs));
+            let darling_mem = phone_for_probe
+                .as_deref()
+                .and_then(inspect_darlingserver_mem_mb);
+            let jetsam_mark_count = phone_for_probe
+                .as_deref()
+                .and_then(|p| resolve_x86sim_scratch_dir().map(|s| count_jetsam_mark_files(p, &s)))
+                .unwrap_or(0);
+            #[cfg(target_os = "linux")]
+            let inotify_max_inst = read_linux_inotify_max_user_instances();
+            X86SimHealthLocalProbe {
+                binary_detail,
+                udmabuf_rw,
+                detected_ver,
+                mtlvk_states,
+                uptime_secs,
+                darling_mem,
+                jetsam_mark_count,
+                #[cfg(target_os = "linux")]
+                inotify_max_inst,
+            }
+        });
+
+        // `x86sim check --json --no-aot` already embeds the full `limits` object in modern
+        // launchers; only spawn a fallback `x86sim limits --json` subprocess when absent.
+        let embedded_limits = parsed.get("limits").filter(|v| v.is_object()).cloned();
+        let limits_fut = async {
+            match embedded_limits {
+                Some(v) => Some(v),
+                None => self.run_cli_json_tolerant(&["limits", "--json"]).await.ok(),
+            }
+        };
+
+        let (local_probe_res, limits_json) = tokio::join!(local_probe_fut, limits_fut);
+        let local_probe = local_probe_res.unwrap_or_else(|_| X86SimHealthLocalProbe {
+            binary_detail: format!("binary={bin}"),
+            udmabuf_rw: false,
+            detected_ver: None,
+            mtlvk_states: Vec::new(),
+            uptime_secs: runtime_json_uptime,
+            darling_mem: None,
+            jetsam_mark_count: 0,
+            #[cfg(target_os = "linux")]
+            inotify_max_inst: None,
+        });
+
         let jitcache_guard_on = should_disable_shared_jitcache_autosave(
             self.cfg.disable_shared_jitcache_autosave,
-            detected_ver.as_ref(),
+            local_probe.detected_ver.as_ref(),
         );
-        let jitcache_guard_label = match (self.cfg.disable_shared_jitcache_autosave, &detected_ver)
-        {
+        let jitcache_guard_label = match (
+            self.cfg.disable_shared_jitcache_autosave,
+            &local_probe.detected_ver,
+        ) {
             (Some(true), _) => "on (explicit)".to_string(),
             (Some(false), _) => "off (explicit)".to_string(),
             (None, Some(v)) if !jitcache_guard_on => format!("off (auto, x86sim {v} >= 0.19.1)"),
@@ -930,10 +1059,11 @@ impl IosDriver for X86SimDriver {
 
         let mut details = vec![
             "mode=process-isolated CLI + zero-copy SIMFB SHM (MIT-clean)".into(),
-            binary_detail,
+            local_probe.binary_detail,
             format!(
                 "x86sim_version={}, jitcache_autosave_guard={jitcache_guard_label}",
-                detected_ver
+                local_probe
+                    .detected_ver
                     .as_ref()
                     .map(ToString::to_string)
                     .unwrap_or_else(|| "unknown".into()),
@@ -947,16 +1077,10 @@ impl IosDriver for X86SimDriver {
                 self.cfg.io_boot_max,
                 self.cfg.max_uptime_secs,
                 self.cfg.darling_max_mem_mb,
-                udmabuf_rw,
+                local_probe.udmabuf_rw,
             ),
         ];
 
-        // `x86sim check --json --no-aot` already embeds the full `limits` object in modern
-        // launchers; only spawn a fallback `x86sim limits --json` subprocess when absent.
-        let limits_json = match parsed.get("limits").filter(|v| v.is_object()).cloned() {
-            Some(v) => Some(v),
-            None => self.run_cli_json_tolerant(&["limits", "--json"]).await.ok(),
-        };
         if let Some(lim) = limits_json.as_ref() {
             let devices = lim
                 .pointer("/usage/devices")
@@ -998,9 +1122,7 @@ impl IosDriver for X86SimDriver {
         }
 
         // Inspect `/run/user/<uid>/x86sim*/mtlvk*.state` for udmabuf / mirrored buffer metrics.
-        for mtlvk in inspect_mtlvk_state_files() {
-            details.push(mtlvk);
-        }
+        details.extend(local_probe.mtlvk_states);
 
         if let Some(checks) = parsed.get("checks").and_then(Value::as_array) {
             for c in checks {
@@ -1018,10 +1140,6 @@ impl IosDriver for X86SimDriver {
                 }
             }
         }
-
-        let target_phone = self.phone_name();
-        let matched = find_matched_phone(&parsed, target_phone);
-        let runtime_info = extract_phone_runtime_info(&parsed, target_phone);
 
         let (mut status, mut summary) = if let Some(p) = matched {
             let name = p.get("name").and_then(Value::as_str).unwrap_or("phone");
@@ -1065,9 +1183,7 @@ impl IosDriver for X86SimDriver {
         };
 
         // Enforce `darlingserver` memory bloat watchdog (PSS + SwapPss via `/proc/<pid>/smaps_rollup`).
-        if let Some(phone) = target_phone
-            && let Some((ds_pid, mem_mb)) = inspect_darlingserver_mem_mb(phone)
-        {
+        if let Some((ds_pid, mem_mb)) = local_probe.darling_mem {
             let limit = self.cfg.darling_max_mem_mb;
             details.push(format!(
                 "darlingserver_mem={mem_mb} MiB (limit={limit} MiB)"
@@ -1086,9 +1202,7 @@ impl IosDriver for X86SimDriver {
         }
 
         // Enforce 23h `max_uptime_secs` watchdog (`x86sim#763`).
-        if let Some(info) = runtime_info
-            && let Some(uptime) = info.uptime_secs
-        {
+        if let Some(uptime) = local_probe.uptime_secs {
             details.push(format!(
                 "uptime_secs={uptime} (max_uptime_secs={})",
                 self.cfg.max_uptime_secs
@@ -1105,23 +1219,19 @@ impl IosDriver for X86SimDriver {
         }
 
         // Surface stale `x86sim-jetsam` mark file buildup (read-only diagnostic; pruned automatically on prepare/park).
-        if let Some(phone) = self.phone_name()
-            && let Some(scratch) = resolve_x86sim_scratch_dir()
-        {
-            let mark_count = count_jetsam_mark_files(phone, &scratch);
-            if mark_count > 0 {
-                details.push(format!("jetsam_mark_files={mark_count}"));
-                if mark_count >= 500 {
-                    details.push(format!(
-                        "stale jetsam marks detected ({mark_count} files; will auto-prune on prepare/park)"
-                    ));
-                }
+        if local_probe.jetsam_mark_count > 0 {
+            let mark_count = local_probe.jetsam_mark_count;
+            details.push(format!("jetsam_mark_files={mark_count}"));
+            if mark_count >= 500 {
+                details.push(format!(
+                    "stale jetsam marks detected ({mark_count} files; will auto-prune on prepare/park)"
+                ));
             }
         }
 
         // Advisory Linux kernel inotify limit check (each x86sim device consumes ~52-70 instances).
         #[cfg(target_os = "linux")]
-        if let Some(max_inst) = read_linux_inotify_max_user_instances()
+        if let Some(max_inst) = local_probe.inotify_max_inst
             && let Some(warn) = format_inotify_instance_warning(max_inst)
         {
             details.push(warn);
@@ -1163,13 +1273,20 @@ impl IosDriver for X86SimDriver {
         }
 
         // Auto-rotate bloated `darlingserver` instances before resuming/reusing so the next boot starts fresh.
-        let needs_darling_rotation = self.cfg.darling_max_mem_mb > 0
+        let needs_darling_rotation = if self.cfg.darling_max_mem_mb > 0
             && matches!(
                 state.as_str(),
                 "booted" | "running" | "on" | "paused" | "frozen"
-            )
-            && inspect_darlingserver_mem_mb(phone)
-                .is_some_and(|(_, mem_mb)| mem_mb > self.cfg.darling_max_mem_mb);
+            ) {
+            let phone_owned = phone.to_string();
+            let limit = self.cfg.darling_max_mem_mb;
+            tokio::task::spawn_blocking(move || inspect_darlingserver_mem_mb(&phone_owned))
+                .await
+                .unwrap_or(None)
+                .is_some_and(|(_, mem_mb)| mem_mb > limit)
+        } else {
+            false
+        };
         if needs_darling_rotation {
             let _ = self.force_stop().await;
             state = "off".into();
@@ -1180,7 +1297,11 @@ impl IosDriver for X86SimDriver {
                 // Live-PID-aware, openat/unlinkat TOCTOU-safe stale jetsam mark GC (>120s dead marks)
                 // drops stock `x86sim ctl jetsam` syscall rate by ~99% with zero downtime.
                 // Fails closed if live guest PIDs cannot be enumerated from cgroup v2.
-                let _ = prune_stale_jetsam_marks_for_state(phone, Duration::from_secs(120), true);
+                let phone_owned = phone.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    prune_stale_jetsam_marks_for_state(&phone_owned, Duration::from_secs(120), true)
+                })
+                .await;
                 // `x86sim check --json --no-aot` can report a cgroup-paused device as
                 // `booted`/`on`. Calling `x86sim resume <phone>` is idempotent (~30ms no-op
                 // if already running, ~140ms cgroup v2 thaw if paused).
@@ -1204,7 +1325,11 @@ impl IosDriver for X86SimDriver {
             }
             _ => {
                 // Stopped simulator: prune all dead jetsam marks before cold boot.
-                let _ = prune_stale_jetsam_marks(phone, Duration::ZERO);
+                let phone_owned = phone.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    prune_stale_jetsam_marks(&phone_owned, Duration::ZERO)
+                })
+                .await;
                 let fidelity = match self.cfg.fidelity {
                     X86SimFidelity::Fast => "fast",
                     X86SimFidelity::High => "high",
@@ -1376,8 +1501,14 @@ impl IosDriver for X86SimDriver {
         // Fallback to CLI screenshot + real PNG dimension inspection.
         let p = out_path.to_string_lossy();
         self.run_phone_cli(&["screenshot", &p]).await?;
-        let (width, height) = image::image_dimensions(out_path).unwrap_or((0, 0));
-        let bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+        let meta_path = out_path.to_path_buf();
+        let (width, height, bytes) = tokio::task::spawn_blocking(move || {
+            let (w, h) = image::image_dimensions(&meta_path).unwrap_or((0, 0));
+            let b = std::fs::metadata(&meta_path).map(|m| m.len()).unwrap_or(0);
+            (w, h, b)
+        })
+        .await
+        .unwrap_or((0, 0, 0));
         Ok(FrameMeta {
             path: out_path.to_path_buf(),
             width,
@@ -1670,19 +1801,24 @@ impl IosDriver for X86SimDriver {
                     if !paused_ok {
                         let _ = self.run_cli(&["stop", phone]).await;
                     }
-                    let _ = prune_stale_jetsam_marks_for_state(
-                        phone,
-                        if paused_ok {
-                            Duration::from_secs(120)
-                        } else {
-                            Duration::ZERO
-                        },
-                        paused_ok,
-                    );
+                    let phone_owned = phone.to_string();
+                    let min_age = if paused_ok {
+                        Duration::from_secs(120)
+                    } else {
+                        Duration::ZERO
+                    };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        prune_stale_jetsam_marks_for_state(&phone_owned, min_age, paused_ok)
+                    })
+                    .await;
                 }
                 X86SimParkMode::Stop => {
                     let _ = self.run_cli(&["stop", phone]).await;
-                    let _ = prune_stale_jetsam_marks_for_state(phone, Duration::ZERO, false);
+                    let phone_owned = phone.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        prune_stale_jetsam_marks_for_state(&phone_owned, Duration::ZERO, false)
+                    })
+                    .await;
                 }
             }
         }
@@ -1692,7 +1828,11 @@ impl IosDriver for X86SimDriver {
     async fn force_stop(&self) -> Result<()> {
         if let Some(phone) = self.phone_name() {
             self.run_cli(&["stop", phone]).await?;
-            let _ = prune_stale_jetsam_marks_for_state(phone, Duration::ZERO, false);
+            let phone_owned = phone.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                prune_stale_jetsam_marks_for_state(&phone_owned, Duration::ZERO, false)
+            })
+            .await;
         }
         Ok(())
     }
@@ -2065,7 +2205,14 @@ impl IosDriver for X86SimDriver {
         let phone = self.phone_name().unwrap_or("default");
         let dev_path = self.run_cli(&["device", "path", phone]).await?;
         let base = PathBuf::from(dev_path.trim());
-        let src = resolve_safe_file_pull_path(&base, remote)?;
+        let remote_owned = remote.to_string();
+        let src =
+            tokio::task::spawn_blocking(move || resolve_safe_file_pull_path(&base, &remote_owned))
+                .await
+                .map_err(|e| IosmuxError::CommandFailed {
+                    cmd: format!("x86sim:file_pull({remote})"),
+                    stderr: e.to_string(),
+                })??;
         if let Some(parent) = local.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -2391,7 +2538,10 @@ impl IosDriver for X86SimDriver {
             .join("Library")
             .join("Preferences")
             .join(format!("{bid}.plist"));
-        if !plist_path.is_file() {
+        if !tokio::fs::metadata(&plist_path)
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
             return Ok(json!({
                 "bundle_id": bid,
                 "plist_path": plist_path,
@@ -3288,5 +3438,57 @@ exit 0
         mock_cfg.udid = Some("nonexistent-parked-phone-999999".into());
         let mock_drv = X86SimDriver::new(mock_cfg);
         assert!(mock_drv.screenshot_rgb().await.unwrap().is_none());
+    }
+
+    #[test]
+    fn extract_phone_runtime_json_parses_pid_and_uptime_without_proc_io() {
+        let payload = json!({
+            "phones": [{
+                "name": "bench-ocr",
+                "state": "Booted",
+                "uptime_secs": 4242
+            }],
+            "limits": {
+                "usage": {
+                    "running": [{ "name": "bench-ocr", "pid": 12345 }]
+                }
+            }
+        });
+        let parsed = extract_phone_runtime_json(&payload, Some("bench-ocr")).unwrap();
+        assert_eq!(parsed, ("booted".to_string(), Some(12345), Some(4242)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detected_version_async_caches_probe_across_calls() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-x86sim-ver-async-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("count");
+        let mock = dir.join("mock-x86sim");
+        let script = format!(
+            "#!/bin/sh\necho x >> \"{}\"\necho \"x86sim 0.20.1\"\n",
+            counter.display()
+        );
+        std::fs::write(&mock, script).unwrap();
+        let mut perms = std::fs::metadata(&mock).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock, perms).unwrap();
+
+        let drv = X86SimDriver::new(test_device_config(&mock.to_string_lossy()));
+        let bin = drv.bin();
+        let v1 = drv.detected_version_async(&bin).await.unwrap();
+        let v2 = drv.detected_version_async(&bin).await.unwrap();
+        assert_eq!(v1, v2);
+        assert_eq!((v1.major, v1.minor, v1.patch), (0, 20, 1));
+        let lines = std::fs::read_to_string(&counter).unwrap().lines().count();
+        assert_eq!(lines, 1, "version probe must be cached after first call");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

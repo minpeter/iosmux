@@ -49,8 +49,8 @@ pub use ephemeral::{
 };
 
 use ax::{
-    default_point_size_for_kind, extract_root_app_label, parse_sim_ax, parse_sim_ax_value,
-    well_known_apple_bundle_id,
+    default_point_size_for_kind, extract_root_app_label, parse_sim_ax_unfinalized,
+    parse_sim_ax_value_unfinalized, well_known_apple_bundle_id,
 };
 use backend::{
     AxeServeChild, UiOp, build_axe_serve_line, build_backend_command, clamp_scroll_ratio,
@@ -74,6 +74,9 @@ const WAIT_STILL_REQUIRED_STABLE_POLLS: usize = 2;
 const AX_TRANSIENT_RETRY_FIRST_MS: u64 = 250;
 const AX_TRANSIENT_RETRY_SECOND_MS: u64 = 350;
 const APP_LABEL_CACHE_TTL_SECS: u64 = 30;
+/// Short negative cache TTL when `xcrun simctl listapps` fails so repeated AX snapshots
+/// don't storm the SSH/host bridge on every poll while still recovering promptly.
+const APP_LABEL_CACHE_ERR_TTL_SECS: u64 = 5;
 const REMOTE_PATH_PREFIX: &str =
     "export PATH=\"$HOME/.local/bin:$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; ";
 const MAX_AXE_SERVE_STDERR_BYTES: usize = 4096;
@@ -365,7 +368,68 @@ where
 #[derive(Default)]
 struct AppLabelCache {
     fetched_at: Option<Instant>,
+    last_error_at: Option<Instant>,
     by_label_lower: HashMap<String, String>,
+}
+
+async fn resolve_app_label_coalesced<F, Fut>(
+    cache_mutex: &Mutex<AppLabelCache>,
+    refresh_mutex: &Mutex<()>,
+    app_label: &str,
+    ttl: Duration,
+    err_ttl: Duration,
+    can_refresh: bool,
+    fetch_apps: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<InstalledApp>>>,
+{
+    let should_refresh = {
+        let cache = cache_mutex.lock().await;
+        if let Some(hit) = lookup_cached_bundle_id(&cache.by_label_lower, app_label) {
+            return Some(hit);
+        }
+        let stale = cache.fetched_at.is_none_or(|t| t.elapsed() >= ttl);
+        let in_err_cooldown =
+            !err_ttl.is_zero() && cache.last_error_at.is_some_and(|t| t.elapsed() < err_ttl);
+        can_refresh && stale && !in_err_cooldown
+    };
+
+    if !should_refresh {
+        return None;
+    }
+
+    let _refresh_guard = refresh_mutex.lock().await;
+    {
+        let cache = cache_mutex.lock().await;
+        if let Some(hit) = lookup_cached_bundle_id(&cache.by_label_lower, app_label) {
+            return Some(hit);
+        }
+        let stale = cache.fetched_at.is_none_or(|t| t.elapsed() >= ttl);
+        let in_err_cooldown =
+            !err_ttl.is_zero() && cache.last_error_at.is_some_and(|t| t.elapsed() < err_ttl);
+        if !stale || in_err_cooldown {
+            return None;
+        }
+    }
+
+    match fetch_apps().await {
+        Ok(apps) => {
+            let map = build_app_label_map(&apps);
+            let resolved = lookup_cached_bundle_id(&map, app_label);
+            let mut cache = cache_mutex.lock().await;
+            cache.by_label_lower = map;
+            cache.fetched_at = Some(Instant::now());
+            cache.last_error_at = None;
+            resolved
+        }
+        Err(_) => {
+            let mut cache = cache_mutex.lock().await;
+            cache.last_error_at = Some(Instant::now());
+            None
+        }
+    }
 }
 
 fn is_blank_transient_ax(snap: &AxSnapshot) -> bool {
@@ -431,6 +495,7 @@ pub struct SimDriver {
     axe_serve_idle_timeout: Duration,
     resolved_backend: Arc<Mutex<Option<SimBackend>>>,
     app_label_cache: Arc<Mutex<AppLabelCache>>,
+    app_label_refresh_lock: Arc<Mutex<()>>,
     last_opened_bundle: Arc<StdMutex<Option<String>>>,
 }
 
@@ -444,6 +509,7 @@ impl SimDriver {
             axe_serve_idle_timeout: DEFAULT_AXE_SERVE_IDLE_TIMEOUT,
             resolved_backend: Arc::new(Mutex::new(None)),
             app_label_cache: Arc::new(Mutex::new(AppLabelCache::default())),
+            app_label_refresh_lock: Arc::new(Mutex::new(())),
             last_opened_bundle: Arc::new(StdMutex::new(None)),
         }
     }
@@ -464,64 +530,47 @@ impl SimDriver {
         }
     }
 
-    async fn snapshot_ax_once(&self) -> Result<AxSnapshot> {
+    async fn invalidate_app_label_cache(&self) {
+        let mut cache = self.app_label_cache.lock().await;
+        cache.fetched_at = None;
+        cache.last_error_at = None;
+    }
+
+    async fn snapshot_ax_once_unfinalized(&self) -> Result<AxSnapshot> {
         let (dw, dh) = self.default_point_size();
         match self.run_ui_op(UiOp::Snapshot, None).await? {
-            UiOpOutput::Json(val) => parse_sim_ax_value(&val, self.ax_source(), dw, dh),
-            UiOpOutput::Text(raw) => parse_sim_ax(&raw, self.ax_source(), dw, dh),
+            UiOpOutput::Json(val) => parse_sim_ax_value_unfinalized(&val, self.ax_source(), dw, dh),
+            UiOpOutput::Text(raw) => parse_sim_ax_unfinalized(&raw, self.ax_source(), dw, dh),
         }
     }
 
     async fn resolve_front_bundle_id(&self, mut snap: AxSnapshot) -> AxSnapshot {
-        if snap.front_bundle_id.is_some() {
-            return snap;
-        }
-        if let Some(app_label) = extract_root_app_label(&snap) {
-            if let Some(known) = well_known_apple_bundle_id(&app_label) {
-                snap.front_bundle_id = Some(known.to_string());
-                return snap.finalize();
-            }
-
-            // Try cached `simctl listapps` display-name -> CFBundleIdentifier mapping.
-            let (cached_hit, should_refresh) = {
-                let cache = self.app_label_cache.lock().await;
-                let hit = lookup_cached_bundle_id(&cache.by_label_lower, &app_label);
-                let stale = cache
-                    .fetched_at
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(APP_LABEL_CACHE_TTL_SECS));
-                let should_refresh = hit.is_none() && stale;
-                (hit, should_refresh)
-            };
-            if let Some(bundle_id) = cached_hit {
-                snap.front_bundle_id = Some(bundle_id);
-                return snap.finalize();
-            }
-            if should_refresh
-                && !self.is_local_prebound_wrapper()
-                && let Ok(apps) = self.list_apps().await
-            {
-                let map = build_app_label_map(&apps);
-                let resolved = lookup_cached_bundle_id(&map, &app_label);
-                let mut cache = self.app_label_cache.lock().await;
-                cache.by_label_lower = map;
-                cache.fetched_at = Some(Instant::now());
-                if let Some(bundle_id) = resolved {
+        if snap.front_bundle_id.is_none() {
+            if let Some(app_label) = extract_root_app_label(&snap) {
+                if let Some(known) = well_known_apple_bundle_id(&app_label) {
+                    snap.front_bundle_id = Some(known.to_string());
+                } else if let Some(bundle_id) = resolve_app_label_coalesced(
+                    &self.app_label_cache,
+                    &self.app_label_refresh_lock,
+                    &app_label,
+                    Duration::from_secs(APP_LABEL_CACHE_TTL_SECS),
+                    Duration::from_secs(APP_LABEL_CACHE_ERR_TTL_SECS),
+                    !self.is_local_prebound_wrapper(),
+                    || self.list_apps(),
+                )
+                .await
+                {
                     snap.front_bundle_id = Some(bundle_id);
-                    return snap.finalize();
                 }
+            } else if let Some(bundle_id) = self
+                .last_opened_bundle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                // Only fall back to `last_opened_bundle` when the AX root exposed no app label at all.
+                snap.front_bundle_id = Some(bundle_id);
             }
-            return snap;
-        }
-
-        // Only fall back to `last_opened_bundle` when the AX root exposed no app label at all.
-        if let Some(bundle_id) = self
-            .last_opened_bundle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            snap.front_bundle_id = Some(bundle_id);
-            return snap.finalize();
         }
         snap
     }
@@ -1559,8 +1608,12 @@ impl IosDriver for SimDriver {
         match artifact {
             AppArtifact::BundleId { id } => Ok(id.clone()),
             AppArtifact::AppBundle { path } => {
-                if self.host.transport == HostTransport::Ssh && path.exists() {
-                    return self.install_local_app_over_ssh(udid, path).await;
+                if self.host.transport == HostTransport::Ssh
+                    && tokio::fs::try_exists(path).await.unwrap_or(false)
+                {
+                    let bid = self.install_local_app_over_ssh(udid, path).await?;
+                    self.invalidate_app_label_cache().await;
+                    return Ok(bid);
                 }
                 let p = path.to_string_lossy();
                 let script = format!(
@@ -1569,6 +1622,7 @@ impl IosDriver for SimDriver {
                     p = shell_escape(&p),
                 );
                 let out = self.run_host_shell(&script).await?;
+                self.invalidate_app_label_cache().await;
                 Ok(out.trim().to_string())
             }
             _ => Err(IosmuxError::Unsupported {
@@ -1642,7 +1696,7 @@ impl IosDriver for SimDriver {
     }
 
     async fn snapshot_ax(&self) -> Result<AxSnapshot> {
-        let mut snap = self.snapshot_ax_once().await?;
+        let mut snap = self.snapshot_ax_once_unfinalized().await?;
         if snap.nodes.len() <= 1 {
             let delays: &[u64] = if is_blank_transient_ax(&snap) {
                 &[AX_TRANSIENT_RETRY_FIRST_MS, AX_TRANSIENT_RETRY_SECOND_MS]
@@ -1651,7 +1705,7 @@ impl IosDriver for SimDriver {
             };
             for &delay_ms in delays {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                if let Ok(retry) = self.snapshot_ax_once().await
+                if let Ok(retry) = self.snapshot_ax_once_unfinalized().await
                     && retry.nodes.len() > snap.nodes.len()
                 {
                     snap = retry;
@@ -1661,16 +1715,17 @@ impl IosDriver for SimDriver {
                 }
             }
         }
-        Ok(self.resolve_front_bundle_id(snap).await)
+        Ok(self.resolve_front_bundle_id(snap).await.finalize())
     }
 
     async fn screenshot(&self, out_path: &Path) -> Result<FrameMeta> {
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
 
+        let mut ssh_png_bytes: Option<Vec<u8>> = None;
         if self.is_local_prebound_wrapper() {
             let out_str = out_path.to_string_lossy();
             self.run_ui_op(UiOp::Screenshot(&out_str), None).await?;
@@ -1717,17 +1772,43 @@ impl IosDriver for SimDriver {
                             stderr: "remote screenshot returned 0 bytes".into(),
                         });
                     }
-                    std::fs::write(out_path, &png_bytes)?;
+                    ssh_png_bytes = Some(png_bytes);
                 }
             }
         }
 
-        let (width, height) =
-            image::image_dimensions(out_path).map_err(|e| IosmuxError::Parse {
-                context: format!("screenshot dimensions ({})", out_path.display()),
-                detail: e.to_string(),
-            })?;
-        let bytes = std::fs::metadata(out_path)?.len();
+        let out_buf = out_path.to_path_buf();
+        let (width, height, bytes) =
+            tokio::task::spawn_blocking(move || -> Result<(u32, u32, u64)> {
+                if let Some(png_bytes) = ssh_png_bytes {
+                    std::fs::write(&out_buf, &png_bytes)?;
+                    let reader = image::ImageReader::new(std::io::Cursor::new(&png_bytes))
+                        .with_guessed_format()
+                        .map_err(|e| IosmuxError::Parse {
+                            context: format!("screenshot dimensions ({})", out_buf.display()),
+                            detail: e.to_string(),
+                        })?;
+                    let (w, h) = reader.into_dimensions().map_err(|e| IosmuxError::Parse {
+                        context: format!("screenshot dimensions ({})", out_buf.display()),
+                        detail: e.to_string(),
+                    })?;
+                    Ok((w, h, png_bytes.len() as u64))
+                } else {
+                    let (w, h) =
+                        image::image_dimensions(&out_buf).map_err(|e| IosmuxError::Parse {
+                            context: format!("screenshot dimensions ({})", out_buf.display()),
+                            detail: e.to_string(),
+                        })?;
+                    let b = std::fs::metadata(&out_buf)?.len();
+                    Ok((w, h, b))
+                }
+            })
+            .await
+            .map_err(|e| IosmuxError::CommandFailed {
+                cmd: format!("{}:screenshot", self.cfg.id),
+                stderr: e.to_string(),
+            })??;
+
         Ok(FrameMeta {
             path: out_path.to_path_buf(),
             width,
@@ -3388,5 +3469,134 @@ DYLD_CACHE_FILES=missing
         assert_eq!(full_calls.load(Ordering::SeqCst), 2);
         assert!(out.contains("simslim 0.19.0"));
         assert!(out.contains("DYLD_CACHE_FILES=present"));
+    }
+
+    #[tokio::test]
+    async fn app_label_cache_coalesces_concurrent_misses_and_applies_negative_ttl() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(Mutex::new(AppLabelCache::default()));
+        let refresh_lock = Arc::new(Mutex::new(()));
+        let fetch_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. Concurrent misses coalesce into a single `list_apps` invocation.
+        let c1 = Arc::clone(&cache);
+        let r1 = Arc::clone(&refresh_lock);
+        let f1 = Arc::clone(&fetch_calls);
+        let c2 = Arc::clone(&cache);
+        let r2 = Arc::clone(&refresh_lock);
+        let f2 = Arc::clone(&fetch_calls);
+
+        let (a, b) = tokio::join!(
+            resolve_app_label_coalesced(
+                &c1,
+                &r1,
+                "NocturneApp",
+                Duration::from_secs(30),
+                Duration::from_millis(60),
+                true,
+                || async move {
+                    f1.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok(vec![InstalledApp {
+                        bundle_id: "com.example.NocturneApp".into(),
+                        name: "NocturneApp".into(),
+                        version: Some("1.0".into()),
+                        app_type: "User".into(),
+                        bundle_path: None,
+                    }])
+                }
+            ),
+            resolve_app_label_coalesced(
+                &c2,
+                &r2,
+                "NocturneApp",
+                Duration::from_secs(30),
+                Duration::from_millis(60),
+                true,
+                || async move {
+                    f2.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                }
+            )
+        );
+        assert_eq!(a.as_deref(), Some("com.example.NocturneApp"));
+        assert_eq!(b.as_deref(), Some("com.example.NocturneApp"));
+        assert_eq!(
+            fetch_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent misses must coalesce into one fetch"
+        );
+
+        // 2. Failed fetch applies negative TTL so immediate retry does not storm `list_apps`.
+        let err_cache = Arc::new(Mutex::new(AppLabelCache::default()));
+        let err_lock = Arc::new(Mutex::new(()));
+        let err_calls = Arc::new(AtomicUsize::new(0));
+
+        let ec1 = Arc::clone(&err_calls);
+        let first_err = resolve_app_label_coalesced(
+            &err_cache,
+            &err_lock,
+            "MissingApp",
+            Duration::from_secs(30),
+            Duration::from_millis(60),
+            true,
+            || async move {
+                ec1.fetch_add(1, Ordering::SeqCst);
+                Err(IosmuxError::CommandFailed {
+                    cmd: "simctl listapps".into(),
+                    stderr: "transient ssh error".into(),
+                })
+            },
+        )
+        .await;
+        assert!(first_err.is_none());
+        assert_eq!(err_calls.load(Ordering::SeqCst), 1);
+
+        let ec2 = Arc::clone(&err_calls);
+        let second_during_cooldown = resolve_app_label_coalesced(
+            &err_cache,
+            &err_lock,
+            "MissingApp",
+            Duration::from_secs(30),
+            Duration::from_millis(60),
+            true,
+            || async move {
+                ec2.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        )
+        .await;
+        assert!(second_during_cooldown.is_none());
+        assert_eq!(
+            err_calls.load(Ordering::SeqCst),
+            1,
+            "negative TTL must suppress immediate re-fetch after error"
+        );
+
+        // 3. After negative TTL expires, fetch retries and recovers.
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let ec3 = Arc::clone(&err_calls);
+        let recovered = resolve_app_label_coalesced(
+            &err_cache,
+            &err_lock,
+            "MissingApp",
+            Duration::from_secs(30),
+            Duration::from_millis(60),
+            true,
+            || async move {
+                ec3.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![InstalledApp {
+                    bundle_id: "com.example.MissingApp".into(),
+                    name: "MissingApp".into(),
+                    version: None,
+                    app_type: "User".into(),
+                    bundle_path: None,
+                }])
+            },
+        )
+        .await;
+        assert_eq!(recovered.as_deref(), Some("com.example.MissingApp"));
+        assert_eq!(err_calls.load(Ordering::SeqCst), 2);
     }
 }

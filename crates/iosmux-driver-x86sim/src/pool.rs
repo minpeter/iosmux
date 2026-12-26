@@ -26,10 +26,10 @@ pub(crate) fn find_matched_phone<'a>(
     }
 }
 
-pub(crate) fn extract_phone_runtime_info(
+pub(crate) fn extract_phone_runtime_json(
     parsed: &Value,
     target_phone: Option<&str>,
-) -> Option<PhoneRuntimeInfo> {
+) -> Option<(String, Option<u32>, Option<u64>)> {
     let matched = find_matched_phone(parsed, target_phone)?;
     let state = matched
         .get("state")
@@ -61,12 +61,21 @@ pub(crate) fn extract_phone_runtime_info(
         }
     }
 
-    let uptime_secs = matched
+    let json_uptime_secs = matched
         .get("uptime_secs")
         .or_else(|| matched.get("uptime"))
-        .and_then(Value::as_u64)
-        .or_else(|| pid.and_then(process_uptime_secs));
+        .and_then(Value::as_u64);
 
+    Some((state, pid, json_uptime_secs))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn extract_phone_runtime_info(
+    parsed: &Value,
+    target_phone: Option<&str>,
+) -> Option<PhoneRuntimeInfo> {
+    let (state, pid, json_uptime_secs) = extract_phone_runtime_json(parsed, target_phone)?;
+    let uptime_secs = json_uptime_secs.or_else(|| pid.and_then(process_uptime_secs));
     Some(PhoneRuntimeInfo { state, uptime_secs })
 }
 
@@ -970,7 +979,7 @@ pub fn prune_stale_jetsam_marks(phone: &str, min_age: Duration) -> JetsamMarkPru
 
 /// Compute Linux process uptime in seconds from `/proc/<pid>/stat` + `/proc/uptime`,
 /// falling back to `/proc/<pid>` mtime vs current wall clock.
-fn process_uptime_secs(pid: u32) -> Option<u64> {
+pub(crate) fn process_uptime_secs(pid: u32) -> Option<u64> {
     if pid == 0 {
         return None;
     }

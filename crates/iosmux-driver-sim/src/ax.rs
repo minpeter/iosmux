@@ -143,7 +143,7 @@ pub(crate) fn extract_root_app_label(snap: &AxSnapshot) -> Option<String> {
     None
 }
 
-pub(crate) fn parse_sim_ax(
+pub(crate) fn parse_sim_ax_unfinalized(
     raw: &str,
     source: AxSource,
     default_w: f32,
@@ -159,15 +159,24 @@ pub(crate) fn parse_sim_ax(
             rev: String::new(),
             screen_identity: String::new(),
             nodes: Vec::new(),
-        }
-        .finalize());
+        });
     }
 
     let val = parse_sim_json_tolerant(trimmed, &format!("{source:?} AX snapshot"))?;
-    parse_sim_ax_value(&val, source, default_w, default_h)
+    parse_sim_ax_value_unfinalized(&val, source, default_w, default_h)
 }
 
-pub(crate) fn parse_sim_ax_value(
+#[cfg(test)]
+pub(crate) fn parse_sim_ax(
+    raw: &str,
+    source: AxSource,
+    default_w: f32,
+    default_h: f32,
+) -> Result<AxSnapshot> {
+    parse_sim_ax_unfinalized(raw, source, default_w, default_h).map(AxSnapshot::finalize)
+}
+
+pub(crate) fn parse_sim_ax_value_unfinalized(
     val: &Value,
     source: AxSource,
     default_w: f32,
@@ -281,7 +290,17 @@ pub(crate) fn parse_sim_ax_value(
         snap.front_bundle_id = Some(bundle_id.to_string());
     }
 
-    Ok(snap.finalize())
+    Ok(snap)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_sim_ax_value(
+    val: &Value,
+    source: AxSource,
+    default_w: f32,
+    default_h: f32,
+) -> Result<AxSnapshot> {
+    parse_sim_ax_value_unfinalized(val, source, default_w, default_h).map(AxSnapshot::finalize)
 }
 
 fn collect_sim_ax_nodes(items: &[Value], nodes: &mut Vec<AxNode>) {
@@ -676,5 +695,38 @@ mod tests {
         }]"#;
         let sb = parse_sim_ax(springboard_axe, AxSource::Axe, 402.0, 874.0).unwrap();
         assert_eq!(sb.front_bundle_id.as_deref(), Some("com.apple.springboard"));
+    }
+
+    #[test]
+    fn parse_sim_ax_unfinalized_defers_finalize_until_called() {
+        let custom_axe = r#"[{
+            "role": "AXApplication",
+            "type": "Application",
+            "AXLabel": "CustomApp",
+            "frame": {"x": 0, "y": 0, "width": 402, "height": 874},
+            "children": [{
+                "role": "AXButton",
+                "AXLabel": "Continue",
+                "frame": {"x": 16, "y": 200, "width": 370, "height": 44},
+                "enabled": true
+            }]
+        }]"#;
+        let mut raw_snap =
+            parse_sim_ax_unfinalized(custom_axe, AxSource::Axe, 402.0, 874.0).unwrap();
+        assert!(
+            raw_snap.rev.is_empty(),
+            "unfinalized snapshot must skip rev hashing"
+        );
+        assert!(
+            raw_snap.screen_identity.is_empty(),
+            "unfinalized snapshot must skip screen_identity computation"
+        );
+        assert!(raw_snap.front_bundle_id.is_none());
+
+        raw_snap.front_bundle_id = Some("com.example.CustomApp".into());
+        let finalized = raw_snap.finalize();
+        assert_eq!(finalized.rev.len(), 16);
+        assert_eq!(finalized.screen_identity, "com.example.CustomApp");
+        assert_eq!(finalized.nodes[0].ref_id.as_deref(), Some("@e1"));
     }
 }

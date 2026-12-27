@@ -830,6 +830,10 @@ impl McpServer {
 
     /// Resolve a configured driver from `TaskRouter` or build and cache an ad-hoc
     /// `sim:<host>:<udid>[@iphone|@ipad|@watch|@vision|@tv|@duo]` `SimDriver`.
+    ///
+    /// Configured devices that are absent from `TaskRouter` (for example `enabled = false`)
+    /// are intentionally NOT resurrected here; only genuine ad-hoc `sim:<host>:<udid>` targets
+    /// are synthesized on demand.
     pub(crate) fn find_or_build_driver(&self, device_id: &str) -> Option<Arc<dyn IosDriver>> {
         if let Some(drv) = self.router.find(device_id) {
             return Some(drv);
@@ -839,6 +843,9 @@ impl McpServer {
         {
             return Some(Arc::clone(drv));
         }
+        iosmux_core::parse_adhoc_sim_target(device_id)
+            .ok()
+            .flatten()?;
         let dev = self.config.resolve_device(device_id).ok()?;
         if dev.driver != "sim" {
             return None;
@@ -855,6 +862,12 @@ impl McpServer {
             iosmux_core::ResilienceConfig::default(),
         ));
         if let Ok(mut cache) = self.adhoc_drivers.lock() {
+            if let Some(existing) = cache.get(device_id) {
+                return Some(Arc::clone(existing));
+            }
+            if cache.len() >= 128 {
+                cache.clear();
+            }
             cache.insert(device_id.to_string(), Arc::clone(&wrapped));
         }
         Some(wrapped)
@@ -873,7 +886,12 @@ impl McpServer {
 
     /// True when `device_id` resolves to a configured device or valid ad-hoc `sim:<host>:<udid>`.
     pub(crate) fn is_lease_managed_device(&self, device_id: &str) -> bool {
-        self.config.resolve_device(device_id).is_ok()
+        self.config.devices.iter().any(|d| d.id == device_id)
+            || (iosmux_core::parse_adhoc_sim_target(device_id)
+                .ok()
+                .flatten()
+                .is_some()
+                && self.config.resolve_device(device_id).is_ok())
     }
 
     /// Access the server's bounded in-memory async MCP [`TaskRegistry`].

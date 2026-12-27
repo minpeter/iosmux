@@ -2293,6 +2293,14 @@ async fn mcp_resolves_adhoc_sim_targets_and_supports_trust_cert_open_env_and_flo
                 "kind": "iphone_sim",
                 "udid": "AAAAAAAA-1111-2222-3333-444444444444",
                 "enabled": true
+            },
+            {
+                "id": "sim-disabled",
+                "driver": "sim",
+                "host": "macbox",
+                "kind": "iphone_sim",
+                "udid": "CCCCCCCC-1111-2222-3333-444444444444",
+                "enabled": false
             }
         ]
     }))
@@ -2311,6 +2319,11 @@ async fn mcp_resolves_adhoc_sim_targets_and_supports_trust_cert_open_env_and_flo
         .with_idle_lease_timeout(None);
 
     // 1. Ad-hoc `sim:<host>:<udid>[@form_factor]` resolves, caches, and inherits host name.
+    // Disabled configured devices absent from `TaskRouter` must NOT be resurrected.
+    assert!(
+        srv.find_or_build_driver("sim-disabled").is_none(),
+        "disabled configured sim device must not be resurrected by ad-hoc lookup"
+    );
     let adhoc_id = "sim:macbox:11111111-2222-3333-4444-555555555555@ipad";
     let d1 = srv
         .find_or_build_driver(adhoc_id)

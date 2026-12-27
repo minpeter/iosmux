@@ -931,11 +931,13 @@ pub async fn cmd_matrix(cfg: &IosmuxConfig, args: Box<MatrixArgs>, json_mode: bo
         sizes,
         orientations,
     } = *args;
+    let mut seen_ids = std::collections::HashSet::new();
     let ids: Vec<String> = device_id
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+        .filter(|id| seen_ids.insert(id.clone()))
         .collect();
     if ids.is_empty() {
         bail!("at least one device ID is required");
@@ -1302,11 +1304,13 @@ pub async fn cmd_run(
             .with_context(|| format!("invalid --var `{kv}` (expected KEY=VALUE)"))?;
         overrides.insert(k.trim().to_string(), v.to_string());
     }
+    let mut seen_ids = std::collections::HashSet::new();
     let ids: Vec<String> = device_id
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+        .filter(|id| seen_ids.insert(id.clone()))
         .collect();
     if ids.is_empty() {
         bail!("at least one device ID is required");

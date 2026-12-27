@@ -1784,8 +1784,8 @@ pub async fn cmd_lease(cfg: &IosmuxConfig, action: LeaseAction, json_mode: bool)
                     pid,
                 )?
             };
-            if let Some(dev_cfg) = cfg.devices.iter().find(|d| d.id == lease.device_id)
-                && let Ok(drv) = build_driver(dev_cfg, cfg)
+            if let Ok(dev_cfg) = cfg.resolve_device(&lease.device_id)
+                && let Ok(drv) = build_driver(&dev_cfg, cfg)
                 && let Err(err) = drv
                     .on_lease_acquired(
                         &lease.owner,
@@ -1821,8 +1821,8 @@ pub async fn cmd_lease(cfg: &IosmuxConfig, action: LeaseAction, json_mode: bool)
         }
         LeaseAction::Renew { target, owner, ttl } => {
             let lease = mgr.renew(&target, owner.as_deref(), ttl)?;
-            if let Some(dev_cfg) = cfg.devices.iter().find(|d| d.id == lease.device_id)
-                && let Ok(drv) = build_driver(dev_cfg, cfg)
+            if let Ok(dev_cfg) = cfg.resolve_device(&lease.device_id)
+                && let Ok(drv) = build_driver(&dev_cfg, cfg)
             {
                 drv.on_lease_renewed(&lease.owner, ttl).await?;
             }
@@ -1841,8 +1841,8 @@ pub async fn cmd_lease(cfg: &IosmuxConfig, action: LeaseAction, json_mode: bool)
             force,
         } => {
             let lease = mgr.release(&target, owner.as_deref(), force)?;
-            if let Some(dev_cfg) = cfg.devices.iter().find(|d| d.id == lease.device_id)
-                && let Ok(drv) = build_driver(dev_cfg, cfg)
+            if let Ok(dev_cfg) = cfg.resolve_device(&lease.device_id)
+                && let Ok(drv) = build_driver(&dev_cfg, cfg)
             {
                 let _ = drv.on_lease_released(&lease.owner).await;
             }

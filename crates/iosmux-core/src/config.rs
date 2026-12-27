@@ -860,6 +860,132 @@ impl IosmuxConfig {
         }
         Ok(())
     }
+
+    /// Resolve a device ID from `self.devices` or an ad-hoc remote/local simulator target
+    /// (`sim:<host>:<udid>` or `sim:<host>:<udid>@<iphone|ipad|watch|vision|tv|duo>`).
+    ///
+    /// Exact matches in `[[devices]]` always take precedence. Ad-hoc targets allow running
+    /// multi-form-factor simulator captures, `trust-cert`, or declarative flows across any
+    /// available simulator UDID on a configured `[hosts.<name>]` without hardcoding every
+    /// UDID in `iosmux.local.toml`.
+    pub fn resolve_device(&self, id: &str) -> Result<DeviceConfig> {
+        let trimmed = id.trim();
+        if let Some(dev) = self.devices.iter().find(|d| d.id == trimmed) {
+            return Ok(dev.clone());
+        }
+        if let Some((host_name, udid, kind_hint)) = parse_adhoc_sim_target(trimmed)? {
+            if !self.hosts.contains_key(host_name) {
+                let mut host_names: Vec<&str> = self.hosts.keys().map(String::as_str).collect();
+                host_names.sort();
+                return Err(IosmuxError::DeviceNotFound(format!(
+                    "ad-hoc simulator target `{trimmed}` references unknown host `{host_name}` (configured hosts: [{}])",
+                    host_names.join(", ")
+                )));
+            }
+            let kind = kind_hint.unwrap_or(DeviceKind::IphoneSim);
+            let pixel_density = match kind {
+                DeviceKind::IpadSim => 2,
+                DeviceKind::WatchSim | DeviceKind::VisionSim | DeviceKind::TvSim => 2,
+                _ => 3,
+            };
+            let mut dev = if let Some(template) = self
+                .devices
+                .iter()
+                .find(|d| d.driver == "sim" && d.host.as_deref() == Some(host_name))
+            {
+                template.clone()
+            } else {
+                serde_json::from_value(serde_json::json!({
+                    "id": trimmed,
+                    "driver": "sim",
+                    "kind": kind,
+                    "host": host_name,
+                    "udid": udid,
+                    "pixel_density": pixel_density,
+                    "sim_backend": "auto",
+                    "enabled": true,
+                }))
+                .map_err(|e| {
+                    IosmuxError::Config(format!("failed to synthesize ad-hoc sim config: {e}"))
+                })?
+            };
+            dev.id = trimmed.to_string();
+            dev.driver = "sim".to_string();
+            dev.host = Some(host_name.to_string());
+            dev.udid = Some(udid.to_string());
+            dev.kind = kind;
+            dev.pixel_density = pixel_density;
+            dev.stream_port = None;
+            dev.enabled = true;
+            return Ok(dev);
+        }
+
+        let valid_ids: Vec<&str> = self.devices.iter().map(|d| d.id.as_str()).collect();
+        let hint = if !self.hosts.is_empty() {
+            "; or use `sim:<host>:<udid>` for an ad-hoc simulator on a configured host"
+        } else {
+            ""
+        };
+        Err(IosmuxError::DeviceNotFound(format!(
+            "device `{trimmed}` not found in config (available: [{}]{hint})",
+            valid_ids.join(", ")
+        )))
+    }
+}
+
+/// Parse an ad-hoc simulator device specification:
+/// `sim:<host>:<udid>` or `sim:<host>:<udid>@<iphone|ipad|watch|vision|tv|duo>`.
+///
+/// Returns `Ok(None)` when `raw` does not start with `sim:`, `Ok(Some(...))` on a valid
+/// ad-hoc target, or `Err(IosmuxError::Config)` when a `sim:...` string is malformed or
+/// contains unsafe characters.
+pub fn parse_adhoc_sim_target(raw: &str) -> Result<Option<(&str, &str, Option<DeviceKind>)>> {
+    let Some(rest) = raw.strip_prefix("sim:") else {
+        return Ok(None);
+    };
+    let Some((host, udid_and_hint)) = rest.split_once(':') else {
+        return Err(IosmuxError::Config(format!(
+            "invalid ad-hoc simulator target `{raw}` (expected `sim:<host>:<udid>` or `sim:<host>:<udid>@ipad`)"
+        )));
+    };
+    if host.is_empty()
+        || host.len() > 64
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(IosmuxError::Config(format!(
+            "invalid host `{host}` in ad-hoc simulator target `{raw}`"
+        )));
+    }
+    let (udid, kind_hint) = if let Some((u, hint)) = udid_and_hint.split_once('@') {
+        let parsed = match hint.trim().to_ascii_lowercase().as_str() {
+            "iphone" | "iphone_sim" => DeviceKind::IphoneSim,
+            "ipad" | "ipad_sim" => DeviceKind::IpadSim,
+            "watch" | "watch_sim" => DeviceKind::WatchSim,
+            "vision" | "vision_sim" | "xros" => DeviceKind::VisionSim,
+            "tv" | "tv_sim" => DeviceKind::TvSim,
+            "duo" | "duo_sim" => DeviceKind::DuoSim,
+            other => {
+                return Err(IosmuxError::Config(format!(
+                    "unsupported form-factor hint `@{other}` in `{raw}` (expected iphone|ipad|watch|vision|tv|duo)"
+                )));
+            }
+        };
+        (u, Some(parsed))
+    } else {
+        (udid_and_hint, None)
+    };
+    let valid_udid = !udid.is_empty()
+        && udid.len() <= 64
+        && udid.as_bytes()[0].is_ascii_alphanumeric()
+        && udid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !valid_udid {
+        return Err(IosmuxError::Config(format!(
+            "invalid simulator UDID `{udid}` in ad-hoc target `{raw}` (expected 1..=64 ASCII [A-Za-z0-9-])"
+        )));
+    }
+    Ok(Some((host, udid, kind_hint)))
 }
 
 /// Validate a `FleetCoordinatorDO` base URL (`https://`, or loopback `http://`, or `http://` when explicitly opted in).
@@ -1375,5 +1501,64 @@ vphone_socket = "/tmp/vphone.sock"
             cfg.devices[3].vphone_socket.as_deref(),
             Some("/tmp/vphone.sock")
         );
+    }
+
+    #[test]
+    fn resolves_configured_and_adhoc_sim_targets_safely() {
+        let raw = r#"
+[hosts.macbox]
+transport = "ssh"
+ssh_target = "macbox"
+
+[[devices]]
+id = "sim-iphone"
+driver = "sim"
+kind = "iphone_sim"
+host = "macbox"
+udid = "11111111-2222-3333-4444-555555555555"
+sim_backend = "agent-device"
+agent_device_cmd = "agent-device"
+timeout_secs = 120
+"#;
+        let cfg: IosmuxConfig = toml::from_str(raw).unwrap();
+
+        // Exact configured device wins
+        let exact = cfg.resolve_device("sim-iphone").unwrap();
+        assert_eq!(
+            exact.udid.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+
+        // Ad-hoc iPhone simulator inherits host's backend & timeout
+        let adhoc = cfg
+            .resolve_device("sim:macbox:AAAAAAAA-1111-2222-3333-444444444444")
+            .unwrap();
+        assert_eq!(adhoc.id, "sim:macbox:AAAAAAAA-1111-2222-3333-444444444444");
+        assert_eq!(adhoc.driver, "sim");
+        assert_eq!(adhoc.host.as_deref(), Some("macbox"));
+        assert_eq!(
+            adhoc.udid.as_deref(),
+            Some("AAAAAAAA-1111-2222-3333-444444444444")
+        );
+        assert_eq!(adhoc.kind, DeviceKind::IphoneSim);
+        assert_eq!(adhoc.sim_backend, SimBackend::AgentDevice);
+        assert_eq!(adhoc.timeout_secs, 120);
+
+        // Optional @ipad form-factor hint
+        let adhoc_ipad = cfg
+            .resolve_device("sim:macbox:BBBBBBBB-1111-2222-3333-444444444444@ipad")
+            .unwrap();
+        assert_eq!(adhoc_ipad.kind, DeviceKind::IpadSim);
+        assert_eq!(
+            adhoc_ipad.udid.as_deref(),
+            Some("BBBBBBBB-1111-2222-3333-444444444444")
+        );
+        assert_eq!(adhoc_ipad.pixel_density, 2);
+
+        // Unknown host & shell-injection UDIDs rejected
+        assert!(cfg.resolve_device("sim:missing:1111-2222").is_err());
+        assert!(cfg.resolve_device("sim:macbox:bad;rm -rf /").is_err());
+        assert!(cfg.resolve_device("sim:macbox:1111@bogus").is_err());
+        assert!(cfg.resolve_device("sim:macbox").is_err());
     }
 }

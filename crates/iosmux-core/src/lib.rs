@@ -46,7 +46,7 @@ pub use audit::{AuditSeverity, AxAuditIssue, AxAuditReport, audit_ax_snapshot};
 pub use config::{
     DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_LOCK_TIMEOUT_SECS, DEFAULT_XCTEST_TIMEOUT_SECS,
     DeviceConfig, HostConfig, HostProviderKind, HostTransport, IosmuxConfig, QaConfig, SimBackend,
-    SimslimMode, X86SimFidelity, X86SimParkMode, resolve_config_path,
+    SimslimMode, X86SimFidelity, X86SimParkMode, parse_adhoc_sim_target, resolve_config_path,
 };
 pub use crawler::{
     CrawlOptions, CrawlReport, CrawlTransition, CrawledScreen, crawl_app, is_destructive_label,
@@ -83,7 +83,7 @@ pub use error::{IosmuxError, Result};
 pub use flow::{
     FlowRunReport, FlowSpec, FlowStep, FlowStepResult, RecordedAction, compile_session_to_flow,
     interpolate_vars, load_flow_file, load_recorded_session_jsonl, render_flow_toml,
-    render_junit_xml, run_flow,
+    render_junit_xml, run_flow, sanitize_device_id_for_path,
 };
 pub use inspect::{AppCategoryBreakdown, AppFileEntry, AppInspectionReport, inspect_app_artifact};
 pub use launch::{LaunchBenchReport, LaunchSample, measure_cold_launch};
@@ -101,10 +101,10 @@ pub use preflight::{
     STUCK_X86SIM_BOOT_SECS, TARGET_INOTIFY_INSTANCES, X86SimScopeInspection,
     check_macos_coresimulator_permissions, check_mitmdump_version, check_xtool_rsvg_convert,
     collect_local_preflight_probe, compute_process_age_secs, detect_paron_local_readiness,
-    detect_paron_readiness_with, evaluate_host_preflight, extract_x86sim_version_from_argv0,
-    format_stale_jetsam_mark_diagnostic, parse_linux_swaps, parse_x86sim_proc_cmdline,
-    parse_x86sim_scope_pid, probe_host_preflight, scan_running_x86sim_processes,
-    scan_x86sim_systemd_scopes, should_warn_stale_jetsam_marks,
+    detect_paron_readiness_with, detect_paron_readiness_with_cache, evaluate_host_preflight,
+    extract_x86sim_version_from_argv0, format_stale_jetsam_mark_diagnostic, parse_linux_swaps,
+    parse_x86sim_proc_cmdline, parse_x86sim_scope_pid, probe_host_preflight,
+    scan_running_x86sim_processes, scan_x86sim_systemd_scopes, should_warn_stale_jetsam_marks,
 };
 pub use proxy::{
     ProxyMockRule, ProxySession, ProxyStartSpec, build_mitmdump_args, generate_mitm_addon_py,

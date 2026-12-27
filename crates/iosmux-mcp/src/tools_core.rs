@@ -319,11 +319,11 @@ impl McpServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    if self.router.find(did).is_none() {
+                    if self.find_or_build_driver(did).is_none() {
                         let valid: Vec<&str> =
                             self.router.drivers().iter().map(|d| d.id()).collect();
                         return Err(format!(
-                            "device `{did}` not found; available devices: [{}]",
+                            "device `{did}` not found; available devices: [{}] (ad-hoc simulator syntax: `sim:<host>:<udid>`)",
                             valid.join(", ")
                         ));
                     }
@@ -2058,9 +2058,47 @@ impl McpServer {
                         .get("bundle_id")
                         .and_then(Value::as_str)
                         .ok_or_else(|| "`open` requires `bundle_id`".to_string())?;
-                    drv.open(bundle_id).await.map_err(|e| e.to_string())?;
+                    let launch_args = string_array(&args, "launch_args");
+                    let mut env_map = BTreeMap::new();
+                    if let Some(obj) = args.get("env").and_then(Value::as_object) {
+                        for (k, v) in obj {
+                            let s = v
+                                .as_str()
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| v.to_string());
+                            env_map.insert(k.clone(), s);
+                        }
+                    }
+                    let terminate_existing = args
+                        .get("terminate_existing")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if launch_args.is_empty() && env_map.is_empty() && !terminate_existing {
+                        drv.open(bundle_id).await.map_err(|e| e.to_string())?;
+                    } else {
+                        let opts = LaunchOptions {
+                            args: launch_args,
+                            env: env_map,
+                            terminate_running: terminate_existing,
+                        };
+                        drv.launch_app(bundle_id, &opts)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
                     Ok(ToolOutput::json_val(&json!({
                         "ok": true, "device_id": device_id, "bundle_id": bundle_id
+                    })))
+                }
+                "trust_cert" => {
+                    let cert = args.get("target").and_then(Value::as_str).ok_or_else(|| {
+                        "`trust_cert` requires `target` (path to .pem/.cer/.der root CA certificate)"
+                            .to_string()
+                    })?;
+                    drv.trust_cert(Path::new(cert))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(ToolOutput::json_val(&json!({
+                        "ok": true, "device_id": device_id, "action": "trust_cert", "cert": cert
                     })))
                 }
                 "terminate" => {

@@ -7,7 +7,7 @@ All notable changes to `iosmux` are documented in this file.
 ### Highlights — Linux-First `paron` Fast Path (#9), Rust Single-SSOT Consolidation (#10), Release Binary & MCP Efficiency Overhaul (#11), and Host Disk Headroom Guard
 
 - **Linux-First `paron` Build Fast Path with Automatic `xcodebuild` Fallback (`iosmux-core`, `iosmux-cli`, `iosmux-mcp`, #9)**:
-  - Integrated [`paron`](https://github.com/x86sim/paron) as the default Linux-first iOS Simulator build backend (`--build-backend auto|paron|xcodebuild`, `iosmux_dev`) when targeting ARM64 `x86sim` lanes with `iphonesimulator`, transparently falling back to remote Mac `xcodebuild` when unavailable or incompatible.
+  - Integrated [`paron`](https://github.com/matinzd/paron) as the default Linux-first iOS Simulator build backend (`--build-backend auto|paron|xcodebuild`, `iosmux_dev`) when targeting ARM64 `x86sim` lanes with `iphonesimulator`, transparently falling back to remote Mac `xcodebuild` when unavailable or incompatible.
   - Added `paron` SDK/toolchain readiness detection to `iosmux doctor --preflight` and `iosmux ecosystem`.
 - **Host Writable Disk Headroom Guard (`HostConfig::min_free_disk_gb`, `iosmux-core`, `iosmux-driver-sim`, `iosmux-cli`, `iosmux-mcp`)**:
   - Added POSIX `df -Pk "${HOME:-/}"` disk headroom probing (`POSIX_DISK_PROBE_SHELL`, `parse_df_disk_probe`, `evaluate_disk_gate`, default `min_free_disk_gb = 5` GiB, `0` disables) measuring macOS `/System/Volumes/Data` rather than the sealed `/` system snapshot.

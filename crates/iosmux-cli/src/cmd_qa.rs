@@ -637,9 +637,7 @@ pub async fn cmd_xctest(
     let mut dests = Vec::new();
     for dev_id in &devices {
         let dcfg = cfg
-            .devices
-            .iter()
-            .find(|d| d.id == *dev_id)
+            .resolve_device(dev_id)
             .with_context(|| format!("unknown device `{dev_id}`"))?;
         let udid = dcfg
             .udid
@@ -933,11 +931,13 @@ pub async fn cmd_matrix(cfg: &IosmuxConfig, args: Box<MatrixArgs>, json_mode: bo
         sizes,
         orientations,
     } = *args;
+    let mut seen_ids = std::collections::HashSet::new();
     let ids: Vec<String> = device_id
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+        .filter(|id| seen_ids.insert(id.clone()))
         .collect();
     if ids.is_empty() {
         bail!("at least one device ID is required");
@@ -945,10 +945,7 @@ pub async fn cmd_matrix(cfg: &IosmuxConfig, args: Box<MatrixArgs>, json_mode: bo
     let dev_cfgs: Vec<DeviceConfig> = ids
         .iter()
         .map(|id| {
-            cfg.devices
-                .iter()
-                .find(|d| d.id == *id)
-                .cloned()
+            cfg.resolve_device(id)
                 .with_context(|| format!("device `{id}` not found in config"))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -958,7 +955,7 @@ pub async fn cmd_matrix(cfg: &IosmuxConfig, args: Box<MatrixArgs>, json_mode: bo
     for dev in dev_cfgs {
         let drv = build_driver(&dev, cfg)?;
         let target_dir = if multi {
-            out_dir.join(&dev.id)
+            out_dir.join(iosmux_core::sanitize_device_id_for_path(&dev.id))
         } else {
             out_dir.clone()
         };
@@ -1026,10 +1023,7 @@ pub async fn cmd_crawl(cfg: &IosmuxConfig, args: Box<CrawlArgs>, json_mode: bool
         allow_destructive,
     } = *args;
     let dev = cfg
-        .devices
-        .iter()
-        .find(|d| d.id == device_id)
-        .cloned()
+        .resolve_device(&device_id)
         .with_context(|| format!("device `{device_id}` not found in config"))?;
     let drv = build_driver(&dev, cfg)?;
     let opts = iosmux_core::CrawlOptions {
@@ -1074,10 +1068,7 @@ pub async fn cmd_trace(
     json_mode: bool,
 ) -> Result<()> {
     let dev = cfg
-        .devices
-        .iter()
-        .find(|d| d.id == device_id)
-        .cloned()
+        .resolve_device(&device_id)
         .with_context(|| format!("device `{device_id}` not found in config"))?;
     let drv = build_driver(&dev, cfg)?;
     let snap =
@@ -1134,10 +1125,7 @@ pub async fn cmd_shrink(cfg: &IosmuxConfig, args: Box<ShrinkArgs>, json_mode: bo
         overrides.insert(k.trim().to_string(), v.to_string());
     }
     let dev = cfg
-        .devices
-        .iter()
-        .find(|d| d.id == device_id)
-        .cloned()
+        .resolve_device(&device_id)
         .with_context(|| format!("device `{device_id}` not found in config"))?;
     let drv = build_driver(&dev, cfg)?;
     let opts = ShrinkOptions {
@@ -1175,14 +1163,137 @@ pub async fn cmd_shrink(cfg: &IosmuxConfig, args: Box<ShrinkArgs>, json_mode: bo
     Ok(())
 }
 
+async fn run_flow_on_device_guarded(
+    dev: DeviceConfig,
+    cfg: Arc<IosmuxConfig>,
+    phase_mgr: HostPhaseManager,
+    spec: iosmux_core::FlowSpec,
+    overrides: std::collections::BTreeMap<String, String>,
+    art_dir: Option<PathBuf>,
+    wait_lease: u64,
+) -> Result<iosmux_core::FlowRunReport> {
+    let drv = build_driver(&dev, &cfg)?;
+    let crawl_host = drv.host_name().and_then(|h| {
+        cfg.hosts
+            .get(h)
+            .filter(|hc| hc.enforce_two_phase)
+            .map(|hc| (h.to_string(), hc.effective_lock_timeout_secs()))
+    });
+
+    let lease_mgr = LeaseManager::default_store();
+    let owner = LeaseManager::default_owner("iosmux-cli-run");
+    let already_held = lease_mgr.list().ok().is_some_and(|leases| {
+        leases
+            .iter()
+            .any(|l| l.device_id == dev.id && l.owner == owner)
+    });
+    let note = Some(format!("cli:run:{}", spec.name));
+    let acquired_lease = if wait_lease > 0 && !already_held && LeaseManager::auto_lease_enabled() {
+        Some(
+            lease_mgr
+                .acquire_wait(
+                    &dev.id,
+                    &owner,
+                    DEFAULT_AUTO_LEASE_TTL_SECS,
+                    note,
+                    wait_lease.min(3600),
+                )
+                .await?,
+        )
+    } else {
+        lease_mgr.ensure_auto_lease(&dev.id, &owner, DEFAULT_AUTO_LEASE_TTL_SECS, note)?
+    };
+    let transient_lease_owner = if !already_held && acquired_lease.is_some() {
+        Some(owner.clone())
+    } else {
+        None
+    };
+
+    if let Some(ref lease) = acquired_lease
+        && let Err(err) = drv
+            .on_lease_acquired(
+                &lease.owner,
+                DEFAULT_AUTO_LEASE_TTL_SECS,
+                &format!("cli:run:{}", spec.name),
+            )
+            .await
+    {
+        if let Some(ref transient_owner) = transient_lease_owner {
+            let _ = lease_mgr.release(&dev.id, Some(transient_owner), false);
+        }
+        return Err(err.into());
+    }
+
+    let heartbeat_max_idle_secs = crawl_host
+        .as_ref()
+        .map(|(_, secs)| *secs)
+        .unwrap_or(0)
+        .saturating_add(
+            dev.timeout_secs
+                .saturating_mul(spec.steps.len().max(1) as u64),
+        )
+        .max(DEFAULT_AUTO_LEASE_TTL_SECS * 2);
+    let heartbeat = acquired_lease.as_ref().map(|lease| {
+        LeaseHeartbeatGuard::start(
+            lease_mgr.clone(),
+            lease.device_id.clone(),
+            lease.owner.clone(),
+            lease.fencing_token,
+            DEFAULT_AUTO_LEASE_TTL_SECS,
+            heartbeat_max_idle_secs,
+        )
+    });
+
+    let run_res: Result<iosmux_core::FlowRunReport> = async {
+        if let Some(ref hb) = heartbeat {
+            hb.pulse();
+        }
+        let crawl_permit = if let Some((ref h, lock_timeout_secs)) = crawl_host {
+            Some(
+                phase_mgr
+                    .guard_for(h)
+                    .acquire_crawl_for_op("run", Duration::from_secs(lock_timeout_secs))
+                    .await?,
+            )
+        } else {
+            None
+        };
+        if let Some(ref hb) = heartbeat {
+            hb.pulse();
+        }
+
+        let op_ctx = format!("run `{}` on `{}`", spec.name, dev.id);
+        run_with_optional_crawl_permit(crawl_permit, &op_ctx, async {
+            if let Some(ref lease) = acquired_lease {
+                lease_mgr.verify_fencing(&dev.id, &lease.owner, lease.fencing_token)?;
+            }
+            Ok(iosmux_core::run_flow(drv.as_ref(), &spec, &overrides, art_dir.as_deref()).await)
+        })
+        .await
+    }
+    .await;
+
+    if let Some(hb) = heartbeat {
+        hb.stop();
+    }
+    if let Some(ref transient_owner) = transient_lease_owner {
+        let _ = drv.on_lease_released(transient_owner).await;
+        let _ = lease_mgr.release(&dev.id, Some(transient_owner), false);
+    }
+
+    run_res
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_run(
     cfg: &IosmuxConfig,
+    phase_mgr: &HostPhaseManager,
     device_id: String,
     flow: PathBuf,
     vars: Vec<String>,
     artifacts: Option<PathBuf>,
     junit: Option<PathBuf>,
+    wait_lease: u64,
     json_mode: bool,
 ) -> Result<()> {
     let spec = iosmux_core::load_flow_file(&flow)?;
@@ -1193,11 +1304,13 @@ pub async fn cmd_run(
             .with_context(|| format!("invalid --var `{kv}` (expected KEY=VALUE)"))?;
         overrides.insert(k.trim().to_string(), v.to_string());
     }
+    let mut seen_ids = std::collections::HashSet::new();
     let ids: Vec<String> = device_id
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+        .filter(|id| seen_ids.insert(id.clone()))
         .collect();
     if ids.is_empty() {
         bail!("at least one device ID is required");
@@ -1205,34 +1318,36 @@ pub async fn cmd_run(
     let dev_cfgs: Vec<DeviceConfig> = ids
         .iter()
         .map(|id| {
-            cfg.devices
-                .iter()
-                .find(|d| d.id == *id)
-                .cloned()
-                .with_context(|| format!("device `{id}` not found in config"))
+            cfg.resolve_device(id).with_context(|| {
+                format!(
+                    "device `{id}` not found in config (ad-hoc simulator syntax: `sim:<host>:<udid>[@iphone|@ipad|@watch|@vision|@tv|@duo]`)"
+                )
+            })
         })
         .collect::<Result<Vec<_>>>()?;
 
+    let cfg_arc = Arc::new(cfg.clone());
     let mut tasks = Vec::with_capacity(dev_cfgs.len());
     for dev in dev_cfgs {
-        let drv = build_driver(&dev, cfg)?;
+        let cfg_c = Arc::clone(&cfg_arc);
+        let pm_c = phase_mgr.clone();
         let spec_c = spec.clone();
         let ov_c = overrides.clone();
         let art_dir = artifacts.as_ref().map(|base| {
             if ids.len() > 1 {
-                base.join(&dev.id)
+                base.join(iosmux_core::sanitize_device_id_for_path(&dev.id))
             } else {
                 base.clone()
             }
         });
         tasks.push(tokio::spawn(async move {
-            iosmux_core::run_flow(drv.as_ref(), &spec_c, &ov_c, art_dir.as_deref()).await
+            run_flow_on_device_guarded(dev, cfg_c, pm_c, spec_c, ov_c, art_dir, wait_lease).await
         }));
     }
 
     let mut reports = Vec::with_capacity(tasks.len());
     for t in tasks {
-        reports.push(t.await.context("flow task panicked")?);
+        reports.push(t.await.context("flow task panicked")??);
     }
 
     if let Some(junit_path) = junit {
@@ -1357,5 +1472,21 @@ mod tests {
         assert!(err.to_string().contains("unrecognized report JSON"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_device_id_for_path_preserves_safe_ids_and_cleans_adhoc_targets() {
+        assert_eq!(
+            iosmux_core::sanitize_device_id_for_path("sim-iphone"),
+            "sim-iphone"
+        );
+        assert_eq!(
+            iosmux_core::sanitize_device_id_for_path(
+                "sim:macbox:AAAAAAAA-1111-2222-3333-444444444444@ipad"
+            ),
+            "sim-macbox-AAAAAAAA-1111-2222-3333-444444444444-ipad"
+        );
+        assert_eq!(iosmux_core::sanitize_device_id_for_path(".."), "device");
+        assert_eq!(iosmux_core::sanitize_device_id_for_path(""), "device");
     }
 }

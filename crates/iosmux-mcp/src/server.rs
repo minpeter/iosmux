@@ -800,6 +800,7 @@ pub struct McpServer {
     pub(crate) default_record_path: Option<PathBuf>,
     default_record_lock: Arc<Mutex<()>>,
     pub(crate) ephemeral_pool: EphemeralSimPool,
+    adhoc_drivers: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<dyn IosDriver>>>>,
     session_drain_timeout: Duration,
     pub(crate) idle_lease_timeout: Option<Duration>,
 }
@@ -821,9 +822,76 @@ impl McpServer {
             default_record_path: None,
             default_record_lock: Arc::new(Mutex::new(())),
             ephemeral_pool: EphemeralSimPool::default_store(),
+            adhoc_drivers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             session_drain_timeout: session::DEFAULT_SESSION_DRAIN_TIMEOUT,
             idle_lease_timeout: idle_lease_timeout_from_env(),
         }
+    }
+
+    /// Resolve a configured driver from `TaskRouter` or build and cache an ad-hoc
+    /// `sim:<host>:<udid>[@iphone|@ipad|@watch|@vision|@tv|@duo]` `SimDriver`.
+    ///
+    /// Configured devices that are absent from `TaskRouter` (for example `enabled = false`)
+    /// are intentionally NOT resurrected here; only genuine ad-hoc `sim:<host>:<udid>` targets
+    /// are synthesized on demand.
+    pub(crate) fn find_or_build_driver(&self, device_id: &str) -> Option<Arc<dyn IosDriver>> {
+        if let Some(drv) = self.router.find(device_id) {
+            return Some(drv);
+        }
+        if let Ok(cache) = self.adhoc_drivers.lock()
+            && let Some(drv) = cache.get(device_id)
+        {
+            return Some(Arc::clone(drv));
+        }
+        iosmux_core::parse_adhoc_sim_target(device_id)
+            .ok()
+            .flatten()?;
+        let dev = self.config.resolve_device(device_id).ok()?;
+        if dev.driver != "sim" {
+            return None;
+        }
+        let host = dev
+            .host
+            .as_deref()
+            .and_then(|h| self.config.hosts.get(h))
+            .cloned()
+            .unwrap_or_default();
+        let raw: Arc<dyn IosDriver> = Arc::new(iosmux_driver_sim::SimDriver::new(dev, host));
+        let wrapped: Arc<dyn IosDriver> = Arc::new(iosmux_core::ResilientDriver::wrap(
+            raw,
+            iosmux_core::ResilienceConfig::default(),
+        ));
+        if let Ok(mut cache) = self.adhoc_drivers.lock() {
+            if let Some(existing) = cache.get(device_id) {
+                return Some(Arc::clone(existing));
+            }
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(device_id.to_string(), Arc::clone(&wrapped));
+        }
+        Some(wrapped)
+    }
+
+    /// Look up an already-registered configured or cached ad-hoc driver without creating one.
+    fn find_cached_driver(&self, device_id: &str) -> Option<Arc<dyn IosDriver>> {
+        if let Some(drv) = self.router.find(device_id) {
+            return Some(drv);
+        }
+        self.adhoc_drivers
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(device_id).cloned())
+    }
+
+    /// True when `device_id` resolves to a configured device or valid ad-hoc `sim:<host>:<udid>`.
+    pub(crate) fn is_lease_managed_device(&self, device_id: &str) -> bool {
+        self.config.devices.iter().any(|d| d.id == device_id)
+            || (iosmux_core::parse_adhoc_sim_target(device_id)
+                .ok()
+                .flatten()
+                .is_some()
+                && self.config.resolve_device(device_id).is_ok())
     }
 
     /// Access the server's bounded in-memory async MCP [`TaskRegistry`].
@@ -1007,7 +1075,7 @@ impl McpServer {
         ttl_secs: u64,
         reason: &str,
     ) -> Result<(), String> {
-        if let Some(drv) = self.router.find(device_id) {
+        if let Some(drv) = self.find_or_build_driver(device_id) {
             drv.on_lease_acquired(owner, ttl_secs, reason)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1021,7 +1089,7 @@ impl McpServer {
         owner: &str,
         ttl_secs: u64,
     ) -> Result<(), String> {
-        if let Some(drv) = self.router.find(device_id) {
+        if let Some(drv) = self.find_or_build_driver(device_id) {
             drv.on_lease_renewed(owner, ttl_secs)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1030,7 +1098,7 @@ impl McpServer {
     }
 
     pub(crate) async fn notify_driver_lease_released(&self, device_id: &str, owner: &str) {
-        if let Some(drv) = self.router.find(device_id) {
+        if let Some(drv) = self.find_cached_driver(device_id) {
             let _ = drv.on_lease_released(owner).await;
         }
     }
@@ -1124,12 +1192,13 @@ impl McpServer {
     /// host's `effective_lock_timeout_secs()` (and device timeout) with a 300s minimum floor,
     /// matching CLI `exec_single_device`.
     pub(crate) fn device_heartbeat_max_idle_secs(&self, device_id: &str) -> u64 {
-        let dev_cfg = self.config.devices.iter().find(|d| d.id == device_id);
+        let dev_cfg = self.config.resolve_device(device_id).ok();
         let host_lock_timeout = dev_cfg
+            .as_ref()
             .and_then(|d| d.host.as_deref())
             .and_then(|h| self.config.hosts.get(h))
             .or_else(|| {
-                let drv = self.router.find(device_id)?;
+                let drv = self.find_cached_driver(device_id)?;
                 let h = drv.host_name()?;
                 self.config.hosts.get(h)
             })
@@ -1153,7 +1222,7 @@ impl McpServer {
         let owner = session_arc.lock().await.lease_owner.clone();
         let lease_managed = self.auto_lease
             && LeaseManager::auto_lease_enabled()
-            && self.config.devices.iter().any(|d| d.id == device_id);
+            && self.is_lease_managed_device(device_id);
 
         let (device_lock, acquired_lease, freshly_acquired) = if lease_managed && wait_secs > 0 {
             // Wait path: acquire/wait on FIFO lease queue BEFORE locking the in-process device
@@ -1475,13 +1544,11 @@ impl McpServer {
             .or(session_device_id);
         let driver = device_id.as_deref().and_then(|did| {
             self.config
-                .devices
-                .iter()
-                .find(|d| d.id == did)
-                .map(|d| d.driver.clone())
+                .resolve_device(did)
+                .ok()
+                .map(|d| d.driver)
                 .or_else(|| {
-                    self.router
-                        .find(did)
+                    self.find_cached_driver(did)
                         .map(|d| format!("{:?}", d.kind()).to_ascii_lowercase())
                 })
         });
@@ -2676,7 +2743,7 @@ impl McpServer {
     ) -> Result<(), String> {
         let lease_managed = self.auto_lease
             && LeaseManager::auto_lease_enabled()
-            && self.config.devices.iter().any(|d| d.id == device_id);
+            && self.is_lease_managed_device(device_id);
         if !lease_managed {
             return Ok(());
         }
@@ -2813,7 +2880,7 @@ impl McpServer {
         if mutation_kind == ToolMutationKind::MutatingDevice
             && name != "iosmux_dev"
             && let Some(did) = self.resolve_target_device_id(session_id, &args).await
-            && (self.router.find(&did).is_some() || self.config.devices.iter().any(|d| d.id == did))
+            && (self.router.find(&did).is_some() || self.is_lease_managed_device(&did))
         {
             let wait_secs = args
                 .get("wait_secs")
@@ -2925,10 +2992,10 @@ impl McpServer {
                 "missing required argument `device_id` (or set a default via `iosmux_session`)"
                     .to_string()
             })?;
-        let drv = self.router.find(&device_id).ok_or_else(|| {
+        let drv = self.find_or_build_driver(&device_id).ok_or_else(|| {
             let valid: Vec<&str> = self.router.drivers().iter().map(|d| d.id()).collect();
             format!(
-                "device `{device_id}` not found; available devices: [{}]",
+                "device `{device_id}` not found; available devices: [{}] (ad-hoc simulator syntax: `sim:<host>:<udid>`)",
                 valid.join(", ")
             )
         })?;

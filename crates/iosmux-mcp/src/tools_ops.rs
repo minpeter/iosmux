@@ -1064,7 +1064,7 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
                 if let Some(dev_id) = args.get("device_id").and_then(Value::as_str)
-                    && let Some(dcfg) = self.config.devices.iter().find(|d| d.id == dev_id)
+                    && let Ok(dcfg) = self.config.resolve_device(dev_id)
                 {
                     if udid.is_none() {
                         udid = dcfg.udid.clone();
@@ -1412,8 +1412,7 @@ impl McpServer {
             .filter(|s| !s.is_empty())
         {
             let d = self
-                .router
-                .find(explicit)
+                .find_or_build_driver(explicit)
                 .ok_or_else(|| format!("device `{explicit}` not found"))?;
             let guard = self
                 .acquire_device_mutation_guard(session_id, explicit, "dev", wait_secs)
@@ -1626,8 +1625,9 @@ impl McpServer {
                 _ => None,
             };
             if let Some(backend) = chosen_backend {
-                let dcfg = self.config.devices.iter().find(|d| d.id == device_id);
+                let dcfg = self.config.resolve_device(&device_id).ok();
                 let ssh_host = dcfg
+                    .as_ref()
                     .and_then(|d| d.host.as_ref())
                     .and_then(|h| self.config.hosts.get(h))
                     .filter(|h| h.transport == iosmux_core::HostTransport::Ssh)
@@ -1635,9 +1635,9 @@ impl McpServer {
                 let spec = iosmux_core::ServiceStartSpec {
                     backend,
                     id: None,
-                    port: dcfg.and_then(|d| d.stream_port),
+                    port: dcfg.as_ref().and_then(|d| d.stream_port),
                     remote_port: None,
-                    udid: dcfg.and_then(|d| d.udid.clone()),
+                    udid: dcfg.as_ref().and_then(|d| d.udid.clone()),
                     project_dir: None,
                     ssh_host,
                     extra_args: vec![],

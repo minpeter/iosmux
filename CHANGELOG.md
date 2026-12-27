@@ -2,6 +2,22 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.17.1] — 2026-12-27
+
+### Highlights — Ad-Hoc Multi-Simulator Targets, Launch Options & `trust_cert` Parity, Guarded `iosmux run`, and `paron` Cold/Warm Cache Preflight (#13)
+
+- **Ad-Hoc Simulator Targeting (`sim:<host>:<udid>[@iphone|@ipad|@watch|@vision|@tv|@duo]`, `iosmux-core`, `iosmux-cli`, `iosmux-mcp`, #13)**:
+  - Added `parse_adhoc_sim_target` and `IosmuxConfig::resolve_device`, allowing CLI commands (`exec`, `run`, `matrix`, `crawl`, `trace`, `shrink`, `xctest`, `stream`, `bench`, `serve`, `dev`, `lease`) and MCP tools (`iosmux_session`, `iosmux_exec`, `iosmux_flow`, `iosmux_dev`, `iosmux_service`) to address arbitrary simulator UDIDs on any configured `[hosts.<name>]` without hardcoding every UDID in `iosmux.local.toml`.
+  - Inherits host/backend defaults while clearing pinned `stream_port` values, bounds the MCP ad-hoc driver cache (128 entries), and refuses to resurrect `enabled = false` configured devices.
+- **Launch Arguments, Env Vars & `trust_cert` Parity Across CLI, MCP & Declarative Flows (`iosmux-core`, `iosmux-cli`, `iosmux-mcp`, #13)**:
+  - Added repeatable `--arg` (supporting hyphenated flags like `-AppleLanguages`), `--env KEY=VALUE` (reporting `env_keys` only in JSON output), and `--terminate-existing` to `iosmux exec <device> open <bundle_id>`.
+  - Exposed `"trust_cert"` and `open` launch parameters (`launch_args`, `env`, `terminate_existing`) on `iosmux_exec` without adding any new MCP tools (keeping `--profile agent` at 15 tools / `--profile full` at 49 tools).
+  - Extended declarative `FlowStep` (`iosmux run` / `iosmux_flow`) with `prepare`, `install`, `trust_cert`, `open` (`args`/`env`/`terminate_existing`), `park`, and `stop` ops, auto-injected `${device_id}` / `${device_id_safe}` (`sanitize_device_id_for_path`), and auto-created parent directories for `screenshot` outputs.
+- **2-Phase Host Guard & Auto-Lease Enforcement on `iosmux run` (`iosmux-cli`, #13)**:
+  - Added `--wait-lease <secs>` to `iosmux run`, deduplicated multi-device target IDs (`run`/`matrix`), and routed each target through `HostPhaseManager` Phase B crawl permits (`max_concurrent_sims` + Phase A build isolation), session-scoped auto-leases, and `LeaseHeartbeatGuard`.
+- **Linux `paron` Cold/Warm Cache Preflight & Docs Fix (`iosmux-core`, `README.md`, `CHANGELOG.md`, #13)**:
+  - Extended `ParonReadiness` with `cache_dir` and `cache_warm` (`detect_paron_readiness_with_cache` probing `$XDG_CACHE_HOME/paron` or `~/.cache/paron`) so `iosmux doctor --preflight` explicitly distinguishes `cache: warm` from `cache: cold (first build warms Swift macros & SDK PCMs ~3-5m)`, and fixed `paron` links to `https://github.com/matinzd/paron`.
+
 ## [0.17.0] — 2026-12-27
 
 ### Highlights — Linux-First `paron` Fast Path (#9), Rust Single-SSOT Consolidation (#10), Release Binary & MCP Efficiency Overhaul (#11), and Host Disk Headroom Guard

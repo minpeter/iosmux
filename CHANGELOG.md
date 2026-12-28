@@ -2,6 +2,25 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.17.2] — 2026-12-28
+
+### Highlights — Fail-Closed SHM/FIFO/QA Hardening (#15), Control-Plane DoS & Zero-Trust Boundaries (#16), and Cross-Driver AX/SSH/QEMU/CF DO Guardrails (#18)
+
+- **Fail-Closed Core Correctness, SIMFB SHM, FIFO Leases & QA Parsing (`iosmux-core`, `iosmux-driver-x86sim`, `iosmux-driver-sim`, `iosmux-driver-usb`, `iosmux-cli`, #15)**:
+  - Hardened `simfb` SHM reads with Unix `O_NOFOLLOW`, `F_SEAL_SHRINK`/`fstat` truncation & unlink eviction, `IOSMUX_SIMFB_SAFE_PREAD=1` mmap-free `pread(2)` mode across capture/wait/profile, `OFF_HELD` re-validation, `FLAG_SEQLOCK_ODD_EVEN` support, multi-slot `OFF_LATEST` handling, and fail-closed `simfb_shm_stalled` reporting.
+  - Hardened FIFO lease queueing with atomic rename ticket creation and a 2-second grace window using conservative wildcard-blocking placeholders so settling tickets cannot be bypassed.
+  - Removed silent false-positive fallbacks across `UsbDriver` (`wait_still`, `set_condition`, post-recovery probe before clearing circuit breaker), `SimDriver` (`set_condition` unsupported network profiles, blank `bundle_id` privacy reset guard, `axe serve` idempotency/reaping), and `X86SimDriver` (`Reset` error propagation, `--stdin` fallback).
+  - Added `xcresulttool` JSON and Xcode 16+ Swift Testing stdout parsing (failing closed when `tests_run == 0`), unique per-run `.xcresult` paths, and a race-free POSIX `xctest` cleanup trap (`_iosmux_cleanup`, per-signal `129`/`130`/`143` exit codes, no caller process-group `-$$`).
+- **Control-Plane DoS Limits, Zero-Trust Parsers & Secret/Prompt Boundaries (`iosmux-cli`, `iosmux-mcp`, `iosmux-core`, #16)**:
+  - Hardened Mission Control UI HTTP/MJPEG handling with `400` rejection on truncated requests, 2s MJPEG write timeouts, per-`(device_id, max_width, quality, fps)` `watch` frame coalescing, unbiased `select!`, and immediate disconnect on unexpected client payloads.
+  - Hardened Streamable HTTP MCP with 15s response write timeouts, strict chunked framing (rejecting HTTP/1.0 chunked), bounded task registry eviction, and end-to-end `scheme://host[:port]` preservation in `normalize_allowed_hosts`.
+  - Capped Mach-O fat binary inspection at depth 1 (blocking nested `FAT_MAGIC`/`FAT_MAGIC_64` DoS), added fail-closed ZIP Central Directory validation (`validate_zip_entries_safe`) and tail-seeking `validate_zip_file_safe(path)` for large `.ipa` archives.
+  - Extended secret redaction across `@eN@<rev>` refs, full selector syntaxes, `fill_form` `secret: true`, multi-space/tab `Bearer` headers, descending-length secret scrubbing, and `shell.rs` error redaction.
+- **Cross-Driver AX/Geometry Parity, SSH/QEMU Fencing & CF DO Fleet Guardrails (`iosmux-core`, `iosmux-driver-sim`, `iosmux-driver-usb`, `iosmux-host`, `infra/cf-do-fleet`, #18)**:
+  - Added quantized `(qw, qh)` and `activation_point` to `AxSnapshot::compute_rev()`, generation-pinned `@eN@<rev>` `STALE_REF` validation, modal/non-occluded hit-test priority, Liquid Glass occlusion with toolbar/tabbar subtree exemption, USB `lock_transition_mu`/`drag(hold_ms)`/lazy `edge_swipe` AX, and Maestro `tapOn`/`longPressOn` point/ratio parity.
+  - Added `SshControlLane` multiplexing separation, boot-ID-checked monotonic `remote_lock` expiration, async `terminate_local_pid` with per-service locks and `(pid, started_at)` identity-checked registry commits, and QEMU PID process-name verification in `iosmux-host`.
+  - Hardened `infra/cf-do-fleet` (`burst-container.ts` `safeCloseWs` reserved close-code guard, `Sec-WebSocket-Protocol`/`Extensions` forwarding, inactivity timeout throttling & failed-wake `fenceToken` tombstoning; `node-agent` in-flight `.ipa` upload byte caps with immediate `413 PAYLOAD_TOO_LARGE`).
+
 ## [0.17.1] — 2026-12-27
 
 ### Highlights — Ad-Hoc Multi-Simulator Targets, Launch Options & `trust_cert` Parity, Guarded `iosmux run`, and `paron` Cold/Warm Cache Preflight (#13)

@@ -11,13 +11,14 @@ use image::{ExtendedColorType, ImageEncoder};
 use iosmux_core::lease::{DEFAULT_AUTO_LEASE_TTL_SECS, LeaseHeartbeatGuard};
 use iosmux_core::{
     Appearance, DeviceConfig, DeviceOrientation, DiffMask, DynamicTypeSize, HostPhaseManager,
-    IosDriver, IosmuxConfig, LeaseManager, RgbFrame, ShrinkOptions, VisualDiffOptions,
-    build_xctest_command, compare_rgb_frames, export_maestro_yaml, import_maestro_yaml,
-    load_flow_file, parse_xctest_counts, plan_xctest_shards, render_flow_toml, render_som_overlay,
+    HostTransport, IosDriver, IosmuxConfig, LeaseManager, RgbFrame, ShrinkOptions,
+    VisualDiffOptions, build_xcresulttool_summary_command, build_xctest_command,
+    compare_rgb_frames, export_maestro_yaml, import_maestro_yaml, load_flow_file,
+    parse_test_run_summary, plan_xctest_shards, render_flow_toml, render_som_overlay,
     shrink_flow_on_driver, simbox_bisect, simbox_chaos, simbox_diff, simbox_doctor, simbox_driver,
     simbox_equiv, simbox_exec, simbox_fork_digest, simbox_play, simbox_recover_staging,
     simbox_setup, simbox_shrink, simbox_snap_world, simbox_start, simbox_status, simbox_stop,
-    simbox_verify_with_options,
+    simbox_verify_with_options, wrap_xctest_with_cleanup_trap,
 };
 use iosmux_driver_sim::run_host_shell_with_timeout_secs;
 use serde_json::{Value, json};
@@ -787,6 +788,11 @@ pub async fn cmd_xctest(
                 }
 
                 let op_ctx = format!("xctest on `{}`", shard.device_id);
+                let exec_cmd = if hcfg_c.transport == HostTransport::Ssh {
+                    wrap_xctest_with_cleanup_trap(&cmd)
+                } else {
+                    cmd.clone()
+                };
                 let res: Result<String> =
                     run_with_optional_crawl_permit(crawl_permit, &op_ctx, async {
                         if let Some(ref lease) = shard_lease {
@@ -797,27 +803,43 @@ pub async fn cmd_xctest(
                             )?;
                         }
                         Ok(
-                            run_host_shell_with_timeout_secs(&hcfg_c, &cmd, effective_timeout)
+                            run_host_shell_with_timeout_secs(&hcfg_c, &exec_cmd, effective_timeout)
                                 .await?,
                         )
                     })
                     .await;
                 let (passed, summary, tests_run, failures) = match res {
                     Ok(out) => {
-                        let (r, f) = parse_xctest_counts(&out);
-                        (
-                            f == 0,
-                            out.lines()
-                                .rev()
-                                .take(6)
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .rev()
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                            r,
-                            f,
-                        )
+                        let xcresult_json = if let Some(ref rb) = shard.result_bundle_path {
+                            let summary_cmd = build_xcresulttool_summary_command(rb);
+                            run_host_shell_with_timeout_secs(&hcfg_c, &summary_cmd, 30)
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        };
+                        let parsed = parse_test_run_summary(&out, xcresult_json.as_deref(), true);
+                        let tail = out
+                            .lines()
+                            .rev()
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let summary = if parsed.tests_run == 0 {
+                            if tail.is_empty() {
+                                "FAIL-CLOSED: xcodebuild exited 0 but 0 tests were executed (check -only-testing filter or Swift Testing output)".to_string()
+                            } else {
+                                format!(
+                                    "{tail}\nFAIL-CLOSED: xcodebuild exited 0 but 0 tests were executed"
+                                )
+                            }
+                        } else {
+                            tail
+                        };
+                        (parsed.passed, summary, parsed.tests_run, parsed.failures)
                     }
                     Err(e) => (false, e.to_string(), 0, 1),
                 };

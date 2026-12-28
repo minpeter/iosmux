@@ -485,6 +485,31 @@ async fn shutdown_axe_serve_child(mut child: AxeServeChild) {
     }
 }
 
+/// Kill a stale `axe serve` child and spawn a background reaper so `wait()` always collects its
+/// exit status instead of leaking a Unix zombie process.
+fn kill_and_reap_axe_serve_child(mut stale: AxeServeChild) {
+    let _ = stale._reaper_cancel.take();
+    let _ = stale._child.start_kill();
+    tokio::spawn(async move {
+        let _ = stale._child.wait().await;
+    });
+}
+
+/// Classify whether an `axe serve` command line is read-only / idempotent and therefore safe to
+/// auto-retry on stdout EOF after write. Mutating UI commands (`tap`, `swipe`, `type`, `key`,
+/// `button`, `gesture`, `touch`, or any unknown command) return `false`.
+fn is_idempotent_axe_serve_cmd(cmd_line: &str) -> bool {
+    let verb = cmd_line
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        verb.as_str(),
+        "describe-ui" | "list-simulators" | "version" | "ping" | "status" | "help"
+    )
+}
+
 enum UiOpOutput {
     Text(String),
     Json(Value),
@@ -780,8 +805,16 @@ impl SimDriver {
     async fn run_axe_serve_once(&self, cmd_line: &str, display_cmd: &str) -> Result<Value> {
         let udid = self.udid()?;
         let timeout = self.cmd_timeout();
+        let idempotent = is_idempotent_axe_serve_cmd(cmd_line);
         let mut guard = self.axe_serve.lock().await;
         for attempt in 0..2 {
+            // Reap any already-exited idle child before writing so mutating commands get a fresh
+            // connection cleanly instead of hitting a broken pipe mid-write.
+            if let Some(proc) = guard.as_mut()
+                && matches!(proc._child.try_wait(), Ok(Some(_)))
+            {
+                let _ = guard.take();
+            }
             if guard.is_none() {
                 *guard = Some(self.spawn_axe_serve(udid).await?);
             }
@@ -795,6 +828,7 @@ impl SimDriver {
                 proc.stdin.flush().await
             })
             .await;
+            let write_succeeded = matches!(write_res, Ok(Ok(())));
 
             let mut line = String::new();
             let read_res = match write_res {
@@ -809,18 +843,33 @@ impl SimDriver {
                     return parse_axe_serve_envelope_value(&line, display_cmd);
                 }
                 Ok(Ok(_)) => {
-                    // EOF from axe serve -> drop and reconnect once
+                    // EOF from axe serve -> kill & reap stale child.
                     let captured = guard
                         .as_ref()
                         .map(|p| read_stderr_tail(&p.stderr_tail))
                         .unwrap_or_default();
-                    if let Some(mut stale) = guard.take() {
-                        let _ = stale._child.start_kill();
+                    if let Some(stale) = guard.take() {
+                        kill_and_reap_axe_serve_child(stale);
                     }
                     if let Some(target) = self.host.ssh_target.as_deref()
                         && is_ssh_mux_error_stderr(&captured)
                     {
                         reset_ssh_control_master(target).await;
+                    }
+                    // NEVER auto-retry mutating UI commands after writing to `axe serve`
+                    // (the tap/swipe/type may have already executed before stdout closed!).
+                    if !idempotent && write_succeeded {
+                        let stderr = if captured.is_empty() {
+                            "axe serve closed stdout after mutating command (not auto-retried to prevent duplicate UI action)".to_string()
+                        } else {
+                            format!(
+                                "axe serve closed stdout after mutating command (not auto-retried to prevent duplicate UI action): {captured}"
+                            )
+                        };
+                        return Err(IosmuxError::CommandFailed {
+                            cmd: display_cmd.to_string(),
+                            stderr,
+                        });
                     }
                     if attempt == 1 {
                         let stderr = if captured.is_empty() {
@@ -835,16 +884,16 @@ impl SimDriver {
                     }
                 }
                 Ok(Err(e)) => {
-                    if let Some(mut stale) = guard.take() {
-                        let _ = stale._child.start_kill();
+                    if let Some(stale) = guard.take() {
+                        kill_and_reap_axe_serve_child(stale);
                     }
-                    if attempt == 1 {
+                    if (!idempotent && write_succeeded) || attempt == 1 {
                         return Err(IosmuxError::Io(e));
                     }
                 }
                 Err(_) => {
-                    if let Some(mut stale) = guard.take() {
-                        let _ = stale._child.start_kill();
+                    if let Some(stale) = guard.take() {
+                        kill_and_reap_axe_serve_child(stale);
                     }
                     return Err(IosmuxError::Timeout {
                         cmd: display_cmd.to_string(),
@@ -2572,44 +2621,18 @@ impl IosDriver for SimDriver {
 
     async fn set_condition(&self, cond: iosmux_core::DeviceCondition) -> Result<()> {
         use iosmux_core::DeviceCondition;
-        let spec = match cond {
-            DeviceCondition::Reset => StatusBarSpec {
-                clear: true,
-                ..StatusBarSpec::default()
-            },
-            DeviceCondition::NetworkWifi => StatusBarSpec {
-                data_network: Some("wifi".into()),
-                wifi_bars: Some(3),
-                ..StatusBarSpec::default()
-            },
-            DeviceCondition::NetworkLte => StatusBarSpec {
-                data_network: Some("lte".into()),
-                cellular_bars: Some(3),
-                ..StatusBarSpec::default()
-            },
-            DeviceCondition::Network3G => StatusBarSpec {
-                data_network: Some("3g".into()),
-                cellular_bars: Some(2),
-                ..StatusBarSpec::default()
-            },
-            DeviceCondition::NetworkVeryBad => StatusBarSpec {
-                data_network: Some("3g".into()),
-                cellular_bars: Some(1),
-                ..StatusBarSpec::default()
-            },
-            DeviceCondition::NetworkLoss100 => StatusBarSpec {
-                wifi_bars: Some(0),
-                cellular_bars: Some(0),
-                ..StatusBarSpec::default()
-            },
-            other => {
-                return Err(IosmuxError::Unsupported {
-                    driver: self.id().into(),
-                    op: format!("set_condition({})", other.as_str()),
-                });
-            }
-        };
-        self.set_status_bar(&spec).await
+        match cond {
+            // CoreSimulator never installs packet-shaping conditions via `set_condition`, so
+            // `Reset` is a safe no-op that avoids clobbering unrelated status-bar overrides.
+            DeviceCondition::Reset => Ok(()),
+            other => Err(IosmuxError::Unsupported {
+                driver: self.id().into(),
+                op: format!(
+                    "set_condition({}) — CoreSimulator `xcrun simctl status_bar` overrides are cosmetic-only and do not drop or shape network packets; use `set_status_bar` for visual status-bar overrides or a host proxy/Network Link Conditioner for real packet shaping",
+                    other.as_str()
+                ),
+            }),
+        }
     }
 }
 
@@ -3622,5 +3645,153 @@ DYLD_CACHE_FILES=missing
         .await;
         assert_eq!(recovered.as_deref(), Some("com.example.MissingApp"));
         assert_eq!(err_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn sim_set_condition_returns_unsupported_for_packet_shaping_and_safe_reset() {
+        let cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "sim-cond",
+            "driver": "sim",
+            "kind": "iphone_sim",
+            "udid": "UDID-COND"
+        }))
+        .unwrap();
+        let host: HostConfig = serde_json::from_value(json!({
+            "transport": "local"
+        }))
+        .unwrap();
+        let drv = SimDriver::new(cfg, host);
+
+        for cond in [
+            iosmux_core::DeviceCondition::NetworkLoss100,
+            iosmux_core::DeviceCondition::NetworkVeryBad,
+            iosmux_core::DeviceCondition::Network3G,
+            iosmux_core::DeviceCondition::NetworkLte,
+            iosmux_core::DeviceCondition::NetworkWifi,
+        ] {
+            let err = drv
+                .set_condition(cond)
+                .await
+                .expect_err("CoreSimulator must reject packet-shaping condition");
+            assert!(matches!(err, IosmuxError::Unsupported { .. }));
+            assert!(err.to_string().contains("cosmetic-only"));
+        }
+
+        // Reset stays safe.
+        drv.set_condition(iosmux_core::DeviceCondition::Reset)
+            .await
+            .expect("Reset is a safe no-op");
+    }
+
+    #[test]
+    fn axe_serve_idempotency_classifier_distinguishes_reads_from_ui_mutations() {
+        assert!(is_idempotent_axe_serve_cmd("describe-ui --minimal-keys"));
+        assert!(is_idempotent_axe_serve_cmd("ping"));
+        assert!(!is_idempotent_axe_serve_cmd("tap -x 100 -y 200"));
+        assert!(!is_idempotent_axe_serve_cmd(
+            "swipe --start-x 1 --start-y 2 --end-x 3 --end-y 4"
+        ));
+        assert!(!is_idempotent_axe_serve_cmd("type \"hello\""));
+        assert!(!is_idempotent_axe_serve_cmd("key 40"));
+        assert!(!is_idempotent_axe_serve_cmd("button home"));
+        assert!(!is_idempotent_axe_serve_cmd("gesture pinch"));
+        assert!(!is_idempotent_axe_serve_cmd("touch -x 10 -y 20"));
+        assert!(!is_idempotent_axe_serve_cmd("unknown-cmd"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_axe_serve_once_does_not_retry_mutating_command_on_eof_after_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("iosmux-axe-noretry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("calls.log");
+        let fake_axe = dir.join("axe");
+
+        // Fake `axe serve`: prints ready line, logs every received command, and exits (EOF)
+        // immediately on any `tap` command while succeeding on `describe-ui` after 1st EOF.
+        let script = format!(
+            "#!/bin/sh\n\
+             echo '{{\"ok\":true,\"ready\":true}}'\n\
+             while IFS= read -r line; do\n\
+               printf '%s\\n' \"$line\" >> \"{}\"\n\
+               case \"$line\" in\n\
+                 tap*) exit 0 ;;\n\
+                 describe-ui*)\n\
+                   if [ ! -f \"{}/retried\" ]; then\n\
+                     touch \"{}/retried\"\n\
+                     exit 0\n\
+                   fi\n\
+                   echo '{{\"ok\":true,\"data\":[]}}'\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+            log_path.display(),
+            dir.display(),
+            dir.display(),
+        );
+        std::fs::write(&fake_axe, script).unwrap();
+        std::fs::set_permissions(&fake_axe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "sim-axe-noretry",
+            "driver": "sim",
+            "kind": "iphone_sim",
+            "udid": "UDID-AXE-1",
+            "sim_backend": "axe"
+        }))
+        .unwrap();
+        let host: HostConfig = serde_json::from_value(json!({
+            "transport": "local"
+        }))
+        .unwrap();
+        let drv = SimDriver::new(cfg, host);
+
+        // Pre-seed `axe_serve` with our fake script child directly to avoid modifying global PATH.
+        let mut child = tokio::process::Command::new(&fake_axe)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut ready = String::new();
+        reader.read_line(&mut ready).await.unwrap();
+        *drv.axe_serve.lock().await = Some(AxeServeChild {
+            _child: child,
+            stdin,
+            stdout: reader,
+            stderr_tail: Arc::new(StdMutex::new(String::new())),
+            generation: 1,
+            last_used: Instant::now(),
+            _reaper_cancel: None,
+        });
+
+        let err = drv
+            .run_axe_serve_once("tap -x 100 -y 200", "axe serve: tap -x 100 -y 200")
+            .await
+            .expect_err("mutating tap must fail closed on EOF instead of auto-retrying");
+        assert!(
+            err.to_string().contains("not auto-retried"),
+            "unexpected error: {err}"
+        );
+
+        let recorded = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            recorded.lines().count(),
+            1,
+            "mutating tap must be sent at most ONCE, never auto-retried"
+        );
+        assert!(
+            drv.axe_serve.lock().await.is_none(),
+            "stale child must be dropped so subsequent commands reconnect"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

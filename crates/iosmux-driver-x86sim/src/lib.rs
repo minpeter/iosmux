@@ -1648,19 +1648,29 @@ impl IosDriver for X86SimDriver {
             return Ok(());
         }
 
-        // Only fall back to positional `type <text>` when NOT secret!
-        if !secret {
+        let raw_stdout = String::from_utf8_lossy(&out.stdout);
+        let raw_stderr = String::from_utf8_lossy(&out.stderr);
+
+        // Only fall back to positional `type <text>` when NOT secret AND stderr explicitly
+        // indicates `--stdin` is an unknown/unrecognized flag (never on arbitrary runtime or
+        // partial-delivery failures). Also reject leading `-` text on positional fallback to
+        // prevent CLI flag injection.
+        if !secret && is_unknown_stdin_flag_error(&raw_stdout, &raw_stderr) {
+            if text.starts_with('-') {
+                return Err(IosmuxError::CommandFailed {
+                    cmd: cmd_desc,
+                    stderr: "x86sim `type --stdin` is unsupported and positional fallback refuses text starting with `-` to prevent flag injection".into(),
+                });
+            }
             return self.run_phone_cli(&["type", text]).await.map(|_| ());
         }
 
-        let raw_stdout = String::from_utf8_lossy(&out.stdout);
-        let raw_stderr = String::from_utf8_lossy(&out.stderr);
-        let safe_stdout = if text.is_empty() {
+        let safe_stdout = if !secret || text.is_empty() {
             raw_stdout.into_owned()
         } else {
             raw_stdout.replace(text, "[REDACTED]")
         };
-        let safe_stderr = if text.is_empty() {
+        let safe_stderr = if !secret || text.is_empty() {
             raw_stderr.into_owned()
         } else {
             raw_stderr.replace(text, "[REDACTED]")
@@ -1801,7 +1811,11 @@ impl IosDriver for X86SimDriver {
                     // Fallback to stop if device isn't in a pausable state
                     let paused_ok = self.run_cli(&["pause", phone]).await.is_ok();
                     if !paused_ok {
+                        if let Some(ring_path) = simfb::locate_ring_file(phone) {
+                            simfb::evict_ring_cache_entry(&ring_path);
+                        }
                         let _ = self.run_cli(&["stop", phone]).await;
+                        simfb::prune_deleted_ring_cache();
                         invalidate_darlingserver_mem_cache();
                     }
                     let phone_owned = phone.to_string();
@@ -1816,7 +1830,11 @@ impl IosDriver for X86SimDriver {
                     .await;
                 }
                 X86SimParkMode::Stop => {
+                    if let Some(ring_path) = simfb::locate_ring_file(phone) {
+                        simfb::evict_ring_cache_entry(&ring_path);
+                    }
                     let _ = self.run_cli(&["stop", phone]).await;
+                    simfb::prune_deleted_ring_cache();
                     invalidate_darlingserver_mem_cache();
                     let phone_owned = phone.to_string();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -1831,7 +1849,11 @@ impl IosDriver for X86SimDriver {
 
     async fn force_stop(&self) -> Result<()> {
         if let Some(phone) = self.phone_name() {
+            if let Some(ring_path) = simfb::locate_ring_file(phone) {
+                simfb::evict_ring_cache_entry(&ring_path);
+            }
             self.run_cli(&["stop", phone]).await?;
+            simfb::prune_deleted_ring_cache();
             invalidate_darlingserver_mem_cache();
             let phone_owned = phone.to_string();
             let _ = tokio::task::spawn_blocking(move || {
@@ -2586,7 +2608,8 @@ impl IosDriver for X86SimDriver {
         use iosmux_core::DeviceCondition;
         match cond {
             DeviceCondition::Reset | DeviceCondition::NetworkWifi => {
-                let _ = self.network_ctl(&NetworkAction::MockClear).await;
+                // Propagate MockClear errors instead of silently leaving stale drop/throttle rules active.
+                self.network_ctl(&NetworkAction::MockClear).await?;
                 let _ = self
                     .set_status_bar(&StatusBarSpec {
                         clear: true,
@@ -2596,16 +2619,18 @@ impl IosDriver for X86SimDriver {
                 Ok(())
             }
             DeviceCondition::NetworkLoss100 => {
-                let _ = self.network_ctl(&NetworkAction::MockClear).await;
-                self.network_ctl(&NetworkAction::MockAdd {
-                    url: "https://*".into(),
-                    status: None,
-                    body: None,
-                    body_file: None,
-                    latency_ms: None,
-                    fail: Some("drop".into()),
-                })
-                .await?;
+                self.network_ctl(&NetworkAction::MockClear).await?;
+                for url in ["https://*", "http://*"] {
+                    self.network_ctl(&NetworkAction::MockAdd {
+                        url: url.into(),
+                        status: None,
+                        body: None,
+                        body_file: None,
+                        latency_ms: None,
+                        fail: Some("drop".into()),
+                    })
+                    .await?;
+                }
                 let _ = self
                     .set_status_bar(&StatusBarSpec {
                         wifi_bars: Some(0),
@@ -2616,16 +2641,18 @@ impl IosDriver for X86SimDriver {
                 Ok(())
             }
             DeviceCondition::NetworkVeryBad => {
-                let _ = self.network_ctl(&NetworkAction::MockClear).await;
-                self.network_ctl(&NetworkAction::MockAdd {
-                    url: "https://*".into(),
-                    status: None,
-                    body: None,
-                    body_file: None,
-                    latency_ms: Some(1200),
-                    fail: None,
-                })
-                .await?;
+                self.network_ctl(&NetworkAction::MockClear).await?;
+                for url in ["https://*", "http://*"] {
+                    self.network_ctl(&NetworkAction::MockAdd {
+                        url: url.into(),
+                        status: None,
+                        body: None,
+                        body_file: None,
+                        latency_ms: Some(1200),
+                        fail: None,
+                    })
+                    .await?;
+                }
                 let _ = self
                     .set_status_bar(&StatusBarSpec {
                         data_network: Some("3g".into()),
@@ -2636,16 +2663,18 @@ impl IosDriver for X86SimDriver {
                 Ok(())
             }
             DeviceCondition::Network3G => {
-                let _ = self.network_ctl(&NetworkAction::MockClear).await;
-                self.network_ctl(&NetworkAction::MockAdd {
-                    url: "https://*".into(),
-                    status: None,
-                    body: None,
-                    body_file: None,
-                    latency_ms: Some(250),
-                    fail: None,
-                })
-                .await?;
+                self.network_ctl(&NetworkAction::MockClear).await?;
+                for url in ["https://*", "http://*"] {
+                    self.network_ctl(&NetworkAction::MockAdd {
+                        url: url.into(),
+                        status: None,
+                        body: None,
+                        body_file: None,
+                        latency_ms: Some(250),
+                        fail: None,
+                    })
+                    .await?;
+                }
                 let _ = self
                     .set_status_bar(&StatusBarSpec {
                         data_network: Some("3g".into()),
@@ -2656,16 +2685,18 @@ impl IosDriver for X86SimDriver {
                 Ok(())
             }
             DeviceCondition::NetworkLte => {
-                let _ = self.network_ctl(&NetworkAction::MockClear).await;
-                self.network_ctl(&NetworkAction::MockAdd {
-                    url: "https://*".into(),
-                    status: None,
-                    body: None,
-                    body_file: None,
-                    latency_ms: Some(60),
-                    fail: None,
-                })
-                .await?;
+                self.network_ctl(&NetworkAction::MockClear).await?;
+                for url in ["https://*", "http://*"] {
+                    self.network_ctl(&NetworkAction::MockAdd {
+                        url: url.into(),
+                        status: None,
+                        body: None,
+                        body_file: None,
+                        latency_ms: Some(60),
+                        fail: None,
+                    })
+                    .await?;
+                }
                 let _ = self
                     .set_status_bar(&StatusBarSpec {
                         data_network: Some("lte".into()),
@@ -2681,6 +2712,18 @@ impl IosDriver for X86SimDriver {
             }),
         }
     }
+}
+
+fn is_unknown_stdin_flag_error(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    let mentions_stdin = combined.contains("--stdin");
+    let mentions_flag_err = combined.contains("unknown")
+        || combined.contains("unrecognized")
+        || combined.contains("unexpected")
+        || combined.contains("invalid option")
+        || combined.contains("no such option")
+        || combined.contains("usage:");
+    mentions_stdin && mentions_flag_err
 }
 
 /// Detect `x86sim` CLI error output caused by targeting an off/parked device and reclassify it
@@ -3493,6 +3536,123 @@ exit 0
         assert_eq!((v1.major, v1.minor, v1.patch), (0, 20, 1));
         let lines = std::fs::read_to_string(&counter).unwrap().lines().count();
         assert_eq!(lines, 1, "version probe must be cached after first call");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_condition_propagates_mock_clear_errors_and_drops_http_and_https() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("iosmux-x86sim-cond-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Reset must propagate MockClear failure instead of swallowing with `let _ =`.
+        let fail_bin = dir.join("mock-fail-clear");
+        std::fs::write(
+            &fail_bin,
+            "#!/bin/sh\necho 'mock clear failed' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let drv_fail = X86SimDriver::new(test_device_config(&fail_bin.to_string_lossy()));
+        let err = drv_fail
+            .set_condition(iosmux_core::DeviceCondition::Reset)
+            .await
+            .expect_err("Reset must propagate MockClear failure");
+        assert!(err.to_string().contains("mock clear failed"));
+
+        // 2. NetworkLoss100 must install drop rules for BOTH https://* and http://*.
+        let log_path = dir.join("net.log");
+        let ok_bin = dir.join("mock-ok-net");
+        std::fs::write(
+            &ok_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\necho '{{\"ok\":true}}'\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let drv_ok = X86SimDriver::new(test_device_config(&ok_bin.to_string_lossy()));
+        drv_ok
+            .set_condition(iosmux_core::DeviceCondition::NetworkLoss100)
+            .await
+            .expect("NetworkLoss100 succeeds");
+        let recorded = std::fs::read_to_string(&log_path).unwrap();
+        assert!(recorded.contains("https://*"), "must drop https://*");
+        assert!(recorded.contains("http://*"), "must drop http://*");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn type_text_only_falls_back_on_unknown_stdin_flag_and_blocks_leading_dash() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("iosmux-x86sim-type-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Runtime failure on `type --stdin` MUST NOT trigger positional retry!
+        let rt_log = dir.join("rt.log");
+        let rt_bin = dir.join("mock-rt-fail");
+        std::fs::write(
+            &rt_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\necho 'HID injection timed out' >&2\nexit 1\n",
+                rt_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&rt_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let drv_rt = X86SimDriver::new(test_device_config(&rt_bin.to_string_lossy()));
+        drv_rt
+            .type_text("hello", false)
+            .await
+            .expect_err("runtime error must fail closed without positional retry");
+        let rt_recorded = std::fs::read_to_string(&rt_log).unwrap();
+        let type_calls: Vec<&str> = rt_recorded
+            .lines()
+            .filter(|line| line.contains("type"))
+            .collect();
+        assert_eq!(
+            type_calls.len(),
+            1,
+            "runtime failure must not retry positionally; calls={type_calls:?}"
+        );
+        assert!(
+            !rt_recorded.contains("hello"),
+            "positional `type hello` must never be invoked on runtime failure"
+        );
+
+        // 2. Explicit unknown `--stdin` flag falls back for safe text, but rejects `-flag` injection.
+        let legacy_log = dir.join("legacy.log");
+        let legacy_bin = dir.join("mock-legacy");
+        std::fs::write(
+            &legacy_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--stdin\" ]; then\n    echo 'error: unrecognized option --stdin' >&2\n    exit 2\n  fi\ndone\nexit 0\n",
+                legacy_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&legacy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let drv_legacy = X86SimDriver::new(test_device_config(&legacy_bin.to_string_lossy()));
+        drv_legacy
+            .type_text("hello", false)
+            .await
+            .expect("safe text falls back when --stdin is unknown");
+        let dash_err = drv_legacy
+            .type_text("--evil-flag", false)
+            .await
+            .expect_err("leading dash text must be refused on positional fallback");
+        assert!(dash_err.to_string().contains("flag injection"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

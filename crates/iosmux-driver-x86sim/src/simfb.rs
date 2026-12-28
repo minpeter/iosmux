@@ -6,9 +6,10 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
@@ -29,6 +30,7 @@ const OFF_VERSION: usize = 4;
 const OFF_NSLOTS: usize = 8;
 const OFF_SLOT_BYTES_U32: usize = 12;
 const OFF_SLOT_BYTES_U64: usize = 16;
+const OFF_FLAGS: usize = 24;
 const OFF_FUTEX_LOW_U32: usize = 32;
 const OFF_LATEST: usize = 40;
 const OFF_WANT_NS: usize = 48;
@@ -36,21 +38,31 @@ const OFF_HELD: usize = 56;
 const OFF_SLOTS_BASE: usize = 64;
 const SLOT_HDR_SIZE: usize = 32;
 
+/// Optional header flag at `OFF_FLAGS` (offset 24): producer uses strict odd/even seqlock
+/// (odd sequence number while writing, even sequence number when stable).
+const FLAG_SEQLOCK_ODD_EVEN: u32 = 1 << 0;
+
 const MAX_NSLOTS: u32 = 4;
 const MAX_DIMENSION: u32 = 16_384;
 const WANT_HORIZON_NS: u64 = 3_000_000_000;
 const HELD_WAIT_MAX_MS: u64 = 250;
 const MAX_SNAPSHOT_RETRIES: usize = 3;
 const MAX_CACHED_RINGS: usize = 64;
+const CACHE_PRUNE_INTERVAL: u64 = 64;
 
 static CACHE_ACCESS_SEQ: AtomicU64 = AtomicU64::new(1);
 static TMP_PNG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// RAII wrapper around an `mmap(2)` mapping so `munmap(2)` always runs.
+///
+/// Retains the opened backing [`File`] handle so every read can verify `fstat(fd)` size and
+/// `st_nlink > 0` (evicting truncated/unlinked rings before touching pages).
 struct MmapGuard {
     ptr: *mut libc::c_void,
     len: usize,
     writable: bool,
+    file: File,
+    shrink_sealed: bool,
 }
 
 // SAFETY: `MmapGuard` points to a shared OS SHM mapping accessed exclusively through
@@ -58,12 +70,25 @@ struct MmapGuard {
 unsafe impl Send for MmapGuard {}
 unsafe impl Sync for MmapGuard {}
 
+/// Pure `pread(2)`/`pwrite(2)` backing handle used when `IOSMUX_SIMFB_SAFE_PREAD=1` is active on
+/// an unsealed SHM file so `mmap(2)` is never called and `SIGBUS` cannot occur.
+struct PreadGuard {
+    file: File,
+    writable: bool,
+    shrink_sealed: bool,
+}
+
+enum RingHandle {
+    Mmap(MmapGuard),
+    Pread(PreadGuard),
+}
+
 struct CachedRing {
     dev: u64,
     ino: u64,
     len: usize,
     last_access: u64,
-    map: Arc<MmapGuard>,
+    map: Arc<RingHandle>,
     hdr: RingHeader,
 }
 
@@ -72,35 +97,250 @@ fn ring_cache() -> &'static Mutex<HashMap<PathBuf, CachedRing>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn open_or_get_cached_ring(ring_path: &Path) -> Option<(Arc<MmapGuard>, RingHeader)> {
-    let path_meta = std::fs::metadata(ring_path).ok()?;
+#[cfg(target_os = "linux")]
+fn is_fd_shrink_sealed(fd: libc::c_int) -> bool {
+    // SAFETY: `F_GET_SEALS` is a read-only `fcntl(2)` query on a valid open file descriptor.
+    let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+    seals >= 0 && (seals & libc::F_SEAL_SHRINK) != 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_fd_shrink_sealed(_fd: libc::c_int) -> bool {
+    false
+}
+
+fn safe_pread_env_enabled() -> bool {
+    std::env::var("IOSMUX_SIMFB_SAFE_PREAD")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+/// Verify via `fstat(fd)` that the backing ring has not been truncated below `required_len`
+/// or unlinked (`st_nlink == 0`), avoiding uncatchable `SIGBUS` faults on shrunk `/dev/shm` files.
+fn is_file_backing_intact(file: &File, required_len: usize, shrink_sealed: bool) -> bool {
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(cur_len) = usize::try_from(meta.len()) else {
+        return false;
+    };
+    if cur_len < required_len || cur_len < HEADER_SIZE {
+        return false;
+    }
+    #[cfg(unix)]
+    if !shrink_sealed && meta.nlink() == 0 {
+        return false;
+    }
+    true
+}
+
+impl PreadGuard {
+    fn is_backing_intact(&self, required_len: usize) -> bool {
+        is_file_backing_intact(&self.file, required_len, self.shrink_sealed)
+    }
+}
+
+impl RingHandle {
+    fn is_backing_intact(&self, required_len: usize) -> bool {
+        match self {
+            Self::Mmap(m) => m.is_backing_intact(required_len),
+            Self::Pread(p) => p.is_backing_intact(required_len),
+        }
+    }
+
+    fn is_pread(&self) -> bool {
+        matches!(self, Self::Pread(_))
+    }
+
+    fn is_shrink_sealed(&self) -> bool {
+        match self {
+            Self::Mmap(m) => m.shrink_sealed,
+            Self::Pread(p) => p.shrink_sealed,
+        }
+    }
+
+    fn bump_want_ns(&self, horizon_ns: u64) {
+        match self {
+            Self::Mmap(m) => bump_want_ns(m, horizon_ns),
+            Self::Pread(p) => bump_want_ns_pread(&p.file, p.writable, horizon_ns),
+        }
+    }
+
+    fn wait_if_held(&self, version: u32) {
+        match self {
+            Self::Mmap(m) => wait_if_held(m, version),
+            Self::Pread(p) => wait_if_held_pread(&p.file),
+        }
+    }
+
+    fn read_held(&self) -> Option<u64> {
+        match self {
+            Self::Mmap(m) => {
+                // SAFETY: Offset 56 is 8-byte aligned and within the 4096-byte mapped header.
+                let held_atomic = unsafe { &*(m.base().add(OFF_HELD).cast::<AtomicU64>()) };
+                Some(held_atomic.load(Ordering::Acquire))
+            }
+            Self::Pread(p) => pread_u64(&p.file, OFF_HELD),
+        }
+    }
+
+    fn wait_for_update(&self, version: u32, wait_slice: Duration, poll_cap: Duration) {
+        match self {
+            Self::Mmap(m) => {
+                // SAFETY: Offset 32 is 4-byte aligned and within the 4096-byte mapped header.
+                let futex_word = unsafe { &*(m.base().add(OFF_FUTEX_LOW_U32).cast::<AtomicU32>()) };
+                let fw_val = futex_word.load(Ordering::Acquire);
+                if version >= 2 {
+                    futex_wait_u32(
+                        futex_word as *const AtomicU32 as *const u32,
+                        fw_val,
+                        wait_slice,
+                    );
+                } else {
+                    std::thread::sleep(wait_slice.min(poll_cap));
+                }
+            }
+            Self::Pread(_) => {
+                std::thread::sleep(wait_slice.min(poll_cap));
+            }
+        }
+    }
+
+    fn snapshot_latest_slot(&self, hdr: &RingHeader) -> Option<CapturedFrame> {
+        match self {
+            Self::Mmap(m) => snapshot_latest_slot(m.base(), hdr),
+            Self::Pread(p) => snapshot_latest_slot_pread(&p.file, hdr),
+        }
+    }
+
+    fn snapshot_body_luma_fingerprint(&self, hdr: &RingHeader) -> Option<BodyFingerprint> {
+        match self {
+            Self::Mmap(m) => snapshot_body_luma_fingerprint(m.base(), hdr),
+            Self::Pread(p) => snapshot_body_luma_fingerprint_pread(&p.file, hdr),
+        }
+    }
+
+    fn read_latest_slot_meta(&self, hdr: &RingHeader) -> Option<SlotMeta> {
+        match self {
+            Self::Mmap(m) => read_latest_slot_meta(m.base(), hdr),
+            Self::Pread(p) => read_latest_slot_meta_pread(&p.file, hdr),
+        }
+    }
+}
+
+/// Immediately evict a single ring path from the process-wide `SIMFB` mmap cache.
+pub fn evict_ring_cache_entry(ring_path: &Path) {
+    if let Ok(mut guard) = ring_cache().lock() {
+        guard.remove(ring_path);
+    }
+}
+
+fn prune_deleted_entries_locked(guard: &mut HashMap<PathBuf, CachedRing>) -> usize {
+    let before = guard.len();
+    guard.retain(|path, entry| {
+        path.exists() && entry.map.is_backing_intact(entry.hdr.required_len())
+    });
+    before.saturating_sub(guard.len())
+}
+
+/// Evict all cached `SIMFB` ring mappings whose backing files were unlinked (`st_nlink == 0`)
+/// or truncated below their required ring size, returning the number of evicted mappings.
+pub fn prune_deleted_ring_cache() -> usize {
+    match ring_cache().lock() {
+        Ok(mut guard) => prune_deleted_entries_locked(&mut guard),
+        Err(_) => 0,
+    }
+}
+
+fn open_ring_file_nofollow(ring_path: &Path) -> Option<(File, bool)> {
+    #[cfg(unix)]
+    {
+        let mut rw = OpenOptions::new();
+        rw.read(true).write(true).custom_flags(libc::O_NOFOLLOW);
+        if let Ok(f) = rw.open(ring_path) {
+            return Some((f, true));
+        }
+        let mut ro = OpenOptions::new();
+        ro.read(true).custom_flags(libc::O_NOFOLLOW);
+        let f = ro.open(ring_path).ok()?;
+        Some((f, false))
+    }
+    #[cfg(not(unix))]
+    {
+        match OpenOptions::new().read(true).write(true).open(ring_path) {
+            Ok(f) => Some((f, true)),
+            Err(_) => Some((File::open(ring_path).ok()?, false)),
+        }
+    }
+}
+
+fn open_or_get_cached_ring(ring_path: &Path) -> Option<(Arc<RingHandle>, RingHeader)> {
+    // Reject symlinks up front via `symlink_metadata` (matching `O_NOFOLLOW` on open).
+    let path_meta = std::fs::symlink_metadata(ring_path).ok()?;
+    if path_meta.file_type().is_symlink() || !path_meta.file_type().is_file() {
+        evict_ring_cache_entry(ring_path);
+        return None;
+    }
     let path_len = usize::try_from(path_meta.len()).ok()?;
     if path_len < HEADER_SIZE {
+        evict_ring_cache_entry(ring_path);
         return None;
     }
     #[cfg(unix)]
     let (path_dev, path_ino) = (path_meta.dev(), path_meta.ino());
     #[cfg(not(unix))]
     let (path_dev, path_ino) = (0u64, 0u64);
+    let safe_pread_requested = safe_pread_env_enabled();
 
-    if let Ok(mut guard) = ring_cache().lock()
-        && let Some(entry) = guard.get_mut(ring_path)
-        && entry.dev == path_dev
-        && entry.ino == path_ino
-        && entry.len == path_len
-    {
-        entry.last_access = CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
-        return Some((Arc::clone(&entry.map), entry.hdr));
+    if let Ok(mut guard) = ring_cache().lock() {
+        let mut hit: Option<(Arc<RingHandle>, RingHeader)> = None;
+        let mut evict_stale = false;
+        let mut should_periodic_prune = false;
+        if let Some(entry) = guard.get_mut(ring_path) {
+            let mode_matches =
+                entry.map.is_shrink_sealed() || entry.map.is_pread() == safe_pread_requested;
+            if entry.dev == path_dev
+                && entry.ino == path_ino
+                && entry.len == path_len
+                && mode_matches
+                && entry.map.is_backing_intact(entry.hdr.required_len())
+            {
+                let seq = CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+                entry.last_access = seq;
+                should_periodic_prune = seq.is_multiple_of(CACHE_PRUNE_INTERVAL);
+                hit = Some((Arc::clone(&entry.map), entry.hdr));
+            } else {
+                evict_stale = true;
+            }
+        }
+        if evict_stale {
+            guard.remove(ring_path);
+        }
+        if should_periodic_prune {
+            prune_deleted_entries_locked(&mut guard);
+        }
+        if let Some(found) = hit {
+            return Some(found);
+        }
     }
 
-    let (file, writable) = match OpenOptions::new().read(true).write(true).open(ring_path) {
-        Ok(f) => (f, true),
-        Err(_) => (File::open(ring_path).ok()?, false),
-    };
-    // Use fd-based `file.metadata()` right before `mmap` to avoid path-based TOCTOU SIGBUS.
+    let (file, writable) = open_ring_file_nofollow(ring_path)?;
+    // Use fd-based `file.metadata()` (`fstat`) right before opening to avoid path-based TOCTOU SIGBUS.
     let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() {
+        return None;
+    }
     let file_len = usize::try_from(fd_meta.len()).ok()?;
     if file_len < HEADER_SIZE {
+        return None;
+    }
+    #[cfg(unix)]
+    if fd_meta.nlink() == 0 {
         return None;
     }
     #[cfg(unix)]
@@ -108,13 +348,43 @@ fn open_or_get_cached_ring(ring_path: &Path) -> Option<(Arc<MmapGuard>, RingHead
     #[cfg(not(unix))]
     let (dev, ino) = (0u64, 0u64);
 
-    let map = Arc::new(MmapGuard::map(&file, file_len, writable)?);
-    let hdr = validate_header(map.base(), file_len)?;
+    // Check `IOSMUX_SIMFB_SAFE_PREAD` and `F_SEAL_SHRINK` on the opened fd BEFORE calling `mmap(2)`
+    // so an unsealed SHM file is NEVER mapped when safe-pread mode is requested.
+    #[cfg(unix)]
+    let shrink_sealed = is_fd_shrink_sealed(file.as_raw_fd());
+    #[cfg(not(unix))]
+    let shrink_sealed = false;
+
+    let (map, hdr) = if !shrink_sealed && safe_pread_requested {
+        let pread = PreadGuard {
+            file,
+            writable,
+            shrink_sealed,
+        };
+        if !pread.is_backing_intact(HEADER_SIZE) {
+            return None;
+        }
+        let hdr = validate_header_pread(&pread.file)?;
+        if !pread.is_backing_intact(hdr.required_len()) {
+            return None;
+        }
+        (Arc::new(RingHandle::Pread(pread)), hdr)
+    } else {
+        let guard = MmapGuard::map(file, file_len, writable, shrink_sealed)?;
+        if !guard.is_backing_intact(HEADER_SIZE) {
+            return None;
+        }
+        let hdr = validate_header(guard.base(), file_len)?;
+        if !guard.is_backing_intact(hdr.required_len()) {
+            return None;
+        }
+        (Arc::new(RingHandle::Mmap(guard)), hdr)
+    };
 
     if let Ok(mut guard) = ring_cache().lock() {
+        // Always prune unlinked/truncated rings on miss so stopped pools do not leak mappings.
+        prune_deleted_entries_locked(&mut guard);
         if !guard.contains_key(ring_path) && guard.len() >= MAX_CACHED_RINGS {
-            // First evict rings whose backing files have been removed.
-            guard.retain(|p, _| p.exists());
             // If still at capacity, evict the least-recently-used entries.
             while guard.len() >= MAX_CACHED_RINGS {
                 if let Some(lru_key) = guard
@@ -153,8 +423,19 @@ fn bump_want_ns(map: &MmapGuard, horizon_ns: u64) {
     }
 }
 
+fn bump_want_ns_pread(file: &File, writable: bool, horizon_ns: u64) {
+    if !writable {
+        return;
+    }
+    let want_target = realtime_now_ns().saturating_add(horizon_ns);
+    let current = pread_u64(file, OFF_WANT_NS).unwrap_or(0);
+    if want_target > current {
+        let _ = pwrite_u64(file, OFF_WANT_NS, want_target);
+    }
+}
+
 impl MmapGuard {
-    fn map(file: &File, len: usize, writable: bool) -> Option<Self> {
+    fn map(file: File, len: usize, writable: bool, shrink_sealed: bool) -> Option<Self> {
         if len < HEADER_SIZE {
             return None;
         }
@@ -163,21 +444,23 @@ impl MmapGuard {
         } else {
             libc::PROT_READ
         };
+        let raw_fd = file.as_raw_fd();
         // SAFETY: Valid file descriptor and non-zero length verified above.
-        let ptr = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                len,
-                prot,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
+        let ptr = unsafe { libc::mmap(ptr::null_mut(), len, prot, libc::MAP_SHARED, raw_fd, 0) };
         if ptr == libc::MAP_FAILED || ptr.is_null() {
             return None;
         }
-        Some(Self { ptr, len, writable })
+        Some(Self {
+            ptr,
+            len,
+            writable,
+            file,
+            shrink_sealed,
+        })
+    }
+
+    fn is_backing_intact(&self, required_len: usize) -> bool {
+        is_file_backing_intact(&self.file, required_len, self.shrink_sealed)
     }
 
     fn base(&self) -> *const u8 {
@@ -257,10 +540,32 @@ pub fn capture_rgb(phone: &str) -> Option<RgbFrame> {
 /// open/mmap/munmap page-table teardown overhead (~1.5-3 ms for 804x1748).
 pub fn capture_rgb_from_path(ring_path: &Path) -> Option<RgbFrame> {
     let (map, hdr) = open_or_get_cached_ring(ring_path)?;
-    bump_want_ns(&map, WANT_HORIZON_NS);
-    wait_if_held(&map, hdr.version);
+    if !map.is_backing_intact(hdr.required_len()) {
+        evict_ring_cache_entry(ring_path);
+        return None;
+    }
+    map.bump_want_ns(WANT_HORIZON_NS);
+    map.wait_if_held(hdr.version);
+    if !map.is_backing_intact(hdr.required_len()) {
+        evict_ring_cache_entry(ring_path);
+        return None;
+    }
 
-    let frame = snapshot_latest_slot(map.base(), &hdr)?;
+    let frame = map.snapshot_latest_slot(&hdr)?;
+    Some(RgbFrame {
+        width: frame.width,
+        height: frame.height,
+        rgb: frame.rgb,
+    })
+}
+
+/// Safe `pread(2)` capture helper for unsealed SHM rings (immune to `SIGBUS` under `ftruncate`).
+pub fn capture_rgb_from_path_pread(ring_path: &Path) -> Option<RgbFrame> {
+    let (file, writable) = open_ring_file_nofollow(ring_path)?;
+    let hdr = validate_header_pread(&file)?;
+    bump_want_ns_pread(&file, writable, WANT_HORIZON_NS);
+    wait_if_held_pread(&file);
+    let frame = snapshot_latest_slot_pread(&file, &hdr)?;
     Some(RgbFrame {
         width: frame.width,
         height: frame.height,
@@ -283,25 +588,85 @@ pub fn wait_still_from_path(ring_path: &Path, timeout_secs: u32) -> Option<Settl
     let quiet_window = Duration::from_millis(250);
     let deadline = start + timeout;
 
-    bump_want_ns(&map, WANT_HORIZON_NS);
-    wait_if_held(&map, hdr.version);
+    if !map.is_backing_intact(hdr.required_len()) {
+        evict_ring_cache_entry(ring_path);
+        return None;
+    }
 
-    let mut prev_fp = snapshot_body_luma_fingerprint(map.base(), &hdr)?;
+    map.bump_want_ns(WANT_HORIZON_NS);
+    map.wait_if_held(hdr.version);
+
+    if !map.is_backing_intact(hdr.required_len()) {
+        evict_ring_cache_entry(ring_path);
+        return Some(SettleResult {
+            settled: false,
+            moved: false,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            detail: "simfb_shm_stalled (backing ring truncated or unlinked)".into(),
+        });
+    }
+
+    if map.read_held() != Some(0) {
+        return Some(SettleResult {
+            settled: false,
+            moved: false,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            detail: "simfb_shm_stalled (OFF_HELD stuck at 1)".into(),
+        });
+    }
+
+    let mut prev_fp = map.snapshot_body_luma_fingerprint(&hdr)?;
     let mut last_seq = prev_fp.seq;
     let mut last_change = Instant::now();
     let mut moved = false;
-
-    // SAFETY: Offset 32 is 4-byte aligned and within the 4096-byte mapped header.
-    let futex_word = unsafe { &*(map.base().add(OFF_FUTEX_LOW_U32).cast::<AtomicU32>()) };
+    let mut first_failed_read: Option<Instant> = None;
 
     loop {
-        if last_change.elapsed() >= quiet_window {
+        if !map.is_backing_intact(hdr.required_len()) {
+            evict_ring_cache_entry(ring_path);
             return Some(SettleResult {
-                settled: true,
+                settled: false,
                 moved,
                 elapsed_ms: start.elapsed().as_millis() as u64,
-                detail: format!("simfb_shm_quiet (seq={last_seq})"),
+                detail: format!("simfb_shm_stalled (ring truncated/unlinked, seq={last_seq})"),
             });
+        }
+
+        if let Some(failed_since) = first_failed_read
+            && failed_since.elapsed() >= quiet_window
+        {
+            return Some(SettleResult {
+                settled: false,
+                moved,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                detail: format!(
+                    "simfb_shm_stalled (OFF_HELD stuck or unreadable ring, seq={last_seq})"
+                ),
+            });
+        }
+
+        if first_failed_read.is_none() && last_change.elapsed() >= quiet_window {
+            // Re-verify backing ring and live snapshot before declaring settled.
+            if map.read_held() == Some(0)
+                && let Some(final_fp) = map.snapshot_body_luma_fingerprint(&hdr)
+            {
+                if final_fp.seq != last_seq {
+                    last_seq = final_fp.seq;
+                    if fingerprint_changed(&prev_fp, &final_fp) {
+                        moved = true;
+                        last_change = Instant::now();
+                        prev_fp = final_fp;
+                        continue;
+                    }
+                }
+                return Some(SettleResult {
+                    settled: true,
+                    moved,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    detail: format!("simfb_shm_quiet (seq={last_seq})"),
+                });
+            }
+            first_failed_read = Some(Instant::now());
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Some(SettleResult {
@@ -320,44 +685,58 @@ pub fn wait_still_from_path(ring_path: &Path, timeout_secs: u32) -> Option<Settl
             });
         }
 
-        bump_want_ns(&map, WANT_HORIZON_NS);
-        let fw_val = futex_word.load(Ordering::Acquire);
+        map.bump_want_ns(WANT_HORIZON_NS);
         let until_quiet = quiet_window.saturating_sub(last_change.elapsed());
-        let wait_slice = remaining.min(until_quiet).min(Duration::from_millis(60));
-        if hdr.version >= 2 {
-            futex_wait_u32(
-                futex_word as *const AtomicU32 as *const u32,
-                fw_val,
-                wait_slice,
-            );
-        } else {
-            std::thread::sleep(wait_slice.min(Duration::from_millis(10)));
+        let wait_slice = remaining
+            .min(if until_quiet.is_zero() {
+                Duration::from_millis(20)
+            } else {
+                until_quiet
+            })
+            .min(Duration::from_millis(60));
+        map.wait_for_update(hdr.version, wait_slice, Duration::from_millis(10));
+
+        if !map.is_backing_intact(hdr.required_len()) {
+            evict_ring_cache_entry(ring_path);
+            return Some(SettleResult {
+                settled: false,
+                moved,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                detail: format!("simfb_shm_stalled (ring truncated/unlinked, seq={last_seq})"),
+            });
         }
 
-        if let Some(cur_fp) = snapshot_body_luma_fingerprint(map.base(), &hdr)
-            && cur_fp.seq != last_seq
-        {
-            last_seq = cur_fp.seq;
-            if prev_fp.luma.len() == cur_fp.luma.len() {
-                let sum: u64 = prev_fp
-                    .luma
-                    .iter()
-                    .zip(cur_fp.luma.iter())
-                    .map(|(&a, &b)| a.abs_diff(b) as u64)
-                    .sum();
-                let mean_l1 = (sum as f64) / (cur_fp.luma.len().max(1) as f64);
-                if mean_l1 > 1.2 {
-                    moved = true;
-                    last_change = Instant::now();
-                    prev_fp = cur_fp;
+        match map.snapshot_body_luma_fingerprint(&hdr) {
+            Some(cur_fp) => {
+                first_failed_read = None;
+                if cur_fp.seq != last_seq {
+                    last_seq = cur_fp.seq;
+                    if fingerprint_changed(&prev_fp, &cur_fp) {
+                        moved = true;
+                        last_change = Instant::now();
+                        prev_fp = cur_fp;
+                    }
                 }
-            } else {
-                moved = true;
-                last_change = Instant::now();
-                prev_fp = cur_fp;
+            }
+            None => {
+                first_failed_read.get_or_insert_with(Instant::now);
             }
         }
     }
+}
+
+fn fingerprint_changed(prev_fp: &BodyFingerprint, cur_fp: &BodyFingerprint) -> bool {
+    if prev_fp.luma.len() != cur_fp.luma.len() {
+        return true;
+    }
+    let sum: u64 = prev_fp
+        .luma
+        .iter()
+        .zip(cur_fp.luma.iter())
+        .map(|(&a, &b)| a.abs_diff(b) as u64)
+        .sum();
+    let mean_l1 = (sum as f64) / (cur_fp.luma.len().max(1) as f64);
+    mean_l1 > 1.2
 }
 
 /// Real-time zero-copy frame-pacing, FPS, and GPU jank (>33ms) profiler over `SIMFB` SHM.
@@ -368,6 +747,10 @@ pub fn profile_fps_shm(phone: &str, duration_secs: f64) -> Option<FpsProfileRepo
 
 pub fn profile_fps_from_path(ring_path: &Path, duration_secs: f64) -> Option<FpsProfileReport> {
     let (map, hdr) = open_or_get_cached_ring(ring_path)?;
+    if !map.is_backing_intact(hdr.required_len()) {
+        evict_ring_cache_entry(ring_path);
+        return None;
+    }
     let clamped_secs = if duration_secs.is_finite() {
         duration_secs.clamp(0.2, 60.0)
     } else {
@@ -377,15 +760,14 @@ pub fn profile_fps_from_path(ring_path: &Path, duration_secs: f64) -> Option<Fps
     let start = Instant::now();
     let deadline = start + target_dur;
 
-    bump_want_ns(&map, ((clamped_secs + 3.0) * 1e9) as u64);
-    wait_if_held(&map, hdr.version);
+    map.bump_want_ns(((clamped_secs + 3.0) * 1e9) as u64);
+    map.wait_if_held(hdr.version);
+    if !map.is_backing_intact(hdr.required_len()) {
+        evict_ring_cache_entry(ring_path);
+        return None;
+    }
 
-    // SAFETY: Offset 32 is 4-byte aligned and within the 4096-byte mapped header.
-    let futex_word = unsafe { &*(map.base().add(OFF_FUTEX_LOW_U32).cast::<AtomicU32>()) };
-
-    let mut last_seq = read_latest_slot_meta(map.base(), &hdr)
-        .map(|m| m.seq)
-        .unwrap_or(0);
+    let mut last_seq = map.read_latest_slot_meta(&hdr).map(|m| m.seq).unwrap_or(0);
     let mut last_time_ns: Option<u64> = None;
     let mut gaps_ms: Vec<f64> = Vec::new();
     let mut age_ms_samples: Vec<f64> = Vec::new();
@@ -395,15 +777,18 @@ pub fn profile_fps_from_path(ring_path: &Path, duration_secs: f64) -> Option<Fps
         if remaining.is_zero() {
             break;
         }
-        let fw_val = futex_word.load(Ordering::Acquire);
+        if !map.is_backing_intact(hdr.required_len()) {
+            evict_ring_cache_entry(ring_path);
+            break;
+        }
         let slice = remaining.min(Duration::from_millis(50));
-        if hdr.version >= 2 {
-            futex_wait_u32(futex_word as *const AtomicU32 as *const u32, fw_val, slice);
-        } else {
-            std::thread::sleep(slice.min(Duration::from_millis(5)));
+        map.wait_for_update(hdr.version, slice, Duration::from_millis(5));
+        if !map.is_backing_intact(hdr.required_len()) {
+            evict_ring_cache_entry(ring_path);
+            break;
         }
 
-        if let Some(meta) = read_latest_slot_meta(map.base(), &hdr)
+        if let Some(meta) = map.read_latest_slot_meta(&hdr)
             && meta.seq > last_seq
         {
             let delta_frames = meta.seq - last_seq;
@@ -487,6 +872,18 @@ struct RingHeader {
     version: u32,
     nslots: u32,
     slot_bytes: usize,
+    seqlock_odd_even: bool,
+}
+
+impl RingHeader {
+    fn required_len(&self) -> usize {
+        HEADER_SIZE.saturating_add((self.nslots as usize).saturating_mul(self.slot_bytes))
+    }
+
+    #[inline]
+    fn is_seq_in_progress(&self, seq: u64) -> bool {
+        seq == 0 || (self.seqlock_odd_even && (seq & 1) != 0)
+    }
 }
 
 struct CapturedFrame {
@@ -503,6 +900,127 @@ fn read_u32_volatile(base: *const u8, offset: usize) -> u32 {
 fn read_u64_volatile(base: *const u8, offset: usize) -> u64 {
     // SAFETY: Caller guarantees `offset + 8 <= map.len` and 8-byte alignment.
     unsafe { ptr::read_volatile(base.add(offset).cast::<u64>()) }
+}
+
+fn validate_header_bytes(hdr_buf: &[u8; HEADER_SIZE], file_len: usize) -> Option<RingHeader> {
+    if file_len < HEADER_SIZE {
+        return None;
+    }
+
+    let magic = u32::from_ne_bytes(hdr_buf[OFF_MAGIC..OFF_MAGIC + 4].try_into().ok()?);
+    if magic != MAGIC_LE && magic != MAGIC_BE {
+        return None;
+    }
+
+    let version = u32::from_ne_bytes(hdr_buf[OFF_VERSION..OFF_VERSION + 4].try_into().ok()?);
+    if !(1..=3).contains(&version) {
+        return None;
+    }
+
+    let nslots = u32::from_ne_bytes(hdr_buf[OFF_NSLOTS..OFF_NSLOTS + 4].try_into().ok()?);
+    if !(1..=MAX_NSLOTS).contains(&nslots) {
+        return None;
+    }
+
+    let sb32 = u32::from_ne_bytes(
+        hdr_buf[OFF_SLOT_BYTES_U32..OFF_SLOT_BYTES_U32 + 4]
+            .try_into()
+            .ok()?,
+    );
+    let slot_bytes = if sb32 > 0 {
+        sb32 as usize
+    } else {
+        let sb64 = u64::from_ne_bytes(
+            hdr_buf[OFF_SLOT_BYTES_U64..OFF_SLOT_BYTES_U64 + 8]
+                .try_into()
+                .ok()?,
+        );
+        if sb64 == 0 {
+            return None;
+        }
+        usize::try_from(sb64).ok()?
+    };
+
+    let flags = u32::from_ne_bytes(hdr_buf[OFF_FLAGS..OFF_FLAGS + 4].try_into().ok()?);
+    let total_slots = (nslots as usize).checked_mul(slot_bytes)?;
+    let required_len = HEADER_SIZE.checked_add(total_slots)?;
+    if required_len > file_len {
+        return None;
+    }
+
+    Some(RingHeader {
+        version,
+        nslots,
+        slot_bytes,
+        seqlock_odd_even: (flags & FLAG_SEQLOCK_ODD_EVEN) != 0,
+    })
+}
+
+#[cfg(unix)]
+fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> Option<()> {
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        let off = offset.checked_add(read_total as u64)?;
+        match file.read_at(&mut buf[read_total..], off) {
+            Ok(0) => return None,
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(())
+}
+
+#[cfg(not(unix))]
+fn pread_exact(_file: &File, _offset: u64, _buf: &mut [u8]) -> Option<()> {
+    None
+}
+
+#[cfg(unix)]
+fn pwrite_exact(file: &File, offset: u64, buf: &[u8]) -> Option<()> {
+    let mut written_total = 0usize;
+    while written_total < buf.len() {
+        let off = offset.checked_add(written_total as u64)?;
+        match file.write_at(&buf[written_total..], off) {
+            Ok(0) => return None,
+            Ok(n) => written_total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(())
+}
+
+#[cfg(not(unix))]
+fn pwrite_exact(_file: &File, _offset: u64, _buf: &[u8]) -> Option<()> {
+    None
+}
+
+fn pread_u32(file: &File, offset: usize) -> Option<u32> {
+    let mut buf = [0u8; 4];
+    pread_exact(file, offset as u64, &mut buf)?;
+    Some(u32::from_ne_bytes(buf))
+}
+
+fn pread_u64(file: &File, offset: usize) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    pread_exact(file, offset as u64, &mut buf)?;
+    Some(u64::from_ne_bytes(buf))
+}
+
+fn pwrite_u64(file: &File, offset: usize, val: u64) -> Option<()> {
+    pwrite_exact(file, offset as u64, &val.to_ne_bytes())
+}
+
+fn validate_header_pread(file: &File) -> Option<RingHeader> {
+    let meta = file.metadata().ok()?;
+    let file_len = usize::try_from(meta.len()).ok()?;
+    if file_len < HEADER_SIZE {
+        return None;
+    }
+    let mut hdr_buf = [0u8; HEADER_SIZE];
+    pread_exact(file, 0, &mut hdr_buf)?;
+    validate_header_bytes(&hdr_buf, file_len)
 }
 
 fn validate_header(base: *const u8, file_len: usize) -> Option<RingHeader> {
@@ -538,6 +1056,7 @@ fn validate_header(base: *const u8, file_len: usize) -> Option<RingHeader> {
         usize::try_from(sb64).ok()?
     };
 
+    let flags = read_u32_volatile(base, OFF_FLAGS);
     let total_slots = (nslots as usize).checked_mul(slot_bytes)?;
     let required_len = HEADER_SIZE.checked_add(total_slots)?;
     if required_len > file_len {
@@ -548,6 +1067,7 @@ fn validate_header(base: *const u8, file_len: usize) -> Option<RingHeader> {
         version,
         nslots,
         slot_bytes,
+        seqlock_odd_even: (flags & FLAG_SEQLOCK_ODD_EVEN) != 0,
     })
 }
 
@@ -566,6 +1086,24 @@ fn realtime_now_ns() -> u64 {
             .timestamp_nanos_opt()
             .and_then(|ns| u64::try_from(ns).ok())
             .unwrap_or(0)
+    }
+}
+
+fn wait_if_held_pread(file: &File) {
+    if pread_u64(file, OFF_HELD) != Some(1) {
+        return;
+    }
+    let initial = pread_u32(file, OFF_FUTEX_LOW_U32);
+    let deadline = Instant::now() + Duration::from_millis(HELD_WAIT_MAX_MS);
+
+    while pread_u64(file, OFF_HELD) == Some(1) && pread_u32(file, OFF_FUTEX_LOW_U32) == initial {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
     }
 }
 
@@ -628,12 +1166,25 @@ fn futex_wait_u32(_addr: *const u32, _expected: u32, timeout: Duration) {
 }
 
 fn snapshot_latest_slot(base: *const u8, hdr: &RingHeader) -> Option<CapturedFrame> {
-    // SAFETY: Offset 40 is 8-byte aligned and within the 4096-byte header.
+    snapshot_latest_slot_with_hook(base, hdr, || {})
+}
+
+fn snapshot_latest_slot_with_hook(
+    base: *const u8,
+    hdr: &RingHeader,
+    mut on_after_copy: impl FnMut(),
+) -> Option<CapturedFrame> {
+    // SAFETY: Offsets 40 and 56 are 8-byte aligned and within the 4096-byte header.
     let latest_atomic = unsafe { &*(base.add(OFF_LATEST).cast::<AtomicU64>()) };
+    let held_atomic = unsafe { &*(base.add(OFF_HELD).cast::<AtomicU64>()) };
 
     let mut rgb: Vec<u8> = Vec::new();
 
     for _attempt in 0..MAX_SNAPSHOT_RETRIES {
+        if held_atomic.load(Ordering::Acquire) != 0 {
+            std::thread::yield_now();
+            continue;
+        }
         let latest_raw = latest_atomic.load(Ordering::Acquire);
         if latest_raw == u64::MAX {
             return None;
@@ -644,7 +1195,8 @@ fn snapshot_latest_slot(base: *const u8, hdr: &RingHeader) -> Option<CapturedFra
         // SAFETY: `slot_idx < 4`, so `slot_hdr_off + 32 <= 192 < 4096`.
         let slot_seq = unsafe { &*(base.add(slot_hdr_off).cast::<AtomicU64>()) };
         let seq_before = slot_seq.load(Ordering::Acquire);
-        if seq_before == 0 {
+        if hdr.is_seq_in_progress(seq_before) {
+            std::thread::yield_now();
             continue;
         }
 
@@ -717,13 +1269,140 @@ fn snapshot_latest_slot(base: *const u8, hdr: &RingHeader) -> Option<CapturedFra
             }
         }
 
+        on_after_copy();
+
         fence(Ordering::Acquire);
         let seq_after = slot_seq.load(Ordering::Acquire);
-        if seq_after == seq_before {
+        let held_after = held_atomic.load(Ordering::Acquire);
+        let latest_after = latest_atomic.load(Ordering::Acquire);
+        if seq_after == seq_before
+            && held_after == 0
+            && (hdr.nslots > 1 || latest_after == latest_raw)
+        {
             return Some(CapturedFrame { width, height, rgb });
         }
     }
 
+    None
+}
+
+fn snapshot_latest_slot_pread(file: &File, hdr: &RingHeader) -> Option<CapturedFrame> {
+    snapshot_latest_slot_pread_with_hook(file, hdr, || {})
+}
+
+fn snapshot_latest_slot_pread_with_hook(
+    file: &File,
+    hdr: &RingHeader,
+    mut on_after_copy: impl FnMut(),
+) -> Option<CapturedFrame> {
+    let mut hdr_buf = [0u8; HEADER_SIZE];
+    let mut raw_buf: Vec<u8> = Vec::new();
+    let mut rgb: Vec<u8> = Vec::new();
+
+    for _attempt in 0..MAX_SNAPSHOT_RETRIES {
+        pread_exact(file, 0, &mut hdr_buf)?;
+        let held_before = u64::from_ne_bytes(hdr_buf[OFF_HELD..OFF_HELD + 8].try_into().ok()?);
+        if held_before != 0 {
+            std::thread::yield_now();
+            continue;
+        }
+        let latest_raw = u64::from_ne_bytes(hdr_buf[OFF_LATEST..OFF_LATEST + 8].try_into().ok()?);
+        if latest_raw == u64::MAX {
+            return None;
+        }
+        let slot_idx = (latest_raw as usize) % (hdr.nslots as usize);
+        let slot_hdr_off = OFF_SLOTS_BASE + slot_idx * SLOT_HDR_SIZE;
+        let seq_before =
+            u64::from_ne_bytes(hdr_buf[slot_hdr_off..slot_hdr_off + 8].try_into().ok()?);
+        if hdr.is_seq_in_progress(seq_before) {
+            std::thread::yield_now();
+            continue;
+        }
+
+        let width = u32::from_ne_bytes(
+            hdr_buf[slot_hdr_off + 16..slot_hdr_off + 20]
+                .try_into()
+                .ok()?,
+        );
+        let height = u32::from_ne_bytes(
+            hdr_buf[slot_hdr_off + 20..slot_hdr_off + 24]
+                .try_into()
+                .ok()?,
+        );
+        let stride = u32::from_ne_bytes(
+            hdr_buf[slot_hdr_off + 24..slot_hdr_off + 28]
+                .try_into()
+                .ok()?,
+        );
+        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+            continue;
+        }
+        let Some(row_bytes) = (width as usize).checked_mul(4) else {
+            continue;
+        };
+        let stride_bytes = stride as usize;
+        if stride_bytes < row_bytes {
+            continue;
+        }
+        let Some(needed_bytes) = (height as usize).checked_mul(stride_bytes) else {
+            continue;
+        };
+        if needed_bytes > hdr.slot_bytes {
+            continue;
+        }
+        let Some(data_off) = slot_idx
+            .checked_mul(hdr.slot_bytes)
+            .and_then(|off| HEADER_SIZE.checked_add(off))
+        else {
+            continue;
+        };
+        let Some(rgb_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(3))
+        else {
+            continue;
+        };
+        let Some(rgb_row_bytes) = (width as usize).checked_mul(3) else {
+            continue;
+        };
+
+        raw_buf.resize(needed_bytes, 0);
+        // Short read on concurrent `ftruncate` returns `None` cleanly instead of `SIGBUS`.
+        pread_exact(file, data_off as u64, &mut raw_buf)?;
+
+        on_after_copy();
+
+        let mut verify_hdr = [0u8; 256];
+        pread_exact(file, 0, &mut verify_hdr)?;
+        let held_after = u64::from_ne_bytes(verify_hdr[OFF_HELD..OFF_HELD + 8].try_into().ok()?);
+        let latest_after =
+            u64::from_ne_bytes(verify_hdr[OFF_LATEST..OFF_LATEST + 8].try_into().ok()?);
+        let seq_after =
+            u64::from_ne_bytes(verify_hdr[slot_hdr_off..slot_hdr_off + 8].try_into().ok()?);
+        if seq_after != seq_before
+            || held_after != 0
+            || (hdr.nslots == 1 && latest_after != latest_raw)
+        {
+            continue;
+        }
+
+        rgb.resize(rgb_len, 0);
+        for y in 0..(height as usize) {
+            let src_row = &raw_buf[y * stride_bytes..y * stride_bytes + row_bytes];
+            let dst_row = &mut rgb[y * rgb_row_bytes..(y + 1) * rgb_row_bytes];
+            for (src, dst) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+            {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+            }
+        }
+        return Some(CapturedFrame { width, height, rgb });
+    }
     None
 }
 
@@ -739,9 +1418,14 @@ struct BodyFingerprint {
 }
 
 fn read_latest_slot_meta(base: *const u8, hdr: &RingHeader) -> Option<SlotMeta> {
-    // SAFETY: Offset 40 is 8-byte aligned and within the 4096-byte header.
+    // SAFETY: Offsets 40 and 56 are 8-byte aligned and within the 4096-byte header.
     let latest_atomic = unsafe { &*(base.add(OFF_LATEST).cast::<AtomicU64>()) };
+    let held_atomic = unsafe { &*(base.add(OFF_HELD).cast::<AtomicU64>()) };
     for _ in 0..MAX_SNAPSHOT_RETRIES {
+        if held_atomic.load(Ordering::Acquire) != 0 {
+            std::thread::yield_now();
+            continue;
+        }
         let latest_raw = latest_atomic.load(Ordering::Acquire);
         if latest_raw == u64::MAX {
             return None;
@@ -751,13 +1435,67 @@ fn read_latest_slot_meta(base: *const u8, hdr: &RingHeader) -> Option<SlotMeta> 
         // SAFETY: `slot_idx < 4`, so `slot_hdr_off + 32 <= 192 < 4096`.
         let slot_seq = unsafe { &*(base.add(slot_hdr_off).cast::<AtomicU64>()) };
         let seq_before = slot_seq.load(Ordering::Acquire);
-        if seq_before == 0 {
+        if hdr.is_seq_in_progress(seq_before) {
             continue;
         }
         let time_ns = read_u64_volatile(base, slot_hdr_off + 8);
         let age_us = read_u32_volatile(base, slot_hdr_off + 28);
         fence(Ordering::Acquire);
-        if slot_seq.load(Ordering::Acquire) == seq_before {
+        if slot_seq.load(Ordering::Acquire) == seq_before
+            && held_atomic.load(Ordering::Acquire) == 0
+            && (hdr.nslots > 1 || latest_atomic.load(Ordering::Acquire) == latest_raw)
+        {
+            return Some(SlotMeta {
+                seq: seq_before,
+                time_ns,
+                age_us,
+            });
+        }
+    }
+    None
+}
+
+fn read_latest_slot_meta_pread(file: &File, hdr: &RingHeader) -> Option<SlotMeta> {
+    let mut hdr_buf = [0u8; 256];
+    let mut verify_hdr = [0u8; 256];
+    for _ in 0..MAX_SNAPSHOT_RETRIES {
+        pread_exact(file, 0, &mut hdr_buf)?;
+        let held_before = u64::from_ne_bytes(hdr_buf[OFF_HELD..OFF_HELD + 8].try_into().ok()?);
+        if held_before != 0 {
+            std::thread::yield_now();
+            continue;
+        }
+        let latest_raw = u64::from_ne_bytes(hdr_buf[OFF_LATEST..OFF_LATEST + 8].try_into().ok()?);
+        if latest_raw == u64::MAX {
+            return None;
+        }
+        let slot_idx = (latest_raw as usize) % (hdr.nslots as usize);
+        let slot_hdr_off = OFF_SLOTS_BASE + slot_idx * SLOT_HDR_SIZE;
+        let seq_before =
+            u64::from_ne_bytes(hdr_buf[slot_hdr_off..slot_hdr_off + 8].try_into().ok()?);
+        if hdr.is_seq_in_progress(seq_before) {
+            continue;
+        }
+        let time_ns = u64::from_ne_bytes(
+            hdr_buf[slot_hdr_off + 8..slot_hdr_off + 16]
+                .try_into()
+                .ok()?,
+        );
+        let age_us = u32::from_ne_bytes(
+            hdr_buf[slot_hdr_off + 28..slot_hdr_off + 32]
+                .try_into()
+                .ok()?,
+        );
+        pread_exact(file, 0, &mut verify_hdr)?;
+        let held_after = u64::from_ne_bytes(verify_hdr[OFF_HELD..OFF_HELD + 8].try_into().ok()?);
+        let latest_after =
+            u64::from_ne_bytes(verify_hdr[OFF_LATEST..OFF_LATEST + 8].try_into().ok()?);
+        let seq_after =
+            u64::from_ne_bytes(verify_hdr[slot_hdr_off..slot_hdr_off + 8].try_into().ok()?);
+        if seq_after == seq_before
+            && held_after == 0
+            && (hdr.nslots > 1 || latest_after == latest_raw)
+        {
             return Some(SlotMeta {
                 seq: seq_before,
                 time_ns,
@@ -773,10 +1511,15 @@ fn read_latest_slot_meta(base: *const u8, hdr: &RingHeader) -> Option<SlotMeta> 
 fn snapshot_body_luma_fingerprint(base: *const u8, hdr: &RingHeader) -> Option<BodyFingerprint> {
     const SAMPLE_W: usize = 32;
     const SAMPLE_H: usize = 64;
-    // SAFETY: Offset 40 is 8-byte aligned and within the 4096-byte header.
+    // SAFETY: Offsets 40 and 56 are 8-byte aligned and within the 4096-byte header.
     let latest_atomic = unsafe { &*(base.add(OFF_LATEST).cast::<AtomicU64>()) };
+    let held_atomic = unsafe { &*(base.add(OFF_HELD).cast::<AtomicU64>()) };
 
     for _ in 0..MAX_SNAPSHOT_RETRIES {
+        if held_atomic.load(Ordering::Acquire) != 0 {
+            std::thread::yield_now();
+            continue;
+        }
         let latest_raw = latest_atomic.load(Ordering::Acquire);
         if latest_raw == u64::MAX {
             return None;
@@ -786,7 +1529,7 @@ fn snapshot_body_luma_fingerprint(base: *const u8, hdr: &RingHeader) -> Option<B
         // SAFETY: `slot_idx < 4`, so `slot_hdr_off + 32 <= 192 < 4096`.
         let slot_seq = unsafe { &*(base.add(slot_hdr_off).cast::<AtomicU64>()) };
         let seq_before = slot_seq.load(Ordering::Acquire);
-        if seq_before == 0 {
+        if hdr.is_seq_in_progress(seq_before) {
             continue;
         }
 
@@ -834,7 +1577,108 @@ fn snapshot_body_luma_fingerprint(base: *const u8, hdr: &RingHeader) -> Option<B
         }
 
         fence(Ordering::Acquire);
-        if slot_seq.load(Ordering::Acquire) == seq_before {
+        if slot_seq.load(Ordering::Acquire) == seq_before
+            && held_atomic.load(Ordering::Acquire) == 0
+            && (hdr.nslots > 1 || latest_atomic.load(Ordering::Acquire) == latest_raw)
+        {
+            return Some(BodyFingerprint {
+                seq: seq_before,
+                luma,
+            });
+        }
+    }
+    None
+}
+
+fn snapshot_body_luma_fingerprint_pread(file: &File, hdr: &RingHeader) -> Option<BodyFingerprint> {
+    const SAMPLE_W: usize = 32;
+    const SAMPLE_H: usize = 64;
+    let mut hdr_buf = [0u8; 256];
+    let mut verify_hdr = [0u8; 256];
+    let mut row_buf: Vec<u8> = Vec::new();
+
+    for _ in 0..MAX_SNAPSHOT_RETRIES {
+        pread_exact(file, 0, &mut hdr_buf)?;
+        let held_before = u64::from_ne_bytes(hdr_buf[OFF_HELD..OFF_HELD + 8].try_into().ok()?);
+        if held_before != 0 {
+            std::thread::yield_now();
+            continue;
+        }
+        let latest_raw = u64::from_ne_bytes(hdr_buf[OFF_LATEST..OFF_LATEST + 8].try_into().ok()?);
+        if latest_raw == u64::MAX {
+            return None;
+        }
+        let slot_idx = (latest_raw as usize) % (hdr.nslots as usize);
+        let slot_hdr_off = OFF_SLOTS_BASE + slot_idx * SLOT_HDR_SIZE;
+        let seq_before =
+            u64::from_ne_bytes(hdr_buf[slot_hdr_off..slot_hdr_off + 8].try_into().ok()?);
+        if hdr.is_seq_in_progress(seq_before) {
+            continue;
+        }
+
+        let width = u32::from_ne_bytes(
+            hdr_buf[slot_hdr_off + 16..slot_hdr_off + 20]
+                .try_into()
+                .ok()?,
+        ) as usize;
+        let height = u32::from_ne_bytes(
+            hdr_buf[slot_hdr_off + 20..slot_hdr_off + 24]
+                .try_into()
+                .ok()?,
+        ) as usize;
+        let stride = u32::from_ne_bytes(
+            hdr_buf[slot_hdr_off + 24..slot_hdr_off + 28]
+                .try_into()
+                .ok()?,
+        ) as usize;
+        let valid_dims = width > 0
+            && height > 0
+            && width <= MAX_DIMENSION as usize
+            && height <= MAX_DIMENSION as usize
+            && width.checked_mul(4).is_some_and(|rb| stride >= rb)
+            && height
+                .checked_mul(stride)
+                .is_some_and(|nb| nb <= hdr.slot_bytes);
+        if !valid_dims {
+            continue;
+        }
+
+        let Some(row_bytes) = width.checked_mul(4) else {
+            continue;
+        };
+        let Some(data_off) = slot_idx
+            .checked_mul(hdr.slot_bytes)
+            .and_then(|off| HEADER_SIZE.checked_add(off))
+        else {
+            continue;
+        };
+        let y_start = (height * 6) / 100;
+        let body_h = height.saturating_sub(y_start).max(1);
+        let mut luma = Vec::with_capacity(SAMPLE_W * SAMPLE_H);
+        row_buf.resize(row_bytes, 0);
+
+        for sy in 0..SAMPLE_H {
+            let y = y_start + (sy * body_h) / SAMPLE_H;
+            let row_off = data_off + y * stride;
+            pread_exact(file, row_off as u64, &mut row_buf)?;
+            for sx in 0..SAMPLE_W {
+                let x = (sx * width) / SAMPLE_W;
+                let off = x * 4;
+                let (b, g, r) = (row_buf[off], row_buf[off + 1], row_buf[off + 2]);
+                luma.push(((77 * r as u32 + 150 * g as u32 + 29 * b as u32) >> 8) as u8);
+            }
+        }
+
+        pread_exact(file, 0, &mut verify_hdr)?;
+        let held_after = u64::from_ne_bytes(verify_hdr[OFF_HELD..OFF_HELD + 8].try_into().ok()?);
+        let latest_after =
+            u64::from_ne_bytes(verify_hdr[OFF_LATEST..OFF_LATEST + 8].try_into().ok()?);
+        let seq_after =
+            u64::from_ne_bytes(verify_hdr[slot_hdr_off..slot_hdr_off + 8].try_into().ok()?);
+        if seq_after == seq_before
+            && held_after == 0
+            && (hdr.nslots > 1 || latest_after == latest_raw)
+        {
             return Some(BodyFingerprint {
                 seq: seq_before,
                 luma,
@@ -1208,5 +2052,454 @@ mod tests {
             .collect();
         assert_eq!(entries.len(), 1, "no sibling temp file should remain");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_ring_file_via_nofollow() {
+        let target_path = unique_temp_path("symlink-target", "ring");
+        let link_path = unique_temp_path("symlink-alias", "ring");
+        let data = build_synthetic_ring(SyntheticRingSpec {
+            magic: MAGIC_LE,
+            version: 2,
+            nslots: 1,
+            slot_bytes: 4096,
+            latest: 0,
+            slot_idx: 0,
+            width: 2,
+            height: 2,
+            stride: 8,
+            seq: 2,
+        });
+        std::fs::write(&target_path, &data).unwrap();
+        let _ = std::fs::remove_file(&link_path);
+        std::os::unix::fs::symlink(&target_path, &link_path).unwrap();
+
+        assert!(
+            capture_rgb_from_path(&link_path).is_none(),
+            "symlink ring path must be rejected (O_NOFOLLOW)"
+        );
+        assert!(
+            capture_rgb_from_path_pread(&link_path).is_none(),
+            "pread path must also reject symlink rings"
+        );
+        assert!(capture_rgb_from_path(&target_path).is_some());
+
+        evict_ring_cache_entry(&target_path);
+        let _ = std::fs::remove_file(&link_path);
+        let _ = std::fs::remove_file(&target_path);
+    }
+
+    #[test]
+    fn truncated_or_unlinked_ring_is_evicted_without_sigbus_and_pread_handles_truncation() {
+        let ring_path = unique_temp_path("ftruncate-safe", "ring");
+        let data = build_synthetic_ring(SyntheticRingSpec {
+            magic: MAGIC_LE,
+            version: 2,
+            nslots: 2,
+            slot_bytes: 4096,
+            latest: 0,
+            slot_idx: 0,
+            width: 4,
+            height: 4,
+            stride: 16,
+            seq: 3,
+        });
+        std::fs::write(&ring_path, &data).unwrap();
+
+        // Warm cache + verify both mmap and pread capture cleanly.
+        assert!(capture_rgb_from_path(&ring_path).is_some());
+        let pread_frame = capture_rgb_from_path_pread(&ring_path).expect("pread captures");
+        assert_eq!((pread_frame.width, pread_frame.height), (4, 4));
+
+        // Truncate backing file in-place below required size -> must return None (no SIGBUS!) and evict.
+        let f = OpenOptions::new().write(true).open(&ring_path).unwrap();
+        f.set_len(HEADER_SIZE as u64).unwrap();
+        drop(f);
+        assert!(capture_rgb_from_path(&ring_path).is_none());
+        assert!(capture_rgb_from_path_pread(&ring_path).is_none());
+
+        // Restore, re-warm cache, unlink backing file, and verify prune_deleted_ring_cache evicts it.
+        std::fs::write(&ring_path, &data).unwrap();
+        assert!(capture_rgb_from_path(&ring_path).is_some());
+        assert!(
+            ring_cache().lock().unwrap().contains_key(&ring_path),
+            "ring should be present in cache after capture"
+        );
+        std::fs::remove_file(&ring_path).unwrap();
+        let _ = prune_deleted_ring_cache();
+        assert!(
+            !ring_cache().lock().unwrap().contains_key(&ring_path),
+            "unlinked cached ring must be pruned immediately"
+        );
+        assert!(capture_rgb_from_path(&ring_path).is_none());
+
+        // Deterministically verify prune_deleted_entries_locked return count without
+        // cross-test contention on the process-wide global cache.
+        let live_path = unique_temp_path("prune-live", "ring");
+        let dead_path = unique_temp_path("prune-dead", "ring");
+        std::fs::write(&live_path, &data).unwrap();
+        std::fs::write(&dead_path, &data).unwrap();
+        let (live_map, live_hdr) = open_or_get_cached_ring(&live_path).expect("open live");
+        let (dead_map, dead_hdr) = open_or_get_cached_ring(&dead_path).expect("open dead");
+        let mut local_cache = HashMap::new();
+        local_cache.insert(
+            live_path.clone(),
+            CachedRing {
+                dev: 0,
+                ino: 1,
+                len: data.len(),
+                last_access: 1,
+                map: live_map,
+                hdr: live_hdr,
+            },
+        );
+        local_cache.insert(
+            dead_path.clone(),
+            CachedRing {
+                dev: 0,
+                ino: 2,
+                len: data.len(),
+                last_access: 2,
+                map: dead_map,
+                hdr: dead_hdr,
+            },
+        );
+        std::fs::remove_file(&dead_path).unwrap();
+        let evicted = prune_deleted_entries_locked(&mut local_cache);
+        assert_eq!(evicted, 1, "exactly the unlinked ring must be pruned");
+        assert!(local_cache.contains_key(&live_path));
+        assert!(!local_cache.contains_key(&dead_path));
+        evict_ring_cache_entry(&live_path);
+        evict_ring_cache_entry(&dead_path);
+        let _ = std::fs::remove_file(&live_path);
+    }
+
+    #[test]
+    fn snapshot_rejects_held_flag_and_odd_seqlock_when_flag_enabled() {
+        // 1. OFF_HELD == 1 must be rejected even on v2 rings.
+        let held_path = unique_temp_path("held-reject", "ring");
+        let mut data = build_synthetic_ring(SyntheticRingSpec {
+            magic: MAGIC_LE,
+            version: 2,
+            nslots: 1,
+            slot_bytes: 4096,
+            latest: 0,
+            slot_idx: 0,
+            width: 2,
+            height: 2,
+            stride: 8,
+            seq: 2,
+        });
+        write_u64_le(&mut data, OFF_HELD, 1);
+        std::fs::write(&held_path, &data).unwrap();
+        assert!(
+            capture_rgb_from_path(&held_path).is_none(),
+            "OFF_HELD == 1 must prevent torn snapshot"
+        );
+        assert!(capture_rgb_from_path_pread(&held_path).is_none());
+        evict_ring_cache_entry(&held_path);
+        let _ = std::fs::remove_file(&held_path);
+
+        // 2. FLAG_SEQLOCK_ODD_EVEN rejects odd seq (in-progress write) and accepts even seq.
+        let seq_path = unique_temp_path("seqlock-odd", "ring");
+        let mut odd_data = build_synthetic_ring(SyntheticRingSpec {
+            magic: MAGIC_LE,
+            version: 3,
+            nslots: 1,
+            slot_bytes: 4096,
+            latest: 0,
+            slot_idx: 0,
+            width: 2,
+            height: 2,
+            stride: 8,
+            seq: 3,
+        });
+        write_u32_le(&mut odd_data, OFF_FLAGS, FLAG_SEQLOCK_ODD_EVEN);
+        std::fs::write(&seq_path, &odd_data).unwrap();
+        assert!(
+            capture_rgb_from_path(&seq_path).is_none(),
+            "odd seq must be rejected when FLAG_SEQLOCK_ODD_EVEN is set"
+        );
+        assert!(capture_rgb_from_path_pread(&seq_path).is_none());
+
+        // Flip seq to even (4) -> capture succeeds.
+        write_u64_le(&mut odd_data, OFF_SLOTS_BASE, 4);
+        std::fs::write(&seq_path, &odd_data).unwrap();
+        evict_ring_cache_entry(&seq_path);
+        assert!(capture_rgb_from_path(&seq_path).is_some());
+        assert!(capture_rgb_from_path_pread(&seq_path).is_some());
+        evict_ring_cache_entry(&seq_path);
+        let _ = std::fs::remove_file(&seq_path);
+    }
+
+    #[test]
+    fn wait_still_fails_closed_when_producer_stuck_held_or_ring_unlinked() {
+        // Case A: OFF_HELD stuck at 1 must return settled: false (`simfb_shm_stalled`).
+        let held_path = unique_temp_path("wait-held", "ring");
+        let mut data = build_synthetic_ring(SyntheticRingSpec {
+            magic: MAGIC_LE,
+            version: 2,
+            nslots: 1,
+            slot_bytes: 4096,
+            latest: 0,
+            slot_idx: 0,
+            width: 4,
+            height: 4,
+            stride: 16,
+            seq: 2,
+        });
+        write_u64_le(&mut data, OFF_HELD, 1);
+        std::fs::write(&held_path, &data).unwrap();
+        let res = wait_still_from_path(&held_path, 1).expect("returns stalled result");
+        assert!(!res.settled, "stuck OFF_HELD must never settle true");
+        assert!(res.detail.contains("simfb_shm_stalled"));
+        evict_ring_cache_entry(&held_path);
+        let _ = std::fs::remove_file(&held_path);
+
+        // Case B: Backing ring unlinked mid-wait must return settled: false (`simfb_shm_stalled`).
+        let unlinked_path = unique_temp_path("wait-unlink", "ring");
+        let ok_data = build_synthetic_ring(SyntheticRingSpec {
+            magic: MAGIC_LE,
+            version: 1,
+            nslots: 1,
+            slot_bytes: 4096,
+            latest: 0,
+            slot_idx: 0,
+            width: 4,
+            height: 4,
+            stride: 16,
+            seq: 2,
+        });
+        std::fs::write(&unlinked_path, &ok_data).unwrap();
+        let unlink_target = unlinked_path.clone();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            let _ = std::fs::remove_file(&unlink_target);
+        });
+        let res = wait_still_from_path(&unlinked_path, 2).expect("returns stalled result");
+        remover.join().unwrap();
+        assert!(!res.settled, "unlinked ring must never settle true");
+        assert!(res.detail.contains("simfb_shm_stalled"));
+        evict_ring_cache_entry(&unlinked_path);
+    }
+
+    #[test]
+    fn safe_pread_env_never_mmaps_unsealed_ring_across_capture_wait_and_profile() {
+        static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _env_guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+
+        struct EnvRestore(Option<std::ffi::OsString>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => unsafe { std::env::set_var("IOSMUX_SIMFB_SAFE_PREAD", v) },
+                    None => unsafe { std::env::remove_var("IOSMUX_SIMFB_SAFE_PREAD") },
+                }
+            }
+        }
+
+        let prev = std::env::var_os("IOSMUX_SIMFB_SAFE_PREAD");
+        let _restore = EnvRestore(prev);
+        unsafe { std::env::set_var("IOSMUX_SIMFB_SAFE_PREAD", "1") };
+
+        let ring_path = unique_temp_path("safe-pread-no-mmap", "ring");
+        let data = build_synthetic_ring(SyntheticRingSpec {
+            magic: MAGIC_LE,
+            version: 2,
+            nslots: 2,
+            slot_bytes: 4096,
+            latest: 1,
+            slot_idx: 1,
+            width: 4,
+            height: 4,
+            stride: 16,
+            seq: 5,
+        });
+        std::fs::write(&ring_path, &data).unwrap();
+
+        // 1. capture_rgb_from_path must succeed using pure pread/pwrite without calling mmap(2).
+        let frame = capture_rgb_from_path(&ring_path).expect("safe-pread capture succeeds");
+        assert_eq!((frame.width, frame.height), (4, 4));
+        assert_eq!(&frame.rgb[..3], &[200, 40, 10]);
+
+        // Verify cache entry is pure Pread (never Mmap) and want_ns was bumped via pwrite(2).
+        {
+            let guard = ring_cache().lock().unwrap();
+            let entry = guard.get(&ring_path).expect("ring cached in pread mode");
+            assert!(
+                entry.map.is_pread(),
+                "IOSMUX_SIMFB_SAFE_PREAD=1 on unsealed fd must NEVER construct MmapGuard"
+            );
+        }
+        let updated = std::fs::read(&ring_path).unwrap();
+        let want_ns = u64::from_le_bytes(updated[OFF_WANT_NS..OFF_WANT_NS + 8].try_into().unwrap());
+        assert!(want_ns > 0, "bump_want_ns_pread must update OFF_WANT_NS");
+
+        #[cfg(target_os = "linux")]
+        {
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let fname = ring_path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                !maps.contains(fname),
+                "unsealed ring file {fname} must NOT appear in /proc/self/maps under safe-pread"
+            );
+        }
+
+        // 2. wait_still_from_path must settle cleanly via pure pread without mmap.
+        let settle = wait_still_from_path(&ring_path, 2).expect("wait_still succeeds in pread");
+        assert!(settle.settled, "quiet ring must settle under safe-pread");
+
+        // 3. profile_fps_from_path must run cleanly via pure pread without mmap.
+        let report = profile_fps_from_path(&ring_path, 0.2).expect("profile_fps succeeds in pread");
+        assert_eq!(report.source, "simfb_shm");
+
+        #[cfg(target_os = "linux")]
+        {
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let fname = ring_path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                !maps.contains(fname),
+                "ring file {fname} must remain unmapped after wait_still and profile_fps"
+            );
+        }
+
+        evict_ring_cache_entry(&ring_path);
+        let _ = std::fs::remove_file(&ring_path);
+    }
+
+    #[test]
+    fn multi_slot_ring_succeeds_when_latest_advances_to_another_slot_during_capture() {
+        let ring_path = unique_temp_path("multislot-advance", "ring");
+        let mut data = build_synthetic_ring(SyntheticRingSpec {
+            magic: MAGIC_LE,
+            version: 2,
+            nslots: 4,
+            slot_bytes: 4096,
+            latest: 0,
+            slot_idx: 0,
+            width: 4,
+            height: 3,
+            stride: 16,
+            seq: 10,
+        });
+        // Also populate slot 1 with a newer frame (seq = 11, different red channel = 77).
+        let slot1_hdr = OFF_SLOTS_BASE + SLOT_HDR_SIZE;
+        write_u64_le(&mut data, slot1_hdr, 11);
+        write_u64_le(&mut data, slot1_hdr + 8, 2_234_567_890);
+        write_u32_le(&mut data, slot1_hdr + 16, 4);
+        write_u32_le(&mut data, slot1_hdr + 20, 3);
+        write_u32_le(&mut data, slot1_hdr + 24, 16);
+        write_u32_le(&mut data, slot1_hdr + 28, 80);
+        let slot1_data = HEADER_SIZE + 4096;
+        for px in data[slot1_data..slot1_data + 3 * 16].as_chunks_mut::<4>().0 {
+            px[0] = 5;
+            px[1] = 6;
+            px[2] = 77;
+            px[3] = 0;
+        }
+        std::fs::write(&ring_path, &data).unwrap();
+
+        // Case 1 (mmap, 4-slot): OFF_LATEST advances 0 -> 1 mid-capture while slot 0 seq stays 10.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&ring_path)
+            .unwrap();
+        let map = MmapGuard::map(file, data.len(), true, false).unwrap();
+        let hdr = validate_header(map.base(), data.len()).unwrap();
+        assert_eq!(hdr.nslots, 4);
+
+        let mut mmap_attempts = 0usize;
+        let base_mut = map.base_mut();
+        let mmap_frame = snapshot_latest_slot_with_hook(map.base(), &hdr, || {
+            mmap_attempts += 1;
+            let latest_atomic = unsafe { &*(base_mut.add(OFF_LATEST).cast::<AtomicU64>()) };
+            latest_atomic.store(1, Ordering::Release);
+        })
+        .expect("4-slot mmap capture must succeed when OFF_LATEST advances to another slot");
+        assert_eq!(mmap_attempts, 1, "should succeed without spurious retry");
+        assert_eq!((mmap_frame.width, mmap_frame.height), (4, 3));
+        assert_eq!(&mmap_frame.rgb[..3], &[200, 40, 10]);
+
+        // Reset OFF_LATEST back to 0 for pread test.
+        unsafe { &*(base_mut.add(OFF_LATEST).cast::<AtomicU64>()) }.store(0, Ordering::Release);
+
+        // Case 2 (pread, 4-slot): OFF_LATEST advances 0 -> 1 mid-capture while slot 0 seq stays 10.
+        let mut pread_attempts = 0usize;
+        let pread_frame = snapshot_latest_slot_pread_with_hook(&map.file, &hdr, || {
+            pread_attempts += 1;
+            let _ = pwrite_u64(&map.file, OFF_LATEST, 1);
+        })
+        .expect("4-slot pread capture must succeed when OFF_LATEST advances to another slot");
+        assert_eq!(
+            pread_attempts, 1,
+            "pread should succeed without spurious retry"
+        );
+        assert_eq!((pread_frame.width, pread_frame.height), (4, 3));
+        assert_eq!(&pread_frame.rgb[..3], &[200, 40, 10]);
+
+        // Case 3 (4-slot torn write): if slot 0's OWN seq changes mid-capture, MUST reject.
+        unsafe { &*(base_mut.add(OFF_LATEST).cast::<AtomicU64>()) }.store(0, Ordering::Release);
+        let mut cur_seq = 10u64;
+        let torn = snapshot_latest_slot_with_hook(map.base(), &hdr, || {
+            cur_seq += 4;
+            let slot0_seq = unsafe { &*(base_mut.add(OFF_SLOTS_BASE).cast::<AtomicU64>()) };
+            slot0_seq.store(cur_seq, Ordering::Release);
+        });
+        assert!(
+            torn.is_none(),
+            "changed slot seq must still reject torn frame"
+        );
+        drop(map);
+        let _ = std::fs::remove_file(&ring_path);
+
+        // Case 4 (1-slot): OFF_LATEST changing mid-capture MUST still reject in both mmap & pread.
+        let single_path = unique_temp_path("singleslot-latest-change", "ring");
+        let single_data = build_synthetic_ring(SyntheticRingSpec {
+            magic: MAGIC_LE,
+            version: 2,
+            nslots: 1,
+            slot_bytes: 4096,
+            latest: 0,
+            slot_idx: 0,
+            width: 2,
+            height: 2,
+            stride: 8,
+            seq: 2,
+        });
+        std::fs::write(&single_path, &single_data).unwrap();
+        let sf = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&single_path)
+            .unwrap();
+        let smap = MmapGuard::map(sf, single_data.len(), true, false).unwrap();
+        let shdr = validate_header(smap.base(), single_data.len()).unwrap();
+        assert_eq!(shdr.nslots, 1);
+
+        let sbase_mut = smap.base_mut();
+        let mut next_latest = 1u64;
+        let single_mmap = snapshot_latest_slot_with_hook(smap.base(), &shdr, || {
+            let latest_atomic = unsafe { &*(sbase_mut.add(OFF_LATEST).cast::<AtomicU64>()) };
+            latest_atomic.store(next_latest, Ordering::Release);
+            next_latest += 1;
+        });
+        assert!(
+            single_mmap.is_none(),
+            "1-slot mmap capture must reject when OFF_LATEST changes mid-capture"
+        );
+
+        let single_pread = snapshot_latest_slot_pread_with_hook(&smap.file, &shdr, || {
+            let _ = pwrite_u64(&smap.file, OFF_LATEST, next_latest);
+            next_latest += 1;
+        });
+        assert!(
+            single_pread.is_none(),
+            "1-slot pread capture must reject when OFF_LATEST changes mid-capture"
+        );
+
+        drop(smap);
+        let _ = std::fs::remove_file(&single_path);
     }
 }

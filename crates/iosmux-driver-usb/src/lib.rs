@@ -1551,15 +1551,7 @@ impl IosDriver for UsbDriver {
                     );
                     match self.run_cli_raw(&wait_args).await {
                         Ok(out) => {
-                            let changed = serde_json::from_str::<Value>(out.trim())
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("matched")
-                                        .or_else(|| v.get("changed"))
-                                        .or_else(|| v.get("screen_changed"))
-                                        .and_then(Value::as_bool)
-                                })
-                                .unwrap_or(false);
+                            let changed = parse_wait_screen_changed_json(&out, &self.cfg.id)?;
                             if changed {
                                 moved = true;
                                 stable_count = 0;
@@ -1574,13 +1566,11 @@ impl IosDriver for UsbDriver {
                             }
                         }
                         Err(err) => {
-                            let msg = err.to_string().to_ascii_lowercase();
-                            if matches!(err, IosmuxError::Timeout { .. })
-                                || msg.contains("timeout")
-                                || msg.contains("timed out")
-                                || msg.contains("no change")
-                                || msg.contains("did not change")
-                            {
+                            // Never convert transport/timeout errors into `settled: true`,
+                            // which would falsely call `ResilientDriver::record_success()` and
+                            // reset the circuit breaker. Only treat an explicit domain non-change
+                            // CLI response as quiet.
+                            if is_explicit_no_change_domain_error(&err) {
                                 return Ok(SettleResult {
                                     moved,
                                     settled: true,
@@ -1617,7 +1607,6 @@ impl IosDriver for UsbDriver {
         let doctor_res = self
             .run_cli_ro(&["doctor", "--device", "--reset-stream"])
             .await;
-        let elapsed_ms = started.elapsed().as_millis() as u64;
 
         let (recovered, method, detail) = match (resume_res, doctor_res) {
             (Ok(_), Ok(_)) => (
@@ -1625,22 +1614,51 @@ impl IosDriver for UsbDriver {
                 "resume+doctor_reset_stream".to_string(),
                 "cleared manual stop/locks via `resume` and reset CoreDevice stream via `doctor --device --reset-stream`".to_string(),
             ),
-            (Err(e), Ok(_)) => (
-                true,
-                "doctor_reset_stream".to_string(),
-                format!("stream reset succeeded (`resume` note: {e})"),
-            ),
-            (Ok(_), Err(e)) => (
-                true,
-                "resume".to_string(),
-                format!("control resumed (`doctor --device --reset-stream` failed: {e})"),
-            ),
+            (Err(e), Ok(_)) => {
+                // Partial recovery: verify the device actually responds before reporting `recovered: true`.
+                match self.verify_post_recovery_probe().await {
+                    Ok(probe) => (
+                        true,
+                        "doctor_reset_stream".to_string(),
+                        format!(
+                            "stream reset succeeded and post-recovery {probe} probe passed (`resume` note: {e})"
+                        ),
+                    ),
+                    Err(probe_err) => (
+                        false,
+                        "doctor_reset_stream".to_string(),
+                        format!(
+                            "stream reset succeeded but post-recovery probe failed ({probe_err}); `resume` also failed: {e}"
+                        ),
+                    ),
+                }
+            }
+            (Ok(_), Err(e)) => {
+                // Partial recovery: `resume` alone does not prove the USB/stream channel recovered.
+                match self.verify_post_recovery_probe().await {
+                    Ok(probe) => (
+                        true,
+                        "resume".to_string(),
+                        format!(
+                            "control resumed and post-recovery {probe} probe passed (`doctor --device --reset-stream` failed: {e})"
+                        ),
+                    ),
+                    Err(probe_err) => (
+                        false,
+                        "resume".to_string(),
+                        format!(
+                            "control resumed but post-recovery probe failed ({probe_err}); `doctor --device --reset-stream` failed: {e}"
+                        ),
+                    ),
+                }
+            }
             (Err(e1), Err(e2)) => (
                 false,
                 "resume+doctor_reset_stream".to_string(),
                 format!("resume failed: {e1}; doctor --reset-stream failed: {e2}"),
             ),
         };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
 
         Ok(RecoverResult {
             recovered,
@@ -1914,6 +1932,22 @@ impl IosDriver for UsbDriver {
     }
 
     async fn set_condition(&self, cond: iosmux_core::DeviceCondition) -> Result<()> {
+        // Upstream `pymobiledevice3 developer dvt condition set <profile>` only holds a DVT
+        // ConditionInducer profile active while its process stays alive waiting on stdin; running
+        // it as a one-shot `cmd.output()` either hangs until timeout (killing & clearing the
+        // condition) or exits immediately on EOF (tearing down the condition and reporting false
+        // success). Fail closed with an explicit `Unsupported` error for non-Reset profiles while
+        // keeping one-shot `clear` functional for `DeviceCondition::Reset`.
+        if !matches!(cond, iosmux_core::DeviceCondition::Reset) {
+            let profile = map_condition_to_dvt_profile(cond);
+            return Err(IosmuxError::Unsupported {
+                driver: self.id().into(),
+                op: format!(
+                    "set_condition({}) — one-shot `pymobiledevice3 developer dvt condition set {profile}` tears down the DVT ConditionInducer profile as soon as the process exits (requires a persistent DVT session); use `reset` to clear an active condition",
+                    cond.as_str()
+                ),
+            });
+        }
         let mut args = vec!["developer", "dvt", "condition"];
         let udid_owned = self.cfg.udid.clone();
         if let Some(ref u) = udid_owned
@@ -1921,15 +1955,12 @@ impl IosDriver for UsbDriver {
         {
             args.extend(["--udid", u.as_str()]);
         }
-        if matches!(cond, iosmux_core::DeviceCondition::Reset) {
-            args.push("clear");
-        } else {
-            let profile = map_condition_to_dvt_profile(cond);
-            args.extend(["set", profile]);
-        }
+        args.push("clear");
         let timeout = Duration::from_secs(self.cfg.timeout_secs.max(15));
         let mut cmd = tokio::process::Command::new("pymobiledevice3");
-        cmd.args(&args).kill_on_drop(true);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
         let out = tokio::time::timeout(timeout, cmd.output())
             .await
             .map_err(|_| IosmuxError::Timeout {
@@ -2092,6 +2123,74 @@ impl UsbDriver {
             })
         }
     }
+
+    async fn verify_post_recovery_probe(&self) -> Result<&'static str> {
+        if self.snapshot_ax().await.is_ok() {
+            return Ok("snapshot_ax");
+        }
+        let raw = self.run_cli_ro(&["status"]).await?;
+        let val = serde_json::from_str::<Value>(raw.trim()).map_err(|e| IosmuxError::Parse {
+            context: format!("{}:recover:status", self.cfg.id),
+            detail: e.to_string(),
+        })?;
+        let ok_flag = val.get("ok").and_then(Value::as_bool);
+        let connected_flag = val.get("connected").and_then(Value::as_bool);
+        if ok_flag == Some(false) || connected_flag == Some(false) {
+            return Err(IosmuxError::CommandFailed {
+                cmd: format!("{}:recover:status", self.cfg.id),
+                stderr: format!(
+                    "post-recovery status reported unhealthy device: {}",
+                    raw.trim()
+                ),
+            });
+        }
+        if ok_flag == Some(true) || connected_flag == Some(true) {
+            return Ok("status");
+        }
+        Err(IosmuxError::CommandFailed {
+            cmd: format!("{}:recover:status", self.cfg.id),
+            stderr: format!(
+                "post-recovery status lacked explicit `ok`/`connected` boolean: {}",
+                raw.trim()
+            ),
+        })
+    }
+}
+
+fn parse_wait_screen_changed_json(raw: &str, device_id: &str) -> Result<bool> {
+    let trimmed = raw.trim();
+    let val = serde_json::from_str::<Value>(trimmed).map_err(|e| IosmuxError::CommandFailed {
+        cmd: format!("{device_id}:wait_still"),
+        stderr: format!(
+            "malformed JSON from `agent-iphone wait --screen-changed`: {e} (output: {trimmed})"
+        ),
+    })?;
+    val.get("matched")
+        .or_else(|| val.get("changed"))
+        .or_else(|| val.get("screen_changed"))
+        .and_then(Value::as_bool)
+        .ok_or_else(|| IosmuxError::CommandFailed {
+            cmd: format!("{device_id}:wait_still"),
+            stderr: format!(
+                "missing explicit boolean `matched`/`changed`/`screen_changed` field in `agent-iphone wait` JSON: {trimmed}"
+            ),
+        })
+}
+
+fn is_explicit_no_change_domain_error(err: &IosmuxError) -> bool {
+    let IosmuxError::CommandFailed { stderr, .. } = err else {
+        return false;
+    };
+    let lower = stderr.to_ascii_lowercase();
+    let mentions_no_change = lower.contains("no change") || lower.contains("did not change");
+    let mentions_transport_or_timeout = lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("disconnect")
+        || lower.contains("unreachable")
+        || lower.contains("refused")
+        || lower.contains("broken pipe")
+        || lower.contains("not connected");
+    mentions_no_change && !mentions_transport_or_timeout
 }
 
 #[cfg(test)]
@@ -3610,5 +3709,177 @@ echo '{"ok":true}'
         assert!(!verified_after);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_still_fails_closed_on_malformed_json_and_timeout_instead_of_false_settle() {
+        // 1. AX fails + wait --screen-changed prints malformed/empty JSON `{}` -> MUST return Err!
+        let (dir_bad, script_bad) = write_mock_script(
+            "wait-still-bad-json",
+            r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "ax" ]; then
+    echo "ax unavailable" >&2
+    exit 1
+  fi
+done
+echo '{}'
+"#,
+        );
+        let cfg_bad: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-wait-bad",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "agent_iphone_cmd": script_bad.to_string_lossy()
+        }))
+        .unwrap();
+        let drv_bad = UsbDriver::new(cfg_bad);
+        let err_bad = drv_bad
+            .wait_still(2)
+            .await
+            .expect_err("missing boolean field in wait JSON must fail closed");
+        assert!(matches!(err_bad, IosmuxError::CommandFailed { .. }));
+        let _ = std::fs::remove_dir_all(&dir_bad);
+
+        // 2. AX fails + wait --screen-changed fails with "timed out" -> MUST return Err!
+        let (dir_to, script_to) = write_mock_script(
+            "wait-still-timeout",
+            r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "ax" ]; then
+    echo "ax unavailable" >&2
+    exit 1
+  fi
+done
+echo "transport timed out waiting for device" >&2
+exit 1
+"#,
+        );
+        let cfg_to: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-wait-timeout",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "agent_iphone_cmd": script_to.to_string_lossy()
+        }))
+        .unwrap();
+        let drv_to = UsbDriver::new(cfg_to);
+        let err_to = drv_to
+            .wait_still(2)
+            .await
+            .expect_err("timeout error must propagate instead of settling true");
+        assert!(matches!(err_to, IosmuxError::CommandFailed { .. }));
+        let _ = std::fs::remove_dir_all(&dir_to);
+
+        // 3. Explicit boolean `{"matched": false}` cleanly settles true.
+        let (dir_ok, script_ok) = write_mock_script(
+            "wait-still-explicit-false",
+            r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "ax" ]; then
+    echo "ax unavailable" >&2
+    exit 1
+  fi
+done
+echo '{"matched":false}'
+"#,
+        );
+        let cfg_ok: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-wait-ok",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "agent_iphone_cmd": script_ok.to_string_lossy()
+        }))
+        .unwrap();
+        let drv_ok = UsbDriver::new(cfg_ok);
+        let settled = drv_ok
+            .wait_still(2)
+            .await
+            .expect("explicit matched=false settles cleanly");
+        assert!(settled.settled);
+        let _ = std::fs::remove_dir_all(&dir_ok);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_requires_post_recovery_probe_on_partial_step_failure() {
+        // `resume` succeeds, `doctor` fails, AND `ax`/`status` probe fails -> recovered MUST be false!
+        let (dir_fail, script_fail) = write_mock_script(
+            "recover-partial-unhealthy",
+            r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "resume" ]; then
+    echo '{"ok":true}'
+    exit 0
+  fi
+done
+echo "device unreachable" >&2
+exit 1
+"#,
+        );
+        let cfg_fail: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-rec-fail",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "agent_iphone_cmd": script_fail.to_string_lossy()
+        }))
+        .unwrap();
+        let drv_fail = UsbDriver::new(cfg_fail);
+        let res_fail = drv_fail.recover().await.expect("recover returns report");
+        assert!(
+            !res_fail.recovered,
+            "partial recovery with failing health probe must report recovered=false"
+        );
+        let _ = std::fs::remove_dir_all(&dir_fail);
+
+        // `resume` succeeds, `doctor` fails, BUT `status` probe confirms healthy -> recovered=true.
+        let (dir_ok, script_ok) = write_mock_script(
+            "recover-partial-healthy",
+            r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "resume" ]; then
+    echo '{"ok":true}'
+    exit 0
+  fi
+  if [ "$arg" = "status" ]; then
+    echo '{"ok":true,"connected":true}'
+    exit 0
+  fi
+done
+echo "doctor failed" >&2
+exit 1
+"#,
+        );
+        let cfg_ok: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-rec-ok",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "agent_iphone_cmd": script_ok.to_string_lossy()
+        }))
+        .unwrap();
+        let drv_ok = UsbDriver::new(cfg_ok);
+        let res_ok = drv_ok.recover().await.expect("recover returns report");
+        assert!(
+            res_ok.recovered,
+            "partial recovery verified by live status probe should report recovered=true"
+        );
+        let _ = std::fs::remove_dir_all(&dir_ok);
+    }
+
+    #[tokio::test]
+    async fn set_condition_non_reset_returns_explicit_unsupported_instead_of_false_success() {
+        let cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-cond",
+            "driver": "usb",
+            "kind": "physical_iphone"
+        }))
+        .unwrap();
+        let drv = UsbDriver::new(cfg);
+        let err = drv
+            .set_condition(iosmux_core::DeviceCondition::NetworkLoss100)
+            .await
+            .expect_err("non-reset one-shot DVT condition must fail closed as Unsupported");
+        assert!(matches!(err, IosmuxError::Unsupported { .. }));
+        assert!(err.to_string().contains("persistent DVT session"));
     }
 }

@@ -525,7 +525,13 @@ pub(crate) fn build_privacy_cmd(
         action.as_str(),
         shell_escape(svc),
     );
-    if let Some(bid) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_bid) = bundle_id {
+        let bid = raw_bid.trim();
+        if bid.is_empty() {
+            return Err(IosmuxError::Config(
+                "privacy bundle_id must not be empty or whitespace-only (pass None explicitly for simulator-wide reset)".into(),
+            ));
+        }
         cmd.push(' ');
         cmd.push_str(&shell_escape(bid));
     }
@@ -1317,6 +1323,20 @@ mod tests {
             build_privacy_cmd("UDID-1", PrivacyAction::Grant, "  ", Some("com.acme.App")),
             Err(IosmuxError::Config(_))
         ));
+        assert!(
+            matches!(
+                build_privacy_cmd("UDID-1", PrivacyAction::Reset, "all", Some("   ")),
+                Err(IosmuxError::Config(_))
+            ),
+            "whitespace-only bundle_id must be rejected instead of wiping simulator-wide TCC"
+        );
+        assert!(
+            matches!(
+                build_privacy_cmd("UDID-1", PrivacyAction::Reset, "all", Some("")),
+                Err(IosmuxError::Config(_))
+            ),
+            "empty Some(\"\") bundle_id must be rejected instead of wiping simulator-wide TCC"
+        );
     }
 
     #[test]

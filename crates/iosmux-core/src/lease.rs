@@ -163,9 +163,41 @@ struct QueueTicket {
     proc_start_ticks: Option<u64>,
     enqueued_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
+    /// Conservative wildcard blocker for fresh unparseable/settling ticket files inside the
+    /// corruption grace window so younger waiters cannot cut in line while a ticket is settling.
+    #[serde(skip)]
+    blocks_all_devices: bool,
 }
 
 impl QueueTicket {
+    fn settling_placeholder(ticket_id: String, now: DateTime<Utc>) -> Self {
+        Self {
+            ticket_id,
+            owner: "<settling-ticket>".to_string(),
+            candidate_device_ids: Vec::new(),
+            pid: 0,
+            host: String::new(),
+            proc_start_ticks: None,
+            enqueued_at: now,
+            expires_at: now + Duration::seconds(2),
+            blocks_all_devices: true,
+        }
+    }
+
+    fn blocks_owner_on_device(&self, owner: &str, device_id: &str) -> bool {
+        self.blocks_all_devices
+            || (self.owner != owner && self.candidate_device_ids.iter().any(|d| d == device_id))
+    }
+
+    fn blocks_owner_on_any(&self, owner: &str, device_ids: &[String]) -> bool {
+        self.blocks_all_devices
+            || (self.owner != owner
+                && self
+                    .candidate_device_ids
+                    .iter()
+                    .any(|d| device_ids.contains(d)))
+    }
+
     fn is_stale(&self, now: DateTime<Utc>) -> bool {
         if self.expires_at <= now {
             return true;
@@ -545,7 +577,7 @@ impl LeaseManager {
         let waiters: Vec<&QueueTicket> = live_tickets
             .iter()
             .map(|(_, t)| t)
-            .filter(|t| t.owner != owner && t.candidate_device_ids.iter().any(|d| d == device_id))
+            .filter(|t| t.blocks_owner_on_device(owner, device_id))
             .collect();
         if !waiters.is_empty() {
             return Err(IosmuxError::PhaseViolation {
@@ -561,25 +593,44 @@ impl LeaseManager {
     }
 
     /// Scan `lease-queue/*.json` in strict chronological FIFO filename order, reaping stale
-    /// (dead-PID, expired, or corrupt) tickets while optionally preserving `preserve_filename`.
+    /// (dead-PID, expired, or aged corrupt) tickets and orphaned `.tmp` staging files while
+    /// preserving `preserve_filename`. Non-`NotFound` I/O errors (such as `EMFILE` / `ENFILE` /
+    /// `PermissionDenied`) are propagated WITHOUT deleting live waiter tickets.
     fn scan_and_prune_queue_unlocked(
         &self,
         now: DateTime<Utc>,
         preserve_filename: Option<&str>,
     ) -> Result<(Vec<(String, QueueTicket)>, u128)> {
+        const ORPHAN_TMP_MAX_AGE_SECS: i64 = 60;
+        const CORRUPT_TICKET_GRACE_SECS: i64 = 2;
+
         let qdir = self.queue_dir();
         if !qdir.exists() {
             return Ok((Vec::new(), 0));
         }
         let mut filenames: Vec<String> = Vec::new();
         for entry in std::fs::read_dir(&qdir)? {
-            let Ok(entry) = entry else { continue };
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
             };
             if name_str.ends_with(".json") {
                 filenames.push(name_str.to_string());
+            } else if name_str.ends_with(".tmp")
+                && let Ok(meta) = entry.metadata()
+                && let Ok(mtime) = meta.modified()
+            {
+                let mtime_utc: DateTime<Utc> = mtime.into();
+                if now.signed_duration_since(mtime_utc)
+                    >= Duration::seconds(ORPHAN_TMP_MAX_AGE_SECS)
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
             }
         }
         filenames.sort();
@@ -594,15 +645,40 @@ impl LeaseManager {
             }
             let path = qdir.join(&fname);
             let is_self = preserve_filename == Some(fname.as_str());
-            let parsed = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<QueueTicket>(&raw).ok());
-            match parsed {
-                Some(ticket) if is_self || !ticket.is_stale(now) => {
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                // Propagate transient/system errors (EMFILE, ENFILE, PermissionDenied, etc.)
+                // WITHOUT unlinking live waiter tickets!
+                Err(e) => return Err(e.into()),
+            };
+            match serde_json::from_str::<QueueTicket>(&raw) {
+                Ok(ticket) if is_self || !ticket.is_stale(now) => {
                     live.push((fname, ticket));
                 }
-                _ => {
+                Ok(_) => {
                     let _ = std::fs::remove_file(&path);
+                }
+                Err(_) if is_self => {}
+                Err(_) => {
+                    // Only unlink corrupt JSON after a brief grace window so non-atomic staging
+                    // cannot be prematurely removed.
+                    let is_past_grace = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .map(|mtime| {
+                            let mtime_utc: DateTime<Utc> = mtime.into();
+                            now.signed_duration_since(mtime_utc)
+                                >= Duration::seconds(CORRUPT_TICKET_GRACE_SECS)
+                        })
+                        .unwrap_or(false);
+                    if is_past_grace {
+                        let _ = std::fs::remove_file(&path);
+                    } else {
+                        // Fail closed while inside the grace window: insert a conservative
+                        // blocking placeholder covering all devices so younger waiters cannot
+                        // jump ahead of a still-settling earlier ticket.
+                        live.push((fname.clone(), QueueTicket::settling_placeholder(fname, now)));
+                    }
                 }
             }
         }
@@ -918,9 +994,9 @@ impl LeaseManager {
                 if store.leases.iter().any(|l| l.device_id == cand.id) {
                     continue;
                 }
-                let claimed_by_waiter = live_tickets.iter().any(|(_, t)| {
-                    t.owner != owner && t.candidate_device_ids.iter().any(|d| d == &cand.id)
-                });
+                let claimed_by_waiter = live_tickets
+                    .iter()
+                    .any(|(_, t)| t.blocks_owner_on_device(owner, &cand.id));
                 if claimed_by_waiter {
                     skipped_for_queue += 1;
                     continue;
@@ -934,12 +1010,7 @@ impl LeaseManager {
                 let cand_ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
                 let ahead = live_tickets
                     .iter()
-                    .filter(|(_, t)| {
-                        t.owner != owner
-                            && t.candidate_device_ids
-                                .iter()
-                                .any(|d| cand_ids.contains(d))
-                    })
+                    .filter(|(_, t)| t.blocks_owner_on_any(owner, &cand_ids))
                     .count();
                 format!(
                     "all {} matching device(s) are currently leased or reserved by FIFO waiters: {}",
@@ -1373,7 +1444,7 @@ impl LeaseManager {
                 }
                 let claimed_by_earlier_waiter = live_tickets
                     .iter()
-                    .any(|(_, t)| t.owner != owner && t.candidate_device_ids.contains(dev_id));
+                    .any(|(_, t)| t.blocks_owner_on_device(owner, dev_id));
                 if !claimed_by_earlier_waiter {
                     let lease =
                         Self::build_new_lease(store, dev_id, owner, ttl, purpose, lease_pid, now);
@@ -1385,12 +1456,7 @@ impl LeaseManager {
 
             let ahead = live_tickets
                 .iter()
-                .filter(|(_, t)| {
-                    t.owner != owner
-                        && t.candidate_device_ids
-                            .iter()
-                            .any(|d| candidates.contains(d))
-                })
+                .filter(|(_, t)| t.blocks_owner_on_any(owner, candidates))
                 .count();
 
             if wait_secs == 0 {
@@ -1424,6 +1490,7 @@ impl LeaseManager {
                 proc_start_ticks: crate::sessions::read_local_process_start_ticks(waiter_pid),
                 enqueued_at: now,
                 expires_at: now + Duration::seconds(wait_secs.max(1) as i64),
+                blocks_all_devices: false,
             };
             std::fs::write(&tmp_path, serde_json::to_string(&ticket)?)?;
             std::fs::rename(&tmp_path, &ticket_path)?;
@@ -1471,9 +1538,7 @@ impl LeaseManager {
                     continue;
                 }
                 let blocked_by_earlier_waiter = live_tickets.iter().any(|(fname, t)| {
-                    fname.as_str() < ticket_filename
-                        && t.owner != owner
-                        && t.candidate_device_ids.contains(dev_id)
+                    fname.as_str() < ticket_filename && t.blocks_owner_on_device(owner, dev_id)
                 });
                 if !blocked_by_earlier_waiter {
                     let lease =
@@ -1488,11 +1553,7 @@ impl LeaseManager {
             let ahead = live_tickets
                 .iter()
                 .filter(|(fname, t)| {
-                    fname.as_str() < ticket_filename
-                        && t.owner != owner
-                        && t.candidate_device_ids
-                            .iter()
-                            .any(|d| candidates.contains(d))
+                    fname.as_str() < ticket_filename && t.blocks_owner_on_any(owner, candidates)
                 })
                 .count();
             Ok(ClaimPollOutcome::Pending(Self::format_busy_summary(
@@ -2014,6 +2075,7 @@ mod tests {
             proc_start_ticks: None,
             enqueued_at: now - Duration::seconds(10),
             expires_at: now + Duration::seconds(600),
+            blocks_all_devices: false,
         };
         std::fs::write(
             qdir.join(&dead_ticket.ticket_id),
@@ -2030,6 +2092,7 @@ mod tests {
             proc_start_ticks: crate::sessions::read_local_process_start_ticks(std::process::id()),
             enqueued_at: now - Duration::seconds(60),
             expires_at: now - Duration::seconds(5),
+            blocks_all_devices: false,
         };
         std::fs::write(
             qdir.join(&expired_ticket.ticket_id),
@@ -2324,6 +2387,7 @@ mod tests {
             proc_start_ticks: crate::sessions::read_local_process_start_ticks(std::process::id()),
             enqueued_at: now - Duration::seconds(1),
             expires_at: now + Duration::seconds(300),
+            blocks_all_devices: false,
         };
         std::fs::write(
             qdir.join(&ticket.ticket_id),
@@ -2438,6 +2502,190 @@ mod tests {
         let (dir, mgr) = temp_mgr("hb-no-rt");
         let guard = LeaseHeartbeatGuard::start(mgr, "sim-no-rt".into(), "owner".into(), 1, 30, 10);
         assert!(guard.is_stopped());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_fifo_ticket_propagates_io_error_without_unlinking_live_waiter() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, mgr) = temp_mgr("fifo-emfile-protect");
+        let qdir = mgr.queue_dir();
+        std::fs::create_dir_all(&qdir).unwrap();
+        let now = Utc::now();
+
+        let waiter_a_fname = "00000000000000000010-0000000001-0000000001.json";
+        let waiter_a_path = qdir.join(waiter_a_fname);
+        let live_ticket = QueueTicket {
+            ticket_id: waiter_a_fname.into(),
+            owner: "waiter-a".into(),
+            candidate_device_ids: vec!["sim-1".into()],
+            pid: std::process::id(),
+            host: crate::sessions::local_hostname(),
+            proc_start_ticks: crate::sessions::read_local_process_start_ticks(std::process::id()),
+            enqueued_at: now,
+            expires_at: now + Duration::seconds(300),
+            blocks_all_devices: false,
+        };
+        std::fs::write(&waiter_a_path, serde_json::to_string(&live_ticket).unwrap()).unwrap();
+
+        // Simulate a non-NotFound read error on Waiter A's live ticket:
+        // - Non-root: chmod 000 triggers EACCES on read_to_string while directory remains writable
+        //   (so the old buggy `remove_file` WOULD have silently deleted Waiter A's ticket!).
+        // - Root fallback: also verify a non-NotFound EISDIR entry fails closed without unlinking.
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if !is_root {
+            std::fs::set_permissions(&waiter_a_path, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+
+            let err = mgr
+                .acquire("sim-1", "waiter-b", 60, None)
+                .expect_err("unreadable FIFO ticket must propagate I/O error");
+            assert!(
+                matches!(err, IosmuxError::Io(_)),
+                "expected IosmuxError::Io, got {err:?}"
+            );
+            assert!(
+                waiter_a_path.exists(),
+                "Waiter A's live ticket must NOT be deleted on non-NotFound read error"
+            );
+            assert!(
+                mgr.list().unwrap().is_empty(),
+                "Waiter B must NOT steal the lease while Waiter A's ticket failed to read"
+            );
+
+            // Restore readability -> Waiter A's ticket is intact and still blocks Waiter B.
+            std::fs::set_permissions(&waiter_a_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            let blocked = mgr
+                .acquire("sim-1", "waiter-b", 60, None)
+                .expect_err("Waiter A ahead in FIFO queue must still block Waiter B");
+            assert!(matches!(blocked, IosmuxError::PhaseViolation { .. }));
+        } else {
+            let dir_ticket = qdir.join("00000000000000000005-0000000001-0000000001.json");
+            std::fs::create_dir(&dir_ticket).unwrap();
+            let err = mgr
+                .scan_and_prune_queue_unlocked(now, None)
+                .expect_err("EISDIR must propagate I/O error");
+            assert!(matches!(err, IosmuxError::Io(_)));
+            assert!(dir_ticket.exists());
+            let _ = std::fs::remove_dir(&dir_ticket);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fifo_queue_sweeps_stale_tmp_files_and_preserves_fresh_staging_files() {
+        let (dir, mgr) = temp_mgr("fifo-tmp-sweep");
+        let qdir = mgr.queue_dir();
+        std::fs::create_dir_all(&qdir).unwrap();
+        let now = Utc::now();
+
+        let orphan_tmp = qdir.join(".00000000000000000001-0000000001-0000000001.json.tmp");
+        std::fs::write(&orphan_tmp, r#"{"partial":true"#).unwrap();
+
+        // Immediately at `now`, the fresh `.tmp` staging file must be preserved.
+        mgr.scan_and_prune_queue_unlocked(now, None).unwrap();
+        assert!(
+            orphan_tmp.exists(),
+            "fresh .tmp staging file must not be removed before 60s"
+        );
+
+        // Once older than 60s, the orphaned `.tmp` file must be swept automatically.
+        mgr.scan_and_prune_queue_unlocked(now + Duration::seconds(90), None)
+            .unwrap();
+        assert!(
+            !orphan_tmp.exists(),
+            "stale orphaned .tmp file (>60s) must be pruned"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fresh_unparseable_fifo_ticket_blocks_newer_waiter_until_grace_expires() {
+        let (dir, mgr) = temp_mgr("fifo-settling-block");
+        let qdir = mgr.queue_dir();
+        std::fs::create_dir_all(&qdir).unwrap();
+
+        // Plant a fresh partial/unparseable earlier ticket (inside the 2s grace window).
+        let settling_fname = "00000000000000000001-0000000001-0000000001.json";
+        let settling_path = qdir.join(settling_fname);
+        std::fs::write(&settling_path, r#"{"ticket_id":"partial-write"#).unwrap();
+
+        // 1. Non-waiting acquire / auto-lease / acquire_matching MUST NOT cut ahead.
+        let err_acq = mgr
+            .acquire("sim-q", "newer-waiter", 60, None)
+            .expect_err("fresh unparseable earlier ticket must block acquire");
+        assert!(matches!(err_acq, IosmuxError::PhaseViolation { .. }));
+        assert!(
+            settling_path.exists(),
+            "fresh unparseable ticket must not be prematurely unlinked inside grace window"
+        );
+
+        let err_auto = mgr
+            .ensure_auto_lease("sim-q", "newer-waiter", 60, None)
+            .expect_err("fresh unparseable earlier ticket must block ensure_auto_lease");
+        assert!(matches!(err_auto, IosmuxError::PhaseViolation { .. }));
+
+        let devices: Vec<DeviceConfig> = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "sim-q",
+                "driver": "sim",
+                "kind": "iphone_sim",
+                "udid": "UDID-Q",
+                "enabled": true
+            }))
+            .unwrap(),
+        ];
+        let err_match = mgr
+            .acquire_matching(&devices, None, None, "newer-waiter", 60, None)
+            .expect_err("fresh unparseable earlier ticket must block acquire_matching");
+        assert!(matches!(err_match, IosmuxError::PhaseViolation { .. }));
+
+        // 2. Waiting acquire with wait_secs=0 and queued poll with a later filename MUST stay blocked.
+        let err_wait0 = mgr
+            .acquire_wait("sim-q", "newer-waiter", 60, None, 0)
+            .await
+            .expect_err("fresh unparseable earlier ticket must block acquire_wait(0)");
+        assert!(matches!(err_wait0, IosmuxError::PhaseViolation { .. }));
+
+        let later_fname = "00000000000000000002-0000000002-0000000002.json";
+        let later_outcome = mgr
+            .try_claim_queued_ticket(
+                &["sim-q".into()],
+                "newer-waiter",
+                60,
+                None,
+                later_fname,
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(later_outcome, ClaimPollOutcome::Pending(_)),
+            "later queued waiter must remain Pending while earlier ticket is settling"
+        );
+
+        // 3. Once the corrupt ticket ages past the 2s grace window, it is pruned and acquire succeeds.
+        let stale_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        OpenOptions::new()
+            .write(true)
+            .open(&settling_path)
+            .unwrap()
+            .set_modified(stale_mtime)
+            .unwrap();
+
+        let acquired = mgr
+            .acquire("sim-q", "newer-waiter", 60, None)
+            .expect("aged corrupt ticket must be reaped after grace window");
+        assert_eq!(acquired.owner, "newer-waiter");
+        assert!(
+            !settling_path.exists(),
+            "aged corrupt ticket should be unlinked once past grace window"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

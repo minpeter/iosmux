@@ -197,6 +197,7 @@ pub use x86sim_version::{
     should_disable_shared_jitcache_autosave,
 };
 pub use xctest::{
-    XctestShardReport, XctestShardSpec, build_xctest_command, parse_xctest_counts,
-    plan_xctest_shards,
+    TestRunSummary, XctestShardReport, XctestShardSpec, build_xcresulttool_summary_command,
+    build_xctest_command, parse_test_run_summary, parse_xcresulttool_summary_json,
+    parse_xctest_counts, plan_xctest_shards, wrap_xctest_with_cleanup_trap,
 };

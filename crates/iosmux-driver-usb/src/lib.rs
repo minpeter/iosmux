@@ -63,9 +63,14 @@ struct CachedDaemonSocket {
 /// (Rust `idevice` / `usbmuxd` / iOS 27+ zero-WDA `com.apple.coredevice.displayservice`).
 pub struct UsbDriver {
     cfg: DeviceConfig,
-    /// Active `(owner, session_key)` pair synchronized with `agent-iphone` `control_lock`
-    /// when `bridge_control_lock = true`.
-    active_lock: std::sync::RwLock<Option<(String, String)>>,
+    /// Active `(owner, session_key, generation)` tuple synchronized with `agent-iphone`
+    /// `control_lock` when `bridge_control_lock = true`.
+    active_lock: std::sync::RwLock<Option<(String, String, u64)>>,
+    /// Async mutex serializing `control_lock` acquire / renew / release / park transitions
+    /// so concurrent lifecycle calls cannot interleave or clobber a newer lease.
+    lock_transition_mu: tokio::sync::Mutex<()>,
+    /// Monotonic generation counter for `active_lock` transitions.
+    lock_generation: std::sync::atomic::AtomicU64,
     /// Per-driver 5s TTL cache for discovered `agent-iphone` daemon Unix socket path
     /// (populated off-thread via `spawn_blocking` to keep Tokio worker threads non-blocking).
     socket_cache: std::sync::Mutex<Option<CachedDaemonSocket>>,
@@ -76,6 +81,8 @@ impl UsbDriver {
         Self {
             cfg,
             active_lock: std::sync::RwLock::new(None),
+            lock_transition_mu: tokio::sync::Mutex::new(()),
+            lock_generation: std::sync::atomic::AtomicU64::new(0),
             socket_cache: std::sync::Mutex::new(None),
         }
     }
@@ -96,13 +103,13 @@ impl UsbDriver {
     }
 
     fn current_lock_identity(&self) -> (String, String) {
-        if let Some(active) = self
+        if let Some((owner, key, _gen)) = self
             .active_lock
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
         {
-            return active;
+            return (owner, key);
         }
         if let Ok(env_owner) = std::env::var("IOSMUX_LEASE_OWNER") {
             let trimmed = env_owner.trim();
@@ -1010,10 +1017,16 @@ impl IosDriver for UsbDriver {
         if !self.cfg.effective_bridge_control_lock() {
             return Ok(());
         }
+        let _guard = self.lock_transition_mu.lock().await;
         let (safe_owner, key) = self.lock_identity_for_owner(owner);
         self.bridge_acquire_control_lock(&safe_owner, &key, ttl_secs, reason)
             .await?;
-        *self.active_lock.write().unwrap_or_else(|e| e.into_inner()) = Some((safe_owner, key));
+        let next_gen = self
+            .lock_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        *self.active_lock.write().unwrap_or_else(|e| e.into_inner()) =
+            Some((safe_owner, key, next_gen));
         Ok(())
     }
 
@@ -1021,10 +1034,16 @@ impl IosDriver for UsbDriver {
         if !self.cfg.effective_bridge_control_lock() {
             return Ok(());
         }
+        let _guard = self.lock_transition_mu.lock().await;
         let (safe_owner, key) = self.lock_identity_for_owner(owner);
         self.bridge_acquire_control_lock(&safe_owner, &key, ttl_secs, "iosmux lease renew")
             .await?;
-        *self.active_lock.write().unwrap_or_else(|e| e.into_inner()) = Some((safe_owner, key));
+        let next_gen = self
+            .lock_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        *self.active_lock.write().unwrap_or_else(|e| e.into_inner()) =
+            Some((safe_owner, key, next_gen));
         Ok(())
     }
 
@@ -1032,24 +1051,48 @@ impl IosDriver for UsbDriver {
         if !self.cfg.effective_bridge_control_lock() {
             return Ok(());
         }
+        let _guard = self.lock_transition_mu.lock().await;
         let (safe_owner, key) = self.lock_identity_for_owner(owner);
-        let res = self.bridge_release_control_lock(&safe_owner, &key).await;
-        let mut guard = self.active_lock.write().unwrap_or_else(|e| e.into_inner());
-        if guard
+        let expected_gen = self
+            .active_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|(_, cur_key)| cur_key == &key || owner.trim().is_empty())
-        {
-            *guard = None;
+            .filter(|(_, cur_key, _)| cur_key == &key || owner.trim().is_empty())
+            .map(|(_, _, g)| *g);
+        let res = self.bridge_release_control_lock(&safe_owner, &key).await;
+        match &res {
+            Ok(()) => {
+                let mut guard = self.active_lock.write().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|(_, cur_key, cur_gen)| {
+                    (cur_key == &key || owner.trim().is_empty())
+                        && expected_gen.is_none_or(|g| *cur_gen == g)
+                }) {
+                    *guard = None;
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "iosmux usb({}): failed to release control_lock for owner `{safe_owner}`: {err}",
+                    self.cfg.id
+                );
+            }
         }
         res
     }
 
     async fn prepare(&self) -> Result<()> {
         if self.cfg.effective_bridge_control_lock() {
+            let _guard = self.lock_transition_mu.lock().await;
             let (owner, key) = self.current_lock_identity();
             self.bridge_acquire_control_lock(&owner, &key, 600, "iosmux prepare")
                 .await?;
-            *self.active_lock.write().unwrap_or_else(|e| e.into_inner()) = Some((owner, key));
+            let next_gen = self
+                .lock_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            *self.active_lock.write().unwrap_or_else(|e| e.into_inner()) =
+                Some((owner, key, next_gen));
         }
         Ok(())
     }
@@ -1680,7 +1723,7 @@ impl IosDriver for UsbDriver {
         &self,
         from: &TapTarget,
         to: &TapTarget,
-        _hold_ms: u64,
+        hold_ms: u64,
         duration_ms: u64,
     ) -> Result<()> {
         let needs_ax =
@@ -1693,6 +1736,22 @@ impl IosDriver for UsbDriver {
         let (x1, y1) = resolve_tap_target_point(from, snap.as_ref(), &self.cfg.id, "drag")?;
         let (x2, y2) = resolve_tap_target_point(to, snap.as_ref(), &self.cfg.id, "drag")?;
         let duration_secs = (duration_ms.max(50) as f64) / 1000.0;
+        if hold_ms > 0 {
+            let hold_secs = ((hold_ms as f64) / 1000.0).clamp(0.05, 10.0);
+            let payload = json!({
+                "action": "drag",
+                "x": x1,
+                "y": y1,
+                "x2": x2,
+                "y2": y2,
+                "coord_space": "point",
+                "hold": (hold_secs * 100.0).round() / 100.0,
+                "hold_ms": hold_ms,
+                "duration": (duration_secs * 100.0).round() / 100.0,
+            });
+            self.run_act_payload(payload).await?;
+            return Ok(());
+        }
         if let Some(res) = self
             .try_daemon_rpc(
                 "act",
@@ -1799,7 +1858,16 @@ impl IosDriver for UsbDriver {
     }
 
     async fn edge_swipe(&self, edge: EdgeSwipeKind) -> Result<()> {
-        let (dw, dh) = self.default_point_size();
+        let (dw, dh) = match edge {
+            EdgeSwipeKind::BackEdge | EdgeSwipeKind::HomeIndicator => self.default_point_size(),
+            EdgeSwipeKind::ControlCenter | EdgeSwipeKind::NotificationCenter => self
+                .snapshot_ax()
+                .await
+                .ok()
+                .filter(|s| s.point_width > 50.0 && s.point_height > 50.0)
+                .map(|s| (s.point_width, s.point_height))
+                .unwrap_or_else(|| self.default_point_size()),
+        };
         let daemon_payload = match edge {
             EdgeSwipeKind::BackEdge => json!({ "action": "swipe", "direction": "back" }),
             EdgeSwipeKind::HomeIndicator => json!({ "action": "swipe", "direction": "home_bar" }),
@@ -2038,9 +2106,36 @@ impl IosDriver for UsbDriver {
 
     async fn park(&self) -> Result<()> {
         if self.cfg.effective_bridge_control_lock() {
-            let (owner, key) = self.current_lock_identity();
-            let _ = self.bridge_release_control_lock(&owner, &key).await;
-            *self.active_lock.write().unwrap_or_else(|e| e.into_inner()) = None;
+            let _guard = self.lock_transition_mu.lock().await;
+            let current = self
+                .active_lock
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let (owner, key, expected_gen) = match current {
+                Some((o, k, g)) => (o, k, Some(g)),
+                None => {
+                    let (o, k) = self.current_lock_identity();
+                    (o, k, None)
+                }
+            };
+            match self.bridge_release_control_lock(&owner, &key).await {
+                Ok(()) => {
+                    let mut guard = self.active_lock.write().unwrap_or_else(|e| e.into_inner());
+                    if guard
+                        .as_ref()
+                        .is_some_and(|(_, _, g)| expected_gen.is_none_or(|eg| *g == eg))
+                    {
+                        *guard = None;
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "iosmux usb({}): park control_lock release failed for owner `{owner}`: {err}",
+                        self.cfg.id
+                    );
+                }
+            }
         }
         // Gently put DisplayService/virtual HID to sleep if the local daemon is active
         // (never stops keep-awake or disconnects user pairing).
@@ -2542,12 +2637,24 @@ echo '{"ok":true}'
         let log = std::fs::read_to_string(format!("{}.log", script.display())).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let lines: Vec<&str> = log.lines().collect();
-        assert_eq!(lines.len(), 2, "expected single AX snapshot + single swipe");
+        assert_eq!(lines.len(), 2, "expected single AX snapshot + single drag");
         assert!(lines[0].contains("ax --max-elements"));
-        assert_eq!(
-            lines[1],
-            "--allow-control swipe --x 70.0 --y 120.0 --x2 250.0 --y2 520.0 --coord-space point --duration 0.45"
+        assert!(
+            lines[1].starts_with("--allow-control act "),
+            "drag with hold_ms > 0 should dispatch `act` drag payload, got: {}",
+            lines[1]
         );
+        let payload: Value =
+            serde_json::from_str(lines[1].trim_start_matches("--allow-control act "))
+                .expect("valid drag act json");
+        assert_eq!(payload["action"], "drag");
+        assert_eq!(payload["x"], 70.0);
+        assert_eq!(payload["y"], 120.0);
+        assert_eq!(payload["x2"], 250.0);
+        assert_eq!(payload["y2"], 520.0);
+        assert_eq!(payload["hold_ms"], 150);
+        assert!((payload["hold"].as_f64().unwrap() - 0.15).abs() < 1e-4);
+        assert!((payload["duration"].as_f64().unwrap() - 0.45).abs() < 1e-4);
     }
 
     #[cfg(unix)]
@@ -3881,5 +3988,173 @@ exit 1
             .expect_err("non-reset one-shot DVT condition must fail closed as Unsupported");
         assert!(matches!(err, IosmuxError::Unsupported { .. }));
         assert!(err.to_string().contains("persistent DVT session"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edge_swipe_uses_live_landscape_ax_dimensions_and_drag_forwards_hold_ms() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+        use tokio::sync::Mutex;
+
+        let dir = PathBuf::from("/tmp").join(format!("im-ugeom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = recorded.clone();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                let method = req["method"].as_str().unwrap_or("");
+                recorded_srv.lock().await.push(req.clone());
+                let resp = if method == "read" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "ok": true,
+                            "point_width": 852.0,
+                            "point_height": 393.0,
+                            "elements": []
+                        }
+                    })
+                } else {
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}})
+                };
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                let _ = w.write_all(out.as_bytes()).await;
+                let _ = w.flush().await;
+            }
+        });
+
+        let cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-geom-test",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "udid": "00008140-GEOM",
+            "agent_iphone_socket": sock.to_string_lossy()
+        }))
+        .unwrap();
+        let drv = UsbDriver::new(cfg);
+
+        // 0. BackEdge on daemon fast path skips AX `read` and makes only 1 RPC (`act`).
+        drv.edge_swipe(EdgeSwipeKind::BackEdge).await.unwrap();
+
+        // 1. ControlCenter edge_swipe lazily queries AX -> gets 852x393 landscape -> x ≈ 852 * 0.88.
+        drv.edge_swipe(EdgeSwipeKind::ControlCenter).await.unwrap();
+
+        // 2. drag with hold_ms=450 forwards hold + hold_ms + action="drag".
+        drv.drag(
+            &TapTarget::Point { x: 100.0, y: 200.0 },
+            &TapTarget::Point { x: 300.0, y: 200.0 },
+            450,
+            600,
+        )
+        .await
+        .unwrap();
+
+        server_task.await.unwrap();
+        let calls = recorded.lock().await;
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0]["method"], "act");
+        assert_eq!(calls[0]["params"]["action"], "swipe");
+        assert_eq!(calls[0]["params"]["direction"], "back");
+
+        assert_eq!(calls[1]["method"], "read");
+        assert_eq!(calls[2]["method"], "act");
+        let cc_x = calls[2]["params"]["x"].as_f64().unwrap();
+        let cc_y2 = calls[2]["params"]["y2"].as_f64().unwrap();
+        assert!((cc_x - 852.0 * 0.88).abs() < 0.2, "got cc_x={cc_x}");
+        assert!((cc_y2 - 393.0 * 0.45).abs() < 0.2, "got cc_y2={cc_y2}");
+
+        assert_eq!(calls[3]["method"], "act");
+        assert_eq!(calls[3]["params"]["action"], "drag");
+        assert_eq!(calls[3]["params"]["hold_ms"], 450);
+        assert!((calls[3]["params"]["hold"].as_f64().unwrap() - 0.45).abs() < 0.01);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn active_lock_retains_state_on_release_error_and_clears_on_success() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = PathBuf::from("/tmp").join(format!("im-ulock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let fail_release = Arc::new(AtomicBool::new(true));
+        let fail_srv = fail_release.clone();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                let op = req["params"]["operation"].as_str().unwrap_or("");
+                let resp = if op == "release" && fail_srv.load(Ordering::SeqCst) {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32000, "message": "transient release failure"}
+                    })
+                } else {
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}})
+                };
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                let _ = w.write_all(out.as_bytes()).await;
+                let _ = w.flush().await;
+            }
+        });
+
+        let cfg: DeviceConfig = serde_json::from_value(json!({
+            "id": "usb-lock-err",
+            "driver": "usb",
+            "kind": "physical_iphone",
+            "udid": "00008140-LOCKERR",
+            "agent_iphone_socket": sock.to_string_lossy(),
+            "bridge_control_lock": true
+        }))
+        .unwrap();
+        let drv = UsbDriver::new(cfg);
+
+        drv.on_lease_acquired("owner-1", 60, "test").await.unwrap();
+        assert!(drv.active_lock.read().unwrap().is_some());
+
+        // Failed release must NOT silently clear active_lock.
+        assert!(drv.on_lease_released("owner-1").await.is_err());
+        assert!(
+            drv.active_lock.read().unwrap().is_some(),
+            "active_lock must remain recorded when release fails"
+        );
+
+        // Subsequent successful release clears active_lock.
+        fail_release.store(false, Ordering::SeqCst);
+        drv.on_lease_released("owner-1").await.unwrap();
+        assert!(drv.active_lock.read().unwrap().is_none());
+
+        server_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

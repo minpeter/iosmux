@@ -78,6 +78,12 @@ pub struct FlowStep {
     pub x: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f32>,
+    /// Normalized horizontal screen ratio (`0.0..=1.0`, e.g. from Maestro `"50%, 80%"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_ratio: Option<f32>,
+    /// Normalized vertical screen ratio (`0.0..=1.0`, e.g. from Maestro `"50%, 80%"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_ratio: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -446,23 +452,37 @@ pub async fn run_flow(
                 if let (Some(x), Some(y)) = (step.x, step.y) {
                     tap_point = Some((x, y));
                 } else if let Ok(snap) = drv.snapshot_ax().await {
-                    if snap.point_width > 0.0 && snap.point_height > 0.0 {
+                    if snap.point_width > 50.0 && snap.point_height > 50.0 {
                         screen_pw = snap.point_width;
                         screen_ph = snap.point_height;
                     }
-                    let maybe_tgt = if let Some(ref r) = step.ref_id {
-                        Some(TapTarget::Ref {
-                            ref_id: interpolate_vars(r, &vars),
-                        })
+                    if step.x_ratio.is_some() || step.y_ratio.is_some() {
+                        let rx = step
+                            .x_ratio
+                            .map(|r| r.clamp(0.0, 1.0) * screen_pw)
+                            .or(step.x);
+                        let ry = step
+                            .y_ratio
+                            .map(|r| r.clamp(0.0, 1.0) * screen_ph)
+                            .or(step.y);
+                        if let (Some(px), Some(py)) = (rx, ry) {
+                            tap_point = Some((px, py));
+                        }
                     } else {
-                        step.text.as_deref().map(|t| TapTarget::Text {
-                            query: interpolate_vars(t, &vars),
-                        })
-                    };
-                    if let Some(ref tgt) = maybe_tgt
-                        && let Some(node) = snap.resolve_target(tgt)
-                    {
-                        tap_point = Some(node.tap_point());
+                        let maybe_tgt = if let Some(ref r) = step.ref_id {
+                            Some(TapTarget::Ref {
+                                ref_id: interpolate_vars(r, &vars),
+                            })
+                        } else {
+                            step.text.as_deref().map(|t| TapTarget::Text {
+                                query: interpolate_vars(t, &vars),
+                            })
+                        };
+                        if let Some(ref tgt) = maybe_tgt
+                            && let Some(node) = snap.resolve_target(tgt)
+                        {
+                            tap_point = Some(node.tap_point());
+                        }
                     }
                 }
                 before_shot = capture_trace_frame(drv, dir, &format!("step-{idx:03}-before")).await;
@@ -658,6 +678,59 @@ async fn execute_flow_step_with_repeat(
     Ok(())
 }
 
+async fn resolve_step_tap_target(
+    drv: &dyn IosDriver,
+    step: &FlowStep,
+    vars: &BTreeMap<String, String>,
+) -> Result<TapTarget> {
+    let interp = |opt: &Option<String>| -> Option<String> {
+        opt.as_deref().map(|s| interpolate_vars(s, vars))
+    };
+    if let Some(r) = interp(&step.ref_id) {
+        return Ok(TapTarget::Ref { ref_id: r });
+    }
+    if let Some(t) = interp(&step.text) {
+        return Ok(TapTarget::Text { query: t });
+    }
+    if step.x_ratio.is_some() || step.y_ratio.is_some() {
+        let (w, h) = drv
+            .snapshot_ax()
+            .await
+            .ok()
+            .filter(|s| s.point_width > 50.0 && s.point_height > 50.0)
+            .map(|s| (s.point_width, s.point_height))
+            .unwrap_or((393.0, 852.0));
+        let x = step
+            .x_ratio
+            .map(|r| r.clamp(0.0, 1.0) * w)
+            .or(step.x)
+            .ok_or_else(|| {
+                IosmuxError::Config(format!(
+                    "step `{}` requires both x/x_ratio and y/y_ratio coordinates",
+                    step.op
+                ))
+            })?;
+        let y = step
+            .y_ratio
+            .map(|r| r.clamp(0.0, 1.0) * h)
+            .or(step.y)
+            .ok_or_else(|| {
+                IosmuxError::Config(format!(
+                    "step `{}` requires both x/x_ratio and y/y_ratio coordinates",
+                    step.op
+                ))
+            })?;
+        return Ok(TapTarget::Point { x, y });
+    }
+    if let (Some(x), Some(y)) = (step.x, step.y) {
+        return Ok(TapTarget::Point { x, y });
+    }
+    Err(IosmuxError::Config(format!(
+        "step `{}` requires `ref_id`, `text`, (`x`, `y`), or (`x_ratio`, `y_ratio`)",
+        step.op
+    )))
+}
+
 async fn execute_flow_step(
     drv: &dyn IosDriver,
     step: &FlowStep,
@@ -667,21 +740,6 @@ async fn execute_flow_step(
 ) -> Result<()> {
     let interp = |opt: &Option<String>| -> Option<String> {
         opt.as_deref().map(|s| interpolate_vars(s, vars))
-    };
-    let resolve_target = || -> Result<TapTarget> {
-        if let Some(r) = interp(&step.ref_id) {
-            return Ok(TapTarget::Ref { ref_id: r });
-        }
-        if let Some(t) = interp(&step.text) {
-            return Ok(TapTarget::Text { query: t });
-        }
-        if let (Some(x), Some(y)) = (step.x, step.y) {
-            return Ok(TapTarget::Point { x, y });
-        }
-        Err(IosmuxError::Config(format!(
-            "step `{}` requires `ref_id`, `text`, or (`x`, `y`)",
-            step.op
-        )))
     };
 
     match step.op.to_ascii_lowercase().as_str() {
@@ -737,11 +795,11 @@ async fn execute_flow_step(
             drv.terminate(&bid).await
         }
         "tap" => {
-            let target = resolve_target()?;
+            let target = resolve_step_tap_target(drv, step, vars).await?;
             drv.tap_target(&target).await
         }
         "long_press" => {
-            let target = resolve_target()?;
+            let target = resolve_step_tap_target(drv, step, vars).await?;
             drv.long_press(&target, step.duration_ms.unwrap_or(800))
                 .await
         }
@@ -1073,6 +1131,57 @@ pub fn compile_session_to_flow(name: &str, actions: &[RecordedAction]) -> FlowSp
             .map(ToOwned::to_owned)
     };
 
+    let is_synthetic_id = |s: &str| -> bool {
+        s.starts_with('@')
+            || s.strip_prefix('e')
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+            || s.strip_prefix("ax_")
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+    };
+    let extract_semantic_tap_selector = |a: &Value| -> Option<String> {
+        let nested = a.get("resolved_target").or_else(|| a.get("resolved"));
+        let resolved_id = arg_str(a, "resolved_id")
+            .or_else(|| arg_str(a, "accessibility_id"))
+            .or_else(|| arg_str(a, "id"))
+            .or_else(|| nested.and_then(|n| arg_str(n, "id")))
+            .filter(|id| !is_synthetic_id(id));
+        if let Some(id) = resolved_id {
+            return Some(format!("id:{id}"));
+        }
+        let resolved_label = arg_str(a, "resolved_label")
+            .or_else(|| arg_str(a, "label"))
+            .or_else(|| nested.and_then(|n| arg_str(n, "label")));
+        let resolved_role = arg_str(a, "resolved_role")
+            .or_else(|| arg_str(a, "role"))
+            .or_else(|| nested.and_then(|n| arg_str(n, "role")));
+        if let Some(label) = resolved_label {
+            if let Some(role) = resolved_role {
+                let norm = crate::types::normalize_ax_role(&role);
+                if matches!(
+                    norm.as_str(),
+                    "button"
+                        | "switch"
+                        | "toggle"
+                        | "cell"
+                        | "textfield"
+                        | "securetextfield"
+                        | "searchfield"
+                        | "heading"
+                        | "link"
+                        | "tab"
+                        | "slider"
+                        | "stepper"
+                        | "picker"
+                        | "checkbox"
+                ) {
+                    return Some(format!("{norm}:{label}"));
+                }
+            }
+            return Some(label);
+        }
+        None
+    };
+
     for act in actions {
         let a = &act.args;
         match act.tool.as_str() {
@@ -1084,6 +1193,9 @@ pub fn compile_session_to_flow(name: &str, actions: &[RecordedAction]) -> FlowSp
                 if let Some(t) = arg_str(a, "text") {
                     step.name = Some(format!("tap:{t}"));
                     step.text = Some(t);
+                } else if let Some(semantic) = extract_semantic_tap_selector(a) {
+                    step.name = Some(format!("tap:{semantic}"));
+                    step.text = Some(semantic);
                 } else if let Some(r) = arg_str(a, "ref_id") {
                     step.name = Some(format!("tap:{r}"));
                     step.ref_id = Some(r);
@@ -1518,6 +1630,58 @@ contains = ["About"]
         assert!(toml_text.contains("button:General"));
         let reparsed: FlowSpec = toml::from_str(&toml_text).unwrap();
         assert_eq!(reparsed.steps.len(), 4);
+    }
+
+    #[test]
+    fn compile_session_to_flow_prefers_semantic_targets_over_volatile_refs() {
+        let actions = vec![
+            RecordedAction {
+                timestamp: "2026-12-20T00:00:00Z".into(),
+                tool: "iosmux_tap".into(),
+                device_id: Some("sim-1".into()),
+                args: serde_json::json!({
+                    "ref_id": "@e4",
+                    "resolved_target": {
+                        "id": "checkout_submit_btn",
+                        "label": "Place Order",
+                        "role": "AXButton"
+                    }
+                }),
+            },
+            RecordedAction {
+                timestamp: "2026-12-20T00:00:01Z".into(),
+                tool: "iosmux_tap".into(),
+                device_id: Some("sim-1".into()),
+                args: serde_json::json!({
+                    "ref_id": "@e7",
+                    "resolved_id": "e7",
+                    "resolved_label": "Wi-Fi",
+                    "resolved_role": "XCUIElementTypeSwitch"
+                }),
+            },
+            RecordedAction {
+                timestamp: "2026-12-20T00:00:02Z".into(),
+                tool: "iosmux_tap".into(),
+                device_id: Some("sim-1".into()),
+                args: serde_json::json!({
+                    "ref_id": "@e9"
+                }),
+            },
+        ];
+        let spec = compile_session_to_flow("semantic-compile", &actions);
+        assert_eq!(spec.steps.len(), 3);
+        // 1. Real accessibility id preferred over volatile @e4
+        assert_eq!(
+            spec.steps[0].text.as_deref(),
+            Some("id:checkout_submit_btn")
+        );
+        assert!(spec.steps[0].ref_id.is_none());
+        // 2. Synthetic `e7` id ignored; role:label preferred over volatile @e7
+        assert_eq!(spec.steps[1].text.as_deref(), Some("switch:Wi-Fi"));
+        assert!(spec.steps[1].ref_id.is_none());
+        // 3. Fallback to @e9 when no semantic metadata exists
+        assert_eq!(spec.steps[2].ref_id.as_deref(), Some("@e9"));
+        assert!(spec.steps[2].text.is_none());
     }
 
     #[test]

@@ -9,11 +9,11 @@
 //! - Clean lifecycle management (`start`, `list`, `stop`, `stop all`, `logs`,
 //!   `probe`) and dead-PID detection across CLI and MCP invocations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -102,6 +102,10 @@ pub struct ServiceStartSpec {
     pub no_tunnel: bool,
 }
 
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedService {
     pub id: String,
@@ -124,6 +128,13 @@ pub struct ManagedService {
     pub started_at: String,
     #[serde(default)]
     pub alive: bool,
+    /// Set to `true` if a `stop_managed_service` kill attempt failed and the service entry
+    /// was preserved in the registry instead of being prematurely deleted.
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub stop_failed: bool,
+    /// Last stop/kill failure diagnostic when `stop_failed` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_error: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -430,20 +441,91 @@ pub fn is_local_pid_alive_strict(pid: u32, expected_start_ticks: Option<u64>) ->
     }
 }
 
-fn terminate_local_pid(pid: u32) {
+type ServiceMutexMap = std::sync::Mutex<HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>>;
+
+fn per_service_mutex(reg_path: &Path, service_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static SERVICE_LOCKS: OnceLock<ServiceMutexMap> = OnceLock::new();
+    let map = SERVICE_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry((reg_path.to_path_buf(), service_id.to_string()))
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn lock_per_service_file(reg_path: &Path, service_id: &str) -> Result<RegistryLockGuard> {
+    let lock_dir = reg_path
+        .parent()
+        .map(|p| p.join(".service-locks"))
+        .unwrap_or_else(|| std::env::temp_dir().join("iosmux-service-locks"));
+    std::fs::create_dir_all(&lock_dir)?;
+    let safe_id = crate::remote_lock::sanitize_lock_segment(service_id);
+    let lock_target = lock_dir.join(format!("{safe_id}.lock"));
+    lock_registry(&lock_target)
+}
+
+/// Spawn a lightweight detached reaper thread for a spawned background `Child` so exiting
+/// managed services and SSH tunnels never accumulate as unreaped zombie (`Z`) processes.
+fn spawn_child_reaper(mut child: std::process::Child) {
+    let pid = child.id();
+    let _ = std::thread::Builder::new()
+        .name(format!("iosmux-reap-{pid}"))
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+async fn terminate_local_pid(pid: u32) -> std::result::Result<(), String> {
     if pid == 0 {
-        return;
+        return Ok(());
     }
     #[cfg(unix)]
     {
-        if let Ok(pid_t) = libc::pid_t::try_from(pid)
-            && pid_t > 0
-        {
-            // SAFETY: positive `pid_t` targets a single local process with SIGTERM.
-            unsafe {
-                libc::kill(pid_t, libc::SIGTERM);
-            }
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            return Err(format!("pid {pid} out of range for libc::pid_t"));
+        };
+        if pid_t <= 0 {
+            return Ok(());
         }
+        // SAFETY: positive `pid_t` targets a single local process with SIGTERM.
+        let rc = unsafe { libc::kill(pid_t, libc::SIGTERM) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(format!("kill(SIGTERM, {pid}) failed: {err}"));
+        }
+        // Give the process a brief grace window to exit cleanly before escalating to SIGKILL.
+        for _ in 0..10 {
+            if !is_local_pid_alive(pid) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // SAFETY: positive `pid_t` targets a single local process with SIGKILL.
+        let rc_kill = unsafe { libc::kill(pid_t, libc::SIGKILL) };
+        if rc_kill != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(format!("kill(SIGKILL, {pid}) failed: {err}"));
+        }
+        for _ in 0..10 {
+            if !is_local_pid_alive(pid) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if is_local_pid_alive(pid) {
+            return Err(format!("pid {pid} remained alive after SIGTERM/SIGKILL"));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(())
     }
 }
 
@@ -524,6 +606,20 @@ pub async fn start_managed_service(
         Some(raw) => Some(validate_ssh_host(raw)?.to_string()),
         None => None,
     };
+
+    // Serialize per-service creation across both concurrent async tasks (in-process) and
+    // concurrent OS processes (per-service flock) for the entire check -> spawn -> register cycle.
+    let svc_mu = per_service_mutex(&reg_path, &service_id);
+    let _inproc_guard = svc_mu.lock().await;
+    let lock_reg_path = reg_path.clone();
+    let lock_svc_id = service_id.clone();
+    let _file_guard =
+        tokio::task::spawn_blocking(move || lock_per_service_file(&lock_reg_path, &lock_svc_id))
+            .await
+            .map_err(|e| IosmuxError::CommandFailed {
+                cmd: format!("start_managed_service({service_id})"),
+                stderr: format!("failed acquiring per-service lock task: {e}"),
+            })??;
 
     {
         let _lock = lock_registry(&reg_path)?;
@@ -619,7 +715,9 @@ pub async fn start_managed_service(
                 .stderr(Stdio::from(tf_err))
                 .spawn()
                 .map_err(|e| IosmuxError::spawn_failed("ssh", e))?;
-            Some(child.id())
+            let child_pid = child.id();
+            spawn_child_reaper(child);
+            Some(child_pid)
         } else {
             None
         };
@@ -652,7 +750,9 @@ pub async fn start_managed_service(
             .stderr(Stdio::from(f_err))
             .spawn()
             .map_err(|e| IosmuxError::spawn_failed(prog, e))?;
-        (child.id(), None, log_file_path.display().to_string())
+        let child_pid = child.id();
+        spawn_child_reaper(child);
+        (child_pid, None, log_file_path.display().to_string())
     };
 
     let svc = ManagedService {
@@ -668,6 +768,8 @@ pub async fn start_managed_service(
         command: cmd,
         started_at: Utc::now().to_rfc3339(),
         alive: true,
+        stop_failed: false,
+        stop_error: None,
     };
 
     let _lock = lock_registry(&reg_path)?;
@@ -708,7 +810,41 @@ pub fn list_managed_services(
     Ok(out)
 }
 
+/// Commit a stop outcome to `services.json` only if the current registry entry still matches
+/// `svc.pid` and `svc.started_at`, preventing a stale stop from deleting or clobbering a
+/// concurrently restarted instance of the same service ID.
+fn commit_service_stop_outcome(
+    reg_path: &Path,
+    svc: &ManagedService,
+    kill_error: Option<&str>,
+) -> Result<bool> {
+    let _lock = lock_registry(reg_path)?;
+    let mut reg = load_registry(reg_path);
+    let matches_identity = reg
+        .services
+        .get(&svc.id)
+        .is_some_and(|entry| entry.pid == svc.pid && entry.started_at == svc.started_at);
+    if !matches_identity {
+        return Ok(false);
+    }
+    if let Some(err_msg) = kill_error {
+        if let Some(entry) = reg.services.get_mut(&svc.id) {
+            entry.stop_failed = true;
+            entry.stop_error = Some(err_msg.to_string());
+            entry.alive = is_managed_service_alive(entry);
+        }
+    } else {
+        reg.services.remove(&svc.id);
+    }
+    save_registry(reg_path, &reg)?;
+    Ok(true)
+}
+
 /// Stop one managed service by ID (or `"all"` to stop every registered service) and tear down any SSH `-L` tunnel.
+///
+/// Acquires the per-service in-process mutex and file lock around each stop, and only removes
+/// (or marks `stop_failed = true`) a registry entry AFTER verifying `entry.pid == svc.pid &&
+/// entry.started_at == svc.started_at` so a concurrent restart is never deleted or corrupted.
 pub async fn stop_managed_service(
     registry_path: Option<&Path>,
     id_or_all: &str,
@@ -716,54 +852,135 @@ pub async fn stop_managed_service(
     let reg_path = registry_path
         .map(Path::to_path_buf)
         .unwrap_or_else(default_service_registry_path);
-    let targets: Vec<ManagedService> = {
+    let is_all = id_or_all.eq_ignore_ascii_case("all");
+    // Snapshot target service IDs WITHOUT prematurely deleting them from the registry.
+    let target_ids: Vec<String> = {
         let _lock = lock_registry(&reg_path)?;
-        let mut reg = load_registry(&reg_path);
-        let removed = if id_or_all.eq_ignore_ascii_case("all") {
-            let all = reg.services.values().cloned().collect();
-            reg.services.clear();
-            all
-        } else if let Some(svc) = reg.services.remove(id_or_all) {
-            vec![svc]
+        let reg = load_registry(&reg_path);
+        if is_all {
+            reg.services.keys().cloned().collect()
+        } else if reg.services.contains_key(id_or_all) {
+            vec![id_or_all.to_string()]
         } else {
             return Err(IosmuxError::Config(format!(
                 "managed service `{id_or_all}` not found"
             )));
-        };
-        save_registry(&reg_path, &reg)?;
-        removed
+        }
     };
 
     let mut stopped = Vec::new();
-    for svc in targets {
-        if let Some(tpid) = svc.tunnel_pid {
-            terminate_local_pid(tpid);
+    let mut failed: Vec<(String, String)> = Vec::new();
+
+    for service_id in target_ids {
+        // Serialize against concurrent start/stop for the same service ID across both tasks and processes.
+        let svc_mu = per_service_mutex(&reg_path, &service_id);
+        let _inproc_guard = svc_mu.lock().await;
+        let lock_reg_path = reg_path.clone();
+        let lock_svc_id = service_id.clone();
+        let _file_guard = tokio::task::spawn_blocking(move || {
+            lock_per_service_file(&lock_reg_path, &lock_svc_id)
+        })
+        .await
+        .map_err(|e| IosmuxError::CommandFailed {
+            cmd: format!("stop_managed_service({service_id})"),
+            stderr: format!("failed acquiring per-service lock task: {e}"),
+        })??;
+
+        let svc = {
+            let _lock = lock_registry(&reg_path)?;
+            let reg = load_registry(&reg_path);
+            reg.services.get(&service_id).cloned()
+        };
+        let Some(svc) = svc else {
+            continue;
+        };
+
+        let mut kill_errors: Vec<String> = Vec::new();
+        if let Some(tpid) = svc.tunnel_pid
+            && let Err(e) = terminate_local_pid(tpid).await
+        {
+            kill_errors.push(format!("tunnel pid {tpid}: {e}"));
         }
         if let Some(host) = svc.ssh_host.as_deref() {
-            if svc.pid > 0
-                && let Ok(valid_host) = validate_ssh_host(host)
-            {
-                let control_dir = crate::shell::ensure_ssh_control_dir();
-                let ssh_args = crate::shell::build_ssh_multiplex_args(
-                    &control_dir,
-                    valid_host,
-                    &format!("kill -TERM {} 2>/dev/null || true", svc.pid),
-                    5,
-                );
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(8),
-                    Command::new("ssh")
-                        .args(&ssh_args)
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status(),
-                )
-                .await;
+            if svc.pid > 0 {
+                match validate_ssh_host(host) {
+                    Ok(valid_host) => {
+                        let control_dir = crate::shell::ensure_ssh_control_dir();
+                        let ssh_args = crate::shell::build_ssh_multiplex_args(
+                            &control_dir,
+                            valid_host,
+                            &format!(
+                                "kill -TERM {} 2>/dev/null || ! kill -0 {} 2>/dev/null",
+                                svc.pid, svc.pid
+                            ),
+                            5,
+                        );
+                        match tokio::time::timeout(
+                            Duration::from_secs(8),
+                            Command::new("ssh")
+                                .args(&ssh_args)
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::piped())
+                                .kill_on_drop(true)
+                                .output(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(out)) if out.status.success() => {}
+                            Ok(Ok(out)) => {
+                                let err_msg =
+                                    String::from_utf8_lossy(&out.stderr).trim().to_string();
+                                kill_errors.push(format!(
+                                    "remote kill on {valid_host} pid {} failed (exit {:?}): {}",
+                                    svc.pid,
+                                    out.status.code(),
+                                    if err_msg.is_empty() {
+                                        "unknown"
+                                    } else {
+                                        &err_msg
+                                    }
+                                ));
+                            }
+                            Ok(Err(e)) => {
+                                kill_errors.push(format!("ssh spawn failed for {valid_host}: {e}"));
+                            }
+                            Err(_) => {
+                                kill_errors.push(format!(
+                                    "ssh kill timed out on {valid_host} for pid {}",
+                                    svc.pid
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => kill_errors.push(e.to_string()),
+                }
             }
-        } else {
-            terminate_local_pid(svc.pid);
+        } else if let Err(e) = terminate_local_pid(svc.pid).await {
+            kill_errors.push(e);
         }
-        stopped.push(svc.id);
+
+        if kill_errors.is_empty() {
+            commit_service_stop_outcome(&reg_path, &svc, None)?;
+            stopped.push(svc.id);
+        } else {
+            let joined = kill_errors.join("; ");
+            commit_service_stop_outcome(&reg_path, &svc, Some(&joined))?;
+            failed.push((svc.id, joined));
+        }
+    }
+
+    if !failed.is_empty() {
+        let summary = failed
+            .iter()
+            .map(|(id, e)| format!("{id}: {e}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        return Err(IosmuxError::CommandFailed {
+            cmd: format!("stop_managed_service({id_or_all})"),
+            stderr: format!(
+                "failed to stop service(s) (preserved in registry with stop_failed=true): {summary}"
+            ),
+        });
     }
 
     Ok(stopped)
@@ -927,6 +1144,8 @@ mod tests {
                     command: vec!["ios_webkit_debug_proxy".into()],
                     started_at: Utc::now().to_rfc3339(),
                     alive: true,
+                    stop_failed: false,
+                    stop_error: None,
                 },
             )]),
         };
@@ -1100,6 +1319,8 @@ mod tests {
                     command: vec!["serve-sim".into()],
                     started_at: Utc::now().to_rfc3339(),
                     alive: true,
+                    stop_failed: false,
+                    stop_error: None,
                 },
             )]),
         };
@@ -1127,5 +1348,225 @@ mod tests {
         assert!(err.contains("already running"), "err={err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_managed_service_preserves_entry_with_stop_failed_when_kill_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-svc-stopfail-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let reg_path = dir.join("services.json");
+
+        // Register a remote service whose `ssh_host` is invalid so remote kill deterministically fails.
+        let reg = ServiceRegistryFile {
+            services: BTreeMap::from([(
+                "unstoppable-remote".to_string(),
+                ManagedService {
+                    id: "unstoppable-remote".into(),
+                    backend: ServiceBackend::ServeSim,
+                    pid: 4242,
+                    tunnel_pid: None,
+                    local_port: Some(13299),
+                    remote_port: Some(3299),
+                    url: Some("http://127.0.0.1:13299".into()),
+                    ssh_host: Some("-oBadHost".into()),
+                    log_path: "/tmp/unstoppable.log".into(),
+                    command: vec!["serve-sim".into()],
+                    started_at: Utc::now().to_rfc3339(),
+                    alive: true,
+                    stop_failed: false,
+                    stop_error: None,
+                },
+            )]),
+        };
+        save_registry(&reg_path, &reg).unwrap();
+
+        let err = stop_managed_service(Some(&reg_path), "unstoppable-remote")
+            .await
+            .expect_err("failed stop must return error");
+        assert!(
+            err.to_string().contains("stop_failed=true"),
+            "unexpected error: {err}"
+        );
+
+        let after = load_registry(&reg_path);
+        let svc = after
+            .services
+            .get("unstoppable-remote")
+            .expect("service must remain in registry when kill fails");
+        assert!(svc.stop_failed);
+        assert!(svc.stop_error.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_commit_preserves_identity_mismatched_concurrent_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-svc-identity-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let reg_path = dir.join("services.json");
+
+        let old_svc = ManagedService {
+            id: "serve-sim-3200".into(),
+            backend: ServiceBackend::ServeSim,
+            pid: 11_111,
+            tunnel_pid: None,
+            local_port: Some(3200),
+            remote_port: Some(3200),
+            url: Some("http://127.0.0.1:3200".into()),
+            ssh_host: None,
+            log_path: "/tmp/old.log".into(),
+            command: vec!["serve-sim".into()],
+            started_at: "2026-12-28T00:00:00Z".into(),
+            alive: true,
+            stop_failed: false,
+            stop_error: None,
+        };
+        let restarted_svc = ManagedService {
+            pid: 22_222,
+            started_at: "2026-12-28T00:01:00Z".into(),
+            ..old_svc.clone()
+        };
+
+        // Registry already contains the restarted instance when the older stop tries to commit.
+        let reg = ServiceRegistryFile {
+            services: BTreeMap::from([(restarted_svc.id.clone(), restarted_svc.clone())]),
+        };
+        save_registry(&reg_path, &reg).unwrap();
+
+        // Neither a successful stop commit nor a failed stop commit for `old_svc` may delete or
+        // taint `restarted_svc`.
+        assert!(!commit_service_stop_outcome(&reg_path, &old_svc, None).unwrap());
+        assert!(
+            !commit_service_stop_outcome(&reg_path, &old_svc, Some("old kill failed")).unwrap()
+        );
+        let preserved = load_registry(&reg_path);
+        let cur = preserved
+            .services
+            .get("serve-sim-3200")
+            .expect("restarted service entry must be preserved");
+        assert_eq!(cur.pid, 22_222);
+        assert_eq!(cur.started_at, "2026-12-28T00:01:00Z");
+        assert!(!cur.stop_failed);
+        assert!(cur.stop_error.is_none());
+
+        // Same PID with different started_at is also treated as a distinct instance.
+        let same_pid_old_ts = ManagedService {
+            pid: 22_222,
+            started_at: "2026-12-27T23:59:59Z".into(),
+            ..old_svc.clone()
+        };
+        assert!(!commit_service_stop_outcome(&reg_path, &same_pid_old_ts, None).unwrap());
+        assert!(
+            load_registry(&reg_path)
+                .services
+                .contains_key("serve-sim-3200")
+        );
+
+        // Matching (pid, started_at) removes cleanly.
+        assert!(commit_service_stop_outcome(&reg_path, &restarted_svc, None).unwrap());
+        assert!(
+            !load_registry(&reg_path)
+                .services
+                .contains_key("serve-sim-3200")
+        );
+
+        // Also exercise end-to-end async `stop_managed_service` with a SIGTERM-ignoring child so
+        // `terminate_local_pid` yields via `tokio::time::sleep` while a concurrent restart replaces
+        // the registry entry mid-stop.
+        #[cfg(unix)]
+        {
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; while true; do sleep 1; done"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sigterm-ignoring child");
+            let child_pid = child.id();
+            spawn_child_reaper(child);
+            // Give sh a moment to install the SIGTERM trap.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let live_old = ManagedService {
+                id: "concurrent-restart-svc".into(),
+                pid: child_pid,
+                started_at: "2026-12-28T01:00:00Z".into(),
+                ..old_svc.clone()
+            };
+            let live_new = ManagedService {
+                id: "concurrent-restart-svc".into(),
+                pid: 999_888,
+                started_at: "2026-12-28T01:00:05Z".into(),
+                ..old_svc.clone()
+            };
+            save_registry(
+                &reg_path,
+                &ServiceRegistryFile {
+                    services: BTreeMap::from([(live_old.id.clone(), live_old.clone())]),
+                },
+            )
+            .unwrap();
+
+            let reg_path_bg = reg_path.clone();
+            let live_new_bg = live_new.clone();
+            let updater = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _lock = lock_registry(&reg_path_bg).unwrap();
+                save_registry(
+                    &reg_path_bg,
+                    &ServiceRegistryFile {
+                        services: BTreeMap::from([(live_new_bg.id.clone(), live_new_bg)]),
+                    },
+                )
+                .unwrap();
+            });
+
+            let stopped = stop_managed_service(Some(&reg_path), "concurrent-restart-svc")
+                .await
+                .unwrap();
+            assert_eq!(stopped, vec!["concurrent-restart-svc"]);
+            updater.await.unwrap();
+
+            let final_reg = load_registry(&reg_path);
+            let surviving = final_reg
+                .services
+                .get("concurrent-restart-svc")
+                .expect("concurrently restarted entry must survive stop of older PID");
+            assert_eq!(surviving.pid, 999_888);
+            assert_eq!(surviving.started_at, "2026-12-28T01:00:05Z");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_child_reaper_reaps_exited_child_without_zombie_leak() {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+        spawn_child_reaper(child);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut reaped = false;
+        while std::time::Instant::now() < deadline {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(reaped, "reaper thread must reap exited child pid {pid}");
     }
 }

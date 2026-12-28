@@ -86,6 +86,9 @@ pub struct RemoteLockMetadata {
     pub slot: Option<usize>,
     pub acquired_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// Monotonically increasing fencing epoch persisted in `state.json` on the lock host.
+    #[serde(default)]
+    pub fencing_epoch: u64,
 }
 
 impl RemoteLockMetadata {
@@ -178,7 +181,7 @@ fn generate_lock_id(client_host: &str, phase: RemoteLockPhase) -> String {
 
 /// Python 3.6+ compatible remote coordinator script executed atomically under `fcntl.flock`.
 const REMOTE_LOCK_PY_SCRIPT: &str = r#"
-import datetime, fcntl, json, os, sys, time
+import datetime, fcntl, json, os, subprocess, sys, time
 
 op = sys.argv[1]
 base_dir = sys.argv[2]
@@ -193,6 +196,27 @@ state_path = os.path.join(lock_dir, "state.json")
 def iso_utc(ts):
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
+def host_boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id", "r", encoding="utf-8") as fh:
+            bid = fh.read().strip()
+            if bid:
+                return bid
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", "kern.bootsessionuuid"],
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        bid = out.decode("utf-8", "replace").strip()
+        if bid:
+            return bid
+    except Exception:
+        pass
+    return "unknown-boot"
+
 def format_lease(item):
     return {
         "lock_id": item["lock_id"],
@@ -203,6 +227,7 @@ def format_lease(item):
         "slot": item.get("slot"),
         "acquired_at": item["acquired_at"],
         "expires_at": item["expires_at"],
+        "fencing_epoch": int(item.get("fencing_epoch", 0)),
     }
 
 def read_state():
@@ -210,31 +235,50 @@ def read_state():
         with open(state_path, "r", encoding="utf-8") as fh:
             raw = fh.read().strip()
     except FileNotFoundError:
-        return []
+        return [], 0
     if not raw:
-        return []
+        return [], 0
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("corrupt remote lock state: expected JSON object")
     leases = data.get("leases", [])
     if not isinstance(leases, list):
         raise ValueError("corrupt remote lock state: leases must be a list")
-    return leases
+    epoch = int(data.get("fencing_epoch", 0))
+    return leases, epoch
 
-def write_state(leases):
+def write_state(leases, fencing_epoch, boot_id):
     tmp_path = "%s.tmp.%d" % (state_path, os.getpid())
     with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump({"leases": leases}, fh)
+        json.dump(
+            {
+                "fencing_epoch": int(fencing_epoch),
+                "boot_id": boot_id,
+                "leases": leases,
+            },
+            fh,
+        )
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp_path, state_path)
+
+def is_lease_active(lease, now_wall, now_mono, cur_boot_id):
+    lease_boot = lease.get("boot_id")
+    if lease_boot not in (None, "unknown-boot") and cur_boot_id != "unknown-boot" and lease_boot != cur_boot_id:
+        return False
+    exp_mono = lease.get("expires_at_mono")
+    if exp_mono is not None and cur_boot_id != "unknown-boot" and lease_boot == cur_boot_id:
+        return float(exp_mono) > now_mono
+    return float(lease.get("expires_at_epoch", 0.0)) > now_wall
 
 fd = os.open(coord_path, os.O_CREAT | os.O_RDWR, 0o600)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX)
     now = time.time()
-    raw_leases = read_state()
-    active = [l for l in raw_leases if float(l.get("expires_at_epoch", 0.0)) > now]
+    mono_now = time.monotonic()
+    boot_id = host_boot_id()
+    raw_leases, fencing_epoch = read_state()
+    active = [l for l in raw_leases if is_lease_active(l, now, mono_now, boot_id)]
     pruned = len(raw_leases) - len(active)
 
     if op == "try_acquire":
@@ -246,9 +290,15 @@ try:
         for item in active:
             if item.get("lock_id") == lock_id:
                 exp = now + ttl
+                exp_mono = mono_now + ttl
                 item["expires_at_epoch"] = exp
+                item["expires_at_mono"] = exp_mono
+                item["boot_id"] = boot_id
                 item["expires_at"] = iso_utc(exp)
-                write_state(active)
+                if not item.get("fencing_epoch"):
+                    fencing_epoch += 1
+                    item["fencing_epoch"] = fencing_epoch
+                write_state(active, fencing_epoch, boot_id)
                 print(json.dumps({"status": "acquired", "lease": format_lease(item)}))
                 sys.exit(0)
 
@@ -256,7 +306,7 @@ try:
             blockers = [l for l in active if l.get("phase") in ("build", "crawl")]
             if blockers:
                 if pruned:
-                    write_state(active)
+                    write_state(active, fencing_epoch, boot_id)
                 print(json.dumps({
                     "status": "busy",
                     "holders": [format_lease(b) for b in blockers],
@@ -268,7 +318,7 @@ try:
             build_blockers = [l for l in active if l.get("phase") == "build"]
             if build_blockers:
                 if pruned:
-                    write_state(active)
+                    write_state(active, fencing_epoch, boot_id)
                 print(json.dumps({
                     "status": "busy",
                     "holders": [format_lease(b) for b in build_blockers],
@@ -284,7 +334,7 @@ try:
                     break
             if free_slot is None:
                 if pruned:
-                    write_state(active)
+                    write_state(active, fencing_epoch, boot_id)
                 print(json.dumps({
                     "status": "busy",
                     "holders": [format_lease(b) for b in crawl_leases],
@@ -296,7 +346,7 @@ try:
             blockers = [l for l in active if l.get("phase") == "upload"]
             if blockers:
                 if pruned:
-                    write_state(active)
+                    write_state(active, fencing_epoch, boot_id)
                 print(json.dumps({
                     "status": "busy",
                     "holders": [format_lease(b) for b in blockers],
@@ -308,7 +358,7 @@ try:
             blockers = [l for l in active if l.get("phase") == "cold_boot"]
             if blockers:
                 if pruned:
-                    write_state(active)
+                    write_state(active, fencing_epoch, boot_id)
                 print(json.dumps({
                     "status": "busy",
                     "holders": [format_lease(b) for b in blockers],
@@ -319,7 +369,9 @@ try:
         else:
             raise ValueError("unsupported phase: %s" % phase)
 
+        fencing_epoch += 1
         exp = now + ttl
+        exp_mono = mono_now + ttl
         new_lease = {
             "lock_id": lock_id,
             "client_host": payload["client_host"],
@@ -331,9 +383,13 @@ try:
             "expires_at": iso_utc(exp),
             "acquired_at_epoch": now,
             "expires_at_epoch": exp,
+            "acquired_at_mono": mono_now,
+            "expires_at_mono": exp_mono,
+            "boot_id": boot_id,
+            "fencing_epoch": fencing_epoch,
         }
         active.append(new_lease)
-        write_state(active)
+        write_state(active, fencing_epoch, boot_id)
         print(json.dumps({"status": "acquired", "lease": format_lease(new_lease)}))
 
     elif op == "renew":
@@ -343,16 +399,19 @@ try:
         for item in active:
             if item.get("lock_id") == lock_id:
                 exp = now + ttl
+                exp_mono = mono_now + ttl
                 item["expires_at_epoch"] = exp
+                item["expires_at_mono"] = exp_mono
+                item["boot_id"] = boot_id
                 item["expires_at"] = iso_utc(exp)
                 found = item
                 break
         if found is not None:
-            write_state(active)
+            write_state(active, fencing_epoch, boot_id)
             print(json.dumps({"status": "renewed", "lease": format_lease(found)}))
         else:
             if pruned:
-                write_state(active)
+                write_state(active, fencing_epoch, boot_id)
             print(json.dumps({"status": "missing"}))
 
     elif op == "release":
@@ -360,23 +419,23 @@ try:
         kept = [l for l in active if l.get("lock_id") != lock_id]
         removed = len(kept) != len(active)
         if removed or pruned:
-            write_state(kept)
+            write_state(kept, fencing_epoch, boot_id)
         print(json.dumps({"status": "released", "removed": removed}))
 
     elif op == "inspect":
         if pruned:
-            write_state(active)
-        print(json.dumps({"status": "ok", "leases": [format_lease(l) for l in active]}))
+            write_state(active, fencing_epoch, boot_id)
+        print(json.dumps({"status": "ok", "leases": [format_lease(l) for l in active], "fencing_epoch": fencing_epoch}))
 
     elif op == "break_stale":
         force_all = bool(payload.get("force_all", False))
         if force_all:
             removed = len(raw_leases)
-            write_state([])
+            write_state([], fencing_epoch, boot_id)
         else:
             removed = pruned
             if pruned:
-                write_state(active)
+                write_state(active, fencing_epoch, boot_id)
         print(json.dumps({"status": "ok", "removed": removed}))
 
     else:
@@ -433,6 +492,51 @@ impl SshRemoteLockTransport {
         self
     }
 
+    async fn run_lock_ssh_command(
+        target: &str,
+        cmd: &[String],
+        timeout_secs: u64,
+    ) -> Result<(bool, String, String)> {
+        use std::process::Stdio;
+        let valid_target = crate::shell::validate_ssh_host(target)?;
+        let remote_cmd = cmd
+            .iter()
+            .map(|a| crate::shell::shell_escape(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let control_dir = crate::shell::ensure_ssh_control_dir();
+        let ssh_args = crate::shell::build_ssh_multiplex_args_for_lane(
+            &control_dir,
+            valid_target,
+            &remote_cmd,
+            crate::shell::DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+            crate::shell::SshControlLane::Lock,
+        );
+        let timeout = Duration::from_secs(timeout_secs.max(1));
+        let mut child_cmd = tokio::process::Command::new("ssh");
+        child_cmd
+            .args(&ssh_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let child = child_cmd
+            .spawn()
+            .map_err(|e| IosmuxError::spawn_failed("ssh", e))?;
+        match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Ok(Ok(out)) => Ok((
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )),
+            Ok(Err(e)) => Err(IosmuxError::Io(e)),
+            Err(_) => Err(IosmuxError::Timeout {
+                cmd: format!("ssh({valid_target}) remote_lock"),
+                timeout_secs: timeout_secs.max(1),
+            }),
+        }
+    }
+
     async fn exec_rpc(&self, op: &str, host_key: &str, payload: &Value) -> Result<Value> {
         let safe_host = sanitize_lock_segment(host_key);
         let payload_json = serde_json::to_string(payload)?;
@@ -453,31 +557,37 @@ impl SshRemoteLockTransport {
 
         for attempt in 0..max_attempts {
             let can_retry = attempt + 1 < max_attempts;
-            match run_command_vec(
-                &cmd,
-                None,
-                self.ssh_target.as_deref(),
-                self.command_timeout_secs,
-            )
-            .await
-            {
-                Ok(out) if out.ok => {
-                    return parse_last_json_object(&out.stdout).ok_or_else(|| IosmuxError::Parse {
+            let exec_res = if let Some(target) = self.ssh_target.as_deref() {
+                Self::run_lock_ssh_command(target, &cmd, self.command_timeout_secs).await
+            } else {
+                run_command_vec(&cmd, None, None, self.command_timeout_secs)
+                    .await
+                    .map(|out| (out.ok, out.stdout, out.stderr))
+            };
+            match exec_res {
+                Ok((true, stdout, _)) => {
+                    return parse_last_json_object(&stdout).ok_or_else(|| IosmuxError::Parse {
                         context: format!("remote_lock({op})"),
-                        detail: format!("unexpected output: {}", out.stdout.trim()),
+                        detail: format!("unexpected output: {}", stdout.trim()),
                     });
                 }
-                Ok(out) => {
-                    let stderr_text = if out.stderr.trim().is_empty() {
-                        out.stdout.trim().to_string()
+                Ok((false, stdout, stderr)) => {
+                    let stderr_text = if stderr.trim().is_empty() {
+                        stdout.trim().to_string()
                     } else {
-                        out.stderr.trim().to_string()
+                        stderr.trim().to_string()
                     };
                     if can_retry && crate::shell::is_transient_ssh_stderr(&stderr_text) {
                         if let Some(target) = self.ssh_target.as_deref()
                             && crate::shell::is_ssh_mux_error_stderr(&stderr_text)
                         {
-                            crate::shell::reset_ssh_control_master(target).await;
+                            // Reset ONLY the isolated lock-lane ControlMaster, leaving healthy
+                            // sibling `axe serve`/`simctl`/`xcodebuild` channels untouched!
+                            crate::shell::reset_ssh_control_master_for_lane(
+                                target,
+                                crate::shell::SshControlLane::Lock,
+                            )
+                            .await;
                         }
                         let backoff_ms = remote_lock_ssh_retry_delay_ms(attempt);
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -495,7 +605,11 @@ impl SshRemoteLockTransport {
                     let retryable_timeout = matches!(err, IosmuxError::Timeout { .. });
                     if can_retry && retryable_timeout {
                         if let Some(target) = self.ssh_target.as_deref() {
-                            crate::shell::reset_ssh_control_master(target).await;
+                            crate::shell::reset_ssh_control_master_for_lane(
+                                target,
+                                crate::shell::SshControlLane::Lock,
+                            )
+                            .await;
                         }
                         let backoff_ms = remote_lock_ssh_retry_delay_ms(attempt);
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -619,6 +733,7 @@ impl RemoteLockTransport for SshRemoteLockTransport {
 #[derive(Default)]
 struct InMemoryState {
     hosts: HashMap<String, Vec<RemoteLockMetadata>>,
+    fencing_epochs: HashMap<String, u64>,
     clock_offset_ms: i64,
     renew_count: usize,
     fail_error: Option<String>,
@@ -692,7 +807,7 @@ impl RemoteLockTransport for InMemoryRemoteLockTransport {
         let now = Self::now_locked(&st);
         let key = sanitize_lock_segment(&req.host_key);
         Self::prune_locked(&mut st, &key, now);
-        let active = st.hosts.entry(key).or_default();
+        let active = st.hosts.entry(key.clone()).or_default();
         let ttl = chrono::Duration::seconds(req.ttl_secs.max(1) as i64);
 
         if let Some(existing) = active.iter_mut().find(|l| l.lock_id == req.lock_id) {
@@ -774,6 +889,12 @@ impl RemoteLockTransport for InMemoryRemoteLockTransport {
             }
         };
 
+        let next_epoch = {
+            let entry = st.fencing_epochs.entry(key.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let active = st.hosts.entry(key).or_default();
         let lease = RemoteLockMetadata {
             lock_id: req.lock_id.clone(),
             client_host: req.client_host.clone(),
@@ -783,6 +904,7 @@ impl RemoteLockTransport for InMemoryRemoteLockTransport {
             slot,
             acquired_at: now,
             expires_at: now + ttl,
+            fencing_epoch: next_epoch,
         };
         active.push(lease.clone());
         Ok(RemoteAcquireOutcome::Acquired { lease })
@@ -1742,5 +1864,183 @@ mod tests {
         assert!((400..=475).contains(&d1));
         assert!((800..=875).contains(&d2));
         assert!(d9 <= 2000);
+    }
+
+    #[tokio::test]
+    async fn python_coordinator_persists_monotonic_fencing_epoch_and_monotonic_lease_expiry() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "iosmux-remote-py-fence-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let transport = Arc::new(SshRemoteLockTransport::local_with_base_dir(
+            base_dir.display().to_string(),
+        ));
+        let lock = RemoteHostLock::with_transport("macbox-fence", transport.clone())
+            .with_client_host("workstation-a")
+            .with_lease_ttl(Duration::from_secs(60));
+
+        // 1. First acquire gets fencing_epoch = 1.
+        let lease1 = lock
+            .acquire(RemoteLockPhase::Build, 2, "build-1", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(lease1.metadata().fencing_epoch, 1);
+
+        // Inspect state.json to verify expires_at_mono, boot_id, and fencing_epoch are persisted.
+        let state_path = base_dir.join("macbox-fence").join("state.json");
+        let state_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(state_json["fencing_epoch"].as_u64(), Some(1));
+        assert!(
+            state_json["leases"][0]["expires_at_mono"]
+                .as_f64()
+                .is_some()
+        );
+        assert!(state_json["leases"][0]["boot_id"].as_str().is_some());
+
+        // Simulate backward/forward wall-clock NTP jump by corrupting `expires_at_epoch` to 0
+        // while keeping `expires_at_mono` in the future -> lease MUST stay active!
+        let mut tampered = state_json.clone();
+        tampered["leases"][0]["expires_at_epoch"] = serde_json::json!(0.0);
+        std::fs::write(&state_path, serde_json::to_string(&tampered).unwrap()).unwrap();
+
+        let renewed = transport
+            .renew("macbox-fence", &lease1.metadata().lock_id, 60)
+            .await
+            .unwrap()
+            .expect("lease with valid monotonic deadline must survive wall-clock jump");
+        assert_eq!(renewed.fencing_epoch, 1);
+
+        // Release and re-acquire -> fencing_epoch MUST strictly increment to 2.
+        lease1.release().await.unwrap();
+        let lease2 = lock
+            .acquire(RemoteLockPhase::Build, 2, "build-2", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(lease2.metadata().fencing_epoch, 2);
+
+        // Simulate host reboot (mismatched boot_id) -> stale lease is automatically pruned!
+        let mut rebooted: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        rebooted["leases"][0]["boot_id"] = serde_json::json!("previous-boot-uuid");
+        std::fs::write(&state_path, serde_json::to_string(&rebooted).unwrap()).unwrap();
+        let active_after_reboot = lock.inspect().await.unwrap();
+        assert!(
+            active_after_reboot.is_empty(),
+            "lease from previous boot_id must be pruned"
+        );
+
+        let _ = lease2.release().await;
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn python_coordinator_falls_back_to_wall_clock_on_unknown_or_missing_boot_id() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "iosmux-remote-py-unknown-boot-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let transport = Arc::new(SshRemoteLockTransport::local_with_base_dir(
+            base_dir.display().to_string(),
+        ));
+        let lock = RemoteHostLock::with_transport("macbox-boot-fb", transport.clone())
+            .with_client_host("workstation-a")
+            .with_lease_ttl(Duration::from_secs(60));
+
+        let lease = lock
+            .acquire(
+                RemoteLockPhase::Build,
+                2,
+                "build-fb",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        let state_path = base_dir.join("macbox-boot-fb").join("state.json");
+        let base_state: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+
+        // 1. lease_boot = None (legacy lease) with stale huge expires_at_mono and expired wall clock
+        //    MUST be pruned via wall-clock fallback rather than wedging on stale monotonic time.
+        let mut missing_boot_expired = base_state.clone();
+        missing_boot_expired["leases"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("boot_id");
+        missing_boot_expired["leases"][0]["expires_at_mono"] = serde_json::json!(9e12);
+        missing_boot_expired["leases"][0]["expires_at_epoch"] = serde_json::json!(1.0);
+        std::fs::write(
+            &state_path,
+            serde_json::to_string(&missing_boot_expired).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            lock.inspect().await.unwrap().is_empty(),
+            "missing boot_id must fall back to wall-clock and prune expired lease"
+        );
+
+        // 2. lease_boot = None with future wall-clock and expired monotonic timestamp stays active via wall-clock.
+        let mut missing_boot_live = base_state.clone();
+        missing_boot_live["leases"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("boot_id");
+        missing_boot_live["leases"][0]["expires_at_mono"] = serde_json::json!(0.0);
+        missing_boot_live["leases"][0]["expires_at_epoch"] =
+            serde_json::json!((Utc::now().timestamp() + 120) as f64);
+        std::fs::write(
+            &state_path,
+            serde_json::to_string(&missing_boot_live).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            lock.inspect().await.unwrap().len(),
+            1,
+            "missing boot_id with valid wall-clock deadline must stay active"
+        );
+
+        // 3. lease_boot = "unknown-boot" with stale huge expires_at_mono and expired wall-clock
+        //    MUST be pruned via wall-clock fallback (never wedge post-reboot).
+        let mut unknown_boot_expired = base_state.clone();
+        unknown_boot_expired["leases"][0]["boot_id"] = serde_json::json!("unknown-boot");
+        unknown_boot_expired["leases"][0]["expires_at_mono"] = serde_json::json!(9e12);
+        unknown_boot_expired["leases"][0]["expires_at_epoch"] = serde_json::json!(1.0);
+        std::fs::write(
+            &state_path,
+            serde_json::to_string(&unknown_boot_expired).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            lock.inspect().await.unwrap().is_empty(),
+            "unknown-boot lease must fall back to wall-clock and prune expired lease"
+        );
+
+        // 4. Direct check of `is_lease_active` when cur_boot_id == "unknown-boot" AND
+        //    lease_boot == "unknown-boot": must NOT trust stale monotonic deadline.
+        let py_probe = format!(
+            r#"
+src = {script:?}
+fn_src = "def is_lease_active" + src.split("def is_lease_active", 1)[1].split("fd = os.open", 1)[0]
+ns = {{}}
+exec(fn_src, ns)
+fn = ns["is_lease_active"]
+assert fn({{"boot_id": "unknown-boot", "expires_at_mono": 9e12, "expires_at_epoch": 1.0}}, 100.0, 10.0, "unknown-boot") is False
+assert fn({{"boot_id": "unknown-boot", "expires_at_mono": 0.0, "expires_at_epoch": 200.0}}, 100.0, 10.0, "unknown-boot") is True
+assert fn({{"expires_at_mono": 9e12, "expires_at_epoch": 1.0}}, 100.0, 10.0, "boot-a") is False
+assert fn({{"boot_id": "boot-a", "expires_at_mono": 50.0, "expires_at_epoch": 1.0}}, 100.0, 10.0, "boot-a") is True
+assert fn({{"boot_id": "boot-a", "expires_at_mono": 9e12, "expires_at_epoch": 200.0}}, 100.0, 10.0, "boot-b") is False
+print("ok")
+"#,
+            script = REMOTE_LOCK_PY_SCRIPT
+        );
+        let out = run_command_vec(&["python3".into(), "-c".into(), py_probe], None, None, 10)
+            .await
+            .unwrap();
+        assert!(out.ok, "python probe failed: {}", out.stderr);
+
+        let _ = lease.release().await;
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

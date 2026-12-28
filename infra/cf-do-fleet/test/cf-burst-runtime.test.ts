@@ -38,6 +38,7 @@ import {
   CF_SNAPSHOT_BUILDER_DEFAULT_INSTANCE,
   checkSnapshotSizeLimit,
   parseInstanceEnv,
+  safeCloseWs,
   validateInstanceSpec,
   type CloudflareContainerHandle,
   type CloudflareContainerStartOptions,
@@ -1253,6 +1254,470 @@ describe("Cloudflare Containers x86sim Burst — R2Gateway, Snapshots, Admin & H
         diskMb: 24_000,
       });
     } finally {
+      sqlite.db.close();
+    }
+  });
+
+  it("throttles proxyGate setInactivityTimeout refreshes, keeps alarm() alive during active WS streams, and tombstones failed-wake fenceTokens", async () => {
+    const agentToken = "tok-guardrails";
+    let nowMs = 1_760_000_000_000;
+    const sqlite = createSqliteState();
+
+    let running = false;
+    const inactivityCalls: number[] = [];
+    let destroyCount = 0;
+    let bootMode: "ok" | "health-fail" | "boot-throw" | "boot-500" = "ok";
+
+    // Minimal EventTarget-style mock WebSocket returned by port.fetch on WS upgrade.
+    const wsListeners = new Map<string, Array<() => void>>();
+    const mockWs = {
+      addEventListener(type: string, fn: () => void) {
+        const list = wsListeners.get(type) ?? [];
+        list.push(fn);
+        wsListeners.set(type, list);
+      },
+      emit(type: string) {
+        for (const fn of wsListeners.get(type) ?? []) {
+          fn();
+        }
+      },
+    };
+
+    const container: CloudflareContainerHandle = {
+      get running() {
+        return running;
+      },
+      images: { base: { tag: "iosmux-burst-base" } },
+      async start() {
+        running = true;
+      },
+      async destroy() {
+        destroyCount += 1;
+        running = false;
+      },
+      async setInactivityTimeout(ms) {
+        inactivityCalls.push(ms);
+      },
+      getTcpPort() {
+        return {
+          async fetch(req: Request) {
+            const u = new URL(req.url);
+            if (u.pathname === "/health") {
+              if (bootMode === "health-fail") {
+                return new Response("unhealthy", { status: 503 });
+              }
+              return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            }
+            if (u.pathname.endsWith("/boot")) {
+              if (bootMode === "boot-throw") {
+                throw new Error("simulated boot transport reset");
+              }
+              if (bootMode === "boot-500") {
+                return new Response("boot failed", { status: 500 });
+              }
+              return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            }
+            if (u.pathname.startsWith("/ws/slot/")) {
+              const res = new Response(null, { status: 200 });
+              (res as unknown as { webSocket: typeof mockWs }).webSocket = mockWs;
+              return res;
+            }
+            return new Response(JSON.stringify({ ok: true, path: u.pathname }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          },
+        };
+      },
+    };
+
+    const doState: ContainerDurableObjectState = { ...sqlite.state, container };
+    const burstDo = new BurstSimulatorContainer(doState, {
+      FLEET_AGENT_TOKEN: agentToken,
+      BURST_SLEEP_AFTER_MS: "60000",
+      BURST_READY_TIMEOUT_MS: "10",
+      BURST_READY_INITIAL_DELAY_MS: "1",
+      nowMs: () => nowMs,
+      sleepImpl: async (ms) => {
+        nowMs += ms;
+      },
+    });
+
+    const authHeaders = {
+      authorization: `Bearer ${agentToken}`,
+      "content-type": "application/json",
+    };
+
+    try {
+      // 1. Failed wake on /health readiness timeout tombstones fenceToken=10 -> retry with 10 returns 409!
+      bootMode = "health-fail";
+      const readyFail = await burstDo.fetch(
+        new Request("https://burst.internal/slots/s-guard/wake", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ leaseId: "l-10", fenceToken: 10 }),
+        }),
+      );
+      assert.equal(readyFail.status, 502);
+      assert.equal(running, false);
+
+      bootMode = "ok";
+      const staleAfterReady = await burstDo.fetch(
+        new Request("https://burst.internal/slots/s-guard/wake", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ leaseId: "l-10", fenceToken: 10 }),
+        }),
+      );
+      assert.equal(staleAfterReady.status, 409);
+      assert.equal(
+        ((await staleAfterReady.json()) as { code: string }).code,
+        "STALE_FENCE_TOKEN",
+      );
+
+      // 2. Failed wake on /boot exception tombstones fenceToken=12 -> retry with 12 returns 409!
+      bootMode = "boot-throw";
+      const throwFail = await burstDo.fetch(
+        new Request("https://burst.internal/slots/s-guard/wake", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ leaseId: "l-12", fenceToken: 12 }),
+        }),
+      );
+      assert.equal(throwFail.status, 502);
+      bootMode = "ok";
+      const staleAfterThrow = await burstDo.fetch(
+        new Request("https://burst.internal/slots/s-guard/wake", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ leaseId: "l-12", fenceToken: 12 }),
+        }),
+      );
+      assert.equal(staleAfterThrow.status, 409);
+
+      // 3. Failed wake on upstream /boot 500 tombstones fenceToken=15 -> retry with 15 returns 409!
+      bootMode = "boot-500";
+      const http500Fail = await burstDo.fetch(
+        new Request("https://burst.internal/slots/s-guard/wake", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ leaseId: "l-15", fenceToken: 15 }),
+        }),
+      );
+      assert.equal(http500Fail.status, 502);
+      bootMode = "ok";
+      const staleAfter500 = await burstDo.fetch(
+        new Request("https://burst.internal/slots/s-guard/wake", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ leaseId: "l-15", fenceToken: 15 }),
+        }),
+      );
+      assert.equal(staleAfter500.status, 409);
+
+      // 4. Successful wake with fenceToken=20
+      inactivityCalls.length = 0;
+      const okWake = await burstDo.fetch(
+        new Request("https://burst.internal/slots/s-guard/wake", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ leaseId: "l-20", fenceToken: 20 }),
+        }),
+      );
+      assert.equal(okWake.status, 200);
+      assert.equal(inactivityCalls.length, 1);
+
+      // 5. proxyGate throttles setInactivityTimeout to once every 30s
+      nowMs += 10_000;
+      const p1 = await burstDo.fetch(
+        new Request("https://burst.internal/slot/s-guard/status", {
+          method: "GET",
+          headers: {
+            authorization: `Bearer ${agentToken}`,
+            "x-fleet-lease-id": "l-20",
+            "x-fleet-fence-token": "20",
+          },
+        }),
+      );
+      assert.equal(p1.status, 200);
+      assert.equal(inactivityCalls.length, 1, "must not refresh before 30s throttle");
+
+      nowMs += 25_000; // 35s since start -> should refresh!
+      const p2 = await burstDo.fetch(
+        new Request("https://burst.internal/slot/s-guard/status", {
+          method: "GET",
+          headers: {
+            authorization: `Bearer ${agentToken}`,
+            "x-fleet-lease-id": "l-20",
+            "x-fleet-fence-token": "20",
+          },
+        }),
+      );
+      assert.equal(p2.status, 200);
+      assert.equal(inactivityCalls.length, 2, "must refresh once >= 30s elapsed");
+
+      // 6. Active proxied WebSocket session prevents alarm() from destroying container
+      const wsRes = await burstDo.fetch(
+        new Request("https://burst.internal/ws/slot/s-guard/screen", {
+          method: "GET",
+          headers: {
+            authorization: `Bearer ${agentToken}`,
+            upgrade: "websocket",
+            "x-fleet-lease-id": "l-20",
+            "x-fleet-fence-token": "20",
+          },
+        }),
+      );
+      assert.equal(wsRes.status, 200);
+
+      // Advance well past BURST_SLEEP_AFTER_MS (60s) and trigger alarm():
+      // container MUST stay running and reschedule alarm!
+      const destroysBeforeWsAlarm = destroyCount;
+      nowMs += 180_000;
+      await burstDo.alarm();
+      assert.equal(running, true);
+      assert.equal(destroyCount, destroysBeforeWsAlarm);
+      assert.ok((sqlite.getAlarm() ?? 0) > nowMs);
+
+      // Close WebSocket, advance past idle deadline, and trigger alarm():
+      // container MUST now destroy cleanly to $0 sleep.
+      mockWs.emit("close");
+      nowMs += 120_000;
+      await burstDo.alarm();
+      assert.equal(running, false);
+      assert.equal(destroyCount, destroysBeforeWsAlarm + 1);
+    } finally {
+      sqlite.db.close();
+    }
+  });
+
+  it("safeCloseWs guards reserved close codes (1005/1006/1015) and WS proxy forwards Sec-WebSocket-Protocol/Extensions headers", async () => {
+    // 1. Direct unit tests on safeCloseWs with a strict WHATWG-like close() that throws RangeError on invalid codes.
+    const calls: Array<{ args: unknown[] }> = [];
+    const strictWs = {
+      close(...args: unknown[]) {
+        if (args.length > 0) {
+          const code = args[0] as number;
+          if (code !== 1000 && !(code >= 3000 && code <= 4999)) {
+            throw new RangeError(`Invalid WebSocket close code: ${code}`);
+          }
+        }
+        calls.push({ args });
+      },
+    };
+
+    safeCloseWs(strictWs, 1000, "normal");
+    safeCloseWs(strictWs, 4001, "app-close");
+    safeCloseWs(strictWs, 3000);
+    safeCloseWs(strictWs, 1005, "no status");
+    safeCloseWs(strictWs, 1006, "abnormal");
+    safeCloseWs(strictWs, 1015, "tls fail");
+    safeCloseWs(strictWs, 1011, "internal");
+    safeCloseWs(strictWs, undefined, "none");
+
+    assert.deepEqual(
+      calls.map((c) => c.args),
+      [
+        [1000, "normal"],
+        [4001, "app-close"],
+        [3000],
+        [],
+        [],
+        [],
+        [],
+        [],
+      ],
+    );
+
+    // 2. End-to-end WebSocketPair proxy test verifying Sec-WebSocket-Protocol / Extensions forwarding
+    //    and clean close propagation without RangeError on code 1006.
+    const agentToken = "tok-ws-proxy";
+    let nowMs = 1_760_000_000_000;
+    const sqlite = createSqliteState();
+    let running = false;
+
+    const makeMockSocket = () => {
+      const listeners = new Map<
+        string,
+        Array<(evt: { data?: unknown; code?: number; reason?: string }) => void>
+      >();
+      const closeCalls: Array<unknown[]> = [];
+      return {
+        accepted: false,
+        closeCalls,
+        accept() {
+          this.accepted = true;
+        },
+        send(_data: unknown) {},
+        close(...args: unknown[]) {
+          if (args.length > 0) {
+            const code = args[0] as number;
+            if (code !== 1000 && !(code >= 3000 && code <= 4999)) {
+              throw new RangeError(`Invalid WebSocket close code: ${code}`);
+            }
+          }
+          closeCalls.push(args);
+        },
+        addEventListener(
+          type: string,
+          fn: (evt: { data?: unknown; code?: number; reason?: string }) => void,
+        ) {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        emit(
+          type: string,
+          evt: { data?: unknown; code?: number; reason?: string } = {},
+        ) {
+          for (const fn of listeners.get(type) ?? []) {
+            fn(evt);
+          }
+        },
+      };
+    };
+
+    const upstreamWs = makeMockSocket();
+    const wsHolder: { serverWs: ReturnType<typeof makeMockSocket> | null } = {
+      serverWs: null,
+    };
+    const OrigWebSocketPair = (globalThis as Record<string, unknown>).WebSocketPair;
+    const OrigResponse = globalThis.Response;
+
+    class MockWebSocketPair {
+      0: ReturnType<typeof makeMockSocket>;
+      1: ReturnType<typeof makeMockSocket>;
+      constructor() {
+        this[0] = makeMockSocket();
+        this[1] = makeMockSocket();
+        wsHolder.serverWs = this[1];
+      }
+    }
+
+    const ResponseProxy = new Proxy(OrigResponse, {
+      construct(target, args, newTarget) {
+        const init = args[1] as
+          | (ResponseInit & { webSocket?: unknown })
+          | undefined;
+        if (init?.status === 101) {
+          return {
+            status: 101,
+            headers: new Headers(init.headers),
+            webSocket: init.webSocket,
+          } as unknown as Response;
+        }
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
+
+    (globalThis as Record<string, unknown>).WebSocketPair = MockWebSocketPair;
+    (globalThis as Record<string, unknown>).Response = ResponseProxy;
+
+    const container: CloudflareContainerHandle = {
+      get running() {
+        return running;
+      },
+      images: { base: { tag: "iosmux-burst-base" } },
+      async start() {
+        running = true;
+      },
+      async destroy() {
+        running = false;
+      },
+      getTcpPort() {
+        return {
+          async fetch(req: Request) {
+            const u = new URL(req.url);
+            if (u.pathname === "/health" || u.pathname.endsWith("/boot")) {
+              return new OrigResponse(JSON.stringify({ ok: true }), {
+                status: 200,
+              });
+            }
+            if (u.pathname.startsWith("/ws/slot/")) {
+              const res = new OrigResponse(null, {
+                status: 200,
+                headers: {
+                  "sec-websocket-protocol": "iosmux.v1",
+                  "sec-websocket-extensions": "permessage-deflate",
+                  "x-internal-secret": "do-not-forward",
+                },
+              });
+              (res as unknown as { webSocket: typeof upstreamWs }).webSocket =
+                upstreamWs;
+              return res;
+            }
+            return new OrigResponse(JSON.stringify({ ok: true }), {
+              status: 200,
+            });
+          },
+        };
+      },
+    };
+
+    try {
+      const burstDo = new BurstSimulatorContainer(
+        { ...sqlite.state, container },
+        {
+          FLEET_AGENT_TOKEN: agentToken,
+          BURST_SLEEP_AFTER_MS: "60000",
+          BURST_READY_TIMEOUT_MS: "10",
+          BURST_READY_INITIAL_DELAY_MS: "1",
+          nowMs: () => nowMs,
+          sleepImpl: async (ms) => {
+            nowMs += ms;
+          },
+        },
+      );
+
+      const wakeRes = await burstDo.fetch(
+        new Request("https://burst.internal/slots/s-ws/wake", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${agentToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ leaseId: "l-ws", fenceToken: 1 }),
+        }),
+      );
+      assert.equal(wakeRes.status, 200);
+
+      const wsRes = await burstDo.fetch(
+        new Request("https://burst.internal/ws/slot/s-ws/screen", {
+          method: "GET",
+          headers: {
+            authorization: `Bearer ${agentToken}`,
+            upgrade: "websocket",
+            "sec-websocket-protocol": "iosmux.v1",
+            "x-fleet-lease-id": "l-ws",
+            "x-fleet-fence-token": "1",
+          },
+        }),
+      );
+      assert.equal(wsRes.status, 101);
+      assert.equal(wsRes.headers.get("sec-websocket-protocol"), "iosmux.v1");
+      assert.equal(
+        wsRes.headers.get("sec-websocket-extensions"),
+        "permessage-deflate",
+      );
+      assert.equal(wsRes.headers.get("x-internal-secret"), null);
+      const serverWs = wsHolder.serverWs;
+      assert.ok(serverWs, "WebSocketPair server side must be created");
+
+      // Downstream abnormal close (1006) propagates via safeCloseWs without RangeError -> close() with 0 args.
+      serverWs.emit("close", { code: 1006, reason: "abrupt disconnect" });
+      assert.deepEqual(upstreamWs.closeCalls, [[]]);
+
+      // Upstream valid app close (4001) propagates code and reason intact.
+      upstreamWs.emit("close", { code: 4001, reason: "slot parked" });
+      assert.deepEqual(serverWs.closeCalls, [[4001, "slot parked"]]);
+    } finally {
+      if (OrigWebSocketPair === undefined) {
+        delete (globalThis as Record<string, unknown>).WebSocketPair;
+      } else {
+        (globalThis as Record<string, unknown>).WebSocketPair =
+          OrigWebSocketPair;
+      }
+      (globalThis as Record<string, unknown>).Response = OrigResponse;
       sqlite.db.close();
     }
   });

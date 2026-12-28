@@ -52,6 +52,11 @@ import {
   TUNED_X86SIM_ENV,
 } from "../node-agent/src/agent.ts";
 
+import {
+  DEFAULT_MAX_INFLIGHT_UPLOAD_BYTES,
+  InflightUploadBudget,
+} from "../node-agent/src/routes.ts";
+
 describe("Bare-Metal Linux Node Agent — CLI alignment, resilience, symlink safety & screen geometry", () => {
   it("serves authenticated /health, slot-scoped /slot/:id/status, and executes exact x86sim v0.18.0 commands", async () => {
     // Reject invalid CRLF nodeId on startup!
@@ -2109,6 +2114,215 @@ printf '{"simfb_copy_threads":"%s"}\\n' "\${SIMFB_COPY_THREADS:-unset}"
       assert.deepEqual(await probe(bin0191), { simfb_copy_threads: "4" });
       assert.deepEqual(await probe(bin0200), { simfb_copy_threads: "unset" });
     } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces in-flight .ipa upload byte admission cap before writing to temp disk and releases capacity in finally", async () => {
+    // 1. Direct unit tests on InflightUploadBudget
+    assert.equal(DEFAULT_MAX_INFLIGHT_UPLOAD_BYTES, 256 * 1024 * 1024);
+    const budget = new InflightUploadBudget(1000);
+    assert.equal(budget.tryReserve(600), true);
+    assert.equal(budget.inFlightBytes, 600);
+    assert.equal(budget.tryReserve(500), false);
+    assert.equal(budget.inFlightBytes, 600);
+    assert.equal(budget.shrinkReservation(600, 400), 400);
+    assert.equal(budget.inFlightBytes, 400);
+    assert.equal(budget.tryReserve(500), true);
+    budget.release(400);
+    budget.release(500);
+    assert.equal(budget.inFlightBytes, 0);
+
+    // 2. End-to-end HTTP server test: concurrent upload burst exceeding cap returns 503 UPLOAD_CAPACITY_EXCEEDED
+    //    and releases capacity in finally so subsequent uploads succeed.
+    const tmpRoot = await mkdtemp(join(tmpdir(), "iosmux-upload-cap-"));
+    const prevCapEnv = process.env.FLEET_MAX_INFLIGHT_UPLOAD_BYTES;
+    try {
+      const releaseFlag = join(tmpRoot, "release.flag");
+      const startedFlag = join(tmpRoot, "started.flag");
+      const slowBin = join(tmpRoot, "slow-x86sim.sh");
+      await writeFile(
+        slowBin,
+        `#!/bin/sh
+if [ "$3" = "install" ]; then
+  touch "${startedFlag}"
+  i=0
+  while [ ! -f "${releaseFlag}" ] && [ "$i" -lt 200 ]; do
+    sleep 0.02
+    i=$((i + 1))
+  done
+  echo "Installed com.example.demo"
+  exit 0
+fi
+exit 0
+`,
+      );
+      await chmod(slowBin, 0o755);
+
+      process.env.FLEET_MAX_INFLIGHT_UPLOAD_BYTES = "1024";
+      const token = "upload-cap-token";
+      const agent = createNodeAgentServer({
+        nodeId: "bm-upload-cap",
+        host: "127.0.0.1",
+        port: 0,
+        authToken: token,
+        dryRun: false,
+        envX86SimBin: slowBin,
+        initialSlots: [
+          { slotId: "sim-u1", state: "active" },
+          { slotId: "sim-u2", state: "active" },
+        ],
+      });
+      await new Promise<void>((r) => agent.server.listen(0, "127.0.0.1", r));
+      const baseUrl = agent.getAddressUrl();
+
+      try {
+        const payload = new Uint8Array(700).fill(0x41);
+
+        // Start upload 1 (700 bytes <= 1024 cap) — holds 700 bytes while slow install runs.
+        const req1Promise = fetch(`${baseUrl}/slot/sim-u1/install`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "x-iosmux-filename": "demo.ipa",
+            "content-type": "application/octet-stream",
+            "content-length": String(payload.length),
+          },
+          body: payload,
+        });
+
+        // Wait until upload 1 has staged its temp file and entered x86sim install.
+        for (let i = 0; i < 100; i += 1) {
+          try {
+            await stat(startedFlag);
+            break;
+          } catch {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+        }
+
+        // Start upload 2 on another slot (700 + 700 = 1400 > 1024) -> rejected immediately with 503!
+        const res2 = await fetch(`${baseUrl}/slot/sim-u2/install`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "x-iosmux-filename": "demo2.ipa",
+            "content-type": "application/octet-stream",
+            "content-length": String(payload.length),
+          },
+          body: payload,
+        });
+        assert.equal(res2.status, 503);
+        const body2 = (await res2.json()) as { code: string; maxInflightUploadBytes: number };
+        assert.equal(body2.code, "UPLOAD_CAPACITY_EXCEEDED");
+        assert.equal(body2.maxInflightUploadBytes, 1024);
+
+        // Unblock upload 1 -> completes cleanly and releases its 700-byte reservation in finally.
+        await writeFile(releaseFlag, "go");
+        const res1 = await req1Promise;
+        assert.equal(res1.status, 200);
+
+        // Upload 3 now succeeds because upload 1 released its byte reservation!
+        const res3 = await fetch(`${baseUrl}/slot/sim-u2/install`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "x-iosmux-filename": "demo3.ipa",
+            "content-type": "application/octet-stream",
+            "content-length": String(payload.length),
+          },
+          body: payload,
+        });
+        assert.equal(res3.status, 200);
+
+        // Single upload whose Content-Length exceeds uploadBudget.limitBytes (1024) must
+        // return 413 PAYLOAD_TOO_LARGE immediately rather than 503 UPLOAD_CAPACITY_EXCEEDED forever!
+        const oversizedPayload = new Uint8Array(2048).fill(0x42);
+        const resTooLarge = await fetch(`${baseUrl}/slot/sim-u2/install`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "x-iosmux-filename": "huge.ipa",
+            "content-type": "application/octet-stream",
+            "content-length": String(oversizedPayload.length),
+          },
+          body: oversizedPayload,
+        });
+        assert.equal(resTooLarge.status, 413);
+        const bodyTooLarge = (await resTooLarge.json()) as { code: string };
+        assert.equal(bodyTooLarge.code, "PAYLOAD_TOO_LARGE");
+
+        // Chunked upload (no Content-Length) exceeding uploadBudget.limitBytes (1024) must
+        // also fail with 413 PAYLOAD_TOO_LARGE and release its reservation cleanly!
+        const chunkedRaw = await new Promise<string>((resolveReq, rejectReq) => {
+          const url = new URL(`${baseUrl}/slot/sim-u2/install`);
+          const chunkHex = (600).toString(16);
+          const chunkBody = "C".repeat(600);
+          const rawHttp = [
+            `POST ${url.pathname} HTTP/1.1`,
+            `Host: ${url.host}`,
+            `Authorization: Bearer ${token}`,
+            "x-iosmux-filename: chunked-huge.ipa",
+            "Content-Type: application/octet-stream",
+            "Transfer-Encoding: chunked",
+            "Connection: close",
+            "",
+            `${chunkHex}\r\n${chunkBody}\r\n${chunkHex}\r\n${chunkBody}\r\n0\r\n\r\n`,
+          ].join("\r\n");
+          const sock = connect(Number(url.port), url.hostname, () => {
+            sock.write(rawHttp);
+          });
+          let resp = "";
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            resolveReq(resp);
+          };
+          sock.setTimeout(2000, () => {
+            sock.destroy();
+            rejectReq(new Error("chunked oversized upload timed out"));
+          });
+          sock.on("data", (c) => {
+            resp += c.toString("utf8");
+          });
+          sock.on("end", done);
+          sock.on("close", done);
+          sock.on("error", (err) => {
+            if (resp.includes("HTTP/1.1 413")) {
+              done();
+            } else {
+              rejectReq(err);
+            }
+          });
+        });
+        assert.ok(
+          chunkedRaw.startsWith("HTTP/1.1 413"),
+          `expected HTTP 413 for chunked upload > limitBytes, got: ${chunkedRaw}`,
+        );
+        assert.ok(chunkedRaw.includes("PAYLOAD_TOO_LARGE"));
+
+        // Confirm budget was released after 413 rejections by succeeding with a valid 700-byte upload.
+        const resAfter413 = await fetch(`${baseUrl}/slot/sim-u2/install`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "x-iosmux-filename": "after-413.ipa",
+            "content-type": "application/octet-stream",
+            "content-length": String(payload.length),
+          },
+          body: payload,
+        });
+        assert.equal(resAfter413.status, 200);
+      } finally {
+        await agent.close();
+      }
+    } finally {
+      if (prevCapEnv === undefined) {
+        delete process.env.FLEET_MAX_INFLIGHT_UPLOAD_BYTES;
+      } else {
+        process.env.FLEET_MAX_INFLIGHT_UPLOAD_BYTES = prevCapEnv;
+      }
       await rm(tmpRoot, { recursive: true, force: true });
     }
   });

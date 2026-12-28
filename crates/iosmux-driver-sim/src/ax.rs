@@ -1,5 +1,7 @@
 //! Simulator accessibility tree parsing and screen geometry helpers.
 
+use std::collections::HashSet;
+
 use iosmux_core::{AxNode, AxSnapshot, AxSource, DeviceKind, IosmuxError, RectF32, Result};
 use serde_json::Value;
 
@@ -270,8 +272,26 @@ pub(crate) fn parse_sim_ax_value_unfinalized(
     }
 
     let mut nodes = Vec::new();
+    let mut floating_bar_descendants = HashSet::new();
+    let mut has_nested_children = false;
     if let Some(items) = items {
-        collect_sim_ax_nodes(items, &mut nodes);
+        collect_sim_ax_nodes(
+            items,
+            &mut nodes,
+            false,
+            &mut floating_bar_descendants,
+            &mut has_nested_children,
+        );
+    }
+
+    if has_nested_children {
+        iosmux_core::types::apply_liquid_glass_occlusion_with_exempt(
+            &mut nodes,
+            ph,
+            &floating_bar_descendants,
+        );
+    } else {
+        iosmux_core::types::apply_liquid_glass_occlusion(&mut nodes, ph);
     }
 
     let mut snap = AxSnapshot {
@@ -303,7 +323,50 @@ pub(crate) fn parse_sim_ax_value(
     parse_sim_ax_value_unfinalized(val, source, default_w, default_h).map(AxSnapshot::finalize)
 }
 
-fn collect_sim_ax_nodes(items: &[Value], nodes: &mut Vec<AxNode>) {
+fn has_interactive_trait_or_action(item: &Value) -> bool {
+    let trait_hit = item
+        .get("traits")
+        .or_else(|| item.get("AXTraits"))
+        .and_then(Value::as_array)
+        .is_some_and(|traits| {
+            traits.iter().filter_map(Value::as_str).any(|t| {
+                matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "button"
+                        | "link"
+                        | "adjustable"
+                        | "search_field"
+                        | "searchfield"
+                        | "keyboard_key"
+                        | "keyboardkey"
+                        | "clickable"
+                        | "interactive"
+                )
+            })
+        });
+    if trait_hit {
+        return true;
+    }
+    item.get("actions")
+        .or_else(|| item.get("AXActions"))
+        .and_then(Value::as_array)
+        .is_some_and(|actions| {
+            actions.iter().filter_map(Value::as_str).any(|a| {
+                matches!(
+                    a.to_ascii_lowercase().as_str(),
+                    "axpress" | "press" | "activate" | "tap" | "click"
+                )
+            })
+        })
+}
+
+fn collect_sim_ax_nodes(
+    items: &[Value],
+    nodes: &mut Vec<AxNode>,
+    in_floating_bar: bool,
+    floating_bar_descendants: &mut HashSet<usize>,
+    has_nested_children: &mut bool,
+) {
     for item in items {
         let idx = nodes.len();
         let ref_id = item
@@ -351,13 +414,20 @@ fn collect_sim_ax_nodes(items: &[Value], nodes: &mut Vec<AxNode>) {
                         .is_some_and(|v| v.eq_ignore_ascii_case("disabled"))
                 })
             });
-        let clickable = item
+        let clickable = if let Some(explicit) = item
             .get("clickable")
             .or_else(|| item.get("hittable"))
             .or_else(|| item.get("actionable"))
-            .or_else(|| item.get("enabled"))
             .and_then(Value::as_bool)
-            .unwrap_or(!disabled_in_states);
+        {
+            explicit
+        } else if disabled_in_states || item.get("enabled").and_then(Value::as_bool) == Some(false)
+        {
+            false
+        } else {
+            iosmux_core::types::is_interactive_ax_role(&role)
+                || has_interactive_trait_or_action(item)
+        };
         let hidden_content_below = item
             .get("hiddenContentBelow")
             .or_else(|| item.get("hidden_content_below"))
@@ -383,6 +453,7 @@ fn collect_sim_ax_nodes(items: &[Value], nodes: &mut Vec<AxNode>) {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        let is_floating_bar_node = iosmux_core::types::is_floating_bottom_bar_ax_role(&role);
         let has_children = item
             .get("children")
             .and_then(Value::as_array)
@@ -391,6 +462,9 @@ fn collect_sim_ax_nodes(items: &[Value], nodes: &mut Vec<AxNode>) {
             && ((role.eq_ignore_ascii_case("Application") && item.get("children").is_some())
                 || (role == "unknown" && frame.w == 0.0 && frame.h == 0.0 && has_children));
         if !is_container_noise {
+            if in_floating_bar {
+                floating_bar_descendants.insert(nodes.len());
+            }
             nodes.push(AxNode {
                 id,
                 ref_id,
@@ -407,7 +481,16 @@ fn collect_sim_ax_nodes(items: &[Value], nodes: &mut Vec<AxNode>) {
             });
         }
         if let Some(children) = item.get("children").and_then(Value::as_array) {
-            collect_sim_ax_nodes(children, nodes);
+            if !children.is_empty() {
+                *has_nested_children = true;
+            }
+            collect_sim_ax_nodes(
+                children,
+                nodes,
+                in_floating_bar || is_floating_bar_node,
+                floating_bar_descendants,
+                has_nested_children,
+            );
         }
     }
 }
@@ -728,5 +811,172 @@ mod tests {
         assert_eq!(finalized.rev.len(), 16);
         assert_eq!(finalized.screen_identity, "com.example.CustomApp");
         assert_eq!(finalized.nodes[0].ref_id.as_deref(), Some("@e1"));
+    }
+
+    #[test]
+    fn parse_sim_ax_does_not_mark_static_text_image_heading_group_clickable_and_applies_liquid_glass()
+     {
+        let axe_json = r#"[{
+            "role": "AXApplication",
+            "AXLabel": "Settings",
+            "frame": {"x": 0, "y": 0, "width": 393, "height": 852},
+            "children": [
+                {
+                    "role": "AXHeading",
+                    "AXLabel": "Settings",
+                    "frame": {"x": 16, "y": 60, "width": 200, "height": 34},
+                    "enabled": true
+                },
+                {
+                    "role": "AXStaticText",
+                    "AXLabel": "Version 1.0",
+                    "frame": {"x": 16, "y": 110, "width": 120, "height": 20},
+                    "enabled": true
+                },
+                {
+                    "role": "AXImage",
+                    "AXLabel": "Avatar",
+                    "frame": {"x": 16, "y": 140, "width": 48, "height": 48},
+                    "enabled": true
+                },
+                {
+                    "role": "AXGroup",
+                    "AXLabel": "CardContainer",
+                    "frame": {"x": 16, "y": 200, "width": 361, "height": 120},
+                    "enabled": true
+                },
+                {
+                    "role": "AXStaticText",
+                    "AXLabel": "Tappable Link Label",
+                    "frame": {"x": 16, "y": 340, "width": 160, "height": 24},
+                    "enabled": true,
+                    "traits": ["link"]
+                },
+                {
+                    "role": "AXButton",
+                    "AXLabel": "General",
+                    "frame": {"x": 16, "y": 400, "width": 361, "height": 44},
+                    "enabled": true
+                },
+                {
+                    "role": "AXCell",
+                    "AXLabel": "Covered Row",
+                    "frame": {"x": 16, "y": 772, "width": 361, "height": 48},
+                    "enabled": true
+                },
+                {
+                    "role": "AXTabBar",
+                    "AXLabel": "Main Tabs",
+                    "frame": {"x": 12, "y": 784, "width": 369, "height": 56},
+                    "enabled": true
+                }
+            ]
+        }]"#;
+
+        let snap = parse_sim_ax(axe_json, AxSource::Axe, 393.0, 852.0).unwrap();
+        let by_label = |lbl: &str| {
+            snap.nodes
+                .iter()
+                .find(|n| n.label == lbl)
+                .expect("expected node")
+        };
+
+        assert!(
+            !by_label("Settings").clickable,
+            "AXHeading must not be clickable"
+        );
+        assert!(
+            !by_label("Version 1.0").clickable,
+            "AXStaticText must not be clickable"
+        );
+        assert!(
+            !by_label("Avatar").clickable,
+            "AXImage must not be clickable"
+        );
+        assert!(
+            !by_label("CardContainer").clickable,
+            "AXGroup must not be clickable"
+        );
+        assert!(
+            by_label("Tappable Link Label").clickable,
+            "explicit interactive trait must be clickable"
+        );
+        assert!(by_label("General").clickable, "AXButton must be clickable");
+        assert!(
+            by_label("Covered Row").clickable,
+            "AXCell must be clickable"
+        );
+        assert!(
+            by_label("Covered Row").occluded,
+            "AXCell under AXTabBar must be marked occluded by Liquid Glass heuristic"
+        );
+        assert_eq!(
+            by_label("Covered Row").under.as_deref(),
+            Some("liquid_glass:AXTabBar(Main Tabs)")
+        );
+        assert!(!by_label("Main Tabs").occluded);
+    }
+
+    #[test]
+    fn parse_sim_ax_keeps_bottom_toolbar_child_buttons_unoccluded_while_marking_content_behind_occluded()
+     {
+        let axe_json = r#"[{
+            "role": "AXApplication",
+            "AXLabel": "Safari",
+            "frame": {"x": 0, "y": 0, "width": 393, "height": 852},
+            "children": [
+                {
+                    "role": "AXButton",
+                    "AXLabel": "Scrolled Content CTA",
+                    "frame": {"x": 20, "y": 788, "width": 353, "height": 44},
+                    "enabled": true
+                },
+                {
+                    "role": "AXToolbar",
+                    "AXLabel": "Bottom Toolbar",
+                    "frame": {"x": 12, "y": 784, "width": 369, "height": 56},
+                    "enabled": true,
+                    "children": [
+                        {
+                            "role": "AXButton",
+                            "AXLabel": "Back",
+                            "frame": {"x": 24, "y": 790, "width": 44, "height": 44},
+                            "enabled": true
+                        },
+                        {
+                            "role": "AXButton",
+                            "AXLabel": "Share",
+                            "frame": {"x": 320, "y": 790, "width": 44, "height": 44},
+                            "enabled": true
+                        }
+                    ]
+                }
+            ]
+        }]"#;
+
+        let snap = parse_sim_ax(axe_json, AxSource::Axe, 393.0, 852.0).unwrap();
+        let by_label = |lbl: &str| {
+            snap.nodes
+                .iter()
+                .find(|n| n.label == lbl)
+                .expect("expected node")
+        };
+
+        assert!(
+            by_label("Scrolled Content CTA").occluded,
+            "content AXButton behind AXToolbar must be marked occluded"
+        );
+        assert_eq!(
+            by_label("Scrolled Content CTA").under.as_deref(),
+            Some("liquid_glass:AXToolbar(Bottom Toolbar)")
+        );
+        assert!(
+            !by_label("Back").occluded,
+            "Back AXButton child inside AXToolbar must remain unoccluded"
+        );
+        assert!(
+            !by_label("Share").occluded,
+            "Share AXButton child inside AXToolbar must remain unoccluded"
+        );
     }
 }

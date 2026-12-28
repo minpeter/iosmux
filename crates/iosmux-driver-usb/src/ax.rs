@@ -3,43 +3,6 @@
 use iosmux_core::{AxNode, AxSnapshot, AxSource, IosmuxError, RectF32, Result, TapTarget};
 use serde_json::Value;
 
-/// Bottom viewport height (pt) where iOS 27 Liquid Glass floating tab/search/tool bars sit.
-const LIQUID_GLASS_BAR_ZONE_PT: f32 = 90.0;
-
-/// Bottom viewport band (pt) occluded by iOS 27 Liquid Glass floating chrome.
-const LIQUID_GLASS_OCCLUSION_BAND_PT: f32 = 40.0;
-
-fn is_interactive_role(role: &str) -> bool {
-    matches!(
-        role.to_ascii_lowercase().as_str(),
-        "button"
-            | "link"
-            | "textfield"
-            | "text_field"
-            | "securetextfield"
-            | "secure_text_field"
-            | "searchfield"
-            | "search_field"
-            | "switch"
-            | "toggle"
-            | "checkbox"
-            | "tab"
-            | "tabbaritem"
-            | "tab_bar_item"
-            | "cell"
-            | "menuitem"
-            | "menu_item"
-            | "slider"
-            | "stepper"
-            | "segmentedcontrol"
-            | "segmented_control"
-            | "picker"
-            | "pickerwheel"
-            | "keyboardkey"
-            | "key"
-    )
-}
-
 fn has_interactive_trait(item: &Value) -> bool {
     item.get("traits")
         .and_then(Value::as_array)
@@ -81,114 +44,6 @@ fn parse_activation_point(item: &Value) -> Option<(f32, f32)> {
         return Some((x as f32, y as f32));
     }
     None
-}
-
-fn is_floating_bottom_bar_role(role: &str) -> bool {
-    let r = role.to_ascii_lowercase();
-    r.contains("tabbar")
-        || r.contains("tab_bar")
-        || r.contains("toolbar")
-        || r.contains("tool_bar")
-        || r.contains("searchbar")
-        || r.contains("search_bar")
-        || r.contains("floatingbar")
-        || r.contains("floating_bar")
-}
-
-fn is_chrome_or_container_role(role: &str) -> bool {
-    let r = role.to_ascii_lowercase();
-    is_floating_bottom_bar_role(&r)
-        || matches!(
-            r.as_str(),
-            "application"
-                | "window"
-                | "scrollview"
-                | "scroll_view"
-                | "table"
-                | "collectionview"
-                | "collection_view"
-                | "group"
-                | "statusbar"
-                | "status_bar"
-                | "navigationbar"
-                | "navigation_bar"
-                | "tab"
-                | "tabbaritem"
-                | "tab_bar_item"
-                | "searchfield"
-                | "search_field"
-        )
-}
-
-/// Apply the iOS 27 Liquid Glass bottom floating-bar occlusion heuristic (`iospilot` pattern).
-///
-/// When a floating bottom tab bar, toolbar, or search bar sits in the bottom 90pt of the
-/// viewport, underlying content nodes that horizontally overlap the floating bar and either
-/// intersect the bar's rect or have their tap point inside the bottom 40pt floating-bar band
-/// are tagged `occluded = true` with `under = Some("liquid_glass:...")`. Explicit occlusion
-/// already present on a node is preserved untouched.
-fn apply_liquid_glass_occlusion(nodes: &mut [AxNode], point_height: f32) {
-    if point_height <= 0.0 || nodes.is_empty() {
-        return;
-    }
-    let bar_zone_top = (point_height - LIQUID_GLASS_BAR_ZONE_PT).max(0.0);
-    let band_top = (point_height - LIQUID_GLASS_OCCLUSION_BAND_PT).max(0.0);
-
-    let floating_bars: Vec<(usize, RectF32, String)> = nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, n)| {
-            let f = n.frame;
-            if !is_floating_bottom_bar_role(&n.role) {
-                return None;
-            }
-            if f.w <= 0.0 || f.h <= 0.0 || f.h > 100.0 || f.y < bar_zone_top {
-                return None;
-            }
-            let desc = if n.label.trim().is_empty() {
-                format!("liquid_glass:{}", n.role)
-            } else {
-                format!("liquid_glass:{}({})", n.role, n.label.trim())
-            };
-            Some((idx, f, desc))
-        })
-        .collect();
-
-    if floating_bars.is_empty() {
-        return;
-    }
-
-    for (idx, node) in nodes.iter_mut().enumerate() {
-        if node.occluded || is_chrome_or_container_role(&node.role) {
-            continue;
-        }
-        let nf = node.frame;
-        if nf.w <= 0.0 || nf.h <= 0.0 || nf.h >= point_height * 0.5 {
-            continue;
-        }
-        let (_, cy) = node.tap_point();
-        let node_right = nf.x + nf.w;
-        let node_bottom = nf.y + nf.h;
-
-        for (bar_idx, bf, desc) in &floating_bars {
-            if idx == *bar_idx {
-                continue;
-            }
-            let bar_right = bf.x + bf.w;
-            let bar_bottom = bf.y + bf.h;
-            let horiz_overlap = nf.x < bar_right && node_right > bf.x;
-            if !horiz_overlap {
-                continue;
-            }
-            let overlaps_bar = node_bottom > bf.y && nf.y < bar_bottom;
-            let in_bottom_40pt = cy >= band_top;
-            if overlaps_bar || in_bottom_40pt {
-                node.occluded = true;
-                node.under = Some(desc.clone());
-                break;
-            }
-        }
-    }
 }
 
 /// Parse `agent-iphone ax` (or `agent-iphone read`) JSON output into a finalized [`AxSnapshot`].
@@ -365,7 +220,7 @@ pub fn parse_agent_iphone_ax(
         } else if item.get("enabled").and_then(Value::as_bool) == Some(false) {
             false
         } else {
-            is_interactive_role(&role) || has_interactive_trait(item)
+            iosmux_core::types::is_interactive_ax_role(&role) || has_interactive_trait(item)
         };
 
         let hidden_content_below = item
@@ -413,7 +268,7 @@ pub fn parse_agent_iphone_ax(
         });
     }
 
-    apply_liquid_glass_occlusion(&mut nodes, ph);
+    iosmux_core::types::apply_liquid_glass_occlusion(&mut nodes, ph);
 
     Ok(AxSnapshot {
         source,
@@ -452,12 +307,12 @@ pub(crate) fn resolve_tap_target_point(
     match target {
         TapTarget::Point { x, y } => Ok((*x, *y)),
         TapTarget::Ref { .. } | TapTarget::Text { .. } => {
-            let node = snap.and_then(|s| s.resolve_target(target)).ok_or_else(|| {
-                IosmuxError::CommandFailed {
-                    cmd: format!("{driver_id}:{op}"),
-                    stderr: format!("target {target:?} not found in current AX tree"),
-                }
+            let cmd = format!("{driver_id}:{op}");
+            let snap = snap.ok_or_else(|| IosmuxError::CommandFailed {
+                cmd: cmd.clone(),
+                stderr: format!("target {target:?} not found in current AX tree"),
             })?;
+            let node = snap.resolve_target_checked(target, &cmd)?;
             Ok(node.tap_point())
         }
     }
@@ -629,6 +484,63 @@ mod tests {
         // The floating tab bar itself and its tab items remain clickable / unoccluded.
         assert!(!snap.nodes[4].occluded);
         assert!(!snap.nodes[5].occluded);
+    }
+
+    #[test]
+    fn parse_agent_iphone_ax_exempts_toolbar_child_buttons_and_occludes_scrolled_button_behind() {
+        let sample = r#"{
+            "ok": true,
+            "point_width": 393,
+            "point_height": 852,
+            "bundle_id": "com.apple.mobilesafari",
+            "elements": [
+                {
+                    "id": "content_cta",
+                    "role": "AXButton",
+                    "label": "Scrolled Article Action",
+                    "frame": { "x": 16, "y": 788, "w": 361, "h": 44 }
+                },
+                {
+                    "id": "toolbar",
+                    "role": "AXToolbar",
+                    "label": "Bottom Toolbar",
+                    "frame": { "x": 12, "y": 784, "w": 369, "h": 56 }
+                },
+                {
+                    "id": "tb_back",
+                    "role": "AXButton",
+                    "label": "Back",
+                    "frame": { "x": 24, "y": 790, "w": 44, "h": 44 }
+                },
+                {
+                    "id": "tb_share",
+                    "role": "AXButton",
+                    "label": "Share",
+                    "frame": { "x": 320, "y": 790, "w": 44, "h": 44 }
+                }
+            ]
+        }"#;
+
+        let snap = parse_agent_iphone_ax(sample, AxSource::CoreDeviceZeroWda, 393.0, 852.0)
+            .expect("valid AX JSON");
+
+        assert!(
+            snap.nodes[0].occluded,
+            "scrolled AXButton behind toolbar must be occluded"
+        );
+        assert_eq!(
+            snap.nodes[0].under.as_deref(),
+            Some("liquid_glass:AXToolbar(Bottom Toolbar)")
+        );
+        assert!(!snap.nodes[1].occluded);
+        assert!(
+            !snap.nodes[2].occluded,
+            "Back AXButton inside AXToolbar must stay unoccluded"
+        );
+        assert!(
+            !snap.nodes[3].occluded,
+            "Share AXButton inside AXToolbar must stay unoccluded"
+        );
     }
 
     #[test]

@@ -248,6 +248,19 @@ impl Selector {
             return matched.into_iter().map(|(_, _, _, n)| n).collect();
         }
 
+        if let Self::Ref(r) = self {
+            let (_, pinned_rev) = crate::types::parse_generation_pinned_ref(r);
+            if let Some(rev_prefix) = pinned_rev
+                && (snap.rev.is_empty()
+                    || !snap
+                        .rev
+                        .to_ascii_lowercase()
+                        .starts_with(&rev_prefix.to_ascii_lowercase()))
+            {
+                return Vec::new();
+            }
+        }
+
         let mut scored: Vec<(u8, usize, &'a AxNode)> = Vec::new();
         for (i, n) in snap.nodes.iter().enumerate() {
             if let Some(match_tier) = self.match_node(i, n) {
@@ -270,13 +283,48 @@ impl Selector {
         self.query(snap).into_iter().next()
     }
 
+    /// Resolve this selector against `snap`, returning a clear stale-ref error when a
+    /// generation-pinned `@eN@<rev_prefix>` ref does not match `snap.rev`.
+    pub fn resolve_checked<'a>(&self, snap: &'a AxSnapshot, cmd: &str) -> Result<&'a AxNode> {
+        if let Self::Ref(r) = self {
+            let (_, pinned_rev) = crate::types::parse_generation_pinned_ref(r);
+            if let Some(rev_prefix) = pinned_rev
+                && (snap.rev.is_empty()
+                    || !snap
+                        .rev
+                        .to_ascii_lowercase()
+                        .starts_with(&rev_prefix.to_ascii_lowercase()))
+            {
+                return Err(IosmuxError::CommandFailed {
+                    cmd: cmd.to_string(),
+                    stderr: format!(
+                        "STALE_REF: target `{r}` requires snapshot rev prefix `{rev_prefix}`, but current AX snapshot rev is `{}` (re-snapshot before interacting)",
+                        if snap.rev.is_empty() {
+                            "<empty>"
+                        } else {
+                            &snap.rev
+                        }
+                    ),
+                });
+            }
+        }
+        self.find_first(snap)
+            .ok_or_else(|| IosmuxError::CommandFailed {
+                cmd: cmd.to_string(),
+                stderr: format!("target `{self:?}` not found in current AX tree"),
+            })
+    }
+
     /// Returns `Some(tier)` if matched (`0` = exact, `1` = substring/fuzzy), else `None`.
     fn match_node(&self, idx: usize, n: &AxNode) -> Option<u8> {
         match self {
             Self::Any => Some(0),
             Self::Spatial { .. } => None,
             Self::Ref(r) => {
-                if n.display_ref(idx).eq_ignore_ascii_case(r) || n.id.eq_ignore_ascii_case(r) {
+                let (base_ref, _) = crate::types::parse_generation_pinned_ref(r);
+                if n.display_ref(idx).eq_ignore_ascii_case(base_ref)
+                    || n.id.eq_ignore_ascii_case(base_ref)
+                {
                     Some(0)
                 } else {
                     None
@@ -436,30 +484,85 @@ fn spatial_distance_sq(cand: &RectF32, anchor: &RectF32, rel: SpatialRelation) -
     Some(dist_sq)
 }
 
-/// Hit-test a point `(x, y)` in screen points against an `AxSnapshot`, returning the deepest
-/// (smallest-area) non-occluded containing node.
+fn is_modal_or_overlay_role(role: &str) -> bool {
+    let r = normalize_role(role);
+    matches!(
+        r.as_str(),
+        "alert"
+            | "sheet"
+            | "actionsheet"
+            | "dialog"
+            | "popover"
+            | "modal"
+            | "tabbar"
+            | "toolbar"
+            | "floatingbar"
+            | "keyboard"
+    )
+}
+
+fn rect_contains_point(r: &RectF32, x: f32, y: f32) -> bool {
+    r.w > 0.0 && r.h > 0.0 && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
+}
+
+/// Hit-test a point `(x, y)` in screen points against an `AxSnapshot`.
+///
+/// Ranking order:
+/// 1. Non-occluded nodes strictly over occluded nodes.
+/// 2. Higher z-order / later-rendered modal/overlay layer (e.g. alerts, sheets, popovers,
+///    floating bars, keyboards) before background elements.
+/// 3. Smallest bounding-box area (deepest node within the same layer), with later-rendered
+///    node index breaking equal-area ties.
 pub fn node_at_point(snap: &AxSnapshot, x: f32, y: f32) -> Option<&AxNode> {
+    let overlays: Vec<(usize, RectF32)> = snap
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            !n.occluded && n.frame.w > 0.0 && n.frame.h > 0.0 && is_modal_or_overlay_role(&n.role)
+        })
+        .map(|(idx, n)| (idx, n.frame))
+        .collect();
+
+    let modal_layer_for = |idx: usize, node: &AxNode| -> usize {
+        let (cx, cy) = node.tap_point();
+        let mut layer = 0usize;
+        for &(ov_idx, ov_rect) in &overlays {
+            if ov_idx == idx || (ov_idx < idx && rect_contains_point(&ov_rect, cx, cy)) {
+                layer = layer.max(ov_idx + 1);
+            }
+        }
+        layer
+    };
+
     snap.nodes
         .iter()
-        .filter(|n| {
-            n.frame.w > 0.0
-                && n.frame.h > 0.0
-                && x >= n.frame.x
-                && x <= n.frame.x + n.frame.w
-                && y >= n.frame.y
-                && y <= n.frame.y + n.frame.h
-        })
-        .min_by(|a, b| {
+        .enumerate()
+        .filter(|(_, n)| rect_contains_point(&n.frame, x, y))
+        .min_by(|&(ia, a), &(ib, b)| {
             let occ = a.occluded.cmp(&b.occluded);
             if occ != std::cmp::Ordering::Equal {
                 return occ;
             }
+            let layer_a = modal_layer_for(ia, a);
+            let layer_b = modal_layer_for(ib, b);
+            // Higher modal/overlay layer wins (reverse order because `min_by` picks Less).
+            let layer_ord = layer_b.cmp(&layer_a);
+            if layer_ord != std::cmp::Ordering::Equal {
+                return layer_ord;
+            }
             let area_a = a.frame.w * a.frame.h;
             let area_b = b.frame.w * b.frame.h;
-            area_a
+            let area_ord = area_a
                 .partial_cmp(&area_b)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .unwrap_or(std::cmp::Ordering::Equal);
+            if area_ord != std::cmp::Ordering::Equal {
+                return area_ord;
+            }
+            // Equal area: prefer later-rendered node (higher index).
+            ib.cmp(&ia)
         })
+        .map(|(_, n)| n)
 }
 
 /// Cross-driver scroll-into-view helper: repeatedly checks `snapshot_ax()` for `selector`
@@ -559,7 +662,12 @@ pub async fn scroll_to_target_inside(
         if !scrolled_inside {
             drv.scroll(dir, 0.55).await?;
         }
-        let _ = drv.wait_still(3).await;
+        if let Err(err) = drv.wait_still(3).await {
+            match err {
+                IosmuxError::Unsupported { .. } | IosmuxError::Timeout { .. } => {}
+                fatal => return Err(fatal),
+            }
+        }
     }
 
     Err(IosmuxError::CommandFailed {
@@ -1138,5 +1246,197 @@ mod tests {
             Selector::parse("Label:Continue"),
             Selector::Text("Continue".into())
         );
+    }
+
+    #[test]
+    fn generation_pinned_ref_matches_valid_rev_and_rejects_stale_rev() {
+        let snap = sample_snap();
+        let prefix = &snap.rev[..4];
+        let valid_ref = format!("@e3@{prefix}");
+        let stale_ref = "@e3@0000".to_string();
+        assert_ne!(prefix, "0000");
+
+        // Matching rev prefix resolves normally.
+        let found = Selector::parse(&valid_ref)
+            .resolve_checked(&snap, "test:tap")
+            .expect("matching rev prefix must resolve");
+        assert_eq!(found.id, "gen_cell");
+
+        // Bare ref remains 100% backward compatible.
+        let bare = Selector::parse("@e3")
+            .resolve_checked(&snap, "test:tap")
+            .expect("bare ref must resolve");
+        assert_eq!(bare.id, "gen_cell");
+
+        // Mismatched rev prefix returns None on find_first and clear STALE_REF error on resolve_checked.
+        assert!(Selector::parse(&stale_ref).find_first(&snap).is_none());
+        let err = Selector::parse(&stale_ref)
+            .resolve_checked(&snap, "test:tap")
+            .expect_err("stale generation pin must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("STALE_REF"), "unexpected error: {msg}");
+        assert!(msg.contains("0000"), "unexpected error: {msg}");
+
+        // TapTarget::Ref through AxSnapshot::resolve_target_checked also rejects stale pins.
+        let tgt_err = snap
+            .resolve_target_checked(&TapTarget::Ref { ref_id: stale_ref }, "test:tap")
+            .expect_err("stale TapTarget::Ref must fail");
+        assert!(tgt_err.to_string().contains("STALE_REF"));
+    }
+
+    #[test]
+    fn node_at_point_prefers_non_occluded_and_higher_modal_layer_over_smaller_bg_node() {
+        let snap = AxSnapshot {
+            source: AxSource::Axe,
+            point_width: 393.0,
+            point_height: 852.0,
+            front_bundle_id: Some("com.example.App".into()),
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![
+                // Tiny background button rendered first (layer 0)
+                AxNode {
+                    id: "bg_tiny_btn".into(),
+                    role: "AXButton".into(),
+                    label: "Delete Account".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 150.0,
+                        y: 320.0,
+                        w: 40.0,
+                        h: 24.0,
+                    },
+                    ..Default::default()
+                },
+                // Occluded tiny node right on top of the point
+                AxNode {
+                    id: "occluded_chip".into(),
+                    role: "AXButton".into(),
+                    label: "Hidden".into(),
+                    clickable: true,
+                    occluded: true,
+                    frame: RectF32 {
+                        x: 160.0,
+                        y: 324.0,
+                        w: 20.0,
+                        h: 16.0,
+                    },
+                    ..Default::default()
+                },
+                // Later-rendered modal sheet (layer > 0) covering the background button
+                AxNode {
+                    id: "confirm_sheet".into(),
+                    role: "AXSheet".into(),
+                    label: "Confirm".into(),
+                    clickable: false,
+                    frame: RectF32 {
+                        x: 40.0,
+                        y: 240.0,
+                        w: 313.0,
+                        h: 320.0,
+                    },
+                    ..Default::default()
+                },
+                // Modal button inside the sheet (larger than bg_tiny_btn, smaller than confirm_sheet)
+                AxNode {
+                    id: "sheet_cancel".into(),
+                    role: "AXButton".into(),
+                    label: "Cancel".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 60.0,
+                        y: 300.0,
+                        w: 273.0,
+                        h: 56.0,
+                    },
+                    ..Default::default()
+                },
+            ],
+        }
+        .finalize();
+
+        // Inside sheet_cancel AND overlapping bg_tiny_btn & occluded_chip -> must hit sheet_cancel!
+        let hit = node_at_point(&snap, 170.0, 330.0).unwrap();
+        assert_eq!(hit.id, "sheet_cancel");
+
+        // Inside confirm_sheet outside sheet_cancel -> hits confirm_sheet.
+        let hit_sheet = node_at_point(&snap, 100.0, 260.0).unwrap();
+        assert_eq!(hit_sheet.id, "confirm_sheet");
+    }
+
+    struct FatalWaitStillDriver;
+
+    #[async_trait]
+    impl IosDriver for FatalWaitStillDriver {
+        fn id(&self) -> &str {
+            "fatal-wait-still"
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::X86Sim
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+        async fn health_check(&self) -> Result<HealthReport> {
+            Ok(HealthReport {
+                device_id: "fatal-wait-still".into(),
+                kind: DeviceKind::X86Sim,
+                status: HealthStatus::Ready,
+                summary: "ok".into(),
+                details: vec![],
+                checked_at: chrono::Utc::now(),
+            })
+        }
+        async fn prepare(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn install(&self, _: &AppArtifact) -> Result<String> {
+            Ok("com.test".into())
+        }
+        async fn open(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn terminate(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn snapshot_ax(&self) -> Result<AxSnapshot> {
+            Ok(sample_snap())
+        }
+        async fn screenshot(&self, out_path: &Path) -> Result<FrameMeta> {
+            Ok(FrameMeta {
+                path: out_path.to_path_buf(),
+                width: 1,
+                height: 1,
+                bytes: 0,
+                captured_at: chrono::Utc::now(),
+            })
+        }
+        async fn tap(&self, _: f32, _: f32) -> Result<()> {
+            Ok(())
+        }
+        async fn scroll(&self, _: ScrollDir, _: f32) -> Result<()> {
+            Ok(())
+        }
+        async fn wait_still(&self, _: u32) -> Result<crate::types::SettleResult> {
+            Err(IosmuxError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "ssh transport dropped",
+            )))
+        }
+        async fn set_appearance(&self, _: Appearance) -> Result<()> {
+            Ok(())
+        }
+        async fn park(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn scroll_to_target_inside_propagates_fatal_wait_still_transport_error() {
+        let drv = FatalWaitStillDriver;
+        let err = scroll_to_target(&drv, "NonExistentLabel", ScrollDir::Down, 3)
+            .await
+            .expect_err("fatal transport error from wait_still must not be swallowed");
+        assert!(matches!(err, IosmuxError::Io(_)), "got {err:?}");
     }
 }

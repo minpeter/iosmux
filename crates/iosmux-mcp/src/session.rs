@@ -184,6 +184,9 @@ pub struct SessionState {
     /// Whether this session is an ephemeral per-request stateless HTTP session that tears down
     /// immediately once its request (or spawned task) finishes.
     pub ephemeral_stateless: bool,
+    /// Runtime-collected secret values (e.g. `secret: true` inputs or values sent to `is_secure`
+    /// AX fields) scrubbed from trajectory logs, session recordings, and error messages.
+    pub runtime_secrets: Vec<String>,
     /// Signaled whenever `in_flight_requests` drops so `release_session` drains cleanly.
     pub drain_notify: Arc<Notify>,
 }
@@ -226,7 +229,20 @@ impl SessionState {
             client_capabilities: None,
             log_level: None,
             ephemeral_stateless: false,
+            runtime_secrets: Vec::new(),
             drain_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn remember_secret(&mut self, secret: &str) {
+        if secret.is_empty() {
+            return;
+        }
+        if !self.runtime_secrets.iter().any(|s| s == secret) {
+            if self.runtime_secrets.len() >= 128 {
+                self.runtime_secrets.remove(0);
+            }
+            self.runtime_secrets.push(secret.to_string());
         }
     }
 

@@ -169,8 +169,33 @@ pub(crate) struct ToolOutput {
 /// Fence untrusted device/app-originated text (AX trees, syslog streams, alert labels)
 /// to mitigate indirect prompt injection from arbitrary app content.
 pub(crate) fn fence_untrusted_text(source: &str, text: &str) -> String {
-    let escaped = text.replace("</untrusted>", "&lt;/untrusted&gt;");
-    format!("<untrusted source=\"{source}\">\n{escaped}\n</untrusted>")
+    let clean_source: String = source
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+        .collect();
+    let safe_source = if clean_source.is_empty() {
+        "unknown"
+    } else {
+        clean_source.as_str()
+    };
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let cp = ch as u32;
+        // Strip Unicode Bidi control characters and invisible Unicode Tag code points.
+        if matches!(
+            cp,
+            0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xE0000..=0xE007F
+        ) {
+            continue;
+        }
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    format!("<untrusted source=\"{safe_source}\">\n{escaped}\n</untrusted>")
 }
 
 impl ToolOutput {
@@ -1516,6 +1541,148 @@ impl McpServer {
         self.sessions.default_trajectory().status()
     }
 
+    /// Sweep TTL-expired MCP async tasks and release any associated ephemeral stateless sessions.
+    pub(crate) async fn sweep_expired_tasks(&self) {
+        for sid in self.tasks.sweep_expired_tasks() {
+            let _ = self.release_session(&sid).await;
+        }
+    }
+
+    pub(crate) async fn remember_session_secret(&self, session_id: &str, secret: &str) {
+        if secret.is_empty() {
+            return;
+        }
+        if let Some(session_arc) = self.sessions.get_bound_session(session_id) {
+            let mut guard = session_arc.lock().await;
+            guard.remember_secret(secret);
+        }
+    }
+
+    fn strip_pinned_ref_rev(target: &str) -> &str {
+        let trimmed = target.trim();
+        if (trimmed.starts_with("@e") || trimmed.starts_with("@E"))
+            && let Some(second_at) = trimmed[1..].find('@')
+        {
+            return &trimmed[..1 + second_at];
+        }
+        trimmed
+    }
+
+    fn is_ax_node_secure(node: &iosmux_core::AxNode) -> bool {
+        node.is_secure
+            || iosmux_core::is_secure_role_or_label(&node.role, &node.label)
+            || node.role.to_ascii_lowercase().contains("secure")
+            || iosmux_core::is_sensitive_key(&node.label)
+            || iosmux_core::is_sensitive_key(&node.id)
+    }
+
+    pub(crate) async fn is_field_target_secure(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        target: &str,
+    ) -> bool {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if iosmux_core::is_sensitive_key(trimmed)
+            || trimmed.to_ascii_lowercase().contains("securetextfield")
+        {
+            return true;
+        }
+        let Some(session_arc) = self.sessions.get_bound_session(session_id) else {
+            return false;
+        };
+        let guard = session_arc.lock().await;
+        let Some(snap) = guard.last_snapshots.get(device_id) else {
+            return false;
+        };
+        let canonical = Self::strip_pinned_ref_rev(trimmed);
+        if canonical.starts_with('@')
+            && snap
+                .resolve_target(&TapTarget::Ref {
+                    ref_id: canonical.to_string(),
+                })
+                .is_some_and(Self::is_ax_node_secure)
+        {
+            return true;
+        }
+        if snap
+            .resolve_target(&TapTarget::Text {
+                query: canonical.to_string(),
+            })
+            .is_some_and(Self::is_ax_node_secure)
+        {
+            return true;
+        }
+        if iosmux_core::Selector::parse(canonical)
+            .find_first(snap)
+            .is_some_and(Self::is_ax_node_secure)
+        {
+            return true;
+        }
+        let normalized_ref = canonical.strip_prefix('@').unwrap_or(canonical);
+        snap.nodes.iter().enumerate().any(|(idx, node)| {
+            let display_ref = node.display_ref(idx);
+            let matches_ref = display_ref.eq_ignore_ascii_case(canonical)
+                || display_ref
+                    .strip_prefix('@')
+                    .unwrap_or(&display_ref)
+                    .eq_ignore_ascii_case(normalized_ref)
+                || node.ref_id.as_deref().is_some_and(|r| {
+                    r.eq_ignore_ascii_case(canonical)
+                        || r.strip_prefix('@')
+                            .unwrap_or(r)
+                            .eq_ignore_ascii_case(normalized_ref)
+                });
+            let matches_id = !node.id.is_empty() && node.id.eq_ignore_ascii_case(canonical);
+            let matches_label =
+                !node.label.is_empty() && node.label.eq_ignore_ascii_case(canonical);
+            (matches_ref || matches_id || matches_label) && Self::is_ax_node_secure(node)
+        })
+    }
+
+    pub(crate) async fn is_tap_target_secure(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        target: &TapTarget,
+    ) -> bool {
+        match target {
+            TapTarget::Ref { ref_id } => {
+                self.is_field_target_secure(session_id, device_id, ref_id)
+                    .await
+            }
+            TapTarget::Text { query } => {
+                self.is_field_target_secure(session_id, device_id, query)
+                    .await
+            }
+            TapTarget::Point { x, y } => {
+                let Some(session_arc) = self.sessions.get_bound_session(session_id) else {
+                    return false;
+                };
+                let guard = session_arc.lock().await;
+                let Some(snap) = guard.last_snapshots.get(device_id) else {
+                    return false;
+                };
+                if snap
+                    .node_at_point(*x, *y)
+                    .is_some_and(Self::is_ax_node_secure)
+                {
+                    return true;
+                }
+                snap.nodes.iter().any(|node| {
+                    let inside = *x >= node.frame.x
+                        && *x <= node.frame.x + node.frame.w
+                        && *y >= node.frame.y
+                        && *y <= node.frame.y + node.frame.h;
+                    inside && Self::is_ax_node_secure(node)
+                })
+            }
+        }
+    }
+
     async fn record_trajectory_step(
         &self,
         session_id: &str,
@@ -1528,13 +1695,35 @@ impl McpServer {
         let Some(session_arc) = self.sessions.get_bound_session(session_id) else {
             return;
         };
-        let (traj, session_device_id) = {
+        let (traj, session_device_id, mut runtime_secrets) = {
             let guard = session_arc.lock().await;
             if guard.finalized || !guard.trajectory.is_enabled() {
                 return;
             }
-            (guard.trajectory.clone(), guard.device_id.clone())
+            (
+                guard.trajectory.clone(),
+                guard.device_id.clone(),
+                guard.runtime_secrets.clone(),
+            )
         };
+        if args.get("secret").and_then(Value::as_bool).unwrap_or(false) {
+            for key in ["text", "value"] {
+                if let Some(s) = args.get(key).and_then(Value::as_str)
+                    && !s.is_empty()
+                {
+                    runtime_secrets.push(s.to_string());
+                }
+            }
+            if let Some(fields_obj) = args.get("fields").and_then(Value::as_object) {
+                for v in fields_obj.values() {
+                    if let Some(s) = v.as_str()
+                        && !s.is_empty()
+                    {
+                        runtime_secrets.push(s.to_string());
+                    }
+                }
+            }
+        }
         let device_id = args
             .get("device_id")
             .and_then(Value::as_str)
@@ -1622,6 +1811,7 @@ impl McpServer {
                     short_circuited,
                     response: response_summary,
                     inline_image,
+                    runtime_secrets,
                 });
             }
             Err(err_msg) => {
@@ -1639,6 +1829,7 @@ impl McpServer {
                     short_circuited: false,
                     response: None,
                     inline_image: None,
+                    runtime_secrets,
                 });
             }
         }
@@ -1731,7 +1922,7 @@ impl McpServer {
         let Some(session_arc) = self.sessions.get_bound_session(session_id) else {
             return;
         };
-        let (path_opt, lock_arc, session_device_id) = {
+        let (path_opt, lock_arc, session_device_id, runtime_secrets) = {
             let guard = session_arc.lock().await;
             if guard.finalized {
                 return;
@@ -1748,16 +1939,27 @@ impl McpServer {
             } else {
                 Arc::clone(&self.default_record_lock)
             };
-            (p, l, guard.device_id.clone())
+            (p, l, guard.device_id.clone(), guard.runtime_secrets.clone())
         };
         let Some(path) = path_opt else {
             return;
         };
-        let mut sanitized = iosmux_core::sanitize_json_value(args, false);
+        let mut sanitized =
+            iosmux_core::sanitize_json_value_with_secrets(args, false, &runtime_secrets);
         if let Some(obj) = sanitized.as_object_mut() {
             let is_secret = obj.get("secret").and_then(Value::as_bool).unwrap_or(false);
-            if is_secret && obj.contains_key("text") {
-                obj.insert("text".into(), Value::String("[REDACTED]".into()));
+            if is_secret {
+                if obj.contains_key("text") {
+                    obj.insert("text".into(), Value::String("[REDACTED]".into()));
+                }
+                if obj.contains_key("value") {
+                    obj.insert("value".into(), Value::String("[REDACTED]".into()));
+                }
+                if let Some(fields_obj) = obj.get_mut("fields").and_then(Value::as_object_mut) {
+                    for v in fields_obj.values_mut() {
+                        *v = Value::String("[REDACTED]".into());
+                    }
+                }
             }
         }
         let ts_ms = SystemTime::now()
@@ -2328,6 +2530,7 @@ impl McpServer {
                 }
             }
             "tasks/get" => {
+                self.sweep_expired_tasks().await;
                 let Some(task_id) = params
                     .get("taskId")
                     .and_then(Value::as_str)
@@ -2354,6 +2557,7 @@ impl McpServer {
                 }
             }
             "tasks/list" => {
+                self.sweep_expired_tasks().await;
                 let cursor = params.get("cursor").and_then(Value::as_str);
                 let limit = match params.get("limit") {
                     None | Some(Value::Null) => None,
@@ -2382,6 +2586,7 @@ impl McpServer {
                 }
             }
             "tasks/cancel" => {
+                self.sweep_expired_tasks().await;
                 let Some(task_id) = params
                     .get("taskId")
                     .and_then(Value::as_str)
@@ -2413,6 +2618,7 @@ impl McpServer {
                 }
             }
             "tasks/update" => {
+                self.sweep_expired_tasks().await;
                 let Some(task_id) = params
                     .get("taskId")
                     .and_then(Value::as_str)
@@ -2474,6 +2680,7 @@ impl McpServer {
                 }
             }
             "tasks/result" => {
+                self.sweep_expired_tasks().await;
                 let Some(task_id) = params
                     .get("taskId")
                     .and_then(Value::as_str)
@@ -2541,6 +2748,7 @@ impl McpServer {
                         }));
                     }
 
+                    self.sweep_expired_tasks().await;
                     let (task_id, task_summary) = match self.tasks.create_task(
                         name,
                         session_id,

@@ -1221,6 +1221,7 @@ pub fn tool_schemas() -> Value {
                     "r1": { "type": "number", "minimum": 1 },
                     "r2": { "type": "number", "minimum": 1 },
                     "value": { "type": "string" },
+                    "secret": { "type": "boolean", "default": false },
                     "fields": {
                         "type": "object",
                         "additionalProperties": { "type": "string" }

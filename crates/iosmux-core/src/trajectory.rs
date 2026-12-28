@@ -244,6 +244,7 @@ pub struct TrajectoryRecordInput {
     pub short_circuited: bool,
     pub response: Option<Value>,
     pub inline_image: Option<(Vec<u8>, String)>,
+    pub runtime_secrets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +271,7 @@ struct CollectorInner {
     next_artifact_seq: u64,
     total_artifact_bytes: u64,
     last_screenshot_sha256: Option<String>,
+    known_secrets: Vec<String>,
     initialized_on_disk: bool,
     finished: bool,
 }
@@ -358,6 +360,7 @@ impl TrajectoryCollector {
                 next_artifact_seq: 1,
                 total_artifact_bytes: 0,
                 last_screenshot_sha256: None,
+                known_secrets: Vec::new(),
                 initialized_on_disk: false,
                 finished: false,
             }))),
@@ -486,6 +489,23 @@ impl TrajectoryCollector {
             .total_duration_ms
             .saturating_add(input.duration_ms);
 
+        let mut active_secrets = guard.known_secrets.clone();
+        for s in &input.runtime_secrets {
+            if !s.is_empty() && !active_secrets.contains(s) {
+                active_secrets.push(s.clone());
+                if guard.known_secrets.len() < 128 && !guard.known_secrets.contains(s) {
+                    guard.known_secrets.push(s.clone());
+                }
+            }
+        }
+        collect_sensitive_strings(&input.request, false, &mut active_secrets);
+        for s in &active_secrets {
+            if !s.is_empty() && guard.known_secrets.len() < 128 && !guard.known_secrets.contains(s)
+            {
+                guard.known_secrets.push(s.clone());
+            }
+        }
+
         let step = TrajectoryStep {
             seq,
             ts_ms,
@@ -495,13 +515,19 @@ impl TrajectoryCollector {
             method: input.method,
             device_id: input.device_id,
             driver: input.driver,
-            mcp_meta: input.mcp_meta.map(|v| sanitize_json_value(&v, false)),
-            request: sanitize_json_value(&input.request, false),
+            mcp_meta: input
+                .mcp_meta
+                .map(|v| sanitize_json_value_with_secrets(&v, false, &active_secrets)),
+            request: sanitize_json_value_with_secrets(&input.request, false, &active_secrets),
             ok: input.ok,
-            error_message: input.error_message,
+            error_message: input
+                .error_message
+                .map(|m| scrub_text_secrets(&m, &active_secrets)),
             response_bytes: input.response_bytes,
             short_circuited: input.short_circuited,
-            response: input.response.map(|v| sanitize_json_value(&v, false)),
+            response: input
+                .response
+                .map(|v| sanitize_json_value_with_secrets(&v, false, &active_secrets)),
             artifacts,
         };
 
@@ -532,7 +558,8 @@ impl TrajectoryCollector {
         guard.manifest.status = "completed".to_string();
         guard.manifest.lock.ended_at_ms = Some(now.timestamp_millis().max(0) as u64);
         guard.manifest.lock.ended_at_utc = Some(now.to_rfc3339());
-        guard.manifest.lock.end_reason = Some(end_reason.to_string());
+        let scrubbed_reason = scrub_text_secrets(end_reason, &guard.known_secrets);
+        guard.manifest.lock.end_reason = Some(scrubbed_reason);
         let manifest_path = guard.session_dir.join("manifest.json");
         if let Ok(manifest_json) = serde_json::to_string_pretty(&guard.manifest) {
             let _ = write_private_file(&manifest_path, manifest_json.as_bytes());
@@ -540,9 +567,140 @@ impl TrajectoryCollector {
     }
 }
 
+/// Return `true` if a JSON key or form field label names a sensitive credential/secret.
+pub fn is_sensitive_key(key: &str) -> bool {
+    let kl = key.to_ascii_lowercase();
+    if kl.contains("password")
+        || kl.contains("secret")
+        || kl.contains("token")
+        || kl.contains("passcode")
+        || kl.contains("api_key")
+        || kl == "session_key"
+        || kl == "authorization"
+        || key.contains("비밀번호")
+        || key.contains("암호")
+        || key.contains("인증번호")
+    {
+        return true;
+    }
+    kl.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "pin" | "cvv" | "cvc" | "otp" | "2fa" | "totp" | "mfa"))
+}
+
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return None;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .position(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+/// Scrub runtime-collected secret strings and inline `Bearer <token>` credentials from text.
+pub fn scrub_text_secrets(text: &str, extra_secrets: &[String]) -> String {
+    let mut sorted_secrets: Vec<&str> = extra_secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.chars().count() >= 2 && *s != "[REDACTED]")
+        .collect();
+    sorted_secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sorted_secrets.dedup();
+
+    let mut out = text.to_string();
+    for sec in sorted_secrets {
+        if out.contains(sec) {
+            out = out.replace(sec, "[REDACTED]");
+        }
+    }
+
+    // Redact inline `Bearer<hws>+<token>` segments case-insensitively, advancing past all
+    // ASCII horizontal whitespace (`' '` and `'\t'`) so `Bearer  <tok>` and `Bearer\t<tok>`
+    // are scrubbed cleanly.
+    let bytes = out.as_bytes();
+    let mut result = String::with_capacity(out.len());
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let Some(rel) = find_ascii_ci(&bytes[cursor..], b"bearer") else {
+            result.push_str(&out[cursor..]);
+            break;
+        };
+        let pos = cursor + rel;
+        let after_kw = pos + 6;
+        let prev_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let mut ws_end = after_kw;
+        while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+            ws_end += 1;
+        }
+        if !prev_ok || ws_end == after_kw {
+            result.push_str(&out[cursor..after_kw]);
+            cursor = after_kw;
+            continue;
+        }
+        result.push_str(&out[cursor..ws_end]);
+        let after = &out[ws_end..];
+        let tok_len = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']' | ')' | ';')
+            })
+            .unwrap_or(after.len());
+        if tok_len > 0 && &after[..tok_len] != "[REDACTED]" {
+            result.push_str("[REDACTED]");
+        } else {
+            result.push_str(&after[..tok_len]);
+        }
+        cursor = ws_end + tok_len;
+    }
+    result
+}
+
+fn collect_sensitive_strings(val: &Value, parent_is_secret: bool, out: &mut Vec<String>) {
+    match val {
+        Value::Object(map) => {
+            let obj_secret =
+                parent_is_secret || map.get("secret").and_then(Value::as_bool).unwrap_or(false);
+            for (k, v) in map {
+                let kl = k.to_ascii_lowercase();
+                let key_is_sensitive =
+                    is_sensitive_key(k) || (obj_secret && (kl == "text" || kl == "value"));
+                if key_is_sensitive {
+                    if let Some(s) = v.as_str()
+                        && !s.is_empty()
+                        && s != "[REDACTED]"
+                        && out.len() < 128
+                        && !out.iter().any(|existing| existing == s)
+                    {
+                        out.push(s.to_string());
+                    }
+                } else if matches!(v, Value::Object(_) | Value::Array(_)) {
+                    collect_sensitive_strings(v, obj_secret, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if matches!(v, Value::Object(_) | Value::Array(_)) {
+                    collect_sensitive_strings(v, parent_is_secret, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Scrub sensitive fields (`secret`, `password`, `token`, `passcode`, `api_key`, `session_key`,
-/// `p12_password`) and oversized base64/data-URI blobs from recorded trajectory JSON.
+/// `pin`, `cvv`, `cvc`, `otp`, `2fa`, `totp`, `mfa`, Korean secret labels) and oversized
+/// base64/data-URI blobs from recorded trajectory JSON.
 pub fn sanitize_json_value(val: &Value, parent_is_secret: bool) -> Value {
+    sanitize_json_value_with_secrets(val, parent_is_secret, &[])
+}
+
+/// Like [`sanitize_json_value`], additionally scrubbing any occurrences of `extra_secrets`
+/// (e.g. runtime-discovered secure `@eN` field values) across all string leaves.
+pub fn sanitize_json_value_with_secrets(
+    val: &Value,
+    parent_is_secret: bool,
+    extra_secrets: &[String],
+) -> Value {
     match val {
         Value::Object(map) => {
             let obj_secret =
@@ -550,20 +708,33 @@ pub fn sanitize_json_value(val: &Value, parent_is_secret: bool) -> Value {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
                 let kl = k.to_ascii_lowercase();
-                let key_is_sensitive = kl.contains("password")
-                    || kl.contains("secret")
-                    || kl.contains("token")
-                    || kl.contains("passcode")
-                    || kl.contains("api_key")
-                    || kl == "session_key"
-                    || kl == "authorization"
-                    || (obj_secret && (kl == "text" || kl == "value"));
-                if key_is_sensitive && !matches!(v, Value::Bool(_)) {
+                let key_is_sensitive =
+                    is_sensitive_key(k) || (obj_secret && (kl == "text" || kl == "value"));
+                if obj_secret
+                    && kl == "fields"
+                    && let Value::Object(field_map) = v
+                {
+                    let mut redacted_fields = Map::with_capacity(field_map.len());
+                    for (fk, fv) in field_map {
+                        if matches!(fv, Value::Bool(_)) {
+                            redacted_fields.insert(fk.clone(), fv.clone());
+                        } else {
+                            redacted_fields.insert(fk.clone(), Value::String("[REDACTED]".into()));
+                        }
+                    }
+                    out.insert(k.clone(), Value::Object(redacted_fields));
+                } else if key_is_sensitive && !matches!(v, Value::Bool(_)) {
                     out.insert(k.clone(), Value::String("[REDACTED]".into()));
                 } else if matches!(v, Value::Object(_) | Value::Array(_)) {
-                    out.insert(k.clone(), sanitize_json_value(v, obj_secret));
+                    out.insert(
+                        k.clone(),
+                        sanitize_json_value_with_secrets(v, obj_secret, extra_secrets),
+                    );
                 } else {
-                    out.insert(k.clone(), sanitize_json_value(v, false));
+                    out.insert(
+                        k.clone(),
+                        sanitize_json_value_with_secrets(v, false, extra_secrets),
+                    );
                 }
             }
             Value::Object(out)
@@ -571,8 +742,10 @@ pub fn sanitize_json_value(val: &Value, parent_is_secret: bool) -> Value {
         Value::Array(arr) => Value::Array(
             arr.iter()
                 .map(|v| match v {
-                    Value::Object(_) | Value::Array(_) => sanitize_json_value(v, parent_is_secret),
-                    _ => sanitize_json_value(v, false),
+                    Value::Object(_) | Value::Array(_) => {
+                        sanitize_json_value_with_secrets(v, parent_is_secret, extra_secrets)
+                    }
+                    _ => sanitize_json_value_with_secrets(v, false, extra_secrets),
                 })
                 .collect(),
         ),
@@ -590,7 +763,7 @@ pub fn sanitize_json_value(val: &Value, parent_is_secret: bool) -> Value {
             {
                 return Value::String(format!("[BASE64_OMITTED len={}]", s.len()));
             }
-            Value::String(s.clone())
+            Value::String(scrub_text_secrets(s, extra_secrets))
         }
         other => other.clone(),
     }
@@ -1179,6 +1352,7 @@ mod tests {
             short_circuited: false,
             response: Some(json!({"rev": "abc123"})),
             inline_image: Some((img.clone(), "image/jpeg".into())),
+            runtime_secrets: vec![],
         });
 
         // 2. Second observe with identical image (deduplicated) + short-circuit
@@ -1196,6 +1370,7 @@ mod tests {
             short_circuited: true,
             response: None,
             inline_image: Some((img, "image/jpeg".into())),
+            runtime_secrets: vec![],
         });
 
         // 3. Secret type call -> text must be redacted
@@ -1218,6 +1393,7 @@ mod tests {
             short_circuited: false,
             response: None,
             inline_image: None,
+            runtime_secrets: vec![],
         });
 
         collector.finish("shutdown");
@@ -1238,6 +1414,7 @@ mod tests {
             short_circuited: false,
             response: None,
             inline_image: None,
+            runtime_secrets: vec![],
         });
 
         let st = collector.status();
@@ -1267,6 +1444,7 @@ mod tests {
             short_circuited: false,
             response: None,
             inline_image: None,
+            runtime_secrets: vec![],
         });
         assert!(!uninit_root.exists());
         assert_eq!(uninit_collector.status().step_count, 0);
@@ -1360,5 +1538,117 @@ mod tests {
         assert_eq!(unfiltered.total_calls, 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trajectory_redacts_pin_cvv_otp_korean_runtime_secrets_error_and_end_reason() {
+        let payload = json!({
+            "fields": {
+                "PIN": "849201",
+                "card_cvv": "731",
+                "cvc": "998",
+                "otp_code": "123456",
+                "2fa": "654321",
+                "totp": "111222",
+                "mfa": "333444",
+                "비밀번호": "KorPass!26",
+                "암호": "KorSecret!99",
+                "인증번호": "778899",
+                "@e4": "AtRefSecret!42",
+                "pinch": "keep-non-secret-gesture"
+            }
+        });
+        let runtime_secrets = vec!["AtRefSecret!42".to_string()];
+        let sanitized = sanitize_json_value_with_secrets(&payload, false, &runtime_secrets);
+        let fields = sanitized["fields"].as_object().unwrap();
+        for k in [
+            "PIN",
+            "card_cvv",
+            "cvc",
+            "otp_code",
+            "2fa",
+            "totp",
+            "mfa",
+            "비밀번호",
+            "암호",
+            "인증번호",
+            "@e4",
+        ] {
+            assert_eq!(fields[k], "[REDACTED]", "key `{k}` must be redacted");
+        }
+        assert_eq!(fields["pinch"], "keep-non-secret-gesture");
+
+        // Verify error_message and end_reason are also sanitized on disk.
+        let root = std::env::temp_dir().join(format!(
+            "iosmux-traj-secret-scrub-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = TrajectoryConfig::resolve_with_env(Some(&root), |_| None);
+        let collector = TrajectoryCollector::new(cfg, "mcp", "test-agent");
+        collector.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_gesture".into(),
+            device_id: Some("sim-1".into()),
+            driver: Some("sim".into()),
+            duration_ms: 10,
+            mcp_meta: None,
+            request: json!({"action": "set_value", "ref_id": "@e4", "value": "AtRefSecret!42"}),
+            ok: false,
+            error_message: Some(
+                "failed typing AtRefSecret!42 with Bearer TokLeak!88 in auth header".into(),
+            ),
+            response_bytes: Some(40),
+            short_circuited: false,
+            response: Some(json!({"preview": "echo AtRefSecret!42"})),
+            inline_image: None,
+            runtime_secrets: vec!["AtRefSecret!42".into()],
+        });
+        collector.finish("aborted after AtRefSecret!42 with Bearer EndTok!99");
+
+        let sess_dir = PathBuf::from(collector.status().session_dir.unwrap());
+        let events = fs::read_to_string(sess_dir.join("events.jsonl")).unwrap();
+        assert!(!events.contains("AtRefSecret!42"));
+        assert!(!events.contains("TokLeak!88"));
+        assert!(events.contains("[REDACTED]"));
+
+        let manifest = fs::read_to_string(sess_dir.join("manifest.json")).unwrap();
+        assert!(!manifest.contains("AtRefSecret!42"));
+        assert!(!manifest.contains("EndTok!99"));
+        assert!(manifest.contains("[REDACTED]"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scrub_text_secrets_handles_bearer_multi_space_tab_and_descending_secret_length() {
+        // Multi-space, tab, and mixed horizontal whitespace after `Bearer` must be redacted.
+        let s = scrub_text_secrets(
+            "hdr1: Bearer  DoubleSpaceTok!1; hdr2: Bearer\tTabTok!2; hdr3: bearer \t MixedTok!3",
+            &[],
+        );
+        assert!(
+            !s.contains("DoubleSpaceTok!1"),
+            "leaked multi-space token: {s}"
+        );
+        assert!(!s.contains("TabTok!2"), "leaked tab token: {s}");
+        assert!(!s.contains("MixedTok!3"), "leaked mixed-ws token: {s}");
+        assert_eq!(
+            s,
+            "hdr1: Bearer  [REDACTED]; hdr2: Bearer\t[REDACTED]; hdr3: bearer \t [REDACTED]"
+        );
+
+        // Shorter secret sharing a prefix must not prevent redaction of a longer secret,
+        // and trivial 1-char secrets must be ignored so normal prose is not corrupted.
+        let secrets = vec![
+            "a".to_string(),
+            "pass".to_string(),
+            "password12345".to_string(),
+            "pass".to_string(),
+        ];
+        let scrubbed = scrub_text_secrets("alpha entered password12345 and pass", &secrets);
+        assert_eq!(scrubbed, "alpha entered [REDACTED] and [REDACTED]");
     }
 }

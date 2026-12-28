@@ -773,11 +773,29 @@ pub async fn run_ship_pipeline_with_lease_manager(
     let pipeline_fut = async {
         // Stage 1: Inspect input artifact
         let initial_report = inspect_artifact_for_lanes(&opts.input)?;
-        let is_sim_binary = initial_report
+        let has_sim_binary = initial_report
             .macho
             .as_ref()
-            .and_then(|m| m.platform.as_deref())
-            .is_some_and(|p| p == "ios-simulator");
+            .is_some_and(|m| m.has_platform("ios-simulator"));
+        let has_dev_binary = initial_report
+            .macho
+            .as_ref()
+            .is_some_and(|m| m.has_platform("ios-device"));
+        let has_known_platform = initial_report
+            .macho
+            .as_ref()
+            .is_some_and(|m| m.has_any_platform());
+        let platform_display = initial_report
+            .macho
+            .as_ref()
+            .map(|m| {
+                if !m.platforms.is_empty() {
+                    m.platforms.join(",")
+                } else {
+                    m.platform.clone().unwrap_or_else(|| "unknown".into())
+                }
+            })
+            .unwrap_or_else(|| "unknown".into());
         let prov_summary = match initial_report.provisioning.as_ref() {
             Some(p) if p.expired => "expired".to_string(),
             Some(p) if p.short_lived_7day => {
@@ -804,11 +822,7 @@ pub async fn run_ship_pipeline_with_lease_manager(
                     .as_ref()
                     .map(|m| m.architectures.clone())
                     .unwrap_or_default(),
-                initial_report
-                    .macho
-                    .as_ref()
-                    .and_then(|m| m.platform.as_deref())
-                    .unwrap_or("unknown"),
+                platform_display,
             ),
         });
 
@@ -832,10 +846,16 @@ pub async fn run_ship_pipeline_with_lease_manager(
             }
         }
 
-        if is_sim_binary && !matches!(opts.destination, ShipDestination::LocalIpa) {
-            next_steps.push(
-                "Input binary is an `ios-simulator` slice; rebuild with `iosmux dev <proj> --sdk iphoneos --configuration Release` before shipping to USB/TestFlight.".into(),
-            );
+        if !matches!(opts.destination, ShipDestination::LocalIpa) {
+            if has_sim_binary && !has_dev_binary {
+                next_steps.push(
+                    "Input binary is an `ios-simulator` slice; rebuild with `iosmux dev <proj> --sdk iphoneos --configuration Release` before shipping to USB/TestFlight.".into(),
+                );
+            } else if has_known_platform && !has_dev_binary {
+                next_steps.push(format!(
+                    "Input binary targets `{platform_display}` (not `ios-device`); rebuild with `-sdk iphoneos` before shipping to physical iPhone/iPad or TestFlight."
+                ));
+            }
         }
 
         // Stage 2: Pack `.app` -> `.ipa` if needed.

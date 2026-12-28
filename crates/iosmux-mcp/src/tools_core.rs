@@ -629,9 +629,16 @@ impl McpServer {
                 .and_then(Value::as_str)
                 .ok_or_else(|| "`iosmux_type` requires `text`".to_string())?;
             let secret = args.get("secret").and_then(Value::as_bool).unwrap_or(false);
-            drv.type_text(text, secret)
-                .await
-                .map_err(|e| e.to_string())?;
+            if secret {
+                self.remember_session_secret(session_id, text).await;
+            }
+            drv.type_text(text, secret).await.map_err(|e| {
+                if secret {
+                    iosmux_core::scrub_secret_in_error(e, text).to_string()
+                } else {
+                    e.to_string()
+                }
+            })?;
             Ok(ToolOutput::json_val(&json!({
                 "ok": true,
                 "device_id": device_id,
@@ -1492,11 +1499,28 @@ impl McpServer {
                     .get("value")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "`set_value` requires `value` string".to_string())?;
-                drv.set_value(&target, value)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let explicit_secret = args.get("secret").and_then(Value::as_bool).unwrap_or(false);
+                let is_secret = explicit_secret
+                    || self
+                        .is_tap_target_secure(session_id, &device_id, &target)
+                        .await;
+                if is_secret {
+                    self.remember_session_secret(session_id, value).await;
+                }
+                drv.set_value(&target, value).await.map_err(|e| {
+                    if is_secret {
+                        iosmux_core::scrub_secret_in_error(e, value).to_string()
+                    } else {
+                        e.to_string()
+                    }
+                })?;
+                let echoed_value = if is_secret { "[REDACTED]" } else { value };
                 Ok(ToolOutput::json_val(&json!({
-                    "ok": true, "device_id": device_id, "action": "set_value", "value": value
+                    "ok": true,
+                    "device_id": device_id,
+                    "action": "set_value",
+                    "value": echoed_value,
+                    "secret": is_secret
                 })))
             }
             "fill_form" => {
@@ -1517,10 +1541,25 @@ impl McpServer {
                         (k.clone(), s)
                     })
                     .collect();
+                let explicit_secret = args.get("secret").and_then(Value::as_bool).unwrap_or(false);
+                let mut sensitive_values: Vec<String> = Vec::new();
+                for (k, v) in &fields {
+                    if explicit_secret
+                        || self.is_field_target_secure(session_id, &device_id, k).await
+                    {
+                        self.remember_session_secret(session_id, v).await;
+                        if !v.is_empty() {
+                            sensitive_values.push(v.clone());
+                        }
+                    }
+                }
                 let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
-                drv.fill_form(&fields, submit)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                drv.fill_form(&fields, submit).await.map_err(|mut e| {
+                    for secret in &sensitive_values {
+                        e = iosmux_core::scrub_secret_in_error(e, secret);
+                    }
+                    e.to_string()
+                })?;
                 Ok(ToolOutput::json_val(&json!({
                     "ok": true, "device_id": device_id, "action": "fill_form", "fields": fields.len(), "submit": submit
                 })))

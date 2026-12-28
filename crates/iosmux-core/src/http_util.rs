@@ -33,12 +33,12 @@ pub fn check_bearer_auth(headers: &HashMap<String, String>, expected_token: &str
     constant_time_eq(token.trim().as_bytes(), expected_token.as_bytes())
 }
 
-/// Extract host (without port or brackets) from an HTTP authority string
-/// (`host`, `host:port`, `[::1]`, `[::1]:port`).
+/// Extract `(host, optional_port)` from an HTTP authority string
+/// (`host`, `host:port`, `[::1]`, `[::1]:port`), stripping brackets from IPv6 literals.
 ///
 /// Rejects userinfo (`@`), paths (`/`), queries (`?`), fragments (`#`), whitespace,
-/// and non-numeric ports.
-pub fn extract_authority_host(authority: &str) -> Option<&str> {
+/// and invalid/non-numeric ports.
+pub fn extract_authority_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
     if authority.is_empty()
         || authority.contains('@')
         || authority.contains('/')
@@ -55,13 +55,15 @@ pub fn extract_authority_host(authority: &str) -> Option<&str> {
             return None;
         }
         let after = &rest[close + 1..];
-        if !after.is_empty() {
-            let port_str = after.strip_prefix(':')?;
-            if port_str.is_empty() || !port_str.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
+        if after.is_empty() {
+            return Some((host, None));
         }
-        return Some(host);
+        let port_str = after.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
     }
     match authority.rsplit_once(':') {
         Some((host, port_str)) if !host.contains(':') => {
@@ -71,11 +73,21 @@ pub fn extract_authority_host(authority: &str) -> Option<&str> {
             {
                 return None;
             }
-            Some(host)
+            let port = port_str.parse::<u16>().ok()?;
+            Some((host, Some(port)))
         }
         Some(_) => None,
-        None => Some(authority),
+        None => Some((authority, None)),
     }
+}
+
+/// Extract host (without port or brackets) from an HTTP authority string
+/// (`host`, `host:port`, `[::1]`, `[::1]:port`).
+///
+/// Rejects userinfo (`@`), paths (`/`), queries (`?`), fragments (`#`), whitespace,
+/// and non-numeric ports.
+pub fn extract_authority_host(authority: &str) -> Option<&str> {
+    extract_authority_host_port(authority).map(|(host, _)| host)
 }
 
 /// Returns `true` if `host_or_authority` refers to a loopback address (`localhost`,
@@ -96,8 +108,33 @@ pub fn is_loopback_host(host_or_authority: &str) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Normalize reverse-proxy host allowlist entries into bare hostnames (stripping optional
-/// `http://`/`https://` prefixes, trailing slashes, whitespace, and `:port` suffixes).
+fn parse_origin_tuple(raw: &str) -> Option<(&'static str, &str, u16)> {
+    let trimmed = raw.trim();
+    let (scheme, default_port, authority) =
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+            ("http", 80u16, &trimmed[7..])
+        } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+            ("https", 443u16, &trimmed[8..])
+        } else {
+            return None;
+        };
+    let (host, port) = extract_authority_host_port(authority)?;
+    Some((scheme, host, port.unwrap_or(default_port)))
+}
+
+fn extract_allowlist_host(entry: &str) -> Option<&str> {
+    let trimmed = entry.trim().trim_end_matches('/');
+    if let Some((_, host, _)) = parse_origin_tuple(trimmed) {
+        Some(host)
+    } else {
+        extract_authority_host(trimmed)
+    }
+}
+
+/// Normalize reverse-proxy host/origin allowlist entries:
+/// - Full `http://host[:port]` / `https://host[:port]` origin entries are preserved (lowercased,
+///   trailing `/` trimmed) so explicit origin matching works end-to-end (e.g. `--allowed-host http://localhost:5173`).
+/// - Bare hostnames / `host:port` entries are normalized to lowercase bare hostnames.
 pub fn normalize_allowed_hosts(entries: &[String]) -> Vec<String> {
     entries
         .iter()
@@ -106,26 +143,28 @@ pub fn normalize_allowed_hosts(entries: &[String]) -> Vec<String> {
             if trimmed.is_empty() {
                 return None;
             }
-            let without_scheme = trimmed
-                .strip_prefix("https://")
-                .or_else(|| trimmed.strip_prefix("http://"))
-                .unwrap_or(trimmed)
-                .trim_end_matches('/');
-            extract_authority_host(without_scheme).map(|h| h.to_ascii_lowercase())
+            let no_slash = trimmed.trim_end_matches('/');
+            if let Some((scheme, _, _)) = parse_origin_tuple(no_slash) {
+                let authority = &no_slash[scheme.len() + 3..];
+                return Some(format!("{scheme}://{}", authority.to_ascii_lowercase()));
+            }
+            extract_authority_host(no_slash).map(|h| h.to_ascii_lowercase())
         })
         .collect()
 }
 
 /// Validate an HTTP `Origin` header to block CSRF / cross-site browser attacks.
 ///
-/// - On loopback binds: requires `Origin` host to be a loopback address (`localhost`, `127.0.0.0/8`, `::1`).
+/// - On loopback binds: requires `Origin` to be an exact loopback `(host, port)` match
+///   against the request `Host` header (blocking cross-port localhost CSRF).
 /// - On non-loopback binds: requires `Origin` host to match the request `Host` header.
 pub fn is_allowed_origin(origin: &str, host_header: Option<&str>, loopback_bind: bool) -> bool {
     is_allowed_origin_with_allowlist(origin, host_header, loopback_bind, &[])
 }
 
-/// Validate an HTTP `Origin` header, also permitting explicitly allowlisted reverse-proxy
-/// hostnames (when matching the request `Host` header) on loopback binds.
+/// Validate an HTTP `Origin` header, requiring exact loopback `(host, port)` matching against
+/// `host_header` on loopback binds while also permitting explicitly allowlisted reverse-proxy
+/// hostnames (matching `Host`) or explicit allowlisted full origins (`scheme://host[:port]`).
 pub fn is_allowed_origin_with_allowlist(
     origin: &str,
     host_header: Option<&str>,
@@ -136,26 +175,43 @@ pub fn is_allowed_origin_with_allowlist(
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
         return false;
     }
-    let authority = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"));
-    let Some(authority) = authority else {
+    let Some((origin_scheme, origin_host, origin_effective_port)) = parse_origin_tuple(trimmed)
+    else {
         return false;
     };
-    let Some(origin_host) = extract_authority_host(authority) else {
-        return false;
-    };
-    let req_host = host_header.map(str::trim).and_then(extract_authority_host);
+    let req_host_port = host_header
+        .map(str::trim)
+        .and_then(extract_authority_host_port);
+
+    let explicit_origin_match = allowed_hosts.iter().any(|allowed| {
+        let a = allowed.trim().trim_end_matches('/');
+        parse_origin_tuple(a).is_some_and(|(s, h, p)| {
+            s == origin_scheme && h.eq_ignore_ascii_case(origin_host) && p == origin_effective_port
+        })
+    });
+    if explicit_origin_match {
+        return true;
+    }
+
     if loopback_bind {
         if is_loopback_host(origin_host) {
-            return true;
+            let Some((req_host, req_port)) = req_host_port else {
+                return false;
+            };
+            if !is_loopback_host(req_host) || !origin_host.eq_ignore_ascii_case(req_host) {
+                return false;
+            }
+            let default_port = if origin_scheme == "https" { 443 } else { 80 };
+            let req_effective_port = req_port.unwrap_or(default_port);
+            return origin_effective_port == req_effective_port;
         }
-        return allowed_hosts
-            .iter()
-            .any(|allowed| origin_host.eq_ignore_ascii_case(allowed))
-            && req_host.is_some_and(|rh| origin_host.eq_ignore_ascii_case(rh));
+        return allowed_hosts.iter().any(|allowed| {
+            let a = allowed.trim().trim_end_matches('/');
+            parse_origin_tuple(a).is_none()
+                && extract_authority_host(a).is_some_and(|h| origin_host.eq_ignore_ascii_case(h))
+        }) && req_host_port.is_some_and(|(rh, _)| origin_host.eq_ignore_ascii_case(rh));
     }
-    req_host.is_some_and(|rh| origin_host.eq_ignore_ascii_case(rh))
+    req_host_port.is_some_and(|(rh, _)| origin_host.eq_ignore_ascii_case(rh))
 }
 
 /// Validate the HTTP `Host` header on loopback binds to mitigate DNS rebinding attacks.
@@ -164,7 +220,7 @@ pub fn is_allowed_host_header(host_header: &str, loopback_bind: bool) -> bool {
 }
 
 /// Validate the HTTP `Host` header on loopback binds, also permitting explicitly allowlisted
-/// reverse-proxy hostnames.
+/// reverse-proxy hostnames (including hosts extracted from full `scheme://host[:port]` entries).
 pub fn is_allowed_host_header_with_allowlist(
     host_header: &str,
     loopback_bind: bool,
@@ -178,9 +234,10 @@ pub fn is_allowed_host_header_with_allowlist(
         return false;
     };
     is_loopback_host(host)
-        || allowed_hosts
-            .iter()
-            .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        || allowed_hosts.iter().any(|allowed| {
+            extract_allowlist_host(allowed)
+                .is_some_and(|allowed_host| host.eq_ignore_ascii_case(allowed_host))
+        })
 }
 
 /// Percent-decode a URL path or query component (`%XX` hex escapes -> UTF-8 lossy).
@@ -250,11 +307,90 @@ mod tests {
         assert!(!is_loopback_host("localhost.evil.com"));
         assert!(!is_loopback_host("localhost@evil.com"));
 
-        assert!(is_allowed_origin("http://127.0.0.1:7799", None, true));
-        assert!(is_allowed_origin("http://[::1]:8080", None, true));
-        assert!(!is_allowed_origin("null", None, true));
-        assert!(!is_allowed_origin("https://evil.example", None, true));
-        assert!(!is_allowed_origin("http://127.0.0.1:7799/path", None, true));
+        assert!(is_allowed_origin(
+            "http://127.0.0.1:7799",
+            Some("127.0.0.1:7799"),
+            true
+        ));
+        assert!(is_allowed_origin(
+            "http://[::1]:8080",
+            Some("[::1]:8080"),
+            true
+        ));
+        assert!(is_allowed_origin(
+            "http://localhost:80",
+            Some("localhost"),
+            true
+        ));
+        // Cross-port / cross-host loopback CSRF and missing Host must be rejected.
+        assert!(!is_allowed_origin("http://127.0.0.1:7799", None, true));
+        assert!(!is_allowed_origin(
+            "http://127.0.0.1:3000",
+            Some("127.0.0.1:7799"),
+            true
+        ));
+        assert!(!is_allowed_origin(
+            "http://localhost:3000",
+            Some("localhost:7799"),
+            true
+        ));
+        assert!(!is_allowed_origin(
+            "http://localhost:7799",
+            Some("127.0.0.1:7799"),
+            true
+        ));
+        assert!(!is_allowed_origin(
+            "http://[::1]:3000",
+            Some("[::1]:8080"),
+            true
+        ));
+        assert!(!is_allowed_origin(
+            "http://localhost",
+            Some("localhost:7799"),
+            true
+        ));
+        assert!(!is_allowed_origin("null", Some("127.0.0.1:7799"), true));
+        assert!(!is_allowed_origin(
+            "https://evil.example",
+            Some("127.0.0.1:7799"),
+            true
+        ));
+        assert!(!is_allowed_origin(
+            "http://127.0.0.1:7799/path",
+            Some("127.0.0.1:7799"),
+            true
+        ));
+        // Explicitly allowlisted loopback origin survives normalize_allowed_hosts end-to-end.
+        let dev_allowed = normalize_allowed_hosts(&["HTTP://LocalHost:5173/".into()]);
+        assert_eq!(dev_allowed, vec!["http://localhost:5173"]);
+        assert!(is_allowed_origin_with_allowlist(
+            "http://localhost:5173",
+            Some("127.0.0.1:7799"),
+            true,
+            &dev_allowed
+        ));
+        assert!(!is_allowed_origin_with_allowlist(
+            "http://localhost:3000",
+            Some("127.0.0.1:7799"),
+            true,
+            &dev_allowed
+        ));
+        assert!(!is_allowed_origin_with_allowlist(
+            "https://localhost:5173",
+            Some("127.0.0.1:7799"),
+            true,
+            &dev_allowed
+        ));
+        assert!(is_allowed_host_header_with_allowlist(
+            "localhost:5173",
+            true,
+            &dev_allowed
+        ));
+        assert!(is_allowed_host_header_with_allowlist(
+            "127.0.0.1:7799",
+            true,
+            &dev_allowed
+        ));
 
         assert!(is_allowed_origin(
             "https://studio.internal:8443",
@@ -276,9 +412,17 @@ mod tests {
             "  studio.local  ".into(),
             "".into(),
         ]);
-        assert_eq!(allowed, vec!["iosmux.minpeter.internal", "studio.local"]);
+        assert_eq!(
+            allowed,
+            vec!["https://iosmux.minpeter.internal:443", "studio.local"]
+        );
         assert!(is_allowed_host_header_with_allowlist(
             "iosmux.minpeter.internal",
+            true,
+            &allowed
+        ));
+        assert!(is_allowed_host_header_with_allowlist(
+            "studio.local",
             true,
             &allowed
         ));
@@ -293,8 +437,26 @@ mod tests {
             true,
             &allowed
         ));
-        assert!(!is_allowed_origin_with_allowlist(
+        assert!(is_allowed_origin_with_allowlist(
             "https://iosmux.minpeter.internal",
+            Some("127.0.0.1:7777"),
+            true,
+            &allowed
+        ));
+        assert!(!is_allowed_origin_with_allowlist(
+            "http://iosmux.minpeter.internal",
+            Some("iosmux.minpeter.internal"),
+            true,
+            &allowed
+        ));
+        assert!(is_allowed_origin_with_allowlist(
+            "https://studio.local",
+            Some("studio.local"),
+            true,
+            &allowed
+        ));
+        assert!(!is_allowed_origin_with_allowlist(
+            "https://studio.local",
             Some("127.0.0.1:7777"),
             true,
             &allowed

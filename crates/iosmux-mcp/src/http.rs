@@ -38,6 +38,7 @@ const MAX_HEADERS: usize = 128;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 256;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Configuration options for the Streamable HTTP MCP transport (`McpServer::run_http`).
 #[derive(Debug, Clone)]
@@ -310,7 +311,68 @@ async fn read_chunked_body(
         cursor = line_end + 2;
 
         if chunk_size == 0 {
-            return Ok(out);
+            let mut trailer_bytes = 0usize;
+            let mut trailer_count = 0usize;
+            loop {
+                let trailer_end = loop {
+                    if let Some(rel) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
+                        break cursor + rel;
+                    }
+                    if raw
+                        .len()
+                        .saturating_sub(cursor)
+                        .saturating_add(trailer_bytes)
+                        > MAX_HEADER_BYTES
+                    {
+                        return Err(ReadHttpError::HeadersTooLarge);
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(ReadHttpError::Timeout);
+                    }
+                    let n = match tokio::time::timeout(remaining, stream.read(&mut chunk_buf)).await
+                    {
+                        Ok(Ok(0)) => {
+                            return Err(ReadHttpError::BadRequest("truncated chunked trailer"));
+                        }
+                        Ok(Ok(n)) => n,
+                        Ok(Err(_)) => return Err(ReadHttpError::BadRequest("stream read error")),
+                        Err(_) => return Err(ReadHttpError::Timeout),
+                    };
+                    raw.extend_from_slice(&chunk_buf[..n]);
+                };
+
+                let line_len = trailer_end - cursor;
+                trailer_bytes = trailer_bytes.saturating_add(line_len + 2);
+                if trailer_bytes > MAX_HEADER_BYTES {
+                    return Err(ReadHttpError::HeadersTooLarge);
+                }
+                if line_len == 0 {
+                    return Ok(out);
+                }
+                trailer_count += 1;
+                if trailer_count > MAX_HEADERS {
+                    return Err(ReadHttpError::HeadersTooLarge);
+                }
+                let trailer_line = std::str::from_utf8(&raw[cursor..trailer_end])
+                    .map_err(|_| ReadHttpError::BadRequest("invalid UTF-8 in chunk trailer"))?;
+                let (k, _) = trailer_line
+                    .split_once(':')
+                    .ok_or(ReadHttpError::BadRequest("malformed chunk trailer header"))?;
+                if k.is_empty()
+                    || k.bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                {
+                    return Err(ReadHttpError::BadRequest(
+                        "invalid chunk trailer header name",
+                    ));
+                }
+                cursor = trailer_end + 2;
+                if cursor > 8192 {
+                    raw.drain(..cursor);
+                    cursor = 0;
+                }
+            }
         }
 
         if out.len().saturating_add(chunk_size) > MAX_BODY_BYTES {
@@ -484,6 +546,11 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ReadHt
         headers.insert(key, val);
     }
 
+    if is_chunked && !is_http11 {
+        return Err(ReadHttpError::BadRequest(
+            "Transfer-Encoding: chunked is not permitted in HTTP/1.0",
+        ));
+    }
     if is_chunked && content_length.is_some() {
         return Err(ReadHttpError::BadRequest(
             "both Transfer-Encoding and Content-Length headers are forbidden",
@@ -904,6 +971,19 @@ async fn handle_mcp_delete(server: &McpServer, req: HttpRequest) -> Vec<u8> {
     build_http_response(204, "No Content", None, &[], b"")
 }
 
+async fn write_http_response_with_timeout(
+    stream: &mut TcpStream,
+    response: &[u8],
+    timeout: Duration,
+) -> bool {
+    let write_fut = async {
+        stream.write_all(response).await?;
+        stream.flush().await?;
+        stream.shutdown().await
+    };
+    matches!(tokio::time::timeout(timeout, write_fut).await, Ok(Ok(())))
+}
+
 async fn handle_connection(server: McpServer, cfg: HttpRuntimeConfig, mut stream: TcpStream) {
     let response = match read_http_request(&mut stream).await {
         Ok(req) => handle_http_request(&server, &cfg, req).await,
@@ -931,9 +1011,7 @@ async fn handle_connection(server: McpServer, cfg: HttpRuntimeConfig, mut stream
         }
     };
 
-    let _ = stream.write_all(&response).await;
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
+    let _ = write_http_response_with_timeout(&mut stream, &response, RESPONSE_WRITE_TIMEOUT).await;
 }
 
 impl McpServer {
@@ -993,6 +1071,7 @@ impl McpServer {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
+                reaper_srv.sweep_expired_tasks().await;
                 if let Some(lt) = lease_idle_timeout {
                     let _ = reaper_srv.release_idle_leases(lt).await;
                 }
@@ -1063,5 +1142,107 @@ impl McpServer {
     pub async fn run_http(&self, opts: HttpMcpOptions) -> io::Result<()> {
         let (_addr, handle) = self.bind_http(opts).await?;
         handle.wait().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn write_http_response_with_timeout_drops_stalled_reader() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Connect a slow-loris peer that never reads from the TCP socket.
+        let _stalled_peer = TcpStream::connect(addr).await.unwrap();
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+
+        // Deterministically fill kernel TCP send+recv buffers regardless of host tcp_rmem/tcp_wmem
+        // tuning until non-blocking writes report WouldBlock.
+        let chunk = vec![b'X'; 64 * 1024];
+        for _ in 0..4096 {
+            match server_stream.try_write(&chunk) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected socket write error while filling buffer: {e}"),
+            }
+        }
+
+        let started = tokio::time::Instant::now();
+        let ok =
+            write_http_response_with_timeout(&mut server_stream, &chunk, Duration::from_millis(80))
+                .await;
+        assert!(
+            !ok,
+            "stalled HTTP response reader must time out instead of blocking forever"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "write timeout took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_http_request_rejects_http10_chunked_and_consumes_chunk_trailers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. HTTP/1.0 + Transfer-Encoding: chunked must be rejected with 400 Bad Request.
+        let c1 = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(
+                b"POST /mcp HTTP/1.0\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+        let (mut srv1, _) = listener.accept().await.unwrap();
+        let err1 = read_http_request(&mut srv1)
+            .await
+            .expect_err("HTTP/1.0 chunked must be rejected");
+        assert!(
+            matches!(err1, ReadHttpError::BadRequest(msg) if msg.contains("HTTP/1.0")),
+            "unexpected error: {err1:?}"
+        );
+        c1.await.unwrap();
+
+        // 2. HTTP/1.1 chunked with trailing headers + terminating CRLF succeeds and consumes trailers.
+        let c2 = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(
+                b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer-One: abc\r\nX-Trailer-Two: def\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+        let (mut srv2, _) = listener.accept().await.unwrap();
+        let req2 = read_http_request(&mut srv2)
+            .await
+            .expect("HTTP/1.1 chunked with valid trailers must succeed");
+        assert_eq!(req2.body, b"hello");
+        c2.await.unwrap();
+
+        // 3. HTTP/1.1 chunked missing terminating CRLF after 0\r\n (EOF right after 0\r\n) fails.
+        let c3 = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(
+                b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
+            )
+            .await
+            .unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let (mut srv3, _) = listener.accept().await.unwrap();
+        let err3 = read_http_request(&mut srv3)
+            .await
+            .expect_err("chunked body missing terminating CRLF must fail");
+        assert!(
+            matches!(err3, ReadHttpError::BadRequest(msg) if msg.contains("trailer")),
+            "unexpected error: {err3:?}"
+        );
+        c3.await.unwrap();
     }
 }

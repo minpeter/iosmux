@@ -21,7 +21,9 @@ use tokio::process::Command;
 
 use crate::ecosystem::find_binary_in_path;
 use crate::error::{IosmuxError, Result};
-use crate::inspect::{extract_zip_entry_bytes, parse_zip_central_directory};
+use crate::inspect::{
+    extract_zip_entry_bytes, parse_zip_central_directory, validate_zip_file_safe,
+};
 
 const CPU_TYPE_X86_64: u32 = 0x0100_0007;
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
@@ -29,10 +31,20 @@ const MH_MAGIC_64: u32 = 0xfeed_facf;
 const MH_CIGAM_64: u32 = 0xcffa_edfe;
 const FAT_MAGIC: u32 = 0xcafe_babe;
 const FAT_CIGAM: u32 = 0xbeba_feca;
+const FAT_MAGIC_64: u32 = 0xcafe_babf;
+const FAT_CIGAM_64: u32 = 0xbfba_feca;
 const LC_ENCRYPTION_INFO_64: u32 = 0x2c;
 const LC_BUILD_VERSION: u32 = 0x32;
+const PLATFORM_MACOS: u32 = 1;
 const PLATFORM_IOS: u32 = 2;
+const PLATFORM_TVOS: u32 = 3;
+const PLATFORM_WATCHOS: u32 = 4;
+const PLATFORM_MACCATALYST: u32 = 6;
 const PLATFORM_IOSSIMULATOR: u32 = 7;
+const PLATFORM_TVOSSIMULATOR: u32 = 8;
+const PLATFORM_WATCHOSSIMULATOR: u32 = 9;
+const PLATFORM_VISIONOS: u32 = 11;
+const PLATFORM_VISIONOSSIMULATOR: u32 = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MachoAnalysis {
@@ -40,8 +52,21 @@ pub struct MachoAnalysis {
     pub is_fat: bool,
     pub architectures: Vec<String>,
     pub platform: Option<String>,
+    /// All unique Mach-O platforms observed across every slice in a thin or universal binary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
     /// `Some(true)` if FairPlay `cryptid != 0` (App Store encrypted; cannot run on `vphone`).
     pub encrypted: Option<bool>,
+}
+
+impl MachoAnalysis {
+    pub fn has_platform(&self, target: &str) -> bool {
+        self.platforms.iter().any(|p| p == target) || self.platform.as_deref() == Some(target)
+    }
+
+    pub fn has_any_platform(&self) -> bool {
+        !self.platforms.is_empty() || self.platform.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +151,99 @@ pub struct ResignResult {
     pub detail: String,
 }
 
+fn macho_platform_name(plat: u32) -> String {
+    match plat {
+        PLATFORM_MACOS => "macos".to_string(),
+        PLATFORM_IOS => "ios-device".to_string(),
+        PLATFORM_TVOS => "tvos".to_string(),
+        PLATFORM_WATCHOS => "watchos".to_string(),
+        PLATFORM_MACCATALYST => "mac-catalyst".to_string(),
+        PLATFORM_IOSSIMULATOR => "ios-simulator".to_string(),
+        PLATFORM_TVOSSIMULATOR => "tvos-simulator".to_string(),
+        PLATFORM_WATCHOSSIMULATOR => "watchos-simulator".to_string(),
+        PLATFORM_VISIONOS => "visionos".to_string(),
+        PLATFORM_VISIONOSSIMULATOR => "visionos-simulator".to_string(),
+        other => format!("platform-{other}"),
+    }
+}
+
+/// Descriptor `(cputype, slice_offset, slice_size)` parsed from `FAT_MAGIC` or `FAT_MAGIC_64`.
+fn parse_fat_slices(fat_header: &[u8]) -> Option<Vec<(u32, u64, u64)>> {
+    if fat_header.len() < 8 {
+        return None;
+    }
+    let magic_be = u32::from_be_bytes([fat_header[0], fat_header[1], fat_header[2], fat_header[3]]);
+    let (is_64, is_le) = match magic_be {
+        FAT_MAGIC => (false, false),
+        FAT_CIGAM => (false, true),
+        FAT_MAGIC_64 => (true, false),
+        FAT_CIGAM_64 => (true, true),
+        _ => return None,
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = fat_header.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(if is_le {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        let bytes: [u8; 8] = fat_header.get(off..off.checked_add(8)?)?.try_into().ok()?;
+        Some(if is_le {
+            u64::from_le_bytes(bytes)
+        } else {
+            u64::from_be_bytes(bytes)
+        })
+    };
+    let nfat = (read_u32(4)? as usize).min(16);
+    let stride = if is_64 { 32usize } else { 20usize };
+    let mut slices = Vec::with_capacity(nfat);
+    for i in 0..nfat {
+        let off = 8usize.checked_add(i.checked_mul(stride)?)?;
+        if off.checked_add(stride)? > fat_header.len() {
+            break;
+        }
+        let cputype = read_u32(off)?;
+        let (slice_off, slice_sz) = if is_64 {
+            (read_u64(off + 8)?, read_u64(off + 16)?)
+        } else {
+            (
+                u64::from(read_u32(off + 8)?),
+                u64::from(read_u32(off + 12)?),
+            )
+        };
+        slices.push((cputype, slice_off, slice_sz));
+    }
+    Some(slices)
+}
+
+fn merge_slice_analysis(target: &mut MachoAnalysis, inner: &MachoAnalysis) {
+    for arch in &inner.architectures {
+        if !target.architectures.iter().any(|a| a == arch) {
+            target.architectures.push(arch.clone());
+        }
+    }
+    for plat in &inner.platforms {
+        if !target.platforms.iter().any(|p| p == plat) {
+            target.platforms.push(plat.clone());
+        }
+    }
+    if let Some(ref plat) = inner.platform
+        && !target.platforms.iter().any(|p| p == plat)
+    {
+        target.platforms.push(plat.clone());
+    }
+    if target.platform.is_none() {
+        target.platform = target.platforms.first().cloned();
+    }
+    match (target.encrypted, inner.encrypted) {
+        (Some(true), _) | (_, Some(true)) => target.encrypted = Some(true),
+        (None, Some(false)) => target.encrypted = Some(false),
+        _ => {}
+    }
+}
+
 /// Inspect a Mach-O thin or universal fat binary directly from its header bytes.
 pub fn analyze_macho_file(path: &Path) -> Result<MachoAnalysis> {
     let mut f = File::open(path)?;
@@ -133,47 +251,40 @@ pub fn analyze_macho_file(path: &Path) -> Result<MachoAnalysis> {
     let n = f.read(&mut buf)?;
     buf.truncate(n);
     let mut analysis = analyze_macho_bytes(path, &buf)?;
-    // If universal fat binary, peek into the first slice to extract platform & encryption metadata.
+    // If universal fat binary, inspect ALL thin slices to collect every platform, arch, and
+    // encryption flag while forbidding nested fat headers.
     if analysis.is_fat
-        && analysis.platform.is_none()
-        && buf.len() >= 20
-        && let Some(slice_off) = first_fat_slice_offset(&buf)
-        && f.seek(SeekFrom::Start(slice_off as u64)).is_ok()
+        && let Some(slices) = parse_fat_slices(&buf)
     {
-        let mut slice_buf = vec![0u8; 16_384];
-        if let Ok(sn) = f.read(&mut slice_buf) {
-            slice_buf.truncate(sn);
-            if let Ok(inner) = analyze_macho_bytes(path, &slice_buf) {
-                analysis.platform = inner.platform;
-                analysis.encrypted = inner.encrypted;
+        for (_, slice_off, _) in slices {
+            if slice_off == 0 {
+                continue;
+            }
+            if f.seek(SeekFrom::Start(slice_off)).is_ok() {
+                let mut slice_buf = vec![0u8; 16_384];
+                if let Ok(sn) = f.read(&mut slice_buf) {
+                    slice_buf.truncate(sn);
+                    if parse_fat_slices(&slice_buf).is_some() {
+                        return Err(IosmuxError::Parse {
+                            context: path.display().to_string(),
+                            detail: "nested Mach-O fat header is not allowed".into(),
+                        });
+                    }
+                    if let Ok(inner) = analyze_macho_bytes_inner(path, &slice_buf, false) {
+                        merge_slice_analysis(&mut analysis, &inner);
+                    }
+                }
             }
         }
     }
     Ok(analysis)
 }
 
-fn first_fat_slice_offset(fat_header: &[u8]) -> Option<u32> {
-    if fat_header.len() < 20 {
-        return None;
-    }
-    let magic_be = u32::from_be_bytes([fat_header[0], fat_header[1], fat_header[2], fat_header[3]]);
-    if magic_be != FAT_MAGIC && magic_be != FAT_CIGAM {
-        return None;
-    }
-    let nfat = u32::from_be_bytes([fat_header[4], fat_header[5], fat_header[6], fat_header[7]]);
-    if nfat == 0 {
-        return None;
-    }
-    // fat_arch struct: cputype (4), cpusubtype (4), offset (4), size (4), align (4)
-    Some(u32::from_be_bytes([
-        fat_header[16],
-        fat_header[17],
-        fat_header[18],
-        fat_header[19],
-    ]))
+pub fn analyze_macho_bytes(path: &Path, data: &[u8]) -> Result<MachoAnalysis> {
+    analyze_macho_bytes_inner(path, data, true)
 }
 
-pub fn analyze_macho_bytes(path: &Path, data: &[u8]) -> Result<MachoAnalysis> {
+fn analyze_macho_bytes_inner(path: &Path, data: &[u8], allow_fat: bool) -> Result<MachoAnalysis> {
     if data.len() < 16 {
         return Err(IosmuxError::Parse {
             context: path.display().to_string(),
@@ -183,25 +294,44 @@ pub fn analyze_macho_bytes(path: &Path, data: &[u8]) -> Result<MachoAnalysis> {
     let magic_be = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
     let magic_le = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
 
-    if magic_be == FAT_MAGIC || magic_be == FAT_CIGAM {
-        let nfat = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
-        let mut archs = Vec::new();
-        for i in 0..nfat.min(16) {
-            let off = 8 + i * 20;
-            if off + 20 > data.len() {
-                break;
-            }
-            let cputype =
-                u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
-            archs.push(cpu_type_name(cputype));
+    if let Some(slices) = parse_fat_slices(data) {
+        if !allow_fat {
+            return Err(IosmuxError::Parse {
+                context: path.display().to_string(),
+                detail: "nested Mach-O fat header is not allowed".into(),
+            });
         }
-        return Ok(MachoAnalysis {
+        let archs: Vec<String> = slices
+            .iter()
+            .map(|(cputype, _, _)| cpu_type_name(*cputype))
+            .collect();
+        let mut analysis = MachoAnalysis {
             binary_path: path.display().to_string(),
             is_fat: true,
             architectures: archs,
             platform: None,
+            platforms: Vec::new(),
             encrypted: None,
-        });
+        };
+        for (_, slice_off, _) in slices {
+            if slice_off == 0 {
+                continue;
+            }
+            if let Ok(off) = usize::try_from(slice_off)
+                && off < data.len()
+            {
+                if parse_fat_slices(&data[off..]).is_some() {
+                    return Err(IosmuxError::Parse {
+                        context: path.display().to_string(),
+                        detail: "nested Mach-O fat header is not allowed".into(),
+                    });
+                }
+                if let Ok(inner) = analyze_macho_bytes_inner(path, &data[off..], false) {
+                    merge_slice_analysis(&mut analysis, &inner);
+                }
+            }
+        }
+        return Ok(analysis);
     }
 
     if magic_le == MH_MAGIC_64 || magic_be == MH_CIGAM_64 {
@@ -214,11 +344,11 @@ pub fn analyze_macho_bytes(path: &Path, data: &[u8]) -> Result<MachoAnalysis> {
         let cputype = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
         let ncmds = u32::from_le_bytes([data[16], data[17], data[18], data[19]]) as usize;
         let mut offset = 32usize;
-        let mut platform = None;
+        let mut platforms: Vec<String> = Vec::new();
         let mut encrypted = None;
 
         for _ in 0..ncmds.min(256) {
-            if offset + 8 > data.len() {
+            if offset.checked_add(8).is_none_or(|e| e > data.len()) {
                 break;
             }
             let cmd = u32::from_le_bytes([
@@ -233,21 +363,23 @@ pub fn analyze_macho_bytes(path: &Path, data: &[u8]) -> Result<MachoAnalysis> {
                 data[offset + 6],
                 data[offset + 7],
             ]) as usize;
-            if cmdsize < 8 || offset + cmdsize > data.len() {
+            let Some(next_offset) = offset.checked_add(cmdsize) else {
+                break;
+            };
+            if cmdsize < 8 || next_offset > data.len() {
                 break;
             }
-            if cmd == LC_BUILD_VERSION && cmdsize >= 12 {
+            if cmd == LC_BUILD_VERSION && cmdsize >= 24 {
                 let plat = u32::from_le_bytes([
                     data[offset + 8],
                     data[offset + 9],
                     data[offset + 10],
                     data[offset + 11],
                 ]);
-                platform = Some(match plat {
-                    PLATFORM_IOS => "ios-device".to_string(),
-                    PLATFORM_IOSSIMULATOR => "ios-simulator".to_string(),
-                    other => format!("platform-{other}"),
-                });
+                let name = macho_platform_name(plat);
+                if !platforms.iter().any(|p| p == &name) {
+                    platforms.push(name);
+                }
             } else if cmd == LC_ENCRYPTION_INFO_64 && cmdsize >= 20 {
                 let cryptid = u32::from_le_bytes([
                     data[offset + 16],
@@ -257,14 +389,16 @@ pub fn analyze_macho_bytes(path: &Path, data: &[u8]) -> Result<MachoAnalysis> {
                 ]);
                 encrypted = Some(cryptid != 0);
             }
-            offset += cmdsize;
+            offset = next_offset;
         }
 
+        let platform = platforms.first().cloned();
         return Ok(MachoAnalysis {
             binary_path: path.display().to_string(),
             is_fat: false,
             architectures: vec![cpu_type_name(cputype)],
             platform,
+            platforms,
             encrypted,
         });
     }
@@ -471,26 +605,34 @@ fn inspect_ipa_for_lanes(path: &Path) -> Result<ExtractedArtifactMeta> {
     let macho = exec_name.or(fallback_exec).and_then(|exec| {
         let exec_entry_name = format!("{prefix}{exec}");
         let entry = entries.iter().find(|e| e.name == exec_entry_name)?;
-        // Read enough header bytes to cover thin Mach-O or first fat slice offset.
+        // Read enough header bytes to cover thin Mach-O or all universal fat slice headers.
         let mut head = extract_zip_entry_bytes(&data, entry, 65_536)?;
         let mut analysis = analyze_macho_bytes(Path::new(&exec_entry_name), &head).ok()?;
         if analysis.is_fat
-            && analysis.platform.is_none()
-            && let Some(slice_off) = first_fat_slice_offset(&head)
+            && let Some(slices) = parse_fat_slices(&head)
         {
-            let need = (slice_off as usize).saturating_add(16_384);
-            if need > head.len()
-                && need <= 16 * 1024 * 1024
-                && let Some(wider) = extract_zip_entry_bytes(&data, entry, need)
+            let max_need = slices
+                .iter()
+                .filter_map(|(_, off, _)| usize::try_from(*off).ok()?.checked_add(16_384))
+                .max()
+                .unwrap_or(head.len());
+            if max_need > head.len()
+                && max_need <= 64 * 1024 * 1024
+                && let Some(wider) = extract_zip_entry_bytes(&data, entry, max_need)
             {
                 head = wider;
             }
-            if (slice_off as usize) < head.len()
-                && let Ok(inner) =
-                    analyze_macho_bytes(Path::new(&exec_entry_name), &head[slice_off as usize..])
-            {
-                analysis.platform = inner.platform;
-                analysis.encrypted = inner.encrypted;
+            for (_, slice_off, _) in slices {
+                if slice_off == 0 {
+                    continue;
+                }
+                if let Ok(off) = usize::try_from(slice_off)
+                    && off < head.len()
+                    && let Ok(inner) =
+                        analyze_macho_bytes_inner(Path::new(&exec_entry_name), &head[off..], false)
+                {
+                    merge_slice_analysis(&mut analysis, &inner);
+                }
             }
         }
         Some(analysis)
@@ -574,14 +716,23 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
         ExtractedArtifactMeta::default()
     };
 
-    let is_sim_plat = macho
+    let has_sim_plat = macho
         .as_ref()
-        .and_then(|m| m.platform.as_deref())
-        .is_some_and(|p| p == "ios-simulator");
-    let is_dev_plat = macho
+        .is_some_and(|m| m.has_platform("ios-simulator"));
+    let has_dev_plat = macho.as_ref().is_some_and(|m| m.has_platform("ios-device"));
+    let has_known_plat = macho.as_ref().is_some_and(MachoAnalysis::has_any_platform);
+    let sim_platform_ok = !has_known_plat || has_sim_plat;
+    let dev_platform_ok = !has_known_plat || has_dev_plat;
+    let incompatible_plat_label = macho
         .as_ref()
-        .and_then(|m| m.platform.as_deref())
-        .is_some_and(|p| p == "ios-device");
+        .and_then(|m| {
+            if !m.platforms.is_empty() {
+                Some(m.platforms.join(", "))
+            } else {
+                m.platform.clone()
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_string());
     let has_arm64 = macho
         .as_ref()
         .is_some_and(|m| m.architectures.iter().any(|a| a == "arm64"));
@@ -591,7 +742,7 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
     let encrypted = macho.as_ref().and_then(|m| m.encrypted).unwrap_or(false) || has_sc_info_sinf;
     let prov_expired = provisioning.as_ref().is_some_and(|p| p.expired);
 
-    let sim_compat = if format == "app" && !is_dev_plat {
+    let sim_compat = if format == "app" && sim_platform_ok {
         LaneCompatibility {
             lane: "sim".into(),
             compatible: true,
@@ -609,12 +760,18 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
         LaneCompatibility {
             lane: "sim".into(),
             compatible: false,
-            reason: "macOS Xcode Simulator requires an iphonesimulator .app build".into(),
+            reason: if format == "app" && has_known_plat && !has_sim_plat {
+                format!(
+                    "`{incompatible_plat_label}` binary cannot run on iOS Simulator (requires ios-simulator)"
+                )
+            } else {
+                "macOS Xcode Simulator requires an iphonesimulator .app build".into()
+            },
             suggested_action: Some("rebuild with `-sdk iphonesimulator` on macbox".into()),
         }
     };
 
-    let x86sim_compat = if format == "app" && !is_dev_plat {
+    let x86sim_compat = if format == "app" && sim_platform_ok {
         LaneCompatibility {
             lane: "x86sim".into(),
             compatible: true,
@@ -625,14 +782,20 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
         LaneCompatibility {
             lane: "x86sim".into(),
             compatible: false,
-            reason: "x86sim requires an iphonesimulator .app bundle".into(),
+            reason: if format == "app" && has_known_plat && !has_sim_plat {
+                format!(
+                    "`{incompatible_plat_label}` binary cannot run on x86sim (requires ios-simulator)"
+                )
+            } else {
+                "x86sim requires an iphonesimulator .app bundle".into()
+            },
             suggested_action: Some("build simulator .app or unpack simulator zip".into()),
         }
     };
 
     let has_arm64_or_unknown = macho.is_none() || has_arm64;
-    let vphone_compat = if (format == "ipa" && !is_sim_plat && has_arm64_or_unknown)
-        || (is_dev_plat && has_arm64 && !encrypted)
+    let vphone_compat = if (format == "ipa" && dev_platform_ok && has_arm64_or_unknown)
+        || (has_dev_plat && has_arm64 && !encrypted)
     {
         LaneCompatibility {
             lane: "vphone".into(),
@@ -656,7 +819,11 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
         LaneCompatibility {
             lane: "vphone".into(),
             compatible: false,
-            reason: if format == "ipa" && macho.is_some() && !has_arm64 {
+            reason: if has_known_plat && !has_dev_plat {
+                format!(
+                    "`{incompatible_plat_label}` binary cannot run on vphone (requires ios-device)"
+                )
+            } else if format == "ipa" && macho.is_some() && !has_arm64 {
                 "vphone ARM64 VM requires an arm64 binary slice (none found in .ipa)".into()
             } else {
                 "vphone ARM64 VM requires a decrypted device .ipa".into()
@@ -667,8 +834,8 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
         }
     };
 
-    let usb_compat = if (format == "ipa" && !is_sim_plat && has_arm64_or_unknown)
-        || (is_dev_plat && has_arm64 && has_sig && has_prov)
+    let usb_compat = if (format == "ipa" && dev_platform_ok && has_arm64_or_unknown)
+        || (has_dev_plat && has_arm64 && has_sig && has_prov)
     {
         let mut reason: String = if format == "ipa" {
             if has_sc_info_sinf {
@@ -708,8 +875,12 @@ pub fn inspect_artifact_for_lanes(path: &Path) -> Result<ArtifactPipelineReport>
         LaneCompatibility {
             lane: "usb".into(),
             compatible: false,
-            reason: if is_sim_plat {
+            reason: if has_sim_plat && !has_dev_plat {
                 "iphonesimulator slice cannot run on physical iPhone/iPad".into()
+            } else if has_known_plat && !has_dev_plat {
+                format!(
+                    "`{incompatible_plat_label}` binary cannot run on physical iPhone/iPad (requires ios-device)"
+                )
             } else {
                 "physical iOS device requires a signed ARM64 .ipa".into()
             },
@@ -744,66 +915,93 @@ pub(crate) fn extract_bplist_top_string(data: &[u8], target_key: &str) -> Option
     if data.len() < 40 || !data.starts_with(b"bplist00") {
         return None;
     }
-    let trailer = &data[data.len() - 32..];
+    let body_limit = data.len() - 32;
+    let trailer = &data[body_limit..];
     let offset_int_size = trailer[6] as usize;
     let object_ref_size = trailer[7] as usize;
-    let num_objects = u64::from_be_bytes(trailer[8..16].try_into().ok()?) as usize;
-    let top_object = u64::from_be_bytes(trailer[16..24].try_into().ok()?) as usize;
-    let offset_table_offset = u64::from_be_bytes(trailer[24..32].try_into().ok()?) as usize;
+    let num_objects = usize::try_from(u64::from_be_bytes(trailer[8..16].try_into().ok()?)).ok()?;
+    let top_object = usize::try_from(u64::from_be_bytes(trailer[16..24].try_into().ok()?)).ok()?;
+    let offset_table_offset =
+        usize::try_from(u64::from_be_bytes(trailer[24..32].try_into().ok()?)).ok()?;
 
-    if offset_int_size == 0
-        || offset_int_size > 8
-        || object_ref_size == 0
-        || object_ref_size > 8
+    if !(1..=8).contains(&offset_int_size)
+        || !(1..=8).contains(&object_ref_size)
         || top_object >= num_objects
+        || offset_table_offset < 8
     {
         return None;
     }
     let table_end = offset_table_offset.checked_add(num_objects.checked_mul(offset_int_size)?)?;
-    if table_end > data.len() - 32 {
+    if table_end > body_limit {
         return None;
     }
 
-    let read_be_uint = |slice: &[u8]| -> usize {
-        let mut v = 0usize;
-        for &b in slice {
-            v = (v << 8) | (b as usize);
+    let read_be_uint = |slice: &[u8]| -> Option<usize> {
+        if slice.is_empty() || slice.len() > 8 {
+            return None;
         }
-        v
+        let mut v = 0u64;
+        for &b in slice {
+            v = (v << 8) | u64::from(b);
+        }
+        usize::try_from(v).ok()
     };
     let obj_offset = |idx: usize| -> Option<usize> {
         if idx >= num_objects {
             return None;
         }
-        let pos = offset_table_offset + idx * offset_int_size;
-        Some(read_be_uint(&data[pos..pos + offset_int_size]))
+        let pos = offset_table_offset.checked_add(idx.checked_mul(offset_int_size)?)?;
+        let end = pos.checked_add(offset_int_size)?;
+        let off = read_be_uint(data.get(pos..end)?)?;
+        (off >= 8 && off < offset_table_offset).then_some(off)
     };
-    let read_size = |mut pos: usize, low: u8| -> Option<(usize, usize)> {
+    let read_size = |pos: usize, low: u8| -> Option<(usize, usize)> {
         if low < 0x0f {
-            return Some((low as usize, pos));
+            return (pos <= offset_table_offset).then_some((low as usize, pos));
+        }
+        if pos >= offset_table_offset {
+            return None;
         }
         let int_marker = *data.get(pos)?;
-        pos += 1;
+        let next_pos = pos.checked_add(1)?;
         if (int_marker & 0xf0) != 0x10 {
             return None;
         }
-        let byte_count = 1usize << (int_marker & 0x0f);
-        let slice = data.get(pos..pos + byte_count)?;
-        Some((read_be_uint(slice), pos + byte_count))
+        let shift = u32::from(int_marker & 0x0f);
+        if shift > 3 {
+            // Cap integer size at 1 << 3 = 8 bytes (u64).
+            return None;
+        }
+        let byte_count = 1usize << shift;
+        let end = next_pos.checked_add(byte_count)?;
+        if end > offset_table_offset {
+            return None;
+        }
+        let val = read_be_uint(data.get(next_pos..end)?)?;
+        Some((val, end))
     };
     let read_string = |idx: usize| -> Option<String> {
         let off = obj_offset(idx)?;
         let marker = *data.get(off)?;
         let kind = marker & 0xf0;
         let low = marker & 0x0f;
-        let (len, start) = read_size(off + 1, low)?;
+        let (len, start) = read_size(off.checked_add(1)?, low)?;
         match kind {
             0x50 => {
-                let raw = data.get(start..start + len)?;
+                let end = start.checked_add(len)?;
+                if end > offset_table_offset {
+                    return None;
+                }
+                let raw = data.get(start..end)?;
                 std::str::from_utf8(raw).ok().map(ToOwned::to_owned)
             }
             0x60 => {
-                let raw = data.get(start..start + len * 2)?;
+                let byte_len = len.checked_mul(2)?;
+                let end = start.checked_add(byte_len)?;
+                if end > offset_table_offset {
+                    return None;
+                }
+                let raw = data.get(start..end)?;
                 let u16s: Vec<u16> = raw
                     .as_chunks::<2>()
                     .0
@@ -821,18 +1019,21 @@ pub(crate) fn extract_bplist_top_string(data: &[u8], target_key: &str) -> Option
     if (marker & 0xf0) != 0xd0 {
         return None;
     }
-    let (count, mut cursor) = read_size(root_off + 1, marker & 0x0f)?;
+    let (count, cursor) = read_size(root_off.checked_add(1)?, marker & 0x0f)?;
     let keys_bytes = count.checked_mul(object_ref_size)?;
     let vals_start = cursor.checked_add(keys_bytes)?;
-    if vals_start.checked_add(keys_bytes)? > data.len() - 32 {
+    let vals_end = vals_start.checked_add(keys_bytes)?;
+    if vals_end > offset_table_offset {
         return None;
     }
     for i in 0..count {
-        let k_ref = read_be_uint(&data[cursor..cursor + object_ref_size]);
-        cursor += object_ref_size;
+        let k_off = cursor.checked_add(i.checked_mul(object_ref_size)?)?;
+        let k_end = k_off.checked_add(object_ref_size)?;
+        let k_ref = read_be_uint(data.get(k_off..k_end)?)?;
         if read_string(k_ref).as_deref() == Some(target_key) {
-            let v_pos = vals_start + i * object_ref_size;
-            let v_ref = read_be_uint(&data[v_pos..v_pos + object_ref_size]);
+            let v_pos = vals_start.checked_add(i.checked_mul(object_ref_size)?)?;
+            let v_end = v_pos.checked_add(object_ref_size)?;
+            let v_ref = read_be_uint(data.get(v_pos..v_end)?)?;
             return read_string(v_ref);
         }
     }
@@ -952,6 +1153,9 @@ pub async fn pack_app_to_ipa(app_dir: &Path, out_ipa: &Path) -> Result<PathBuf> 
 }
 
 /// Unpack an `.ipa` into `out_dir` and return the extracted `Payload/*.app` directory path.
+///
+/// Validates all ZIP Central Directory entries against Zip-Slip (`..`), absolute paths,
+/// NUL bytes, and Unix symlinks before invoking `unzip`.
 pub async fn unpack_ipa_to_app(ipa_path: &Path, out_dir: &Path) -> Result<PathBuf> {
     if !ipa_path.is_file() {
         return Err(IosmuxError::Config(format!(
@@ -959,6 +1163,7 @@ pub async fn unpack_ipa_to_app(ipa_path: &Path, out_dir: &Path) -> Result<PathBu
             ipa_path.display()
         )));
     }
+    validate_zip_file_safe(ipa_path)?;
     std::fs::create_dir_all(out_dir)?;
     let out = Command::new("unzip")
         .args([
@@ -993,15 +1198,176 @@ pub async fn unpack_ipa_to_app(ipa_path: &Path, out_dir: &Path) -> Result<PathBu
     })
 }
 
-async fn run_codesign_app(ident: &str, app_dir: &Path) -> Result<String> {
+fn escape_xml_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn replace_xml_plist_string(xml: &str, key: &str, new_val: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let escaped = escape_xml_text(new_val);
+    if let Some(key_idx) = xml.find(&needle) {
+        let after_key_idx = key_idx + needle.len();
+        let rest = &xml[after_key_idx..];
+        let bound = [rest.find("<key>"), rest.find("</dict>")]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(rest.len());
+        let window = &rest[..bound];
+        let s_open = window.find("<string>")?;
+        let s_content_start = after_key_idx + s_open + "<string>".len();
+        let s_close_rel = xml[s_content_start..].find("</string>")?;
+        let s_content_end = s_content_start + s_close_rel;
+        let mut out = String::with_capacity(xml.len() + escaped.len());
+        out.push_str(&xml[..s_content_start]);
+        out.push_str(&escaped);
+        out.push_str(&xml[s_content_end..]);
+        return Some(out);
+    }
+    // Insert into root `<dict>` if key does not exist yet.
+    let dict_pos = xml.find("<dict>")?;
+    let insert_at = dict_pos + "<dict>".len();
+    let mut out = String::with_capacity(xml.len() + key.len() + escaped.len() + 32);
+    out.push_str(&xml[..insert_at]);
+    out.push_str(&format!("\n  <key>{key}</key><string>{escaped}</string>"));
+    out.push_str(&xml[insert_at..]);
+    Some(out)
+}
+
+async fn apply_codesign_plist_overrides(
+    app_dir: &Path,
+    bundle_id_override: Option<&str>,
+    bundle_name_override: Option<&str>,
+) -> Result<()> {
+    if bundle_id_override.is_none() && bundle_name_override.is_none() {
+        return Ok(());
+    }
+    let plist_path = app_dir.join("Info.plist");
+    if !plist_path.is_file() {
+        return Err(IosmuxError::Unsupported {
+            driver: "codesign".into(),
+            op: format!(
+                "bundle_id_override/bundle_name_override requires Info.plist at {}",
+                plist_path.display()
+            ),
+        });
+    }
+    let raw = std::fs::read(&plist_path)?;
+    if !raw.starts_with(b"bplist00")
+        && let Ok(mut xml) = std::str::from_utf8(&raw).map(ToOwned::to_owned)
+        && xml.contains("<dict>")
+    {
+        let mut ok = true;
+        if let Some(bid) = bundle_id_override {
+            match replace_xml_plist_string(&xml, "CFBundleIdentifier", bid) {
+                Some(updated) => xml = updated,
+                None => ok = false,
+            }
+        }
+        if ok && let Some(bname) = bundle_name_override {
+            match replace_xml_plist_string(&xml, "CFBundleDisplayName", bname) {
+                Some(updated) => xml = updated,
+                None => ok = false,
+            }
+        }
+        if ok {
+            std::fs::write(&plist_path, xml.as_bytes())?;
+            return Ok(());
+        }
+    }
+
+    // Binary plist (`bplist00`) or non-standard XML: use macOS `plutil` out-of-process, or
+    // fail honestly with `Unsupported` rather than silently ignoring overrides.
+    if find_binary_in_path("plutil").is_none() {
+        return Err(IosmuxError::Unsupported {
+            driver: "codesign".into(),
+            op: "bundle_id_override on binary Info.plist requires macOS `plutil`".into(),
+        });
+    }
+    let mut updates: Vec<(&str, &str)> = Vec::new();
+    if let Some(bid) = bundle_id_override {
+        updates.push(("CFBundleIdentifier", bid));
+    }
+    if let Some(bname) = bundle_name_override {
+        updates.push(("CFBundleDisplayName", bname));
+    }
+    for (key, val) in updates {
+        let out = Command::new("plutil")
+            .args([
+                "-replace",
+                key,
+                "-string",
+                val,
+                "--",
+                &plist_path.display().to_string(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| IosmuxError::spawn_failed("plutil", e))?;
+        if !out.status.success() {
+            return Err(IosmuxError::command_failed_with_output(
+                format!("plutil -replace {key}"),
+                out.status,
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Collect nested signable targets (`.dylib`, `.framework`, `.appex`, `.xpc`) ordered
+/// bottom-up (deepest path components first) so `codesign` signs inside-out without `--deep`.
+fn collect_nested_signable_targets(app_dir: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if meta.is_dir() {
+                walk(&p, root, out);
+                if p != root && matches!(ext, "framework" | "appex" | "xpc") {
+                    out.push(p);
+                }
+            } else if meta.is_file() && ext == "dylib" {
+                out.push(p);
+            }
+        }
+    }
+
+    let mut targets = Vec::new();
+    walk(app_dir, app_dir, &mut targets);
+    targets.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    targets
+}
+
+async fn run_codesign_single(ident: &str, target: &Path) -> Result<String> {
     let mut cmd = Command::new("codesign");
     cmd.args([
         "--force",
-        "--deep",
         "--sign",
         ident,
         "--",
-        &app_dir.display().to_string(),
+        &target.display().to_string(),
     ])
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
@@ -1021,6 +1387,22 @@ async fn run_codesign_app(ident: &str, app_dir: &Path) -> Result<String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stderr).trim().to_string())
+}
+
+async fn run_codesign_app(ident: &str, app_dir: &Path) -> Result<String> {
+    let nested = collect_nested_signable_targets(app_dir);
+    let mut details = Vec::new();
+    for target in nested {
+        let d = run_codesign_single(ident, &target).await?;
+        if !d.is_empty() {
+            details.push(d);
+        }
+    }
+    let main_detail = run_codesign_single(ident, app_dir).await?;
+    if !main_detail.is_empty() {
+        details.push(main_detail);
+    }
+    Ok(details.join("\n"))
 }
 
 async fn copy_app_bundle(src: &Path, dst: &Path) -> Result<()> {
@@ -1168,6 +1550,12 @@ pub async fn resign_artifact_with_backend(
                     if let Some(ref mp) = opts.mobileprovision_path {
                         std::fs::copy(mp, app_dir.join("embedded.mobileprovision"))?;
                     }
+                    apply_codesign_plist_overrides(
+                        &app_dir,
+                        opts.bundle_id_override.as_deref(),
+                        opts.bundle_name_override.as_deref(),
+                    )
+                    .await?;
                     let detail = run_codesign_app(ident, &app_dir).await?;
                     let packed = pack_app_to_ipa(&app_dir, &opts.output_path).await?;
                     Ok::<_, IosmuxError>((packed, detail))
@@ -1197,6 +1585,12 @@ pub async fn resign_artifact_with_backend(
                     if let Some(ref mp) = opts.mobileprovision_path {
                         std::fs::copy(mp, staged_app.join("embedded.mobileprovision"))?;
                     }
+                    apply_codesign_plist_overrides(
+                        &staged_app,
+                        opts.bundle_id_override.as_deref(),
+                        opts.bundle_name_override.as_deref(),
+                    )
+                    .await?;
                     let detail = run_codesign_app(ident, &staged_app).await?;
                     let packed = pack_app_to_ipa(&staged_app, &opts.output_path).await?;
                     Ok::<_, IosmuxError>((packed, detail))
@@ -1232,6 +1626,12 @@ pub async fn resign_artifact_with_backend(
             if let Some(ref mp) = opts.mobileprovision_path {
                 std::fs::copy(mp, target_app.join("embedded.mobileprovision"))?;
             }
+            apply_codesign_plist_overrides(
+                &target_app,
+                opts.bundle_id_override.as_deref(),
+                opts.bundle_name_override.as_deref(),
+            )
+            .await?;
             let detail = run_codesign_app(ident, &target_app).await?;
             Ok(ResignResult {
                 tool: "codesign".into(),
@@ -1736,5 +2136,294 @@ mod tests {
         assert!(err.contains("[REDACTED]"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bplist_rejects_utf16_overflow_shift_overflow_and_out_of_bounds_offsets() {
+        // 1. UTF-16 `len * 2` overflow crafted 64-byte bplist00
+        let mut utf16_evil = Vec::new();
+        utf16_evil.extend_from_slice(b"bplist00");
+        let off0 = utf16_evil.len() as u8;
+        utf16_evil.extend_from_slice(&[0xd1, 0x01, 0x02]);
+        let off1 = utf16_evil.len() as u8;
+        utf16_evil.extend_from_slice(&[0x51, b'k']);
+        let off2 = utf16_evil.len() as u8;
+        utf16_evil.push(0x6f);
+        utf16_evil.push(0x13);
+        utf16_evil.extend_from_slice(&0x8000_0000_0000_0002u64.to_be_bytes());
+        utf16_evil.extend_from_slice(&[0x00, 0x41, 0x00, 0x42, 0x00, 0x43, 0x00, 0x44]);
+        let ot_off = utf16_evil.len() as u64;
+        utf16_evil.extend_from_slice(&[off0, off1, off2]);
+        utf16_evil.extend_from_slice(&[0u8; 6]);
+        utf16_evil.push(1);
+        utf16_evil.push(1);
+        utf16_evil.extend_from_slice(&3u64.to_be_bytes());
+        utf16_evil.extend_from_slice(&0u64.to_be_bytes());
+        utf16_evil.extend_from_slice(&ot_off.to_be_bytes());
+        assert_eq!(extract_bplist_top_string(&utf16_evil, "k"), None);
+
+        // 2. Integer shift > 3 (int_marker 0x14 => 16 bytes) must be rejected
+        let mut shift_evil = Vec::new();
+        shift_evil.extend_from_slice(b"bplist00");
+        let off0 = shift_evil.len() as u8;
+        shift_evil.extend_from_slice(&[0xd1, 0x01, 0x02]);
+        let off1 = shift_evil.len() as u8;
+        shift_evil.extend_from_slice(&[0x51, b'k']);
+        let off2 = shift_evil.len() as u8;
+        shift_evil.push(0x5f);
+        shift_evil.push(0x14);
+        shift_evil.extend_from_slice(&[0x01u8; 16]);
+        let ot_off = shift_evil.len() as u64;
+        shift_evil.extend_from_slice(&[off0, off1, off2]);
+        shift_evil.extend_from_slice(&[0u8; 6]);
+        shift_evil.push(1);
+        shift_evil.push(1);
+        shift_evil.extend_from_slice(&3u64.to_be_bytes());
+        shift_evil.extend_from_slice(&0u64.to_be_bytes());
+        shift_evil.extend_from_slice(&ot_off.to_be_bytes());
+        assert_eq!(extract_bplist_top_string(&shift_evil, "k"), None);
+
+        // 3. Valid bplist00 still parses accurately
+        let mut valid = Vec::new();
+        valid.extend_from_slice(b"bplist00");
+        let off0 = valid.len() as u8;
+        valid.extend_from_slice(&[0xd1, 0x01, 0x02]);
+        let off1 = valid.len() as u8;
+        valid.push(0x51);
+        valid.push(b'k');
+        let off2 = valid.len() as u8;
+        valid.push(0x52);
+        valid.extend_from_slice(b"ok");
+        let ot_off = valid.len() as u64;
+        valid.extend_from_slice(&[off0, off1, off2]);
+        valid.extend_from_slice(&[0u8; 6]);
+        valid.push(1);
+        valid.push(1);
+        valid.extend_from_slice(&3u64.to_be_bytes());
+        valid.extend_from_slice(&0u64.to_be_bytes());
+        valid.extend_from_slice(&ot_off.to_be_bytes());
+        assert_eq!(
+            extract_bplist_top_string(&valid, "k").as_deref(),
+            Some("ok")
+        );
+    }
+
+    fn build_thin_macho(cputype: u32, platform_id: u32, cmdsize: u32) -> Vec<u8> {
+        let mut bin = vec![0u8; 32 + (cmdsize as usize).max(24)];
+        bin[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        bin[4..8].copy_from_slice(&cputype.to_le_bytes());
+        bin[16..20].copy_from_slice(&1u32.to_le_bytes());
+        bin[32..36].copy_from_slice(&LC_BUILD_VERSION.to_le_bytes());
+        bin[36..40].copy_from_slice(&cmdsize.to_le_bytes());
+        bin[40..44].copy_from_slice(&platform_id.to_le_bytes());
+        bin
+    }
+
+    #[test]
+    fn analyzes_fat_magic_64_multi_slice_and_rejects_catalyst_visionos_for_ios_device() {
+        // 1. FAT_MAGIC_64 with arm64 ios-device slice
+        let dev_slice = build_thin_macho(CPU_TYPE_ARM64, PLATFORM_IOS, 24);
+        let mut fat64 = vec![0u8; 64];
+        fat64[0..4].copy_from_slice(&FAT_MAGIC_64.to_be_bytes());
+        fat64[4..8].copy_from_slice(&1u32.to_be_bytes());
+        fat64[8..12].copy_from_slice(&CPU_TYPE_ARM64.to_be_bytes());
+        fat64[16..24].copy_from_slice(&64u64.to_be_bytes());
+        fat64[24..32].copy_from_slice(&(dev_slice.len() as u64).to_be_bytes());
+        fat64.extend_from_slice(&dev_slice);
+        let a64 = analyze_macho_bytes(Path::new("Fat64App"), &fat64).unwrap();
+        assert!(a64.is_fat);
+        assert!(a64.has_platform("ios-device"));
+        assert_eq!(a64.architectures, vec!["arm64"]);
+
+        // 2. Universal 2-slice (slice 0 = x86_64 ios-simulator, slice 1 = arm64 ios-device)
+        let sim_slice = build_thin_macho(CPU_TYPE_X86_64, PLATFORM_IOSSIMULATOR, 24);
+        let off0 = 64u32;
+        let off1 = off0 + sim_slice.len() as u32;
+        let mut fat2 = vec![0u8; 64];
+        fat2[0..4].copy_from_slice(&FAT_MAGIC.to_be_bytes());
+        fat2[4..8].copy_from_slice(&2u32.to_be_bytes());
+        // slice 0
+        fat2[8..12].copy_from_slice(&CPU_TYPE_X86_64.to_be_bytes());
+        fat2[16..20].copy_from_slice(&off0.to_be_bytes());
+        fat2[20..24].copy_from_slice(&(sim_slice.len() as u32).to_be_bytes());
+        // slice 1
+        fat2[28..32].copy_from_slice(&CPU_TYPE_ARM64.to_be_bytes());
+        fat2[36..40].copy_from_slice(&off1.to_be_bytes());
+        fat2[40..44].copy_from_slice(&(dev_slice.len() as u32).to_be_bytes());
+        fat2.extend_from_slice(&sim_slice);
+        fat2.extend_from_slice(&dev_slice);
+        let a2 = analyze_macho_bytes(Path::new("DualSlice"), &fat2).unwrap();
+        assert!(a2.has_platform("ios-simulator"));
+        assert!(a2.has_platform("ios-device"));
+
+        // 3. Truncated LC_BUILD_VERSION (cmdsize < 24) must be ignored
+        let short_cmd = build_thin_macho(CPU_TYPE_ARM64, PLATFORM_IOS, 12);
+        let a_short = analyze_macho_bytes(Path::new("ShortBuildVer"), &short_cmd).unwrap();
+        assert_eq!(a_short.platform, None);
+        assert!(a_short.platforms.is_empty());
+
+        // 4. Mac Catalyst (6), macOS (1), watchOS (4), visionOS (11) must NOT be compatible with usb/vphone
+        let plist = br#"<plist><dict><key>CFBundleIdentifier</key><string>com.demo.other</string><key>CFBundleExecutable</key><string>OtherApp</string></dict></plist>"#;
+        for (plat_id, expected_name) in [
+            (PLATFORM_MACCATALYST, "mac-catalyst"),
+            (PLATFORM_MACOS, "macos"),
+            (PLATFORM_WATCHOS, "watchos"),
+            (PLATFORM_VISIONOS, "visionos"),
+        ] {
+            let bin = build_thin_macho(CPU_TYPE_ARM64, plat_id, 24);
+            let analyzed = analyze_macho_bytes(Path::new("OtherApp"), &bin).unwrap();
+            assert_eq!(analyzed.platform.as_deref(), Some(expected_name));
+            let zip = build_synthetic_zip(&[
+                ("Payload/OtherApp.app/Info.plist", plist, false),
+                ("Payload/OtherApp.app/OtherApp", &bin, false),
+            ]);
+            let ipa = std::env::temp_dir().join(format!(
+                "iosmux-plat-{plat_id}-{}.ipa",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::write(&ipa, &zip).unwrap();
+            let rep = inspect_artifact_for_lanes(&ipa).unwrap();
+            assert!(
+                !rep.lanes
+                    .iter()
+                    .find(|l| l.lane == "usb")
+                    .unwrap()
+                    .compatible,
+                "{expected_name} must not be usb-compatible"
+            );
+            assert!(
+                !rep.lanes
+                    .iter()
+                    .find(|l| l.lane == "vphone")
+                    .unwrap()
+                    .compatible,
+                "{expected_name} must not be vphone-compatible"
+            );
+            let _ = std::fs::remove_file(&ipa);
+        }
+    }
+
+    #[test]
+    fn analyze_macho_bytes_rejects_chained_nested_fat_headers_without_recursion_dos() {
+        // Build a crafted 64-level chain of FAT_MAGIC headers where every header points 16 slices
+        // at the next FAT_MAGIC header (would trigger 16^64 exponential recursion if unbounded).
+        let stride = 8usize + 16 * 20;
+        let levels = 64usize;
+        let mut bomb = vec![0u8; stride * levels];
+        for level in 0..levels {
+            let base = level * stride;
+            bomb[base..base + 4].copy_from_slice(&FAT_MAGIC.to_be_bytes());
+            bomb[base + 4..base + 8].copy_from_slice(&16u32.to_be_bytes());
+            let next_off = if level + 1 < levels {
+                ((level + 1) * stride) as u32
+            } else {
+                0u32
+            };
+            for i in 0..16 {
+                let entry = base + 8 + i * 20;
+                bomb[entry..entry + 4].copy_from_slice(&CPU_TYPE_ARM64.to_be_bytes());
+                bomb[entry + 8..entry + 12].copy_from_slice(&next_off.to_be_bytes());
+                bomb[entry + 12..entry + 16].copy_from_slice(&(stride as u32).to_be_bytes());
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let err = analyze_macho_bytes(Path::new("NestedFatBomb"), &bomb).unwrap_err();
+        assert!(
+            matches!(err, IosmuxError::Parse { .. }),
+            "expected Parse error for nested FAT_MAGIC chain, got: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "nested fat header rejection took too long: {:?}",
+            started.elapsed()
+        );
+
+        // Also reject FAT_MAGIC_64 nested inside FAT_MAGIC.
+        let mut nested64 = vec![0u8; 128];
+        nested64[0..4].copy_from_slice(&FAT_MAGIC.to_be_bytes());
+        nested64[4..8].copy_from_slice(&1u32.to_be_bytes());
+        nested64[8..12].copy_from_slice(&CPU_TYPE_ARM64.to_be_bytes());
+        nested64[16..20].copy_from_slice(&64u32.to_be_bytes());
+        nested64[20..24].copy_from_slice(&64u32.to_be_bytes());
+        nested64[64..68].copy_from_slice(&FAT_MAGIC_64.to_be_bytes());
+        nested64[68..72].copy_from_slice(&1u32.to_be_bytes());
+        assert!(matches!(
+            analyze_macho_bytes(Path::new("NestedFat64"), &nested64),
+            Err(IosmuxError::Parse { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn unpack_ipa_to_app_blocks_zip_slip_before_unzip() {
+        let evil_zip = build_synthetic_zip(&[
+            ("../../outside-escape.txt", b"pwn", false),
+            ("Payload/Evil.app/Info.plist", b"<plist/>", false),
+        ]);
+        let stage = create_unique_private_stage_dir("iosmux-zipslip-test").unwrap();
+        let ipa_path = stage.join("evil.ipa");
+        let out_dir = stage.join("out");
+        std::fs::write(&ipa_path, &evil_zip).unwrap();
+
+        let err = unpack_ipa_to_app(&ipa_path, &out_dir).await.unwrap_err();
+        assert!(
+            err.to_string().contains("path traversal"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !out_dir.exists(),
+            "out_dir must not be created on unsafe zip"
+        );
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+
+    #[tokio::test]
+    async fn codesign_plist_overrides_apply_xml_and_reject_unupdatable_binary_plist() {
+        let stage = create_unique_private_stage_dir("iosmux-codesign-plist").unwrap();
+        let app_dir = stage.join("Demo.app");
+        std::fs::create_dir_all(app_dir.join("PlugIns/Ext.appex/Frameworks/Sub.framework"))
+            .unwrap();
+        std::fs::write(
+            app_dir.join("PlugIns/Ext.appex/Frameworks/Sub.framework/libsub.dylib"),
+            b"dylib",
+        )
+        .unwrap();
+        std::fs::write(
+            app_dir.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.old.app</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        // Bottom-up nested target ordering signs dylib before framework before appex
+        let targets = collect_nested_signable_targets(&app_dir);
+        assert_eq!(targets.len(), 3);
+        assert!(targets[0].ends_with("libsub.dylib"));
+        assert!(targets[1].ends_with("Sub.framework"));
+        assert!(targets[2].ends_with("Ext.appex"));
+
+        // XML bundle_id_override + bundle_name_override update Info.plist honestly
+        apply_codesign_plist_overrides(&app_dir, Some("com.new.app"), Some("NewApp"))
+            .await
+            .unwrap();
+        let updated = std::fs::read_to_string(app_dir.join("Info.plist")).unwrap();
+        assert!(updated.contains("<key>CFBundleIdentifier</key><string>com.new.app</string>"));
+        assert!(updated.contains("<key>CFBundleDisplayName</key><string>NewApp</string>"));
+
+        // On Linux without plutil, binary plist override must fail with Unsupported rather than
+        // silently succeeding while ignoring bundle_id_override.
+        if find_binary_in_path("plutil").is_none() {
+            std::fs::write(app_dir.join("Info.plist"), b"bplist00fake").unwrap();
+            let err = apply_codesign_plist_overrides(&app_dir, Some("com.fail.app"), None)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, IosmuxError::Unsupported { .. }));
+        }
+        let _ = std::fs::remove_dir_all(&stage);
     }
 }

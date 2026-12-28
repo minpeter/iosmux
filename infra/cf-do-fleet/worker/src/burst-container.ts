@@ -155,9 +155,56 @@ interface PersistedContainerRow {
 
 const MAX_CONTROL_BODY_BYTES = 1024 * 1024; // 1 MiB
 const LEASE_ALARM_GRACE_MS = 30_000;
+const INACTIVITY_REFRESH_THROTTLE_MS = 30_000;
 const SAFE_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 const SAFE_SNAPSHOT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SAFE_INSTANCE_PRESET_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+interface ProxiedWebSocketLike {
+  accept?(): void;
+  send?(data: unknown): void;
+  close?(code?: number, reason?: string): void;
+  addEventListener?(
+    type: string,
+    listener: (event: { data?: unknown; code?: number; reason?: string }) => void,
+  ): void;
+}
+
+interface WebSocketPairConstructor {
+  new (): { 0: ProxiedWebSocketLike; 1: ProxiedWebSocketLike };
+}
+
+/**
+ * Safely close a proxied WebSocket without throwing `RangeError` on reserved
+ * RFC 6455 close codes (`1005`, `1006`, `1015`, etc.).
+ *
+ * Passes `(code, reason)` only when `code === 1000` or `3000 <= code <= 4999`;
+ * otherwise invokes `ws.close()` with no arguments.
+ */
+export function safeCloseWs(
+  ws: ProxiedWebSocketLike | null | undefined,
+  code?: number,
+  reason?: string,
+): void {
+  if (!ws || typeof ws.close !== "function") return;
+  try {
+    if (
+      typeof code === "number" &&
+      Number.isInteger(code) &&
+      (code === 1000 || (code >= 3000 && code <= 4999))
+    ) {
+      if (typeof reason === "string") {
+        ws.close(code, reason);
+      } else {
+        ws.close(code);
+      }
+    } else {
+      ws.close();
+    }
+  } catch {
+    // Best-effort close propagation.
+  }
+}
 
 /**
  * Cloudflare Containers single-instance resource limits (updated 2026-12-21, 2x previous caps).
@@ -541,6 +588,9 @@ export class BurstSimulatorContainer {
   private leaseExpiresAtMs: number | null = null;
   private startedAtMs: number | null = null;
   private lastActivityAtMs: number | null = null;
+  private lastInactivityRefreshAtMs: number | null = null;
+  private activeWsSessions = 0;
+  private activeWsUpgrades = 0;
   private wakeCount = 0;
   private lastSnapshot: PersistedSnapshotInfo | null = null;
   private lifecycleLock: Promise<void> = Promise.resolve();
@@ -595,6 +645,29 @@ export class BurstSimulatorContainer {
         ? Math.max(0, leaseExpiresAtMs - nowMs) + LEASE_ALARM_GRACE_MS + 60_000
         : 0;
     return Math.max(this.baseInactivityTimeoutMs, remainingLeaseMs);
+  }
+
+  private async refreshContainerInactivityTimeout(
+    nowMs: number,
+    force = false,
+  ): Promise<void> {
+    if (
+      !this.ctx.container?.running ||
+      !this.ctx.container.setInactivityTimeout
+    ) {
+      return;
+    }
+    if (
+      !force &&
+      this.lastInactivityRefreshAtMs !== null &&
+      nowMs - this.lastInactivityRefreshAtMs < INACTIVITY_REFRESH_THROTTLE_MS
+    ) {
+      return;
+    }
+    await this.ctx.container.setInactivityTimeout(
+      this.computeInactivityTimeoutMs(nowMs, this.leaseExpiresAtMs),
+    );
+    this.lastInactivityRefreshAtMs = nowMs;
   }
 
   private now(): number {
@@ -1032,6 +1105,9 @@ export class BurstSimulatorContainer {
     if (freshStart) {
       this.startedAtMs = postStartNow;
       this.wakeCount += 1;
+      if (container?.setInactivityTimeout) {
+        this.lastInactivityRefreshAtMs = postStartNow;
+      }
     } else if (this.startedAtMs === null) {
       this.startedAtMs = nowMs;
     }
@@ -1067,6 +1143,8 @@ export class BurstSimulatorContainer {
     this.activeLeaseId = null;
     this.leaseExpiresAtMs = null;
     this.lastActivityAtMs = null;
+    this.lastInactivityRefreshAtMs = null;
+    this.activeWsSessions = 0;
     // Preserve monotonic `this.fenceToken` across sleeps so delayed old requests stay rejected.
     this.persistState();
     await this.ctx.storage.deleteAlarm();
@@ -1076,6 +1154,23 @@ export class BurstSimulatorContainer {
     await this.withLifecycleLock(async () => {
       this.ensureHydrated();
       const nowMs = this.now();
+      const containerAlive = this.ctx.container
+        ? this.ctx.container.running
+        : this.startedAtMs !== null;
+      if (
+        containerAlive &&
+        (this.activeWsSessions > 0 || this.activeWsUpgrades > 0)
+      ) {
+        this.lastActivityAtMs = nowMs;
+        this.persistState();
+        const nextDeadline = this.effectiveIdleDeadlineMs(nowMs);
+        await this.ctx.storage.setAlarm(nextDeadline);
+        await this.refreshContainerInactivityTimeout(nowMs);
+        return;
+      }
+      if (!containerAlive) {
+        this.activeWsSessions = 0;
+      }
       const deadline = this.effectiveIdleDeadlineMs(nowMs);
       if (
         (this.lastActivityAtMs !== null || this.leaseExpiresAtMs !== null) &&
@@ -1215,7 +1310,7 @@ export class BurstSimulatorContainer {
             const ready = await this.waitForContainerReady(port, wakeDeadlineMs);
             readinessAttempts = ready.attempts;
             if (!ready.ready) {
-              await this.destroyToSleep();
+              await this.destroyToSleep(incomingFence);
               return jsonResp(
                 {
                   ok: false,
@@ -1268,7 +1363,7 @@ export class BurstSimulatorContainer {
           const remainingWakeMs =
             wakeDeadlineMs !== null ? wakeDeadlineMs - this.now() : null;
           if (remainingWakeMs !== null && remainingWakeMs <= 0) {
-            await this.destroyToSleep();
+            await this.destroyToSleep(incomingFence);
             return jsonResp(
               {
                 ok: false,
@@ -1301,7 +1396,7 @@ export class BurstSimulatorContainer {
               ),
             );
           } catch (err) {
-            await this.destroyToSleep();
+            await this.destroyToSleep(incomingFence);
             return jsonResp(
               {
                 ok: false,
@@ -1316,7 +1411,7 @@ export class BurstSimulatorContainer {
 
           if (!upstream.ok) {
             const detail = await upstream.text().catch(() => "");
-            await this.destroyToSleep();
+            await this.destroyToSleep(incomingFence);
             return jsonResp(
               {
                 ok: false,
@@ -1442,11 +1537,7 @@ export class BurstSimulatorContainer {
         const deadline = this.effectiveIdleDeadlineMs(nowMs);
         this.persistState();
         await this.ctx.storage.setAlarm(deadline);
-        if (this.ctx.container?.running && this.ctx.container.setInactivityTimeout) {
-          await this.ctx.container.setInactivityTimeout(
-            this.computeInactivityTimeoutMs(nowMs, this.leaseExpiresAtMs),
-          );
-        }
+        await this.refreshContainerInactivityTimeout(nowMs, true);
 
         return jsonResp(
           {
@@ -1574,6 +1665,7 @@ export class BurstSimulatorContainer {
         fenceToken: this.fenceToken,
         leaseExpiresAtMs: this.leaseExpiresAtMs,
         wakeCount: this.wakeCount,
+        activeWsSessions: this.activeWsSessions,
         lastActivityAtMs: this.lastActivityAtMs,
         lastSnapshot: this.lastSnapshot,
         platformLimits: CF_CONTAINER_LIMITS,
@@ -1642,10 +1734,11 @@ export class BurstSimulatorContainer {
           );
         }
         const t0 = this.now();
+        const bootstrapFence = this.fenceToken + 1;
         const started = await this.ensureContainerRunning({
           slotId,
           leaseId: `bootstrap-${t0}`,
-          fenceToken: this.fenceToken + 1,
+          fenceToken: bootstrapFence,
           leaseExpiresAtMs: t0 + Math.max(this.baseInactivityTimeoutMs, 600_000),
           snapshotId,
           instance: instance ?? { ...CF_SNAPSHOT_BUILDER_DEFAULT_INSTANCE },
@@ -1662,7 +1755,7 @@ export class BurstSimulatorContainer {
           bootstrapReadyTimeoutMs,
         );
         if (!ready.ready) {
-          await this.destroyToSleep();
+          await this.destroyToSleep(bootstrapFence);
           return jsonResp(
             {
               ok: false,
@@ -2003,6 +2096,7 @@ export class BurstSimulatorContainer {
       this.lastActivityAtMs = nowMs;
       this.persistState();
       await this.ctx.storage.setAlarm(this.effectiveIdleDeadlineMs(nowMs));
+      await this.refreshContainerInactivityTimeout(nowMs);
       return {
         ok: true as const,
         port: this.ctx.container.getTcpPort(this.defaultPort),
@@ -2037,9 +2131,91 @@ export class BurstSimulatorContainer {
     }
 
     if (isUpgrade) {
-      return port.fetch(
-        new Request(targetUrl, { method, headers, redirect: "manual" }),
-      );
+      this.activeWsUpgrades += 1;
+      let upstreamRes: Response;
+      try {
+        upstreamRes = await port.fetch(
+          new Request(targetUrl, { method, headers, redirect: "manual" }),
+        );
+      } finally {
+        this.activeWsUpgrades = Math.max(0, this.activeWsUpgrades - 1);
+      }
+
+      const upstreamWs = (
+        upstreamRes as unknown as { webSocket?: ProxiedWebSocketLike | null }
+      ).webSocket;
+      if (upstreamWs && typeof upstreamWs.addEventListener === "function") {
+        this.activeWsSessions += 1;
+        let released = false;
+        const releaseSession = () => {
+          if (released) return;
+          released = true;
+          this.activeWsSessions = Math.max(0, this.activeWsSessions - 1);
+          this.lastActivityAtMs = this.now();
+        };
+
+        const wsPairCtor = (
+          globalThis as unknown as { WebSocketPair?: WebSocketPairConstructor }
+        ).WebSocketPair;
+        if (wsPairCtor && typeof upstreamWs.accept === "function") {
+          const pair = new wsPairCtor();
+          const clientWs = pair[0];
+          const serverWs = pair[1];
+          serverWs.accept?.();
+          upstreamWs.accept();
+          serverWs.addEventListener?.("message", (evt) => {
+            this.lastActivityAtMs = this.now();
+            try {
+              upstreamWs.send?.(evt.data);
+            } catch {
+              releaseSession();
+            }
+          });
+          upstreamWs.addEventListener("message", (evt) => {
+            this.lastActivityAtMs = this.now();
+            try {
+              serverWs.send?.(evt.data);
+            } catch {
+              releaseSession();
+            }
+          });
+          serverWs.addEventListener?.("close", (evt) => {
+            releaseSession();
+            safeCloseWs(upstreamWs, evt.code, evt.reason);
+          });
+          upstreamWs.addEventListener("close", (evt) => {
+            releaseSession();
+            safeCloseWs(serverWs, evt.code, evt.reason);
+          });
+          serverWs.addEventListener?.("error", () => {
+            releaseSession();
+            safeCloseWs(upstreamWs, 1011, "downstream error");
+          });
+          upstreamWs.addEventListener("error", () => {
+            releaseSession();
+            safeCloseWs(serverWs, 1011, "upstream error");
+          });
+          const upgradeHeaders = new Headers();
+          for (const headerName of [
+            "sec-websocket-protocol",
+            "sec-websocket-extensions",
+          ]) {
+            const val = upstreamRes.headers?.get(headerName);
+            if (val) {
+              upgradeHeaders.set(headerName, val);
+            }
+          }
+          return new Response(null, {
+            status: 101,
+            webSocket: clientWs,
+            headers: upgradeHeaders,
+          } as ResponseInit & { webSocket: ProxiedWebSocketLike });
+        }
+
+        upstreamWs.addEventListener("close", releaseSession);
+        upstreamWs.addEventListener("error", releaseSession);
+      }
+      return upstreamRes;
     }
 
     // Stream request.body directly without buffering into an ArrayBuffer (prevents 128 MiB isolate OOM).

@@ -321,6 +321,218 @@ pub fn redact_secret_value(
     }
 }
 
+/// Parse a generation-pinned accessibility ref such as `@e12@a3f9` into
+/// `("@e12", Some("a3f9"))`, while keeping bare refs like `@e12` 100% backward compatible
+/// (`("@e12", None)`).
+pub fn parse_generation_pinned_ref(ref_str: &str) -> (&str, Option<&str>) {
+    let trimmed = ref_str.trim();
+    if let Some(after_at) = trimmed.strip_prefix('@')
+        && let Some(sep) = after_at.find('@')
+    {
+        let base_len = 1 + sep;
+        let rev_prefix = &after_at[sep + 1..];
+        if sep > 0 && !rev_prefix.is_empty() {
+            return (&trimmed[..base_len], Some(rev_prefix));
+        }
+    }
+    (trimmed, None)
+}
+
+/// Normalize an iOS / XCTest / AX / UIKit accessibility role name by stripping common
+/// framework prefixes (`XCUIElementType`, `AX`, `UI`) and punctuation.
+pub fn normalize_ax_role(role: &str) -> String {
+    let mut s = role.trim().to_ascii_lowercase();
+    for prefix in ["xcuielementtype", "ax", "ui"] {
+        if let Some(stripped) = s.strip_prefix(prefix)
+            && !stripped.is_empty()
+        {
+            s = stripped.to_string();
+            break;
+        }
+    }
+    s.retain(|c| c.is_ascii_alphanumeric());
+    s
+}
+
+/// Unified cross-driver classification of interactive accessibility roles.
+///
+/// Static text (`AXStaticText`), images (`AXImage`), headings (`AXHeading`), and generic
+/// layout containers (`AXGroup`, `AXScrollView`, `AXApplication`) are NOT interactive by default.
+pub fn is_interactive_ax_role(role: &str) -> bool {
+    matches!(
+        normalize_ax_role(role).as_str(),
+        "button"
+            | "link"
+            | "textfield"
+            | "securetextfield"
+            | "searchfield"
+            | "textarea"
+            | "textview"
+            | "switch"
+            | "toggle"
+            | "checkbox"
+            | "radiobutton"
+            | "tab"
+            | "tabbaritem"
+            | "cell"
+            | "menuitem"
+            | "slider"
+            | "stepper"
+            | "segmentedcontrol"
+            | "picker"
+            | "pickerwheel"
+            | "keyboardkey"
+            | "key"
+            | "popupbutton"
+            | "combobox"
+            | "disclosuretriangle"
+    )
+}
+
+/// Bottom viewport height (pt) where iOS 27 Liquid Glass floating tab/search/tool bars sit.
+const LIQUID_GLASS_BAR_ZONE_PT: f32 = 90.0;
+
+/// Bottom viewport band (pt) occluded by iOS 27 Liquid Glass floating chrome.
+const LIQUID_GLASS_OCCLUSION_BAND_PT: f32 = 40.0;
+
+/// Tolerance (pt) when testing whether a flat-list node following a floating bottom bar
+/// geometrically belongs to that bar's own controls (e.g. Back/Share `AXButton`s inside `AXToolbar`).
+const LIQUID_GLASS_BAR_CHILD_TOLERANCE_PT: f32 = 6.0;
+
+pub fn is_floating_bottom_bar_ax_role(role: &str) -> bool {
+    let r = normalize_ax_role(role);
+    r.contains("tabbar")
+        || r.contains("toolbar")
+        || r.contains("searchbar")
+        || r.contains("floatingbar")
+}
+
+fn is_chrome_or_container_ax_role(role: &str) -> bool {
+    let r = normalize_ax_role(role);
+    is_floating_bottom_bar_ax_role(&r)
+        || matches!(
+            r.as_str(),
+            "application"
+                | "window"
+                | "scrollview"
+                | "table"
+                | "collectionview"
+                | "group"
+                | "statusbar"
+                | "navigationbar"
+                | "tab"
+                | "tabbaritem"
+                | "searchfield"
+        )
+}
+
+/// Apply the iOS 27 Liquid Glass bottom floating-bar occlusion heuristic across drivers.
+///
+/// When a floating bottom tab bar, toolbar, or search bar sits in the bottom 90pt of the
+/// viewport, underlying content nodes that horizontally overlap the floating bar and either
+/// intersect the bar's rect or have their tap point inside the bottom 40pt floating-bar band
+/// are tagged `occluded = true` with `under = Some("liquid_glass:...")`. Explicit occlusion
+/// already present on a node is preserved untouched.
+///
+/// Controls that appear in DFS pre-order after a floating bar and are geometrically contained
+/// within that bar's frame (e.g., `AXButton` children inside a bottom `AXToolbar`/`AXTabBar`)
+/// are exempted so toolbar controls are never falsely marked occluded.
+pub fn apply_liquid_glass_occlusion(nodes: &mut [AxNode], point_height: f32) {
+    apply_liquid_glass_occlusion_inner(nodes, point_height, None);
+}
+
+/// Variant of [`apply_liquid_glass_occlusion`] for hierarchical tree parsers that already know
+/// the exact set of node indices belonging to floating bar subtrees (`exempt_indices`).
+pub fn apply_liquid_glass_occlusion_with_exempt(
+    nodes: &mut [AxNode],
+    point_height: f32,
+    exempt_indices: &HashSet<usize>,
+) {
+    apply_liquid_glass_occlusion_inner(nodes, point_height, Some(exempt_indices));
+}
+
+fn apply_liquid_glass_occlusion_inner(
+    nodes: &mut [AxNode],
+    point_height: f32,
+    explicit_exempt: Option<&HashSet<usize>>,
+) {
+    if point_height <= 0.0 || nodes.is_empty() {
+        return;
+    }
+    let bar_zone_top = (point_height - LIQUID_GLASS_BAR_ZONE_PT).max(0.0);
+    let band_top = (point_height - LIQUID_GLASS_OCCLUSION_BAND_PT).max(0.0);
+
+    let floating_bars: Vec<(usize, RectF32, String)> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, n)| {
+            let f = n.frame;
+            if !is_floating_bottom_bar_ax_role(&n.role) {
+                return None;
+            }
+            if f.w <= 0.0 || f.h <= 0.0 || f.h > 100.0 || f.y < bar_zone_top {
+                return None;
+            }
+            let desc = if n.label.trim().is_empty() {
+                format!("liquid_glass:{}", n.role)
+            } else {
+                format!("liquid_glass:{}({})", n.role, n.label.trim())
+            };
+            Some((idx, f, desc))
+        })
+        .collect();
+
+    if floating_bars.is_empty() {
+        return;
+    }
+
+    for (idx, node) in nodes.iter_mut().enumerate() {
+        if node.occluded || is_chrome_or_container_ax_role(&node.role) {
+            continue;
+        }
+        if explicit_exempt.is_some_and(|set| set.contains(&idx)) {
+            continue;
+        }
+        let nf = node.frame;
+        if nf.w <= 0.0 || nf.h <= 0.0 || nf.h >= point_height * 0.5 {
+            continue;
+        }
+        let (_, cy) = node.tap_point();
+        let node_right = nf.x + nf.w;
+        let node_bottom = nf.y + nf.h;
+
+        for (bar_idx, bf, desc) in &floating_bars {
+            if idx == *bar_idx {
+                continue;
+            }
+            let bar_right = bf.x + bf.w;
+            let bar_bottom = bf.y + bf.h;
+            if explicit_exempt.is_none()
+                && idx > *bar_idx
+                && nf.x >= bf.x - LIQUID_GLASS_BAR_CHILD_TOLERANCE_PT
+                && nf.y >= bf.y - LIQUID_GLASS_BAR_CHILD_TOLERANCE_PT
+                && node_right <= bar_right + LIQUID_GLASS_BAR_CHILD_TOLERANCE_PT
+                && node_bottom <= bar_bottom + LIQUID_GLASS_BAR_CHILD_TOLERANCE_PT
+            {
+                // Node follows the floating bar in DFS pre-order and sits inside its bounds:
+                // treat it as one of the floating bar's own controls (e.g. Back/Share AXButton).
+                continue;
+            }
+            let horiz_overlap = nf.x < bar_right && node_right > bf.x;
+            if !horiz_overlap {
+                continue;
+            }
+            let overlaps_bar = node_bottom > bf.y && nf.y < bar_bottom;
+            let in_bottom_40pt = cy >= band_top;
+            if overlaps_bar || in_bottom_40pt {
+                node.occluded = true;
+                node.under = Some(desc.clone());
+                break;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AxNode {
     pub id: String,
@@ -443,11 +655,22 @@ impl AxSnapshot {
             {
                 continue;
             }
-            // Quantize frame to 4pt buckets to avoid 1pt jitter invalidating rev
+            // Quantize frame (origin + dimensions) and activation point to 4pt buckets
+            // to absorb 1pt jitter while invalidating rev when elements grow/shrink or shift tap targets.
             let qx = (n.frame.x / 4.0).round() as i32;
             let qy = (n.frame.y / 4.0).round() as i32;
+            let qw = (n.frame.w / 4.0).round() as i32;
+            let qh = (n.frame.h / 4.0).round() as i32;
+            let ap_part = match n.activation_point {
+                Some((ax, ay)) => format!(
+                    "|ap:{},{}",
+                    (ax / 4.0).round() as i32,
+                    (ay / 4.0).round() as i32
+                ),
+                None => String::new(),
+            };
             item_keys.push(format!(
-                "{}|{}|{}|{}|{}|{qx},{qy}",
+                "{}|{}|{}|{}|{}|{qx},{qy},{qw},{qh}{ap_part}",
                 n.role,
                 n.label,
                 n.value.as_deref().unwrap_or(""),
@@ -547,6 +770,27 @@ impl AxSnapshot {
                 crate::selector::Selector::Ref(ref_id.trim().to_string()).find_first(self)
             }
             TapTarget::Text { query } => self.find_first_selector(query),
+        }
+    }
+
+    /// Resolve a `TapTarget` (`Ref` or `Text`/selector), returning an explicit `STALE_REF` error
+    /// when a generation-pinned `@eN@<rev_prefix>` ref does not match this snapshot's `rev`.
+    pub fn resolve_target_checked(
+        &self,
+        target: &TapTarget,
+        cmd: &str,
+    ) -> crate::error::Result<&AxNode> {
+        match target {
+            TapTarget::Point { .. } => Err(crate::error::IosmuxError::CommandFailed {
+                cmd: cmd.to_string(),
+                stderr: "cannot resolve raw Point target as an AX node".into(),
+            }),
+            TapTarget::Ref { ref_id } => {
+                crate::selector::Selector::Ref(ref_id.trim().to_string()).resolve_checked(self, cmd)
+            }
+            TapTarget::Text { query } => {
+                crate::selector::Selector::parse(query).resolve_checked(self, cmd)
+            }
         }
     }
 
@@ -1455,6 +1699,189 @@ mod tests {
                 url_or_path: "/".into(),
                 scheme: None,
             }
+        );
+    }
+
+    #[test]
+    fn compute_rev_invalidates_on_size_or_activation_point_change() {
+        let base = AxSnapshot {
+            source: AxSource::Axe,
+            point_width: 393.0,
+            point_height: 852.0,
+            front_bundle_id: Some("com.example.App".into()),
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![AxNode {
+                id: "cta".into(),
+                role: "AXButton".into(),
+                label: "Continue".into(),
+                clickable: true,
+                frame: RectF32 {
+                    x: 20.0,
+                    y: 400.0,
+                    w: 353.0,
+                    h: 52.0,
+                },
+                ..Default::default()
+            }],
+        }
+        .finalize();
+
+        // Shrinking width at fixed (x, y) must change rev.
+        let mut shrunk = base.clone();
+        shrunk.nodes[0].frame.w = 120.0;
+        let shrunk = shrunk.finalize();
+        assert_ne!(base.rev, shrunk.rev);
+
+        // Changing height at fixed (x, y) must change rev.
+        let mut taller = base.clone();
+        taller.nodes[0].frame.h = 84.0;
+        let taller = taller.finalize();
+        assert_ne!(base.rev, taller.rev);
+
+        // Adding/moving activation_point must change rev.
+        let mut shifted_ap = base.clone();
+        shifted_ap.nodes[0].activation_point = Some((260.0, 426.0));
+        let shifted_ap = shifted_ap.finalize();
+        assert_ne!(base.rev, shifted_ap.rev);
+
+        // Sub-pixel / 1pt jitter within the 4pt bucket keeps rev stable.
+        let mut jittered = base.clone();
+        jittered.nodes[0].frame.w = 353.4;
+        let jittered = jittered.finalize();
+        assert_eq!(base.rev, jittered.rev);
+    }
+
+    #[test]
+    fn parse_generation_pinned_ref_supports_pinned_and_bare_refs() {
+        assert_eq!(
+            parse_generation_pinned_ref("@e12@a3f9"),
+            ("@e12", Some("a3f9"))
+        );
+        assert_eq!(
+            parse_generation_pinned_ref("  @e1@deadbeef  "),
+            ("@e1", Some("deadbeef"))
+        );
+        assert_eq!(parse_generation_pinned_ref("@e12"), ("@e12", None));
+        assert_eq!(parse_generation_pinned_ref("@e12@"), ("@e12@", None));
+        assert_eq!(
+            parse_generation_pinned_ref("user@example.com"),
+            ("user@example.com", None)
+        );
+    }
+
+    #[test]
+    fn interactive_ax_role_excludes_static_text_images_headings_and_groups() {
+        for static_role in [
+            "AXStaticText",
+            "StaticText",
+            "AXImage",
+            "Image",
+            "AXHeading",
+            "Heading",
+            "AXGroup",
+            "Group",
+            "Application",
+            "ScrollView",
+        ] {
+            assert!(
+                !is_interactive_ax_role(static_role),
+                "expected `{static_role}` to be non-interactive"
+            );
+        }
+        for interactive_role in [
+            "AXButton",
+            "Button",
+            "XCUIElementTypeSwitch",
+            "AXTextField",
+            "AXSecureTextField",
+            "AXSlider",
+            "AXCell",
+            "AXTab",
+            "AXLink",
+        ] {
+            assert!(
+                is_interactive_ax_role(interactive_role),
+                "expected `{interactive_role}` to be interactive"
+            );
+        }
+    }
+
+    #[test]
+    fn liquid_glass_occlusion_exempts_toolbar_child_buttons_while_occluding_content_behind() {
+        let mut nodes = vec![
+            AxNode {
+                id: "scrolled_cta".into(),
+                role: "AXButton".into(),
+                label: "Buy Now".into(),
+                clickable: true,
+                frame: RectF32 {
+                    x: 16.0,
+                    y: 786.0,
+                    w: 361.0,
+                    h: 44.0,
+                },
+                ..Default::default()
+            },
+            AxNode {
+                id: "bottom_toolbar".into(),
+                role: "AXToolbar".into(),
+                label: "Browser Toolbar".into(),
+                clickable: false,
+                frame: RectF32 {
+                    x: 12.0,
+                    y: 784.0,
+                    w: 369.0,
+                    h: 56.0,
+                },
+                ..Default::default()
+            },
+            AxNode {
+                id: "tb_back".into(),
+                role: "AXButton".into(),
+                label: "Back".into(),
+                clickable: true,
+                frame: RectF32 {
+                    x: 24.0,
+                    y: 790.0,
+                    w: 44.0,
+                    h: 44.0,
+                },
+                ..Default::default()
+            },
+            AxNode {
+                id: "tb_share".into(),
+                role: "AXButton".into(),
+                label: "Share".into(),
+                clickable: true,
+                frame: RectF32 {
+                    x: 320.0,
+                    y: 790.0,
+                    w: 44.0,
+                    h: 44.0,
+                },
+                ..Default::default()
+            },
+        ];
+
+        apply_liquid_glass_occlusion(&mut nodes, 852.0);
+
+        assert!(
+            nodes[0].occluded,
+            "scrolled content AXButton behind toolbar must be occluded"
+        );
+        assert_eq!(
+            nodes[0].under.as_deref(),
+            Some("liquid_glass:AXToolbar(Browser Toolbar)")
+        );
+        assert!(!nodes[1].occluded, "toolbar itself must stay unoccluded");
+        assert!(
+            !nodes[2].occluded,
+            "Back AXButton inside bottom AXToolbar must stay unoccluded"
+        );
+        assert!(
+            !nodes[3].occluded,
+            "Share AXButton inside bottom AXToolbar must stay unoccluded"
         );
     }
 }

@@ -54,19 +54,44 @@ pub fn ensure_ssh_control_dir() -> PathBuf {
     }
 }
 
-/// Return the canonical OpenSSH `%C` `ControlPath` inside `control_dir`.
-pub fn ssh_control_path(control_dir: &Path) -> PathBuf {
-    control_dir.join("ssh-%C")
+/// Workload lane separating OpenSSH `ControlMaster` sockets so resetting a wedged
+/// lock-RPC control socket never tears down healthy sibling `axe serve`/`simctl`/`xcodebuild` channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshControlLane {
+    /// Default shared lane for commands and streaming (`ssh-%C`).
+    Default,
+    /// Isolated lane dedicated to remote lock coordinator RPCs (`ssh-lock-%C`).
+    Lock,
 }
 
-/// Build base OpenSSH CLI arguments enabling `ControlMaster=auto` multiplexing,
-/// keepalives, non-interactive `BatchMode=yes`, and `-- <target>` option-injection safety.
-pub fn build_ssh_multiplex_base_args(
+impl SshControlLane {
+    fn socket_prefix(self) -> &'static str {
+        match self {
+            Self::Default => "ssh",
+            Self::Lock => "ssh-lock",
+        }
+    }
+}
+
+/// Return the canonical OpenSSH `%C` `ControlPath` inside `control_dir` for a specific lane.
+pub fn ssh_control_path_for_lane(control_dir: &Path, lane: SshControlLane) -> PathBuf {
+    control_dir.join(format!("{}-%C", lane.socket_prefix()))
+}
+
+/// Return the canonical OpenSSH `%C` `ControlPath` inside `control_dir`.
+pub fn ssh_control_path(control_dir: &Path) -> PathBuf {
+    ssh_control_path_for_lane(control_dir, SshControlLane::Default)
+}
+
+/// Build base OpenSSH CLI arguments for a specific workload lane enabling `ControlMaster=auto`
+/// multiplexing, keepalives, non-interactive `BatchMode=yes`, and `-- <target>` option-injection safety.
+pub fn build_ssh_multiplex_base_args_for_lane(
     control_dir: &Path,
     target: &str,
     connect_timeout_secs: u64,
+    lane: SshControlLane,
 ) -> Vec<String> {
-    let control_path = ssh_control_path(control_dir);
+    let control_path = ssh_control_path_for_lane(control_dir, lane);
     vec![
         "-o".into(),
         "ControlMaster=auto".into(),
@@ -87,6 +112,35 @@ pub fn build_ssh_multiplex_base_args(
     ]
 }
 
+/// Build base OpenSSH CLI arguments enabling `ControlMaster=auto` multiplexing,
+/// keepalives, non-interactive `BatchMode=yes`, and `-- <target>` option-injection safety.
+pub fn build_ssh_multiplex_base_args(
+    control_dir: &Path,
+    target: &str,
+    connect_timeout_secs: u64,
+) -> Vec<String> {
+    build_ssh_multiplex_base_args_for_lane(
+        control_dir,
+        target,
+        connect_timeout_secs,
+        SshControlLane::Default,
+    )
+}
+
+/// Build OpenSSH CLI arguments for running `remote_cmd` over a lane-isolated ControlMaster socket.
+pub fn build_ssh_multiplex_args_for_lane(
+    control_dir: &Path,
+    target: &str,
+    remote_cmd: &str,
+    connect_timeout_secs: u64,
+    lane: SshControlLane,
+) -> Vec<String> {
+    let mut args =
+        build_ssh_multiplex_base_args_for_lane(control_dir, target, connect_timeout_secs, lane);
+    args.push(remote_cmd.to_string());
+    args
+}
+
 /// Build OpenSSH CLI arguments for running `remote_cmd` over a shared ControlMaster socket.
 pub fn build_ssh_multiplex_args(
     control_dir: &Path,
@@ -94,9 +148,13 @@ pub fn build_ssh_multiplex_args(
     remote_cmd: &str,
     connect_timeout_secs: u64,
 ) -> Vec<String> {
-    let mut args = build_ssh_multiplex_base_args(control_dir, target, connect_timeout_secs);
-    args.push(remote_cmd.to_string());
-    args
+    build_ssh_multiplex_args_for_lane(
+        control_dir,
+        target,
+        remote_cmd,
+        connect_timeout_secs,
+        SshControlLane::Default,
+    )
 }
 
 /// Return `true` if `stderr` indicates a transient SSH transport or multiplexing failure
@@ -132,13 +190,14 @@ pub fn is_ssh_mux_error_stderr(stderr: &str) -> bool {
         || s.contains("connection reset")
 }
 
-/// Best-effort teardown of a potentially stale SSH ControlMaster connection for `target`.
-pub async fn reset_ssh_control_master(target: &str) {
+/// Best-effort teardown of a potentially stale SSH ControlMaster connection for `target`
+/// scoped strictly to the specified `lane`.
+pub async fn reset_ssh_control_master_for_lane(target: &str, lane: SshControlLane) {
     let Ok(valid_target) = validate_ssh_host(target) else {
         return;
     };
     let control_dir = ensure_ssh_control_dir();
-    let control_path = ssh_control_path(&control_dir);
+    let control_path = ssh_control_path_for_lane(&control_dir, lane);
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
         Command::new("ssh")
@@ -157,6 +216,11 @@ pub async fn reset_ssh_control_master(target: &str) {
             .status(),
     )
     .await;
+}
+
+/// Best-effort teardown of a potentially stale SSH ControlMaster connection for `target`.
+pub async fn reset_ssh_control_master(target: &str) {
+    reset_ssh_control_master_for_lane(target, SshControlLane::Default).await;
 }
 
 /// POSIX-safe single-argument shell escaping.
@@ -373,5 +437,26 @@ mod tests {
         assert!(!is_transient_ssh_stderr(
             "Permission denied (publickey,keyboard-interactive)."
         ));
+
+        // Lock lane uses an isolated ControlPath so lock resets never kill sibling channels.
+        let lock_path = ssh_control_path_for_lane(&dir, SshControlLane::Lock);
+        let default_path = ssh_control_path_for_lane(&dir, SshControlLane::Default);
+        assert_ne!(lock_path, default_path);
+        assert_eq!(
+            lock_path,
+            PathBuf::from("/run/user/1000/iosmux/ssh-lock-%C")
+        );
+        let lock_args = build_ssh_multiplex_args_for_lane(
+            &dir,
+            "macbox",
+            "python3 -c ...",
+            15,
+            SshControlLane::Lock,
+        );
+        assert!(
+            lock_args
+                .iter()
+                .any(|a| a == "ControlPath=/run/user/1000/iosmux/ssh-lock-%C")
+        );
     }
 }

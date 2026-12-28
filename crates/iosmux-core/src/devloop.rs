@@ -215,7 +215,7 @@ fn device_matches_form_factors(kind: DeviceKind, form_factors: &[String]) -> boo
     }
     form_factors
         .iter()
-        .any(|ff| match ff.to_ascii_lowercase().as_str() {
+        .any(|ff| match ff.trim().to_ascii_lowercase().as_str() {
             "ipad" | "ipados" => kind.is_ipad(),
             "watch" | "watchos" => kind.is_watch(),
             "vision" | "visionos" | "xros" => kind.is_vision(),
@@ -228,7 +228,7 @@ fn device_matches_form_factors(kind: DeviceKind, form_factors: &[String]) -> boo
                     | DeviceKind::Vphone
                     | DeviceKind::PhysicalIphone
             ),
-            _ => true,
+            _ => false,
         })
 }
 
@@ -1578,14 +1578,22 @@ pub fn summarize_xcodebuild_errors(stdout: &str, stderr: &str) -> String {
     }
 }
 
-/// Rewrite remote staging paths (e.g. `/tmp/iosmux-build/<slug>/Foo.swift`) back to local paths
+/// Rewrite remote staging paths (e.g. `/tmp/iosmux-build/<slug>/Foo.swift` as well as
+/// macOS canonicalized `/private/tmp/iosmux-build/<slug>/Foo.swift`) back to local paths
 /// so compiler errors point directly to the developer's local files.
 pub fn rewrite_remote_build_paths(text: &str, remote_root: &str, local_root: &Path) -> String {
     if remote_root.is_empty() {
         return text.to_string();
     }
     let local_str = local_root.display().to_string();
-    text.replace(remote_root, &local_str)
+    let mut out = if remote_root.starts_with('/') && !remote_root.starts_with("/private/") {
+        let private_root = format!("/private{remote_root}");
+        text.replace(&private_root, &local_str)
+    } else {
+        text.to_string()
+    };
+    out = out.replace(remote_root, &local_str);
+    out
 }
 
 fn sh_quote(s: &str) -> String {
@@ -2155,6 +2163,20 @@ CompileSwift normal x86_64 ContentView.swift
             Path::new("/home/dev/myapp"),
         );
         assert!(local.contains("/home/dev/myapp/ContentView.swift:12:15: error:"));
+
+        // macOS canonicalized `/private/tmp/...` paths must rewrite cleanly without leaving `/private` prefix.
+        let mac_private =
+            "/private/tmp/iosmux-build/myapp-123/App.swift:42:9: error: type mismatch";
+        let rewritten_private = rewrite_remote_build_paths(
+            mac_private,
+            "/tmp/iosmux-build/myapp-123",
+            Path::new("/home/dev/myapp"),
+        );
+        assert_eq!(
+            rewritten_private,
+            "/home/dev/myapp/App.swift:42:9: error: type mismatch"
+        );
+        assert!(!rewritten_private.contains("/private/"));
     }
 
     #[test]

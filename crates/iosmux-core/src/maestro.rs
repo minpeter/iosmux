@@ -9,25 +9,55 @@ use std::collections::BTreeMap;
 use crate::error::{IosmuxError, Result};
 use crate::flow::{FlowSpec, FlowStep};
 
+/// Result of importing a Maestro YAML flow alongside any warnings about skipped/unsupported commands.
+#[derive(Debug, Clone)]
+pub struct MaestroImportReport {
+    pub spec: FlowSpec,
+    pub warnings: Vec<String>,
+    pub unsupported_commands: Vec<String>,
+}
+
 /// Parse a Maestro YAML flow document (`appId: ...\n---\n- launchApp\n- tapOn: ...`)
 /// into an `iosmux` `FlowSpec`.
 pub fn import_maestro_yaml(name: &str, yaml: &str) -> Result<FlowSpec> {
+    Ok(import_maestro_yaml_with_warnings(name, yaml)?.spec)
+}
+
+/// Parse a Maestro YAML flow document and also report any unsupported/unknown commands
+/// instead of silently dropping them.
+pub fn import_maestro_yaml_with_warnings(name: &str, yaml: &str) -> Result<MaestroImportReport> {
     let mut bundle_id: Option<String> = None;
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut steps: Vec<FlowStep> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut unsupported_commands: Vec<String> = Vec::new();
 
     let mut in_body = false;
     let mut in_env = false;
     let mut pending_cmd: Option<String> = None;
     let mut pending_map: BTreeMap<String, String> = BTreeMap::new();
 
+    let record_cmd = |cmd: &str,
+                      scalar: Option<&str>,
+                      map: &BTreeMap<String, String>,
+                      out: &mut Vec<FlowStep>,
+                      warns: &mut Vec<String>,
+                      unsupported: &mut Vec<String>| {
+        if let Some(step) = map_maestro_command(cmd, scalar, map) {
+            out.push(step);
+        } else {
+            unsupported.push(cmd.to_string());
+            warns.push(format!("unsupported Maestro command `{cmd}` skipped"));
+        }
+    };
+
     let flush_pending = |cmd_opt: &mut Option<String>,
                          map: &mut BTreeMap<String, String>,
-                         out: &mut Vec<FlowStep>| {
+                         out: &mut Vec<FlowStep>,
+                         warns: &mut Vec<String>,
+                         unsupported: &mut Vec<String>| {
         if let Some(cmd) = cmd_opt.take() {
-            if let Some(step) = map_maestro_command(&cmd, None, map) {
-                out.push(step);
-            }
+            record_cmd(&cmd, None, map, out, warns, unsupported);
             map.clear();
         }
     };
@@ -62,20 +92,38 @@ pub fn import_maestro_yaml(name: &str, yaml: &str) -> Result<FlowSpec> {
         // Body lines: list items start with `- `
         let indent = raw_line.chars().take_while(|c| *c == ' ').count();
         if let Some(item) = trimmed.strip_prefix("- ") {
-            flush_pending(&mut pending_cmd, &mut pending_map, &mut steps);
+            flush_pending(
+                &mut pending_cmd,
+                &mut pending_map,
+                &mut steps,
+                &mut warnings,
+                &mut unsupported_commands,
+            );
             let item = item.trim();
             if let Some((cmd, val)) = item.split_once(':') {
                 let cmd = cmd.trim();
                 let val = val.trim();
                 if val.is_empty() {
                     pending_cmd = Some(cmd.to_string());
-                } else if let Some(step) =
-                    map_maestro_command(cmd, Some(&unquote(val)), &BTreeMap::new())
-                {
-                    steps.push(step);
+                } else {
+                    record_cmd(
+                        cmd,
+                        Some(&unquote(val)),
+                        &BTreeMap::new(),
+                        &mut steps,
+                        &mut warnings,
+                        &mut unsupported_commands,
+                    );
                 }
-            } else if let Some(step) = map_maestro_command(item, None, &BTreeMap::new()) {
-                steps.push(step);
+            } else {
+                record_cmd(
+                    item,
+                    None,
+                    &BTreeMap::new(),
+                    &mut steps,
+                    &mut warnings,
+                    &mut unsupported_commands,
+                );
             }
         } else if indent >= 2
             && pending_cmd.is_some()
@@ -84,7 +132,13 @@ pub fn import_maestro_yaml(name: &str, yaml: &str) -> Result<FlowSpec> {
             pending_map.insert(k.trim().to_string(), unquote(v.trim()));
         }
     }
-    flush_pending(&mut pending_cmd, &mut pending_map, &mut steps);
+    flush_pending(
+        &mut pending_cmd,
+        &mut pending_map,
+        &mut steps,
+        &mut warnings,
+        &mut unsupported_commands,
+    );
 
     if steps.is_empty() {
         return Err(IosmuxError::Parse {
@@ -93,12 +147,83 @@ pub fn import_maestro_yaml(name: &str, yaml: &str) -> Result<FlowSpec> {
         });
     }
 
-    Ok(FlowSpec {
-        name: name.to_string(),
-        bundle_id,
-        vars,
-        steps,
+    Ok(MaestroImportReport {
+        spec: FlowSpec {
+            name: name.to_string(),
+            bundle_id,
+            vars,
+            steps,
+        },
+        warnings,
+        unsupported_commands,
     })
+}
+
+/// Strictly parse a Maestro YAML flow, failing if any unknown/unsupported command is present.
+pub fn import_maestro_yaml_strict(name: &str, yaml: &str) -> Result<FlowSpec> {
+    let report = import_maestro_yaml_with_warnings(name, yaml)?;
+    if !report.unsupported_commands.is_empty() {
+        return Err(IosmuxError::Parse {
+            context: "maestro-yaml".into(),
+            detail: format!(
+                "unsupported Maestro command(s): {}",
+                report.unsupported_commands.join(", ")
+            ),
+        });
+    }
+    Ok(report.spec)
+}
+
+fn parse_maestro_coord_axis(raw: &str) -> Option<(f32, bool)> {
+    let t = raw.trim();
+    if let Some(pct_str) = t.strip_suffix('%') {
+        let pct = pct_str.trim().parse::<f32>().ok()?;
+        Some(((pct / 100.0).clamp(0.0, 1.0), true))
+    } else {
+        let pt = t.parse::<f32>().ok()?;
+        Some((pt, false))
+    }
+}
+
+fn apply_maestro_point_coords(map: &BTreeMap<String, String>, step: &mut FlowStep) {
+    if let Some(pt) = map.get("point")
+        && let Some((xs, ys)) = pt.split_once(',')
+        && let (Some((xv, x_is_pct)), Some((yv, y_is_pct))) =
+            (parse_maestro_coord_axis(xs), parse_maestro_coord_axis(ys))
+    {
+        if x_is_pct {
+            step.x_ratio = Some(xv);
+        } else {
+            step.x = Some(xv);
+        }
+        if y_is_pct {
+            step.y_ratio = Some(yv);
+        } else {
+            step.y = Some(yv);
+        }
+    }
+}
+
+fn format_maestro_target_step(cmd: &str, step: &FlowStep) -> Option<String> {
+    if let Some(ref text) = step.text {
+        Some(format!("- {cmd}: \"{}\"\n", escape_yaml(text)))
+    } else if step.x_ratio.is_some() || step.y_ratio.is_some() {
+        let x_fmt = match (step.x_ratio, step.x) {
+            (Some(xr), _) => format!("{}%", (xr * 100.0).round() as i32),
+            (None, Some(x)) => format!("{x}"),
+            (None, None) => "50%".into(),
+        };
+        let y_fmt = match (step.y_ratio, step.y) {
+            (Some(yr), _) => format!("{}%", (yr * 100.0).round() as i32),
+            (None, Some(y)) => format!("{y}"),
+            (None, None) => "50%".into(),
+        };
+        Some(format!("- {cmd}:\n    point: \"{x_fmt},{y_fmt}\"\n"))
+    } else if let (Some(x), Some(y)) = (step.x, step.y) {
+        Some(format!("- {cmd}:\n    point: \"{x},{y}\"\n"))
+    } else {
+        None
+    }
 }
 
 fn map_maestro_command(
@@ -128,16 +253,7 @@ fn map_maestro_command(
             {
                 step.text = Some(t.to_string());
             }
-            if let Some(pt) = map.get("point")
-                && let Some((xs, ys)) = pt.split_once(',')
-                && let (Ok(x), Ok(y)) = (
-                    xs.trim().trim_end_matches('%').parse::<f32>(),
-                    ys.trim().trim_end_matches('%').parse::<f32>(),
-                )
-            {
-                step.x = Some(x);
-                step.y = Some(y);
-            }
+            apply_maestro_point_coords(map, &mut step);
         }
         "longPressOn" => {
             step.op = "long_press".into();
@@ -145,6 +261,7 @@ fn map_maestro_command(
                 .or_else(|| map.get("text").map(String::as_str))
                 .or_else(|| map.get("id").map(String::as_str))
                 .map(ToOwned::to_owned);
+            apply_maestro_point_coords(map, &mut step);
             step.duration_ms = Some(900);
         }
         "inputText" => {
@@ -277,15 +394,13 @@ pub fn export_maestro_yaml(spec: &FlowSpec) -> String {
                 }
             }
             "tap" => {
-                if let Some(ref text) = step.text {
-                    out.push_str(&format!("- tapOn: \"{}\"\n", escape_yaml(text)));
-                } else if let (Some(x), Some(y)) = (step.x, step.y) {
-                    out.push_str(&format!("- tapOn:\n    point: \"{x},{y}\"\n"));
+                if let Some(line) = format_maestro_target_step("tapOn", step) {
+                    out.push_str(&line);
                 }
             }
             "long_press" => {
-                if let Some(ref text) = step.text {
-                    out.push_str(&format!("- longPressOn: \"{}\"\n", escape_yaml(text)));
+                if let Some(line) = format_maestro_target_step("longPressOn", step) {
+                    out.push_str(&line);
                 }
             }
             "type" => {
@@ -502,5 +617,94 @@ appId: com.example.app
             }],
         };
         assert!(export_maestro_yaml(&legacy_spec).contains("- launchApp"));
+    }
+
+    #[test]
+    fn distinguishes_percentage_ratio_coords_from_absolute_points_and_tracks_unknown_cmds() {
+        let yaml = r#"
+appId: com.example.app
+---
+- launchApp
+- tapOn:
+    point: "50%, 80%"
+- tapOn:
+    point: "120, 340"
+- setClipboard: "hello"
+- evalScript: "console.log(1)"
+"#;
+        let report = import_maestro_yaml_with_warnings("ratio-and-warn", yaml).unwrap();
+        assert_eq!(report.spec.steps.len(), 3);
+
+        // Percentage point -> normalized ratio fields (NOT raw 50.0, 80.0 points!).
+        let pct_step = &report.spec.steps[1];
+        assert!(pct_step.x.is_none());
+        assert!(pct_step.y.is_none());
+        assert!((pct_step.x_ratio.unwrap() - 0.50).abs() < 1e-5);
+        assert!((pct_step.y_ratio.unwrap() - 0.80).abs() < 1e-5);
+
+        // Absolute point -> raw point fields (NOT ratio!).
+        let abs_step = &report.spec.steps[2];
+        assert_eq!(abs_step.x, Some(120.0));
+        assert_eq!(abs_step.y, Some(340.0));
+        assert!(abs_step.x_ratio.is_none());
+        assert!(abs_step.y_ratio.is_none());
+
+        // Export preserves `%` for ratio points and raw numbers for absolute points.
+        let exported = export_maestro_yaml(&report.spec);
+        assert!(exported.contains("point: \"50%,80%\""));
+        assert!(exported.contains("point: \"120,340\""));
+
+        // Unsupported commands are surfaced in warnings & unsupported_commands (not silently dropped).
+        assert_eq!(
+            report.unsupported_commands,
+            vec!["setClipboard", "evalScript"]
+        );
+        assert_eq!(report.warnings.len(), 2);
+
+        // Strict mode rejects unsupported commands explicitly.
+        let strict_err = import_maestro_yaml_strict("strict-test", yaml).unwrap_err();
+        assert!(strict_err.to_string().contains("setClipboard"));
+    }
+
+    #[test]
+    fn long_press_on_round_trips_percentage_ratio_and_absolute_point_coords() {
+        let yaml = r#"
+appId: com.example.app
+---
+- longPressOn:
+    point: "50%,80%"
+- longPressOn:
+    point: "120,340"
+- longPressOn: "Hold Me"
+"#;
+        let spec = import_maestro_yaml("lp-coords", yaml).unwrap();
+        assert_eq!(spec.steps.len(), 3);
+
+        let ratio_step = &spec.steps[0];
+        assert_eq!(ratio_step.op, "long_press");
+        assert!(ratio_step.x.is_none());
+        assert!(ratio_step.y.is_none());
+        assert!((ratio_step.x_ratio.unwrap() - 0.50).abs() < 1e-5);
+        assert!((ratio_step.y_ratio.unwrap() - 0.80).abs() < 1e-5);
+        assert_eq!(ratio_step.duration_ms, Some(900));
+
+        let abs_step = &spec.steps[1];
+        assert_eq!(abs_step.op, "long_press");
+        assert_eq!(abs_step.x, Some(120.0));
+        assert_eq!(abs_step.y, Some(340.0));
+        assert!(abs_step.x_ratio.is_none());
+        assert!(abs_step.y_ratio.is_none());
+
+        let exported = export_maestro_yaml(&spec);
+        assert!(exported.contains("- longPressOn:\n    point: \"50%,80%\""));
+        assert!(exported.contains("- longPressOn:\n    point: \"120,340\""));
+        assert!(exported.contains("- longPressOn: \"Hold Me\""));
+
+        let reimported = import_maestro_yaml("lp-coords-rt", &exported).unwrap();
+        assert!((reimported.steps[0].x_ratio.unwrap() - 0.50).abs() < 1e-5);
+        assert!((reimported.steps[0].y_ratio.unwrap() - 0.80).abs() < 1e-5);
+        assert_eq!(reimported.steps[1].x, Some(120.0));
+        assert_eq!(reimported.steps[1].y, Some(340.0));
+        assert_eq!(reimported.steps[2].text.as_deref(), Some("Hold Me"));
     }
 }

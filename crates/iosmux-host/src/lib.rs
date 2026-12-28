@@ -223,6 +223,11 @@ impl QmpClient {
         }
     }
 
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
+    }
+
     pub async fn execute(&self, command: &str, arguments: Option<Value>) -> Result<Value> {
         let timeout = self.io_timeout;
         let timeout_secs = timeout.as_secs();
@@ -288,19 +293,42 @@ impl QmpClient {
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
+        let status_lc = status.to_ascii_lowercase();
         let state = if running {
             HostState::Running
-        } else if status.eq_ignore_ascii_case("paused")
-            || status.eq_ignore_ascii_case("suspended")
-            || status.eq_ignore_ascii_case("prelaunch")
-        {
+        } else if matches!(status_lc.as_str(), "paused" | "suspended") {
             HostState::Paused
-        } else if status.eq_ignore_ascii_case("shutdown") {
-            HostState::Stopped
+        } else if matches!(
+            status_lc.as_str(),
+            "prelaunch"
+                | "inmigrate"
+                | "finish-migrate"
+                | "postmigrate"
+                | "restore-vm"
+                | "save-vm"
+                | "shutdown"
+        ) {
+            // Transitional QEMU states: the VM process is still alive (or mid-migration/shutdown),
+            // so never collapse into Stopped or allow duplicate cold-launch.
+            HostState::Unknown
         } else {
             HostState::Unknown
         };
-        Ok((state, format!("qmp status={status} running={running}")))
+        let detail = if matches!(
+            status_lc.as_str(),
+            "prelaunch"
+                | "inmigrate"
+                | "finish-migrate"
+                | "postmigrate"
+                | "restore-vm"
+                | "save-vm"
+                | "shutdown"
+        ) {
+            format!("qmp transitioning status={status} running={running}")
+        } else {
+            format!("qmp status={status} running={running}")
+        };
+        Ok((state, detail))
     }
 
     pub async fn hmp(&self, command_line: &str) -> Result<String> {
@@ -1395,11 +1423,22 @@ impl HostProvider for TartHostProvider {
 pub struct QemuHostProvider {
     id: String,
     cfg: HostConfig,
+    qmp_timeout: Duration,
 }
 
 impl QemuHostProvider {
     pub fn new(id: impl Into<String>, cfg: HostConfig) -> Self {
-        Self { id: id.into(), cfg }
+        Self {
+            id: id.into(),
+            cfg,
+            qmp_timeout: QMP_IO_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_qmp_timeout(mut self, timeout: Duration) -> Self {
+        self.qmp_timeout = timeout;
+        self
     }
 
     fn qmp_socket(&self) -> Result<&str> {
@@ -1410,6 +1449,90 @@ impl QemuHostProvider {
             .ok_or_else(|| {
                 IosmuxError::Config(format!("qemu host `{}` requires `qmp_socket`", self.id))
             })
+    }
+
+    /// Return `true` when `cmdline` belongs to a QEMU or vphone hypervisor process.
+    fn is_qemu_or_vphone_cmdline(cmdline: &str) -> bool {
+        let lower = cmdline.to_ascii_lowercase();
+        lower.contains("qemu") || lower.contains("vphone")
+    }
+
+    /// Verify that a live local PID is actually a QEMU/vphone process rather than an OS-recycled
+    /// unrelated process.
+    fn is_live_qemu_process(pid: u32) -> bool {
+        if !iosmux_core::is_local_pid_alive(pid) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline"))
+                && !raw.is_empty()
+            {
+                let cmdline = String::from_utf8_lossy(&raw).replace('\0', " ");
+                return Self::is_qemu_or_vphone_cmdline(&cmdline);
+            }
+            if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+                return Self::is_qemu_or_vphone_cmdline(&comm);
+            }
+            false
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "comm=,args="])
+                .output()
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                return Self::is_qemu_or_vphone_cmdline(&text);
+            }
+            false
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
+    /// Inspect companion PID files adjacent to the QMP socket (`<sock>.pid`, `<stem>.pid`,
+    /// `qemu.pid`) and return `Some(pid)` if a live local QEMU/vphone process is still running.
+    /// Recycled non-QEMU PIDs are ignored so a stale `qemu.pid` cannot wedge `status()`/`up()`.
+    fn detect_live_qemu_pid(&self, sock: &str) -> Option<u32> {
+        if self.cfg.provider_ssh_target.is_some() {
+            return None;
+        }
+        let sock_path = Path::new(sock);
+        let mut candidates = Vec::with_capacity(3);
+        candidates.push(sock_path.with_extension("pid"));
+        let mut appended = sock_path.as_os_str().to_os_string();
+        appended.push(".pid");
+        candidates.push(std::path::PathBuf::from(appended));
+        if let Some(parent) = sock_path.parent() {
+            candidates.push(parent.join("qemu.pid"));
+        }
+        for path in candidates {
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+                && pid > 0
+                && Self::is_live_qemu_process(pid)
+            {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    /// Return `true` only when a QMP error definitively proves no listener is bound to the socket
+    /// (`ConnectionRefused` or `NotFound`), NOT transient timeouts, EOFs, or busy sockets.
+    fn is_definitive_dead_socket_error(err: &IosmuxError) -> bool {
+        match err {
+            IosmuxError::Qmp(msg) => {
+                let low = msg.to_ascii_lowercase();
+                low.contains("connection refused") || low.contains("no such file or directory")
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1426,11 +1549,34 @@ impl HostProvider for QemuHostProvider {
     async fn status(&self) -> Result<HostStatusReport> {
         let started = Instant::now();
         let sock = self.qmp_socket()?;
+        let live_pid = self.detect_live_qemu_pid(sock);
         let (state, detail) = if Path::new(sock).exists() {
-            match QmpClient::new(sock).query_state().await {
+            match QmpClient::new(sock)
+                .with_timeout(self.qmp_timeout)
+                .query_state()
+                .await
+            {
                 Ok(pair) => pair,
-                Err(e) => (HostState::Stopped, format!("qmp unreachable: {e}")),
+                Err(e) if live_pid.is_some() => (
+                    HostState::Unknown,
+                    format!(
+                        "qmp unreachable while qemu pid={} is still alive: {e}",
+                        live_pid.unwrap()
+                    ),
+                ),
+                Err(e) if Self::is_definitive_dead_socket_error(&e) => {
+                    (HostState::Stopped, format!("qmp stale socket: {e}"))
+                }
+                Err(e) => (
+                    HostState::Unknown,
+                    format!("qmp transient/busy error (refusing to treat as stopped): {e}"),
+                ),
             }
+        } else if let Some(pid) = live_pid {
+            (
+                HostState::Unknown,
+                format!("qmp socket missing ({sock}) while qemu pid={pid} is still alive"),
+            )
         } else {
             (HostState::Stopped, format!("qmp socket missing: {sock}"))
         };
@@ -1457,15 +1603,68 @@ impl HostProvider for QemuHostProvider {
     async fn up(&self, wait_ssh: bool) -> Result<HostActionResult> {
         let started = Instant::now();
         let sock = self.qmp_socket()?;
+        let live_pid = self.detect_live_qemu_pid(sock);
         let mut detail = if Path::new(sock).exists() {
-            match QmpClient::new(sock).query_state().await {
+            match QmpClient::new(sock)
+                .with_timeout(self.qmp_timeout)
+                .query_state()
+                .await
+            {
                 Ok((HostState::Running, _)) => format!("qemu already running ({sock})"),
                 Ok((HostState::Paused, _)) => {
-                    QmpClient::new(sock).execute("cont", None).await?;
+                    QmpClient::new(sock)
+                        .with_timeout(self.qmp_timeout)
+                        .execute("cont", None)
+                        .await?;
                     format!("qemu resumed via QMP cont ({sock})")
                 }
-                _ => launch_qemu_cold(&self.cfg).await?,
+                Ok((HostState::Unknown, detail)) => {
+                    return Err(IosmuxError::PhaseViolation {
+                        host: self.id.clone(),
+                        detail: format!(
+                            "refusing to cold-launch duplicate QEMU instance while VM is transitioning ({detail})"
+                        ),
+                    });
+                }
+                Ok((HostState::Stopped, detail)) => {
+                    if let Some(pid) = live_pid {
+                        return Err(IosmuxError::PhaseViolation {
+                            host: self.id.clone(),
+                            detail: format!(
+                                "refusing to cold-launch duplicate QEMU instance while pid={pid} is still alive ({detail})"
+                            ),
+                        });
+                    }
+                    launch_qemu_cold(&self.cfg).await?
+                }
+                Err(e) => {
+                    if let Some(pid) = live_pid {
+                        return Err(IosmuxError::PhaseViolation {
+                            host: self.id.clone(),
+                            detail: format!(
+                                "refusing to cold-launch duplicate QEMU instance: QMP probe failed ({e}) while pid={pid} is alive"
+                            ),
+                        });
+                    }
+                    if Self::is_definitive_dead_socket_error(&e) {
+                        launch_qemu_cold(&self.cfg).await?
+                    } else {
+                        return Err(IosmuxError::PhaseViolation {
+                            host: self.id.clone(),
+                            detail: format!(
+                                "refusing to cold-launch duplicate QEMU instance on transient/busy QMP error: {e}"
+                            ),
+                        });
+                    }
+                }
             }
+        } else if let Some(pid) = live_pid {
+            return Err(IosmuxError::PhaseViolation {
+                host: self.id.clone(),
+                detail: format!(
+                    "refusing to cold-launch duplicate QEMU instance: qmp socket `{sock}` missing while pid={pid} is still alive"
+                ),
+            });
         } else {
             launch_qemu_cold(&self.cfg).await?
         };
@@ -2854,5 +3053,177 @@ mod tests {
         assert_eq!(st.state, HostState::Running);
         let snap = prov.snapshot("pre_qa").await.unwrap();
         assert!(snap.detail.contains("snap-ec2-mac-pre_qa"));
+    }
+
+    #[tokio::test]
+    async fn qemu_provider_fails_closed_on_qmp_timeout_transitional_states_and_live_pid() {
+        let base = if cfg!(unix) {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!("im-hq-fence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let launch_marker = dir.join("cold-launched.marker");
+
+        // Case 1: Stalled/busy QMP socket (timeout) must NOT collapse into Stopped or cold-launch!
+        let busy_sock = dir.join("busy.qmp");
+        let busy_listener = UnixListener::bind(&busy_sock).unwrap();
+        let busy_srv = tokio::spawn(async move {
+            loop {
+                let Ok((_stream, _)) = busy_listener.accept().await else {
+                    break;
+                };
+                // Hold connection open without sending QMP greeting -> forces Timeout.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let cfg_busy = HostConfig {
+            transport: HostTransport::Local,
+            provider: HostProviderKind::Qemu,
+            qmp_socket: Some(busy_sock.display().to_string()),
+            launch_cmd: Some(format!("touch {}", launch_marker.display())),
+            ..Default::default()
+        };
+        let prov_busy = QemuHostProvider::new("qemu-busy", cfg_busy)
+            .with_qmp_timeout(Duration::from_millis(120));
+        let st_busy = prov_busy.status().await.unwrap();
+        assert_eq!(
+            st_busy.state,
+            HostState::Unknown,
+            "busy QMP timeout must report Unknown, not Stopped"
+        );
+        let up_err = prov_busy.up(false).await.unwrap_err();
+        assert!(
+            matches!(up_err, IosmuxError::PhaseViolation { .. }),
+            "expected PhaseViolation on busy QMP timeout, got {up_err:?}"
+        );
+        assert!(
+            !launch_marker.exists(),
+            "launch_cmd must NOT execute when QMP times out"
+        );
+        busy_srv.abort();
+
+        // Case 2: Transitional QMP states (`prelaunch`, `inmigrate`, `shutdown`, `finish-migrate`)
+        // must report Unknown and fail closed on `up()`.
+        for trans in ["prelaunch", "inmigrate", "shutdown", "finish-migrate"] {
+            let trans_sock = dir.join(format!("{trans}.qmp"));
+            let listener = UnixListener::bind(&trans_sock).unwrap();
+            let trans_status = trans.to_string();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let _ = w.write_all(b"{\"QMP\":{\"version\":{}}}\r\n").await;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let v: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                        let exec = v.get("execute").and_then(Value::as_str).unwrap_or("");
+                        let resp = if exec == "query-status" {
+                            json!({"return": {"running": false, "status": trans_status}})
+                        } else {
+                            json!({"return": {}})
+                        };
+                        let _ = w.write_all(format!("{resp}\r\n").as_bytes()).await;
+                        line.clear();
+                    }
+                }
+            });
+            let cfg_t = HostConfig {
+                transport: HostTransport::Local,
+                provider: HostProviderKind::Qemu,
+                qmp_socket: Some(trans_sock.display().to_string()),
+                launch_cmd: Some(format!("touch {}", launch_marker.display())),
+                ..Default::default()
+            };
+            let prov_t =
+                QemuHostProvider::new("qemu-trans", cfg_t).with_qmp_timeout(Duration::from_secs(2));
+            let st_t = prov_t.status().await.unwrap();
+            assert_eq!(
+                st_t.state,
+                HostState::Unknown,
+                "transitional QMP state `{trans}` must report Unknown"
+            );
+            assert!(
+                matches!(
+                    prov_t.up(false).await,
+                    Err(IosmuxError::PhaseViolation { .. })
+                ),
+                "transitional QMP state `{trans}` must fail closed on up()"
+            );
+            assert!(!launch_marker.exists());
+            srv.abort();
+        }
+
+        // Case 3a: Stale companion PID file pointing to a recycled non-QEMU PID (this test
+        // process) MUST be ignored so stale `qemu.pid` cannot permanently wedge `status()`/`up()`.
+        let stale_pid_sock = dir.join("stalepid.qmp");
+        let stale_pid_file = dir.join("stalepid.pid");
+        std::fs::write(&stale_pid_file, std::process::id().to_string()).unwrap();
+        let cfg_stale_pid = HostConfig {
+            transport: HostTransport::Local,
+            provider: HostProviderKind::Qemu,
+            qmp_socket: Some(stale_pid_sock.display().to_string()),
+            launch_cmd: Some(format!("touch {}", launch_marker.display())),
+            ..Default::default()
+        };
+        let prov_stale_pid = QemuHostProvider::new("qemu-stale-pid", cfg_stale_pid);
+        assert_eq!(
+            prov_stale_pid.detect_live_qemu_pid(&stale_pid_sock.display().to_string()),
+            None,
+            "recycled non-QEMU PID must not be treated as a live QEMU process"
+        );
+        assert_eq!(
+            prov_stale_pid.status().await.unwrap().state,
+            HostState::Stopped
+        );
+
+        // Case 3b: Missing QMP socket with a genuine live QEMU/vphone companion PID MUST fail closed.
+        // Use a compound command (`sleep 10; true`) so macOS `/bin/sh` (bash) does not tail-exec
+        // `sleep` and drop the `qemu-system-aarch64` argv[0] before `status()` inspects `ps`.
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let pid_sock = dir.join("livepid.qmp");
+        let pid_file = dir.join("livepid.pid");
+        let fake_qemu = KillOnDrop(
+            std::process::Command::new("sh")
+                .args(["-c", "sleep 10; true", "qemu-system-aarch64"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn fake qemu child"),
+        );
+        std::fs::write(&pid_file, fake_qemu.0.id().to_string()).unwrap();
+        let cfg_pid = HostConfig {
+            transport: HostTransport::Local,
+            provider: HostProviderKind::Qemu,
+            qmp_socket: Some(pid_sock.display().to_string()),
+            launch_cmd: Some(format!("touch {}", launch_marker.display())),
+            ..Default::default()
+        };
+        let prov_pid = QemuHostProvider::new("qemu-pid", cfg_pid);
+        assert_eq!(
+            prov_pid.detect_live_qemu_pid(&pid_sock.display().to_string()),
+            Some(fake_qemu.0.id())
+        );
+        assert_eq!(prov_pid.status().await.unwrap().state, HostState::Unknown);
+        assert!(matches!(
+            prov_pid.up(false).await,
+            Err(IosmuxError::PhaseViolation { .. })
+        ));
+        assert!(!launch_marker.exists());
+        drop(fake_qemu);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

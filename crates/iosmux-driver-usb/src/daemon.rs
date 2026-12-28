@@ -6,7 +6,67 @@ use std::time::Duration;
 
 use iosmux_core::{DeviceConfig, IosmuxError, Result};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+/// Upper bound (16 MiB) on a single JSON-RPC 2.0 response line from `agent-iphone daemon`
+/// so runaway/malformed output cannot OOM the server.
+pub(crate) const MAX_RPC_LINE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum mismatched stale JSON-RPC reply lines drained before failing with an ID mismatch error.
+const MAX_STALE_RPC_REPLIES: usize = 8;
+
+/// Platform `sockaddr_un.sun_path` byte limit excluding the trailing NUL byte
+/// (`104` bytes on macOS, `108` bytes on Linux).
+#[cfg(target_os = "macos")]
+pub(crate) const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+#[cfg(not(target_os = "macos"))]
+pub(crate) const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+
+/// Validate that a Unix domain socket path fits within the platform `SUN_LEN` limit.
+#[cfg(unix)]
+pub(crate) fn validate_unix_socket_path_len(path: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let byte_len = path.as_os_str().as_bytes().len();
+    if byte_len == 0 || byte_len > MAX_UNIX_SOCKET_PATH_BYTES {
+        return Err(IosmuxError::Config(format!(
+            "Unix domain socket path length ({byte_len} bytes) exceeds platform SUN_LEN limit ({MAX_UNIX_SOCKET_PATH_BYTES} bytes): {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Explicit `usbmuxd` endpoint parsed from `USBMUXD_SOCKET_ADDRESS` or local defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UsbmuxdEndpoint {
+    Unix(PathBuf),
+    Tcp(String),
+}
+
+fn parse_tcp_usbmuxd_addr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("TCP:")
+        .or_else(|| trimmed.strip_prefix("tcp:"))
+    {
+        let addr = rest.trim();
+        if !addr.is_empty() && addr.contains(':') {
+            return Some(addr.to_string());
+        }
+        return None;
+    }
+    // Bare `host:port` (e.g. `127.0.0.1:27015`, `[::1]:27015`, `mac-mini.local:27015`)
+    if !trimmed.starts_with('/')
+        && !trimmed.starts_with("UNIX:")
+        && !trimmed.starts_with("unix:")
+        && let Some((host, port)) = trimmed.rsplit_once(':')
+        && !host.is_empty()
+        && port.parse::<u16>().is_ok()
+    {
+        return Some(trimmed.to_string());
+    }
+    None
+}
 
 /// Check that a configured UDID is a single safe path segment before probing
 /// `<runtime_dir>/agent-iphone-*/devices/<udid>` on disk.
@@ -131,67 +191,145 @@ fn resolve_agent_iphone_socket_candidates(
     candidates
 }
 
-/// Resolve candidate `usbmuxd` Unix domain socket paths in priority order:
-/// 1. `USBMUXD_SOCKET_ADDRESS` (when pointing to a local path or `UNIX:<path>`)
-/// 2. `<daemon_socket parent>/usbmuxd.sock` (co-located instance usbmuxd bridge)
-/// 3. `$XDG_RUNTIME_DIR/agent-iphone/usbmuxd.sock` (userspace `agent-iphone` usbmuxd)
-/// 4. `/var/run/usbmuxd` (system default)
-/// 5. `/run/usbmuxd` (systemd runtime path)
+/// Resolve explicit `usbmuxd` endpoints from `USBMUXD_SOCKET_ADDRESS` or local Unix defaults.
+///
+/// When `USBMUXD_SOCKET_ADDRESS` specifies a TCP endpoint (`TCP:host:port` or `host:port`),
+/// it returns ONLY that TCP endpoint and NEVER silently falls back to local `/var/run/usbmuxd`.
+/// Malformed non-empty `USBMUXD_SOCKET_ADDRESS` values return an explicit `IosmuxError::Config`.
+pub(crate) fn resolve_usbmuxd_endpoints(
+    env_usbmuxd_addr: Option<&str>,
+    daemon_socket: Option<&Path>,
+    xdg_runtime_dir: Option<&str>,
+) -> Result<Vec<UsbmuxdEndpoint>> {
+    if let Some(raw) = env_usbmuxd_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(tcp_addr) = parse_tcp_usbmuxd_addr(raw) {
+            return Ok(vec![UsbmuxdEndpoint::Tcp(tcp_addr)]);
+        }
+        if raw.starts_with("TCP:") || raw.starts_with("tcp:") {
+            return Err(IosmuxError::Config(format!(
+                "invalid TCP USBMUXD_SOCKET_ADDRESS `{raw}` (expected `TCP:host:port`)"
+            )));
+        }
+        let unix_path = if let Some(stripped) = raw
+            .strip_prefix("UNIX:")
+            .or_else(|| raw.strip_prefix("unix:"))
+        {
+            let p = stripped.trim();
+            if p.is_empty() {
+                return Err(IosmuxError::Config(format!(
+                    "invalid UNIX USBMUXD_SOCKET_ADDRESS `{raw}` (empty path)"
+                )));
+            }
+            PathBuf::from(p)
+        } else if raw.starts_with('/') {
+            PathBuf::from(raw)
+        } else {
+            return Err(IosmuxError::Config(format!(
+                "unrecognized USBMUXD_SOCKET_ADDRESS `{raw}` (expected `UNIX:/path`, `/path`, `TCP:host:port`, or `host:port`)"
+            )));
+        };
+
+        let mut endpoints = vec![UsbmuxdEndpoint::Unix(unix_path)];
+        let mut push_unix = |p: PathBuf| {
+            let ep = UsbmuxdEndpoint::Unix(p);
+            if !endpoints.contains(&ep) {
+                endpoints.push(ep);
+            }
+        };
+        if let Some(parent) = daemon_socket.and_then(Path::parent)
+            && !parent.as_os_str().is_empty()
+        {
+            push_unix(parent.join("usbmuxd.sock"));
+        }
+        if let Some(xdg_runtime) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            push_unix(PathBuf::from(xdg_runtime).join("agent-iphone/usbmuxd.sock"));
+        }
+        push_unix(PathBuf::from("/var/run/usbmuxd"));
+        push_unix(PathBuf::from("/run/usbmuxd"));
+        return Ok(endpoints);
+    }
+
+    let mut endpoints = Vec::with_capacity(4);
+    let mut push_unix = |p: PathBuf| {
+        let ep = UsbmuxdEndpoint::Unix(p);
+        if !endpoints.contains(&ep) {
+            endpoints.push(ep);
+        }
+    };
+    if let Some(parent) = daemon_socket.and_then(Path::parent)
+        && !parent.as_os_str().is_empty()
+    {
+        push_unix(parent.join("usbmuxd.sock"));
+    }
+    if let Some(xdg_runtime) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unix(PathBuf::from(xdg_runtime).join("agent-iphone/usbmuxd.sock"));
+    }
+    push_unix(PathBuf::from("/var/run/usbmuxd"));
+    push_unix(PathBuf::from("/run/usbmuxd"));
+    Ok(endpoints)
+}
+
+/// Resolve candidate local `usbmuxd` Unix domain socket paths in priority order.
+/// Returns an empty list if `USBMUXD_SOCKET_ADDRESS` specifies a remote TCP endpoint or is invalid
+/// so callers never silently probe the wrong host's local `/var/run/usbmuxd`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_usbmuxd_socket_candidates(
     env_usbmuxd_addr: Option<&str>,
     daemon_socket: Option<&Path>,
     xdg_runtime_dir: Option<&str>,
 ) -> Vec<PathBuf> {
-    let mut candidates = Vec::with_capacity(5);
-    let mut push_unique = |p: PathBuf| {
-        if !candidates.contains(&p) {
-            candidates.push(p);
-        }
+    let Ok(endpoints) = resolve_usbmuxd_endpoints(env_usbmuxd_addr, daemon_socket, xdg_runtime_dir)
+    else {
+        return Vec::new();
     };
-
-    if let Some(raw) = env_usbmuxd_addr.map(str::trim).filter(|s| !s.is_empty()) {
-        let stripped = raw
-            .strip_prefix("UNIX:")
-            .or_else(|| raw.strip_prefix("unix:"))
-            .map(str::trim);
-        if let Some(path) = stripped.filter(|p| !p.is_empty()) {
-            push_unique(PathBuf::from(path));
-        } else if raw.starts_with('/') {
-            push_unique(PathBuf::from(raw));
-        }
-    }
-
-    if let Some(parent) = daemon_socket.and_then(Path::parent)
-        && !parent.as_os_str().is_empty()
-    {
-        push_unique(parent.join("usbmuxd.sock"));
-    }
-
-    if let Some(xdg_runtime) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        push_unique(PathBuf::from(xdg_runtime).join("agent-iphone/usbmuxd.sock"));
-    }
-
-    push_unique(PathBuf::from("/var/run/usbmuxd"));
-    push_unique(PathBuf::from("/run/usbmuxd"));
-    candidates
+    endpoints
+        .into_iter()
+        .filter_map(|ep| match ep {
+            UsbmuxdEndpoint::Unix(p) => Some(p),
+            UsbmuxdEndpoint::Tcp(_) => None,
+        })
+        .collect()
 }
 
-/// Probe for an active local `usbmuxd` Unix domain socket (system or user-scoped
-/// `agent-iphone` userspace bridge) and return the first existing path.
-pub(crate) async fn probe_usbmuxd_socket(daemon_socket: Option<&Path>) -> Option<PathBuf> {
+/// Probe for an active `usbmuxd` endpoint (TCP when `USBMUXD_SOCKET_ADDRESS` targets TCP,
+/// otherwise local Unix domain socket).
+pub(crate) async fn probe_usbmuxd_endpoint(
+    daemon_socket: Option<&Path>,
+) -> Result<Option<UsbmuxdEndpoint>> {
     let env_addr = std::env::var("USBMUXD_SOCKET_ADDRESS").ok();
     let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
-    let candidates = resolve_usbmuxd_socket_candidates(
-        env_addr.as_deref(),
-        daemon_socket,
-        xdg_runtime.as_deref(),
-    );
-    for path in candidates {
-        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-            return Some(path);
+    let endpoints =
+        resolve_usbmuxd_endpoints(env_addr.as_deref(), daemon_socket, xdg_runtime.as_deref())?;
+    for ep in endpoints {
+        match &ep {
+            UsbmuxdEndpoint::Unix(path) => {
+                if tokio::fs::try_exists(path).await.unwrap_or(false) {
+                    return Ok(Some(ep));
+                }
+            }
+            UsbmuxdEndpoint::Tcp(addr) => {
+                if tokio::time::timeout(
+                    Duration::from_secs(1),
+                    tokio::net::TcpStream::connect(addr),
+                )
+                .await
+                .is_ok_and(|res| res.is_ok())
+                {
+                    return Ok(Some(ep));
+                }
+            }
         }
     }
-    None
+    Ok(None)
+}
+
+/// Probe for an active `usbmuxd` endpoint and return its displayable path (or `tcp://host:port`).
+pub(crate) async fn probe_usbmuxd_socket(daemon_socket: Option<&Path>) -> Option<PathBuf> {
+    match probe_usbmuxd_endpoint(daemon_socket).await {
+        Ok(Some(UsbmuxdEndpoint::Unix(path))) => Some(path),
+        Ok(Some(UsbmuxdEndpoint::Tcp(addr))) => Some(PathBuf::from(format!("tcp://{addr}"))),
+        Ok(None) | Err(_) => None,
+    }
 }
 
 fn pick_agent_iphone_socket(candidates: &[PathBuf]) -> Option<PathBuf> {
@@ -397,6 +535,10 @@ pub(crate) async fn call_daemon_rpc(
 ) -> DaemonCallOutcome {
     use tokio::net::UnixStream;
 
+    if let Err(err) = validate_unix_socket_path_len(sock_path) {
+        return DaemonCallOutcome::Response(Err(err));
+    }
+
     let stream =
         match tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(sock_path)).await {
             Ok(Ok(s)) => s,
@@ -435,9 +577,62 @@ pub(crate) async fn call_daemon_rpc(
         write_half.write_all(line_out.as_bytes()).await?;
         write_half.flush().await?;
         let mut reader = BufReader::new(read_half);
-        let mut resp_line = String::new();
-        let n = reader.read_line(&mut resp_line).await?;
-        Ok::<(usize, String), std::io::Error>((n, resp_line))
+        let mut skipped_ids: Vec<String> = Vec::new();
+        for _ in 0..=MAX_STALE_RPC_REPLIES {
+            let mut resp_line = String::new();
+            let n = (&mut reader)
+                .take(MAX_RPC_LINE_BYTES + 1)
+                .read_line(&mut resp_line)
+                .await?;
+            if n == 0 {
+                if !skipped_ids.is_empty() {
+                    return Ok(Err(IosmuxError::Parse {
+                        context: format!("agent-iphone daemon:{method}"),
+                        detail: format!(
+                            "JSON-RPC response id mismatch: expected id={req_id}, only saw stale ids [{}]",
+                            skipped_ids.join(", ")
+                        ),
+                    }));
+                }
+                return Ok(Err(IosmuxError::CommandFailed {
+                    cmd: format!("agent-iphone daemon:{method}"),
+                    stderr: "daemon closed IPC socket before responding".into(),
+                }));
+            }
+            if (resp_line.len() as u64) > MAX_RPC_LINE_BYTES {
+                return Ok(Err(IosmuxError::Parse {
+                    context: format!("agent-iphone daemon:{method}"),
+                    detail: format!(
+                        "JSON-RPC response line exceeded {MAX_RPC_LINE_BYTES} byte limit"
+                    ),
+                }));
+            }
+            let val: Value = match serde_json::from_str(resp_line.trim()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(Err(IosmuxError::Parse {
+                        context: format!("agent-iphone daemon:{method}"),
+                        detail: format!("malformed JSON-RPC response: {e}"),
+                    }));
+                }
+            };
+            if val.get("id").and_then(Value::as_u64) == Some(req_id) {
+                return Ok(Ok(val));
+            }
+            let got = val
+                .get("id")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "missing".into());
+            skipped_ids.push(got);
+        }
+        Ok(Err(IosmuxError::Parse {
+            context: format!("agent-iphone daemon:{method}"),
+            detail: format!(
+                "JSON-RPC response id mismatch: expected id={req_id} after draining {} stale replies [{}]",
+                skipped_ids.len(),
+                skipped_ids.join(", ")
+            ),
+        }))
     })
     .await;
 
@@ -447,20 +642,8 @@ pub(crate) async fn call_daemon_rpc(
             timeout_secs: timeout.as_secs().max(1),
         })),
         Ok(Err(e)) => DaemonCallOutcome::Response(Err(IosmuxError::Io(e))),
-        Ok(Ok((0, _))) => DaemonCallOutcome::Response(Err(IosmuxError::CommandFailed {
-            cmd: format!("agent-iphone daemon:{method}"),
-            stderr: "daemon closed IPC socket before responding".into(),
-        })),
-        Ok(Ok((_, resp_line))) => {
-            let val: Value = match serde_json::from_str(resp_line.trim()) {
-                Ok(v) => v,
-                Err(e) => {
-                    return DaemonCallOutcome::Response(Err(IosmuxError::Parse {
-                        context: format!("agent-iphone daemon:{method}"),
-                        detail: format!("malformed JSON-RPC response: {e}"),
-                    }));
-                }
-            };
+        Ok(Ok(Err(err))) => DaemonCallOutcome::Response(Err(err)),
+        Ok(Ok(Ok(val))) => {
             if let Some(err_obj) = val.get("error").filter(|e| !e.is_null()) {
                 let code = err_obj.get("error").and_then(Value::as_str);
                 let msg = err_obj
@@ -749,19 +932,112 @@ mod tests {
             ]
         );
 
-        // TCP USBMUXD_SOCKET_ADDRESS is ignored as a filesystem path; duplicates are removed.
+        // TCP USBMUXD_SOCKET_ADDRESS MUST NOT silently fall back to local /var/run/usbmuxd!
         let c2 = resolve_usbmuxd_socket_candidates(
             Some("127.0.0.1:27015"),
             Some(Path::new("/run/user/1000/agent-iphone/daemon.sock")),
             Some("/run/user/1000"),
         );
-        assert_eq!(
-            c2,
-            vec![
-                PathBuf::from("/run/user/1000/agent-iphone/usbmuxd.sock"),
-                PathBuf::from("/var/run/usbmuxd"),
-                PathBuf::from("/run/usbmuxd"),
-            ]
+        assert!(
+            c2.is_empty(),
+            "TCP USBMUXD_SOCKET_ADDRESS must not fall back to local Unix paths: {c2:?}"
         );
+
+        let ep_tcp = resolve_usbmuxd_endpoints(
+            Some("127.0.0.1:27015"),
+            Some(Path::new("/run/user/1000/agent-iphone/daemon.sock")),
+            Some("/run/user/1000"),
+        )
+        .unwrap();
+        assert_eq!(ep_tcp, vec![UsbmuxdEndpoint::Tcp("127.0.0.1:27015".into())]);
+
+        let ep_tcp_prefixed = resolve_usbmuxd_endpoints(
+            Some("TCP:10.0.0.42:27015"),
+            Some(Path::new("/run/user/1000/agent-iphone/daemon.sock")),
+            Some("/run/user/1000"),
+        )
+        .unwrap();
+        assert_eq!(
+            ep_tcp_prefixed,
+            vec![UsbmuxdEndpoint::Tcp("10.0.0.42:27015".into())]
+        );
+
+        let ep_bad = resolve_usbmuxd_endpoints(Some("not-a-valid-endpoint"), None, None);
+        assert!(matches!(ep_bad, Err(IosmuxError::Config(_))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn call_daemon_rpc_drains_stale_ids_rejects_mismatch_and_validates_sun_len() {
+        use tokio::net::UnixListener;
+
+        // 1. Overlong Unix socket path rejected before connect with Config error.
+        let overlong = PathBuf::from(format!("/tmp/{}.sock", "a".repeat(120)));
+        match call_daemon_rpc(&overlong, "ping", &json!({}), Duration::from_secs(1)).await {
+            DaemonCallOutcome::Response(Err(IosmuxError::Config(msg))) => {
+                assert!(msg.contains("SUN_LEN"), "unexpected msg: {msg}");
+            }
+            other => panic!(
+                "expected SUN_LEN Config error, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        // 2. Stale reply with wrong id followed by matching reply succeeds.
+        let dir = PathBuf::from("/tmp").join(format!("im-uds-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: stale reply then real reply.
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(line.trim()).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let stale = json!({"jsonrpc": "2.0", "id": id + 9999, "result": {"stale": true}});
+            let real = json!({"jsonrpc": "2.0", "id": id, "result": {"fresh": true}});
+            let payload = format!("{stale}\n{real}\n");
+            write_half.write_all(payload.as_bytes()).await.unwrap();
+            write_half.flush().await.unwrap();
+
+            // Connection 2: only mismatched id then EOF -> must error.
+            let (stream2, _) = listener.accept().await.unwrap();
+            let (read_half2, mut write_half2) = stream2.into_split();
+            let mut reader2 = BufReader::new(read_half2);
+            let mut line2 = String::new();
+            reader2.read_line(&mut line2).await.unwrap();
+            let wrong = json!({"jsonrpc": "2.0", "id": 0, "result": {"wrong": true}});
+            write_half2
+                .write_all(format!("{wrong}\n").as_bytes())
+                .await
+                .unwrap();
+            write_half2.flush().await.unwrap();
+        });
+
+        match call_daemon_rpc(&sock, "ping", &json!({}), Duration::from_secs(2)).await {
+            DaemonCallOutcome::Response(Ok(v)) => assert_eq!(v["fresh"], true),
+            other => panic!(
+                "expected Ok fresh response, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        match call_daemon_rpc(&sock, "ping", &json!({}), Duration::from_secs(2)).await {
+            DaemonCallOutcome::Response(Err(IosmuxError::Parse { detail, .. })) => {
+                assert!(detail.contains("mismatch"), "unexpected detail: {detail}");
+            }
+            other => panic!(
+                "expected Parse id mismatch error, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

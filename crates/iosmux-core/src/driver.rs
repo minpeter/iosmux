@@ -82,12 +82,8 @@ pub trait IosDriver: Send + Sync {
             TapTarget::Point { x, y } => self.tap(*x, *y).await,
             TapTarget::Ref { .. } | TapTarget::Text { .. } => {
                 let snap = self.snapshot_ax().await?;
-                let node =
-                    snap.resolve_target(target)
-                        .ok_or_else(|| IosmuxError::CommandFailed {
-                            cmd: format!("{}:tap_target", self.id()),
-                            stderr: format!("target {target:?} not found in current AX tree"),
-                        })?;
+                let cmd = format!("{}:tap_target", self.id());
+                let node = snap.resolve_target_checked(target, &cmd)?;
                 if node.occluded {
                     return Err(IosmuxError::CommandFailed {
                         cmd: format!("{}:tap_target", self.id()),
@@ -550,20 +546,9 @@ pub trait IosDriver: Send + Sync {
         let (w, h) = self
             .snapshot_ax()
             .await
-            .map(|s| {
-                (
-                    if s.point_width > 50.0 {
-                        s.point_width
-                    } else {
-                        393.0
-                    },
-                    if s.point_height > 50.0 {
-                        s.point_height
-                    } else {
-                        852.0
-                    },
-                )
-            })
+            .ok()
+            .filter(|s| s.point_width > 50.0 && s.point_height > 50.0)
+            .map(|s| (s.point_width, s.point_height))
             .unwrap_or((393.0, 852.0));
         let (from, to) = match edge {
             EdgeSwipeKind::ControlCenter => (
@@ -830,5 +815,124 @@ mod tests {
                 ("hunter2".to_string(), true),
             ]
         );
+    }
+
+    struct EdgeSwipeDimMock {
+        point_width: f32,
+        point_height: f32,
+        drags: Mutex<Vec<(TapTarget, TapTarget)>>,
+    }
+
+    #[async_trait]
+    impl IosDriver for EdgeSwipeDimMock {
+        fn id(&self) -> &str {
+            "edge-mock"
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::IphoneSim
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+        async fn health_check(&self) -> Result<HealthReport> {
+            Ok(HealthReport {
+                device_id: "edge-mock".into(),
+                kind: DeviceKind::IphoneSim,
+                status: HealthStatus::Ready,
+                summary: "ok".into(),
+                details: vec![],
+                checked_at: chrono::Utc::now(),
+            })
+        }
+        async fn prepare(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn install(&self, _: &AppArtifact) -> Result<String> {
+            Ok("com.test".into())
+        }
+        async fn open(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn terminate(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn snapshot_ax(&self) -> Result<AxSnapshot> {
+            Ok(AxSnapshot {
+                source: AxSource::Axe,
+                point_width: self.point_width,
+                point_height: self.point_height,
+                front_bundle_id: None,
+                rev: String::new(),
+                screen_identity: String::new(),
+                nodes: vec![],
+            }
+            .finalize())
+        }
+        async fn screenshot(&self, out_path: &Path) -> Result<FrameMeta> {
+            Ok(FrameMeta {
+                path: out_path.to_path_buf(),
+                width: 1,
+                height: 1,
+                bytes: 0,
+                captured_at: chrono::Utc::now(),
+            })
+        }
+        async fn tap(&self, _: f32, _: f32) -> Result<()> {
+            Ok(())
+        }
+        async fn drag(&self, from: &TapTarget, to: &TapTarget, _: u64, _: u64) -> Result<()> {
+            self.drags.lock().unwrap().push((from.clone(), to.clone()));
+            Ok(())
+        }
+        async fn scroll(&self, _: ScrollDir, _: f32) -> Result<()> {
+            Ok(())
+        }
+        async fn set_appearance(&self, _: Appearance) -> Result<()> {
+            Ok(())
+        }
+        async fn park(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn default_edge_swipe_replaces_invalid_dimensions_atomically_as_pair() {
+        // Landscape width valid (852) but height corrupted (0) -> must fall back atomically to (393, 852),
+        // NOT mix into an 852x852 square.
+        let drv = EdgeSwipeDimMock {
+            point_width: 852.0,
+            point_height: 0.0,
+            drags: Mutex::new(vec![]),
+        };
+        drv.edge_swipe(EdgeSwipeKind::ControlCenter).await.unwrap();
+        {
+            let drags = drv.drags.lock().unwrap();
+            assert_eq!(drags.len(), 1);
+            match (&drags[0].0, &drags[0].1) {
+                (TapTarget::Point { x: x1, y: y1 }, TapTarget::Point { x: x2, y: y2 }) => {
+                    assert!((x1 - 393.0 * 0.88).abs() < 0.1, "got x1={x1}");
+                    assert!((y1 - 12.0).abs() < 0.1);
+                    assert!((x2 - 393.0 * 0.88).abs() < 0.1, "got x2={x2}");
+                    assert!((y2 - 852.0 * 0.55).abs() < 0.1, "got y2={y2}");
+                }
+                other => panic!("expected point drag, got {other:?}"),
+            }
+        }
+
+        // Valid landscape iPad dimensions (1024x768) preserved intact.
+        let ipad = EdgeSwipeDimMock {
+            point_width: 1024.0,
+            point_height: 768.0,
+            drags: Mutex::new(vec![]),
+        };
+        ipad.edge_swipe(EdgeSwipeKind::ControlCenter).await.unwrap();
+        let ipad_drags = ipad.drags.lock().unwrap();
+        match (&ipad_drags[0].0, &ipad_drags[0].1) {
+            (TapTarget::Point { x: x1, .. }, TapTarget::Point { y: y2, .. }) => {
+                assert!((x1 - 1024.0 * 0.88).abs() < 0.1, "got x1={x1}");
+                assert!((y2 - 768.0 * 0.55).abs() < 0.1, "got y2={y2}");
+            }
+            other => panic!("expected point drag, got {other:?}"),
+        }
     }
 }

@@ -103,26 +103,31 @@ impl TaskRouter {
             }
 
             if !req.form_factors.is_empty() {
-                let ff_match =
-                    req.form_factors
-                        .iter()
-                        .any(|ff| match ff.to_ascii_lowercase().as_str() {
-                            "ipad" | "ipados" => kind.is_ipad(),
-                            "watch" | "watchos" => kind.is_watch(),
-                            "vision" | "visionos" | "xros" => kind.is_vision(),
-                            "tv" | "tvos" => kind.is_tv(),
-                            "duo" | "foldable" => kind.is_duo(),
-                            "iphone" | "ios" => matches!(
-                                kind,
-                                DeviceKind::IphoneSim
-                                    | DeviceKind::X86Sim
-                                    | DeviceKind::Vphone
-                                    | DeviceKind::PhysicalIphone
-                            ),
-                            _ => true,
-                        });
+                let ff_match = req.form_factors.iter().any(|ff| {
+                    match ff.trim().to_ascii_lowercase().as_str() {
+                        "ipad" | "ipados" => kind.is_ipad(),
+                        "watch" | "watchos" => kind.is_watch(),
+                        "vision" | "visionos" | "xros" => kind.is_vision(),
+                        "tv" | "tvos" => kind.is_tv(),
+                        "duo" | "foldable" => kind.is_duo(),
+                        "iphone" | "ios" => matches!(
+                            kind,
+                            DeviceKind::IphoneSim
+                                | DeviceKind::X86Sim
+                                | DeviceKind::Vphone
+                                | DeviceKind::PhysicalIphone
+                        ),
+                        _ => false,
+                    }
+                });
                 if !ff_match {
-                    rejected.push((id, format!("form factor mismatch ({kind:?})")));
+                    rejected.push((
+                        id,
+                        format!(
+                            "form factor mismatch ({kind:?}; requested {:?})",
+                            req.form_factors
+                        ),
+                    ));
                     continue;
                 }
             }
@@ -689,5 +694,23 @@ mod tests {
                 "expected `{excluded}` to be rejected for `iphone` form factor"
             );
         }
+    }
+
+    #[test]
+    fn unknown_form_factor_does_not_match_any_device() {
+        let router = two_sim_router();
+        let err = router
+            .route(&RouteRequest {
+                artifact: Some(AppArtifact::BundleId {
+                    id: "com.apple.Preferences".into(),
+                }),
+                form_factors: vec!["android".into()],
+                ..Default::default()
+            })
+            .expect_err("unknown form factor must not match devices");
+        assert!(
+            matches!(err, IosmuxError::NoEligibleDriver { .. }),
+            "expected NoEligibleDriver, got {err:?}"
+        );
     }
 }

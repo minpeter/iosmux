@@ -44,6 +44,64 @@ const URL_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 /** Aligned with Cloudflare Workers HTTP request body cap (100 MiB). */
 export const MAX_INSTALL_ARTIFACT_BYTES = 100 * 1024 * 1024;
 
+/** Default cap on aggregate in-flight `.ipa`/`.app.zip` upload bytes staged on scratch disk (256 MiB). */
+export const DEFAULT_MAX_INFLIGHT_UPLOAD_BYTES = 256 * 1024 * 1024;
+
+/** Global byte-admission tracker preventing concurrent `.ipa` upload bursts from exhausting node scratch disk. */
+export class InflightUploadBudget {
+  readonly limitBytes: number;
+  private currentBytes = 0;
+
+  constructor(limitBytes: number = DEFAULT_MAX_INFLIGHT_UPLOAD_BYTES) {
+    this.limitBytes = Math.max(1, Math.floor(limitBytes));
+  }
+
+  get inFlightBytes(): number {
+    return this.currentBytes;
+  }
+
+  tryReserve(bytes: number): boolean {
+    if (!Number.isFinite(bytes) || bytes <= 0) return false;
+    const normalized = Math.floor(bytes);
+    if (normalized > this.limitBytes) return false;
+    if (this.currentBytes + normalized > this.limitBytes) return false;
+    this.currentBytes += normalized;
+    return true;
+  }
+
+  shrinkReservation(reservedBytes: number, actualBytes: number): number {
+    const clampedActual = Math.max(0, Math.min(reservedBytes, Math.floor(actualBytes)));
+    const excess = reservedBytes - clampedActual;
+    if (excess > 0) {
+      this.currentBytes = Math.max(0, this.currentBytes - excess);
+    }
+    return clampedActual;
+  }
+
+  release(bytes: number): void {
+    if (!Number.isFinite(bytes) || bytes <= 0) return;
+    this.currentBytes = Math.max(0, this.currentBytes - Math.floor(bytes));
+  }
+}
+
+function resolveMaxInflightUploadBytes(configured?: number): number {
+  if (
+    typeof configured === "number" &&
+    Number.isFinite(configured) &&
+    configured > 0
+  ) {
+    return Math.floor(configured);
+  }
+  const rawEnv = process.env.FLEET_MAX_INFLIGHT_UPLOAD_BYTES?.trim();
+  if (rawEnv && /^\d+$/.test(rawEnv)) {
+    const parsed = Number.parseInt(rawEnv, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return DEFAULT_MAX_INFLIGHT_UPLOAD_BYTES;
+}
+
 /** Valid 1×1 transparent PNG used for deterministic `--dry-run` screenshot testing. */
 const DRY_RUN_PNG_BYTES = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
@@ -88,6 +146,8 @@ export interface RouteHandlerConfig {
   homeWaitSecs: number;
   bootRetryOnce: boolean;
   simfbDirs?: string[];
+  /** Optional cap on aggregate concurrent in-flight `.ipa` upload bytes staged on scratch disk. */
+  maxInflightUploadBytes?: number;
 }
 
 export interface NodeAgentRouteContext {
@@ -654,6 +714,9 @@ export function createNodeAgentRequestHandler(
   ctx: NodeAgentRouteContext,
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   const { config, slots, transitioningSlots } = ctx;
+  const uploadBudget = new InflightUploadBudget(
+    resolveMaxInflightUploadBytes(config.maxInflightUploadBytes),
+  );
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
@@ -815,120 +878,188 @@ export function createNodeAgentRequestHandler(
           artifactPath: string;
           filename: string;
         } | null = null;
+        let reservedUploadBytes = 0;
 
-        if (method === "POST" && dataAction === "install") {
-          const rawNameHeader = req.headers["x-iosmux-filename"];
-          const rawName = (
-            Array.isArray(rawNameHeader) ? rawNameHeader[0] : rawNameHeader
-          )?.trim();
-          const filename = rawName ?? "";
-          if (
-            !filename ||
-            filename.includes("/") ||
-            filename.includes("\\") ||
-            filename.startsWith(".") ||
-            filename.startsWith("-") ||
-            filename.includes("..") ||
-            !SAFE_ARTIFACT_FILENAME_RE.test(filename) ||
-            (!filename.toLowerCase().endsWith(".ipa") &&
-              !filename.toLowerCase().endsWith(".app.zip"))
-          ) {
-            sendJson(res, 400, {
-              ok: false,
-              code: "INVALID_REQUEST",
-              message:
-                "install requires valid x-iosmux-filename header ending in .ipa or .app.zip",
-            });
-            return;
-          }
-          if (transitioningSlots.has(slotId) || preSlot.state === "rotating") {
-            sendJson(res, 409, {
-              ok: false,
-              code: "SLOT_TRANSITIONING",
-              message: `Slot '${slotId}' is currently transitioning`,
-            });
-            return;
-          }
-          if (preSlot.state !== "active") {
-            sendJson(res, 410, {
-              ok: false,
-              code: "LEASE_NOT_ACTIVE",
-              message: `Slot '${slotId}' is not active (state=${preSlot.state})`,
-            });
-            return;
-          }
-
-          const tmpDir = await mkdtemp(join(tmpdir(), "iosmux-install-"));
-          const artifactPath = join(tmpDir, filename);
-          try {
-            const streamRes = await streamRequestToFile(
-              req,
-              artifactPath,
-              MAX_INSTALL_ARTIFACT_BYTES,
-            );
-            if (!streamRes.ok) {
-              await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-              sendJson(
-                res,
-                streamRes.status,
-                {
-                  ok: false,
-                  code:
-                    streamRes.status === 413
-                      ? "PAYLOAD_TOO_LARGE"
-                      : "INVALID_REQUEST",
-                  message: streamRes.message,
-                },
-                streamRes.status === 413 ? { connection: "close" } : undefined,
-              );
-              return;
-            }
-            if (streamRes.totalBytes === 0) {
-              await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        try {
+          if (method === "POST" && dataAction === "install") {
+            const rawNameHeader = req.headers["x-iosmux-filename"];
+            const rawName = (
+              Array.isArray(rawNameHeader) ? rawNameHeader[0] : rawNameHeader
+            )?.trim();
+            const filename = rawName ?? "";
+            if (
+              !filename ||
+              filename.includes("/") ||
+              filename.includes("\\") ||
+              filename.startsWith(".") ||
+              filename.startsWith("-") ||
+              filename.includes("..") ||
+              !SAFE_ARTIFACT_FILENAME_RE.test(filename) ||
+              (!filename.toLowerCase().endsWith(".ipa") &&
+                !filename.toLowerCase().endsWith(".app.zip"))
+            ) {
               sendJson(res, 400, {
                 ok: false,
                 code: "INVALID_REQUEST",
-                message: "install body must not be empty",
+                message:
+                  "install requires valid x-iosmux-filename header ending in .ipa or .app.zip",
               });
               return;
             }
-            installStaged = { tmpDir, artifactPath, filename };
-          } catch (err) {
-            await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-            throw err;
-          }
-        } else if (method === "POST") {
-          const parsedBody = await readRequestJson(req);
-          if (!parsedBody.ok) {
-            sendJson(
-              res,
-              parsedBody.status,
-              {
+            if (transitioningSlots.has(slotId) || preSlot.state === "rotating") {
+              sendJson(res, 409, {
                 ok: false,
-                code:
-                  parsedBody.status === 413
-                    ? "PAYLOAD_TOO_LARGE"
-                    : "INVALID_REQUEST",
-                message: parsedBody.message,
-              },
-              parsedBody.status === 413 ? { connection: "close" } : undefined,
+                code: "SLOT_TRANSITIONING",
+                message: `Slot '${slotId}' is currently transitioning`,
+              });
+              return;
+            }
+            if (preSlot.state !== "active") {
+              sendJson(res, 410, {
+                ok: false,
+                code: "LEASE_NOT_ACTIVE",
+                message: `Slot '${slotId}' is not active (state=${preSlot.state})`,
+              });
+              return;
+            }
+
+            // Early Content-Length validation + global in-flight byte admission guard
+            // BEFORE creating temp directories or writing upload bytes to scratch disk.
+            const effectiveMaxUploadBytes = Math.min(
+              MAX_INSTALL_ARTIFACT_BYTES,
+              uploadBudget.limitBytes,
             );
+            const clHeader = req.headers["content-length"];
+            const rawCl = Array.isArray(clHeader) ? clHeader[0] : clHeader;
+            let declaredBytes: number | null = null;
+            if (rawCl !== undefined && rawCl.trim() !== "") {
+              if (!/^\d+$/.test(rawCl.trim())) {
+                sendJson(res, 400, {
+                  ok: false,
+                  code: "INVALID_REQUEST",
+                  message: "Invalid Content-Length header",
+                });
+                return;
+              }
+              declaredBytes = Number.parseInt(rawCl.trim(), 10);
+              if (declaredBytes === 0) {
+                sendJson(res, 400, {
+                  ok: false,
+                  code: "INVALID_REQUEST",
+                  message: "install body must not be empty",
+                });
+                return;
+              }
+              if (declaredBytes > effectiveMaxUploadBytes) {
+                req.resume?.();
+                sendJson(
+                  res,
+                  413,
+                  {
+                    ok: false,
+                    code: "PAYLOAD_TOO_LARGE",
+                    message: `Request body exceeds ${effectiveMaxUploadBytes} byte limit`,
+                  },
+                  { connection: "close" },
+                );
+                return;
+              }
+            }
+
+            const reservationCandidate =
+              declaredBytes !== null ? declaredBytes : effectiveMaxUploadBytes;
+            if (!uploadBudget.tryReserve(reservationCandidate)) {
+              req.resume?.();
+              sendJson(
+                res,
+                503,
+                {
+                  ok: false,
+                  code: "UPLOAD_CAPACITY_EXCEEDED",
+                  message: `In-flight install upload capacity exceeded (${uploadBudget.inFlightBytes}/${uploadBudget.limitBytes} bytes in use)`,
+                  inFlightBytes: uploadBudget.inFlightBytes,
+                  maxInflightUploadBytes: uploadBudget.limitBytes,
+                },
+                { "retry-after": "5", connection: "close" },
+              );
+              return;
+            }
+            reservedUploadBytes = reservationCandidate;
+
+            const tmpDir = await mkdtemp(join(tmpdir(), "iosmux-install-"));
+            const artifactPath = join(tmpDir, filename);
+            try {
+              const streamRes = await streamRequestToFile(
+                req,
+                artifactPath,
+                Math.min(MAX_INSTALL_ARTIFACT_BYTES, reservedUploadBytes),
+              );
+              if (!streamRes.ok) {
+                await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+                sendJson(
+                  res,
+                  streamRes.status,
+                  {
+                    ok: false,
+                    code:
+                      streamRes.status === 413
+                        ? "PAYLOAD_TOO_LARGE"
+                        : "INVALID_REQUEST",
+                    message: streamRes.message,
+                  },
+                  streamRes.status === 413 ? { connection: "close" } : undefined,
+                );
+                return;
+              }
+              if (streamRes.totalBytes === 0) {
+                await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+                sendJson(res, 400, {
+                  ok: false,
+                  code: "INVALID_REQUEST",
+                  message: "install body must not be empty",
+                });
+                return;
+              }
+              reservedUploadBytes = uploadBudget.shrinkReservation(
+                reservedUploadBytes,
+                streamRes.totalBytes,
+              );
+              installStaged = { tmpDir, artifactPath, filename };
+            } catch (err) {
+              await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+              throw err;
+            }
+          } else if (method === "POST") {
+            const parsedBody = await readRequestJson(req);
+            if (!parsedBody.ok) {
+              sendJson(
+                res,
+                parsedBody.status,
+                {
+                  ok: false,
+                  code:
+                    parsedBody.status === 413
+                      ? "PAYLOAD_TOO_LARGE"
+                      : "INVALID_REQUEST",
+                  message: parsedBody.message,
+                },
+                parsedBody.status === 413 ? { connection: "close" } : undefined,
+              );
+              return;
+            }
+            jsonBody = parsedBody.data;
+          }
+
+          const inputCheck = validateDataPlaneInput(dataAction, jsonBody, parsedUrl);
+          if (!inputCheck.ok) {
+            sendJson(res, inputCheck.status, {
+              ok: false,
+              code: inputCheck.code,
+              message: inputCheck.message,
+            });
             return;
           }
-          jsonBody = parsedBody.data;
-        }
 
-        const inputCheck = validateDataPlaneInput(dataAction, jsonBody, parsedUrl);
-        if (!inputCheck.ok) {
-          sendJson(res, inputCheck.status, {
-            ok: false,
-            code: inputCheck.code,
-            message: inputCheck.message,
-          });
-          return;
-        }
-
-        try {
           await ctx.withSlotLock(slotId, async () => {
             if (
               res.destroyed ||
@@ -1320,8 +1451,9 @@ export function createNodeAgentRequestHandler(
             }
 
             if (dataAction === "install" && installStaged) {
+              const staged = installStaged;
               const execRes = await ctx.runX86SimCommand(
-                ["--phone", phone, "install", installStaged.artifactPath],
+                ["--phone", phone, "install", staged.artifactPath],
                 120_000,
               );
               const detectedBundle = extractBundleIdFromInstallOutput(
@@ -1333,11 +1465,21 @@ export function createNodeAgentRequestHandler(
               ) {
                 slot.installedBundleIds.push(detectedBundle);
               }
+              // Clean up staged artifact and release in-flight upload budget BEFORE sending 200
+              // so an immediate follow-up upload from the client observes freed capacity.
+              installStaged = null;
+              await rm(staged.tmpDir, { recursive: true, force: true }).catch(
+                () => {},
+              );
+              if (reservedUploadBytes > 0) {
+                uploadBudget.release(reservedUploadBytes);
+                reservedUploadBytes = 0;
+              }
               sendJson(res, 200, {
                 ok: true,
                 action: "install",
                 dryRun: config.dryRun,
-                filename: installStaged.filename,
+                filename: staged.filename,
                 bundleId: detectedBundle,
                 stdout: execRes.stdout,
                 durationMs: execRes.durationMs,
@@ -1350,6 +1492,10 @@ export function createNodeAgentRequestHandler(
             await rm(installStaged.tmpDir, { recursive: true, force: true }).catch(
               () => {},
             );
+          }
+          if (reservedUploadBytes > 0) {
+            uploadBudget.release(reservedUploadBytes);
+            reservedUploadBytes = 0;
           }
         }
         return;

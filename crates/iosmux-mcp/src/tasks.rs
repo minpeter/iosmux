@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -107,6 +107,7 @@ struct TaskRecord {
     status_message: Option<String>,
     progress: Option<Value>,
     created_at: String,
+    created_instant: Instant,
     last_updated_at: String,
     ttl_ms: Option<u64>,
     poll_interval_ms: u64,
@@ -117,6 +118,12 @@ struct TaskRecord {
 }
 
 impl TaskRecord {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.ttl_ms.is_some_and(|ttl| {
+            now.saturating_duration_since(self.created_instant) >= Duration::from_millis(ttl)
+        })
+    }
+
     fn to_summary_json(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("taskId".into(), Value::String(self.task_id.clone()));
@@ -147,6 +154,29 @@ impl TaskRecord {
 struct TaskRegistryInner {
     tasks: HashMap<String, TaskRecord>,
     max_tasks: usize,
+    pending_ephemeral_releases: Vec<String>,
+}
+
+fn sweep_expired_locked(inner: &mut TaskRegistryInner) {
+    let now = Instant::now();
+    let mut ts: Option<String> = None;
+    for rec in inner.tasks.values_mut() {
+        if !rec.status.is_terminal() && rec.is_expired(now) {
+            if let Some(handle) = rec.abort_handle.take() {
+                handle.abort();
+            }
+            rec.status = TaskStatus::Failed;
+            rec.status_message = Some("task TTL expired".to_string());
+            rec.error = Some("task TTL expired".to_string());
+            rec.last_updated_at = ts.get_or_insert_with(now_iso8601_utc).clone();
+            if rec.ephemeral_stateless_session {
+                rec.ephemeral_stateless_session = false;
+                inner
+                    .pending_ephemeral_releases
+                    .push(rec.session_id.clone());
+            }
+        }
+    }
 }
 
 /// Bounded, thread-safe in-memory registry of MCP async tasks shared across an `McpServer`.
@@ -168,9 +198,19 @@ impl TaskRegistry {
             inner: Arc::new(StdMutex::new(TaskRegistryInner {
                 tasks: HashMap::new(),
                 max_tasks: max_tasks.max(1),
+                pending_ephemeral_releases: Vec::new(),
             })),
             next_seq: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// Enforce `ttl_ms` on all active tasks, aborting any expired `Working` / `InputRequired`
+    /// tasks, marking them `Failed("task TTL expired")`, and returning ephemeral stateless
+    /// session IDs that must be released by the caller.
+    pub fn sweep_expired_tasks(&self) -> Vec<String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_expired_locked(&mut inner);
+        std::mem::take(&mut inner.pending_ephemeral_releases)
     }
 
     /// Number of tasks currently retained in the registry.
@@ -195,14 +235,16 @@ impl TaskRegistry {
         ttl_ms: Option<u64>,
     ) -> Result<(String, Value), TaskRegistryError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_expired_locked(&mut inner);
+        let now_inst = Instant::now();
         while inner.tasks.len() >= inner.max_tasks {
-            let oldest_terminal = inner
+            let evict_target = inner
                 .tasks
                 .iter()
                 .filter(|(_, rec)| rec.status.is_terminal())
-                .min_by_key(|(_, rec)| rec.seq)
+                .min_by_key(|(_, rec)| (!rec.is_expired(now_inst), rec.seq))
                 .map(|(k, _)| k.clone());
-            if let Some(evict_id) = oldest_terminal {
+            if let Some(evict_id) = evict_target {
                 inner.tasks.remove(&evict_id);
             } else {
                 return Err(TaskRegistryError::CapacityExceeded(format!(
@@ -225,6 +267,7 @@ impl TaskRegistry {
             status_message: None,
             progress: None,
             created_at: now.clone(),
+            created_instant: now_inst,
             last_updated_at: now,
             ttl_ms,
             poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
@@ -239,13 +282,14 @@ impl TaskRegistry {
     }
 
     /// Attach a `tokio::task::AbortHandle` to a newly spawned task. If the task was already
-    /// cancelled concurrently before the handle was attached, aborts it immediately.
+    /// cancelled or expired concurrently before the handle was attached, aborts it immediately.
     pub fn attach_abort_handle(&self, task_id: &str, handle: AbortHandle) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_expired_locked(&mut inner);
         if let Some(rec) = inner.tasks.get_mut(task_id) {
-            if rec.status == TaskStatus::Cancelled {
+            if rec.status.is_terminal() {
                 handle.abort();
-            } else if !rec.status.is_terminal() {
+            } else {
                 rec.abort_handle = Some(handle);
             }
         }
@@ -283,7 +327,8 @@ impl TaskRegistry {
 
     /// Retrieve summary metadata for `task_id` (`tasks/get`).
     pub fn get_task(&self, task_id: &str) -> Result<Value, TaskRegistryError> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_expired_locked(&mut inner);
         let rec = inner
             .tasks
             .get(task_id)
@@ -316,7 +361,8 @@ impl TaskRegistry {
             None => 50,
         };
 
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_expired_locked(&mut inner);
         let mut ordered: Vec<&TaskRecord> = inner
             .tasks
             .values()
@@ -345,6 +391,7 @@ impl TaskRegistry {
     /// Returns `(task_summary, optional_ephemeral_session_id_to_release)`.
     pub fn cancel_task(&self, task_id: &str) -> Result<(Value, Option<String>), TaskRegistryError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_expired_locked(&mut inner);
         let rec = inner
             .tasks
             .get_mut(task_id)
@@ -365,9 +412,12 @@ impl TaskRegistry {
         rec.status = TaskStatus::Cancelled;
         rec.status_message = Some("cancelled by client".to_string());
         rec.last_updated_at = now_iso8601_utc();
-        let ephemeral_sid = rec
-            .ephemeral_stateless_session
-            .then(|| rec.session_id.clone());
+        let ephemeral_sid = if rec.ephemeral_stateless_session {
+            rec.ephemeral_stateless_session = false;
+            Some(rec.session_id.clone())
+        } else {
+            None
+        };
         Ok((rec.to_summary_json(), ephemeral_sid))
     }
 
@@ -381,6 +431,7 @@ impl TaskRegistry {
         progress: Option<Value>,
     ) -> Result<(Value, Option<String>), TaskRegistryError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_expired_locked(&mut inner);
         let rec = inner
             .tasks
             .get_mut(task_id)
@@ -400,6 +451,7 @@ impl TaskRegistry {
                     handle.abort();
                 }
                 if rec.ephemeral_stateless_session {
+                    rec.ephemeral_stateless_session = false;
                     ephemeral_to_release = Some(rec.session_id.clone());
                 }
             }
@@ -427,7 +479,8 @@ impl TaskRegistry {
         task_id: &str,
         include_result_type: bool,
     ) -> Result<Value, TaskRegistryError> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_expired_locked(&mut inner);
         let rec = inner
             .tasks
             .get(task_id)
@@ -493,4 +546,69 @@ fn now_iso8601_utc() -> String {
     let year = y + i64::from(month <= 2);
 
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ttl_expiration_aborts_working_task_releases_ephemeral_and_reclaims_capacity() {
+        let reg = TaskRegistry::new(2);
+
+        // Spawn two wedged Working tasks with short TTLs filling the registry to capacity.
+        let (t1, _) = reg
+            .create_task("iosmux_flow", "eph-sess-1", true, Some(30))
+            .unwrap();
+        let h1 = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        reg.attach_abort_handle(&t1, h1.abort_handle());
+
+        let (t2, _) = reg
+            .create_task("iosmux_flow", "eph-sess-2", true, Some(30))
+            .unwrap();
+        let h2 = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        reg.attach_abort_handle(&t2, h2.abort_handle());
+
+        // Before TTL expires, a 3rd task must hit CapacityExceeded.
+        let cap_err = reg
+            .create_task("iosmux_flow", "sess-3", false, Some(5_000))
+            .unwrap_err();
+        assert!(matches!(cap_err, TaskRegistryError::CapacityExceeded(_)));
+
+        // After TTL expires, get_task transitions to Failed("task TTL expired"), aborts tasks,
+        // sweep_expired_tasks returns ephemeral session IDs, and create_task reclaims capacity.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let summary1 = reg.get_task(&t1).unwrap();
+        assert_eq!(summary1["status"], "failed");
+        assert_eq!(summary1["statusMessage"], "task TTL expired");
+
+        let res1 = reg.get_task_result(&t1, true).unwrap_err();
+        assert!(matches!(res1, TaskRegistryError::TaskError(m) if m.contains("task TTL expired")));
+
+        assert!(
+            h1.await.unwrap_err().is_cancelled(),
+            "expired task's AbortHandle must be aborted"
+        );
+        assert!(
+            h2.await.unwrap_err().is_cancelled(),
+            "second expired task's AbortHandle must be aborted"
+        );
+
+        let mut released = reg.sweep_expired_tasks();
+        released.sort();
+        assert_eq!(released, vec!["eph-sess-1", "eph-sess-2"]);
+        // Draining again returns empty (no double-release).
+        assert!(reg.sweep_expired_tasks().is_empty());
+
+        // Creating a new task now succeeds by evicting expired terminal tasks.
+        let (t3, summary3) = reg
+            .create_task("iosmux_flow", "sess-3", false, Some(5_000))
+            .unwrap();
+        assert_eq!(summary3["status"], "working");
+        assert_eq!(reg.get_task(&t3).unwrap()["status"], "working");
+    }
 }

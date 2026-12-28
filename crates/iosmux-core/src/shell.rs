@@ -201,13 +201,23 @@ pub fn scrub_secret(text: &str, secret: &str) -> String {
     }
 }
 
-/// Scrub `secret` from `CommandFailed` and `Timeout` error payloads so caller logs
+/// Scrub `secret` from all string-bearing [`IosmuxError`] variants so caller logs
 /// and MCP tool responses never leak typed credentials or bearer tokens.
 pub fn scrub_secret_in_error(err: IosmuxError, secret: &str) -> IosmuxError {
     if secret.is_empty() {
         return err;
     }
     match err {
+        IosmuxError::Config(msg) => IosmuxError::Config(scrub_secret(&msg, secret)),
+        IosmuxError::DeviceNotFound(msg) => IosmuxError::DeviceNotFound(scrub_secret(&msg, secret)),
+        IosmuxError::NoEligibleDriver { target, reason } => IosmuxError::NoEligibleDriver {
+            target: scrub_secret(&target, secret),
+            reason: scrub_secret(&reason, secret),
+        },
+        IosmuxError::Unsupported { driver, op } => IosmuxError::Unsupported {
+            driver: scrub_secret(&driver, secret),
+            op: scrub_secret(&op, secret),
+        },
         IosmuxError::CommandFailed { cmd, stderr } => IosmuxError::CommandFailed {
             cmd: scrub_secret(&cmd, secret),
             stderr: scrub_secret(&stderr, secret),
@@ -216,7 +226,37 @@ pub fn scrub_secret_in_error(err: IosmuxError, secret: &str) -> IosmuxError {
             cmd: scrub_secret(&cmd, secret),
             timeout_secs,
         },
-        other => other,
+        IosmuxError::PhaseViolation { host, detail } => IosmuxError::PhaseViolation {
+            host: scrub_secret(&host, secret),
+            detail: scrub_secret(&detail, secret),
+        },
+        IosmuxError::Qmp(msg) => IosmuxError::Qmp(scrub_secret(&msg, secret)),
+        IosmuxError::Parse { context, detail } => IosmuxError::Parse {
+            context: scrub_secret(&context, secret),
+            detail: scrub_secret(&detail, secret),
+        },
+        IosmuxError::Io(io_err) => {
+            let raw = io_err.to_string();
+            if raw.contains(secret) {
+                IosmuxError::Io(std::io::Error::new(
+                    io_err.kind(),
+                    scrub_secret(&raw, secret),
+                ))
+            } else {
+                IosmuxError::Io(io_err)
+            }
+        }
+        IosmuxError::Json(json_err) => {
+            let raw = json_err.to_string();
+            if raw.contains(secret) {
+                IosmuxError::Parse {
+                    context: "json".into(),
+                    detail: scrub_secret(&raw, secret),
+                }
+            } else {
+                IosmuxError::Json(json_err)
+            }
+        }
     }
 }
 
@@ -247,15 +287,44 @@ mod tests {
     }
 
     #[test]
-    fn scrub_secret_in_error_redacts_command_and_stderr() {
-        let err = IosmuxError::CommandFailed {
-            cmd: "type superSecret!".into(),
-            stderr: "failed with superSecret! in payload".into(),
-        };
-        let scrubbed = scrub_secret_in_error(err, "superSecret!");
-        let msg = scrubbed.to_string();
-        assert!(!msg.contains("superSecret!"));
-        assert!(msg.contains("[REDACTED]"));
+    fn scrub_secret_in_error_redacts_all_error_variants() {
+        let secret = "superSecret!";
+        let cases: Vec<IosmuxError> = vec![
+            IosmuxError::Config(format!("bad config {secret}")),
+            IosmuxError::DeviceNotFound(format!("dev {secret}")),
+            IosmuxError::NoEligibleDriver {
+                target: format!("t-{secret}"),
+                reason: format!("r-{secret}"),
+            },
+            IosmuxError::Unsupported {
+                driver: format!("d-{secret}"),
+                op: format!("op-{secret}"),
+            },
+            IosmuxError::CommandFailed {
+                cmd: format!("type {secret}"),
+                stderr: format!("failed with {secret} in payload"),
+            },
+            IosmuxError::Timeout {
+                cmd: format!("type {secret}"),
+                timeout_secs: 5,
+            },
+            IosmuxError::PhaseViolation {
+                host: format!("host-{secret}"),
+                detail: format!("locked {secret}"),
+            },
+            IosmuxError::Qmp(format!("qmp {secret}")),
+            IosmuxError::Parse {
+                context: format!("ctx-{secret}"),
+                detail: format!("bad {secret}"),
+            },
+            IosmuxError::Io(std::io::Error::other(format!("io failed {secret}"))),
+        ];
+        for err in cases {
+            let scrubbed = scrub_secret_in_error(err, secret);
+            let msg = scrubbed.to_string();
+            assert!(!msg.contains(secret), "secret leaked in: {msg}");
+            assert!(msg.contains("[REDACTED]"), "missing redaction in: {msg}");
+        }
     }
 
     #[test]

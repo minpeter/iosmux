@@ -47,6 +47,7 @@ const MJPEG_DEFAULT_FPS: u8 = 6;
 const MJPEG_DEFAULT_QUALITY: u8 = 72;
 const MJPEG_DEFAULT_MAX_WIDTH: u32 = 720;
 const MJPEG_MAX_CONSECUTIVE_ERRORS: usize = 5;
+const MJPEG_FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_CACHE_FRESH_TTL: Duration = Duration::from_secs(12);
 /// Number of consecutive transient timeout/unreachable probe failures required before
@@ -60,6 +61,27 @@ const SLOW_REQUEST_LOG_THRESHOLD: Duration = Duration::from_secs(1);
 
 static SCREEN_INFLIGHT_SEQ: AtomicU64 = AtomicU64::new(1);
 static AX_INFLIGHT_SEQ: AtomicU64 = AtomicU64::new(1);
+static MJPEG_BROADCASTER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MjpegBroadcasterKey {
+    pub device_id: String,
+    pub max_width: u32,
+    pub quality: u8,
+    pub fps: u8,
+}
+
+#[derive(Clone)]
+pub enum MjpegBroadcastMsg {
+    Frame { seq: u64, jpeg: Arc<Vec<u8>> },
+    PreflightError(Arc<Vec<u8>>),
+    Closed,
+}
+
+pub struct MjpegBroadcasterEntry {
+    pub id: u64,
+    pub tx: Arc<watch::Sender<Option<MjpegBroadcastMsg>>>,
+}
 
 pub enum ScreenCaptureOutcome {
     Image {
@@ -105,6 +127,7 @@ pub struct UiServerState {
     pub screen_inflight: Mutex<HashMap<String, ScreenInflightSlot>>,
     pub ax_inflight: Mutex<HashMap<String, AxInflightSlot>>,
     pub mjpeg_stream_slots: Arc<Semaphore>,
+    pub mjpeg_broadcasters: Mutex<HashMap<MjpegBroadcasterKey, MjpegBroadcasterEntry>>,
 }
 
 /// Clamped query parameters for `GET /api/devices/:id/stream.mjpeg`.
@@ -589,15 +612,33 @@ async fn read_full_http_request(
                 }
             }
         }
-        if let Some(pos) = header_end
-            && buf.len() >= pos + 4 + content_len
-        {
-            buf.truncate(pos + 4 + content_len);
-            break;
+        if let Some(pos) = header_end {
+            let expected_total = pos
+                .checked_add(4)
+                .and_then(|v| v.checked_add(content_len))
+                .ok_or(Some((413, "Payload Too Large", "request body too large")))?;
+            if buf.len() >= expected_total {
+                buf.truncate(expected_total);
+                break;
+            }
         }
     }
     if buf.is_empty() {
         return Err(None);
+    }
+    let Some(pos) = header_end else {
+        return Err(Some((
+            400,
+            "Bad Request",
+            "incomplete HTTP request headers",
+        )));
+    };
+    let expected_total = pos
+        .checked_add(4)
+        .and_then(|v| v.checked_add(content_len))
+        .ok_or(Some((413, "Payload Too Large", "request body too large")))?;
+    if buf.len() < expected_total {
+        return Err(Some((400, "Bad Request", "incomplete HTTP request body")));
     }
     parse_http_request(&buf).ok_or(Some((400, "Bad Request", "malformed HTTP request")))
 }
@@ -1664,15 +1705,143 @@ async fn capture_jpeg_frame(
     }
 }
 
-async fn write_mjpeg_frame(stream: &mut TcpStream, jpeg: &[u8]) -> bool {
+async fn write_mjpeg_frame_with_timeout(
+    stream: &mut TcpStream,
+    jpeg: &[u8],
+    timeout: Duration,
+) -> bool {
     let part_head = format!(
         "--iosmuxframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
         jpeg.len()
     );
-    stream.write_all(part_head.as_bytes()).await.is_ok()
-        && stream.write_all(jpeg).await.is_ok()
-        && stream.write_all(b"\r\n").await.is_ok()
-        && stream.flush().await.is_ok()
+    let write_fut = async {
+        stream.write_all(part_head.as_bytes()).await?;
+        stream.write_all(jpeg).await?;
+        stream.write_all(b"\r\n").await?;
+        stream.flush().await
+    };
+    matches!(tokio::time::timeout(timeout, write_fut).await, Ok(Ok(())))
+}
+
+async fn write_mjpeg_frame(stream: &mut TcpStream, jpeg: &[u8]) -> bool {
+    write_mjpeg_frame_with_timeout(stream, jpeg, MJPEG_FRAME_WRITE_TIMEOUT).await
+}
+
+/// Subscribe to (or start) the shared per-`(device_id, max_width, quality, fps)` MJPEG producer
+/// so N concurrent viewers of the same device share ONE capture + JPEG encode loop instead of
+/// running N duplicate captures.
+async fn subscribe_mjpeg_broadcaster(
+    state: &Arc<UiServerState>,
+    drv: Arc<dyn IosDriver>,
+    key: MjpegBroadcasterKey,
+) -> watch::Receiver<Option<MjpegBroadcastMsg>> {
+    let mut broadcasters = state.mjpeg_broadcasters.lock().await;
+    if let Some(existing) = broadcasters.get(&key) {
+        let reusable = !existing.tx.is_closed()
+            && !matches!(
+                existing.tx.borrow().as_ref(),
+                Some(MjpegBroadcastMsg::Closed | MjpegBroadcastMsg::PreflightError(_))
+            );
+        if reusable {
+            return existing.tx.subscribe();
+        }
+    }
+
+    let id = MJPEG_BROADCASTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = watch::channel::<Option<MjpegBroadcastMsg>>(None);
+    let tx = Arc::new(tx);
+    broadcasters.insert(
+        key.clone(),
+        MjpegBroadcasterEntry {
+            id,
+            tx: Arc::clone(&tx),
+        },
+    );
+    drop(broadcasters);
+
+    let producer_state = Arc::clone(state);
+    let producer_key = key.clone();
+    tokio::spawn(async move {
+        let cleanup_entry = |map: &mut HashMap<MjpegBroadcasterKey, MjpegBroadcasterEntry>| {
+            if map.get(&producer_key).is_some_and(|e| e.id == id) {
+                map.remove(&producer_key);
+            }
+        };
+
+        let first_tick = Instant::now();
+        match capture_jpeg_frame(&drv, producer_key.max_width, producer_key.quality).await {
+            Ok(first_jpeg) => {
+                let _ = tx.send(Some(MjpegBroadcastMsg::Frame {
+                    seq: 1,
+                    jpeg: Arc::new(first_jpeg),
+                }));
+            }
+            Err((_, err)) => {
+                let resp = Arc::new(driver_error_response(&err));
+                let mut map = producer_state.mjpeg_broadcasters.lock().await;
+                cleanup_entry(&mut map);
+                let _ = tx.send(Some(MjpegBroadcastMsg::PreflightError(resp)));
+                return;
+            }
+        }
+
+        let frame_interval = Duration::from_millis(1000 / u64::from(producer_key.fps));
+        let mut seq = 1u64;
+        let mut consecutive_errors = 0usize;
+
+        let first_remaining = frame_interval.saturating_sub(first_tick.elapsed());
+        if !first_remaining.is_zero() {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {}
+                _ = tokio::time::sleep(first_remaining) => {}
+            }
+        }
+
+        loop {
+            // Race-free idle check under the broadcasters mutex before issuing the next capture.
+            {
+                let mut map = producer_state.mjpeg_broadcasters.lock().await;
+                if tx.receiver_count() == 0 {
+                    cleanup_entry(&mut map);
+                    let _ = tx.send(Some(MjpegBroadcastMsg::Closed));
+                    break;
+                }
+            }
+
+            let tick_start = Instant::now();
+            match capture_jpeg_frame(&drv, producer_key.max_width, producer_key.quality).await {
+                Ok(jpeg) => {
+                    consecutive_errors = 0;
+                    seq = seq.wrapping_add(1);
+                    let _ = tx.send(Some(MjpegBroadcastMsg::Frame {
+                        seq,
+                        jpeg: Arc::new(jpeg),
+                    }));
+                }
+                Err((fatal, _)) => {
+                    consecutive_errors += 1;
+                    if fatal || consecutive_errors >= MJPEG_MAX_CONSECUTIVE_ERRORS {
+                        let mut map = producer_state.mjpeg_broadcasters.lock().await;
+                        cleanup_entry(&mut map);
+                        let _ = tx.send(Some(MjpegBroadcastMsg::Closed));
+                        break;
+                    }
+                }
+            }
+
+            let remaining = frame_interval.saturating_sub(tick_start.elapsed());
+            if !remaining.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => {}
+                    _ = tokio::time::sleep(remaining) => {}
+                }
+            }
+        }
+    });
+
+    rx
 }
 
 /// Extract `<device_id>` when `req` targets `GET /api/devices/:id/stream.mjpeg`.
@@ -1699,7 +1868,7 @@ async fn handle_mjpeg_stream(
 ) -> u16 {
     if let Some(err_resp) = check_request_security(&state, req) {
         let status = extract_http_status(&err_resp);
-        let _ = stream.write_all(&err_resp).await;
+        let _ = tokio::time::timeout(MJPEG_FRAME_WRITE_TIMEOUT, stream.write_all(&err_resp)).await;
         return status;
     }
     let Some(drv) = state.drivers.iter().find(|d| d.id() == dev_id).cloned() else {
@@ -1708,11 +1877,11 @@ async fn handle_mjpeg_stream(
             "Not Found",
             &json!({"error": format!("device `{dev_id}` not found")}),
         );
-        let _ = stream.write_all(&resp).await;
+        let _ = tokio::time::timeout(MJPEG_FRAME_WRITE_TIMEOUT, stream.write_all(&resp)).await;
         return 404;
     };
     if let Some(resp) = cached_parked_conflict_response(&state, dev_id).await {
-        let _ = stream.write_all(&resp).await;
+        let _ = tokio::time::timeout(MJPEG_FRAME_WRITE_TIMEOUT, stream.write_all(&resp)).await;
         return 409;
     }
     let Ok(_stream_permit) = Arc::clone(&state.mjpeg_stream_slots).try_acquire_owned() else {
@@ -1721,22 +1890,56 @@ async fn handle_mjpeg_stream(
             "Service Unavailable",
             &json!({"error": format!("too many concurrent MJPEG streams (limit {MAX_CONCURRENT_MJPEG_STREAMS})")}),
         );
-        let _ = stream.write_all(&resp).await;
+        let _ = tokio::time::timeout(MJPEG_FRAME_WRITE_TIMEOUT, stream.write_all(&resp)).await;
         return 503;
     };
 
     let params = parse_mjpeg_stream_params(&req.query);
-    let first_tick = Instant::now();
+    let key = MjpegBroadcasterKey {
+        device_id: dev_id.to_string(),
+        max_width: params.max_width,
+        quality: params.quality,
+        fps: params.fps,
+    };
+
+    let mut rx = subscribe_mjpeg_broadcaster(&state, drv, key).await;
+
     // Preflight the first frame before committing `200 OK` multipart headers so parked,
     // locked, unsupported, or timed-out devices return a proper 409/501/504/502 JSON error
     // instead of an empty 200 OK stream.
-    let first_jpeg = match capture_jpeg_frame(&drv, params.max_width, params.quality).await {
-        Ok(jpeg) => jpeg,
-        Err((_, err)) => {
-            let resp = driver_error_response(&err);
-            let status = extract_http_status(&resp);
-            let _ = stream.write_all(&resp).await;
-            return status;
+    let (mut last_seq, first_jpeg) = loop {
+        let current = rx.borrow_and_update().clone();
+        match current {
+            Some(MjpegBroadcastMsg::Frame { seq, jpeg }) => break (seq, jpeg),
+            Some(MjpegBroadcastMsg::PreflightError(resp)) => {
+                let status = extract_http_status(&resp);
+                let _ =
+                    tokio::time::timeout(MJPEG_FRAME_WRITE_TIMEOUT, stream.write_all(&resp)).await;
+                return status;
+            }
+            Some(MjpegBroadcastMsg::Closed) => {
+                let resp = json_response(
+                    502,
+                    "Bad Gateway",
+                    &json!({"error": "MJPEG stream closed before delivering first frame"}),
+                );
+                let _ =
+                    tokio::time::timeout(MJPEG_FRAME_WRITE_TIMEOUT, stream.write_all(&resp)).await;
+                return 502;
+            }
+            None => {
+                if rx.changed().await.is_err() {
+                    let resp = json_response(
+                        502,
+                        "Bad Gateway",
+                        &json!({"error": "MJPEG broadcaster exited unexpectedly"}),
+                    );
+                    let _ =
+                        tokio::time::timeout(MJPEG_FRAME_WRITE_TIMEOUT, stream.write_all(&resp))
+                            .await;
+                    return 502;
+                }
+            }
         }
     };
 
@@ -1749,60 +1952,44 @@ async fn handle_mjpeg_stream(
         "Connection: close\r\n",
         "\r\n"
     );
-    if stream.write_all(headers.as_bytes()).await.is_err()
-        || !write_mjpeg_frame(stream, &first_jpeg).await
-    {
+    let hdr_ok = matches!(
+        tokio::time::timeout(
+            MJPEG_FRAME_WRITE_TIMEOUT,
+            stream.write_all(headers.as_bytes())
+        )
+        .await,
+        Ok(Ok(()))
+    );
+    if !hdr_ok || !write_mjpeg_frame(stream, &first_jpeg).await {
         return 200;
     }
 
-    let frame_interval = Duration::from_millis(1000 / u64::from(params.fps));
-    let mut consecutive_errors = 0usize;
     let mut drain_buf = [0u8; 64];
-    let first_remaining = frame_interval.saturating_sub(first_tick.elapsed());
-    if !first_remaining.is_zero() {
-        tokio::select! {
-            biased;
-            read_res = stream.read(&mut drain_buf) => {
-                match read_res {
-                    Ok(0) | Err(_) => return 200,
-                    Ok(_) => {}
-                }
-            }
-            _ = tokio::time::sleep(first_remaining) => {}
-        }
-    }
-
     loop {
-        let tick_start = Instant::now();
-        match capture_jpeg_frame(&drv, params.max_width, params.quality).await {
-            Ok(jpeg) => {
-                consecutive_errors = 0;
-                if !write_mjpeg_frame(stream, &jpeg).await {
-                    break;
-                }
+        tokio::select! {
+            read_res = stream.read(&mut drain_buf) => {
+                // GET MJPEG is strictly server-push: EOF, socket error, or any unexpected client
+                // payload closes the viewer stream immediately so clients cannot starve frame sends.
+                let _ = read_res;
+                break;
             }
-            Err((fatal, _)) => {
-                if fatal {
+            changed = rx.changed() => {
+                if changed.is_err() {
                     break;
                 }
-                consecutive_errors += 1;
-                if consecutive_errors >= MJPEG_MAX_CONSECUTIVE_ERRORS {
-                    break;
-                }
-            }
-        }
-
-        let remaining = frame_interval.saturating_sub(tick_start.elapsed());
-        if !remaining.is_zero() {
-            tokio::select! {
-                biased;
-                read_res = stream.read(&mut drain_buf) => {
-                    match read_res {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
+                let next_msg = rx.borrow_and_update().clone();
+                match next_msg {
+                    Some(MjpegBroadcastMsg::Frame { seq, jpeg }) if seq != last_seq => {
+                        last_seq = seq;
+                        if !write_mjpeg_frame(stream, &jpeg).await {
+                            break;
+                        }
                     }
+                    Some(MjpegBroadcastMsg::Closed | MjpegBroadcastMsg::PreflightError(_)) => {
+                        break;
+                    }
+                    _ => {}
                 }
-                _ = tokio::time::sleep(remaining) => {}
             }
         }
     }
@@ -1885,6 +2072,7 @@ pub async fn serve_mission_control_ui(
         screen_inflight: Mutex::new(HashMap::new()),
         ax_inflight: Mutex::new(HashMap::new()),
         mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+        mjpeg_broadcasters: Mutex::new(HashMap::new()),
     });
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
@@ -2065,6 +2253,7 @@ mod tests {
             screen_inflight: Mutex::new(HashMap::new()),
             ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
         };
 
         let evil_origin = parse_http_request(
@@ -2107,7 +2296,8 @@ mod tests {
             loopback_bind: true,
             bearer_token: None,
             allowed_hosts: normalize_allowed_hosts(&[
-                "https://iosmux.minpeter.internal:443/".into()
+                "https://iosmux.minpeter.internal:443/".into(),
+                "http://localhost:5173".into(),
             ]),
             ecosystem_cache: Mutex::new(None),
             ecosystem_refresh_lock: Mutex::new(()),
@@ -2120,6 +2310,7 @@ mod tests {
             screen_inflight: Mutex::new(HashMap::new()),
             ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
         });
 
         let proxied_get =
@@ -2143,6 +2334,21 @@ mod tests {
         let resp_err =
             String::from_utf8(check_request_security(&state, &cross_origin_post).unwrap()).unwrap();
         assert!(resp_err.starts_with("HTTP/1.1 403 Forbidden"));
+
+        let dev_origin_post = parse_http_request(
+            b"POST /api/leases/release HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nOrigin: http://localhost:5173\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        assert!(check_request_security(&state, &dev_origin_post).is_none());
+
+        let other_dev_origin_post = parse_http_request(
+            b"POST /api/leases/release HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nOrigin: http://localhost:3000\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        let resp_dev_err =
+            String::from_utf8(check_request_security(&state, &other_dev_origin_post).unwrap())
+                .unwrap();
+        assert!(resp_dev_err.starts_with("HTTP/1.1 403 Forbidden"));
     }
 
     #[test]
@@ -2370,6 +2576,7 @@ mod tests {
             screen_inflight: Mutex::new(HashMap::new()),
             ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
         });
 
         // 1. Concurrent cold requests must coalesce into a single probe.
@@ -2750,6 +2957,7 @@ mod tests {
             screen_inflight: Mutex::new(HashMap::new()),
             ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(1)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2910,6 +3118,7 @@ mod tests {
             screen_inflight: Mutex::new(HashMap::new()),
             ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
         });
 
         let plain_req =
@@ -3262,6 +3471,7 @@ mod tests {
             screen_inflight: Mutex::new(HashMap::new()),
             ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
         });
 
         let req = parse_http_request(
@@ -3554,6 +3764,7 @@ mod tests {
             screen_inflight: Mutex::new(HashMap::new()),
             ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
         });
 
         // 1. USB PhaseViolation -> 409 Conflict immediately, no fallback screenshot() retry and no AX call.
@@ -3830,6 +4041,7 @@ mod tests {
             screen_inflight: Mutex::new(HashMap::new()),
             ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
         });
 
         let started = Instant::now();
@@ -4069,6 +4281,7 @@ mod tests {
             screen_inflight: Mutex::new(HashMap::new()),
             ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
         });
 
         let req = parse_http_request(
@@ -4299,6 +4512,7 @@ mod tests {
             screen_inflight: Mutex::new(HashMap::new()),
             ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
         });
 
         // 1st stale request starts health refresh (without ecosystem chaining yet) and blocks inside health_check.
@@ -4572,6 +4786,7 @@ mod tests {
             screen_inflight: Mutex::new(HashMap::new()),
             ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
         });
 
         let screen_out =
@@ -4899,6 +5114,7 @@ mod tests {
             screen_inflight: Mutex::new(HashMap::new()),
             ax_inflight: Mutex::new(HashMap::new()),
             mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
         });
 
         // 1. Trigger background point_dims warmup first, then fire concurrent gzip + plain `/ax` requests.
@@ -4966,5 +5182,649 @@ mod tests {
         let s3 = r3.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let j3: Value = serde_json::from_slice(&r3[s3 + 4..]).unwrap();
         assert!(j3["compact"].as_str().unwrap().contains("com.example.seq2"));
+    }
+
+    #[tokio::test]
+    async fn read_full_http_request_rejects_truncated_body_on_premature_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Content-Length declares 50 bytes, peer sends 10 bytes and half-closes (EOF).
+        let client_task = tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(
+                    b"POST /api/devices/dev1/tap HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n{\"x\":10,\"y",
+                )
+                .await
+                .unwrap();
+            client.shutdown().await.unwrap();
+        });
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+        let err = read_full_http_request(&mut server_stream)
+            .await
+            .expect_err("truncated POST body must fail with 400 Bad Request");
+        assert_eq!(
+            err,
+            Some((400, "Bad Request", "incomplete HTTP request body"))
+        );
+        client_task.await.unwrap();
+
+        // 2. Incomplete headers before EOF also return 400 Bad Request.
+        let client_task2 = tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(b"GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1")
+                .await
+                .unwrap();
+            client.shutdown().await.unwrap();
+        });
+        let (mut server_stream2, _) = listener.accept().await.unwrap();
+        let err2 = read_full_http_request(&mut server_stream2)
+            .await
+            .expect_err("incomplete HTTP headers must fail with 400 Bad Request");
+        assert_eq!(
+            err2,
+            Some((400, "Bad Request", "incomplete HTTP request headers"))
+        );
+        client_task2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_mjpeg_frame_times_out_stalled_reader() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Connect a peer that intentionally NEVER reads from its TCP receive buffer.
+        let _stalled_peer = TcpStream::connect(addr).await.unwrap();
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+
+        // Deterministically fill kernel send+recv buffers regardless of host tcp_rmem/tcp_wmem
+        // tuning until non-blocking writes report WouldBlock, then verify write_mjpeg_frame times out.
+        let payload = vec![0xABu8; 64 * 1024];
+        for _ in 0..4096 {
+            match server_stream.try_write(&payload) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected socket write error while filling buffer: {e}"),
+            }
+        }
+        let started = Instant::now();
+        let ok =
+            write_mjpeg_frame_with_timeout(&mut server_stream, &payload, Duration::from_millis(80))
+                .await;
+        assert!(
+            !ok,
+            "stalled MJPEG TCP reader should time out once kernel buffers saturate"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "write timeout took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn mjpeg_broadcaster_coalesces_concurrent_viewers_and_stops_when_all_disconnect() {
+        use std::path::Path;
+        use std::sync::atomic::AtomicUsize;
+
+        use iosmux_core::{
+            AppArtifact, Appearance, AxSnapshot, DeviceKind, DriverCapabilities, FrameMeta,
+            HealthReport, HealthStatus, Result as CoreResult, RgbFrame, ScrollDir,
+        };
+
+        type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+        struct CountingRgbDriver {
+            id: String,
+            captures: Arc<AtomicUsize>,
+        }
+
+        impl IosDriver for CountingRgbDriver {
+            fn id(&self) -> &str {
+                &self.id
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::IphoneSim
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities::default()
+            }
+            fn health_check<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<HealthReport>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let id = self.id.clone();
+                Box::pin(async move {
+                    let mut rep = HealthReport::unavailable(&id, DeviceKind::IphoneSim, "ready");
+                    rep.status = HealthStatus::Ready;
+                    Ok(rep)
+                })
+            }
+            fn prepare<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn install<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 AppArtifact,
+            ) -> BoxFuture<'async_trait, CoreResult<String>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let id = self.id.clone();
+                Box::pin(async move {
+                    Err(IosmuxError::Unsupported {
+                        driver: id,
+                        op: "install".into(),
+                    })
+                })
+            }
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn terminate<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn snapshot_ax<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<AxSnapshot>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let id = self.id.clone();
+                Box::pin(async move {
+                    Err(IosmuxError::Unsupported {
+                        driver: id,
+                        op: "snapshot_ax".into(),
+                    })
+                })
+            }
+            fn screenshot<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 Path,
+            ) -> BoxFuture<'async_trait, CoreResult<FrameMeta>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let id = self.id.clone();
+                Box::pin(async move {
+                    Err(IosmuxError::Unsupported {
+                        driver: id,
+                        op: "screenshot".into(),
+                    })
+                })
+            }
+            fn screenshot_rgb<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<Option<RgbFrame>>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let captures = Arc::clone(&self.captures);
+                Box::pin(async move {
+                    let seq = captures.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let w = 64u32;
+                    let h = 64u32;
+                    let mut rgb = vec![0u8; (w * h * 3) as usize];
+                    for chunk in rgb.as_chunks_mut::<3>().0 {
+                        chunk[0] = ((seq * 41) % 255) as u8;
+                        chunk[1] = 120;
+                        chunk[2] = 210;
+                    }
+                    Ok(Some(RgbFrame {
+                        width: w,
+                        height: h,
+                        rgb,
+                    }))
+                })
+            }
+            fn tap<'life0, 'async_trait>(
+                &'life0 self,
+                _: f32,
+                _: f32,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn scroll<'life0, 'async_trait>(
+                &'life0 self,
+                _: ScrollDir,
+                _: f32,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn set_appearance<'life0, 'async_trait>(
+                &'life0 self,
+                _: Appearance,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn park<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let captures = Arc::new(AtomicUsize::new(0));
+        let cfg = IosmuxConfig::default();
+        let state = Arc::new(UiServerState {
+            phase_manager: HostPhaseManager::from_config(&cfg),
+            config: cfg,
+            drivers: vec![Arc::new(CountingRgbDriver {
+                id: "coalesce-dev".into(),
+                captures: Arc::clone(&captures),
+            })],
+            loopback_bind: true,
+            bearer_token: None,
+            allowed_hosts: vec![],
+            ecosystem_cache: Mutex::new(None),
+            ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
+            health_cache: Mutex::new(None),
+            health_transient_failures: Mutex::new(HashMap::new()),
+            health_refresh_lock: Mutex::new(()),
+            point_dims_cache: Mutex::new(HashMap::new()),
+            point_dims_warmup_attempts: Mutex::new(HashMap::new()),
+            screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
+            mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let st = Arc::clone(&accept_state);
+                    tokio::spawn(async move {
+                        serve_connection(st, stream).await;
+                    });
+                }
+            }
+        });
+
+        // Launch 4 concurrent MJPEG viewers targeting identical (device, max_width, quality, fps).
+        let mut viewer_tasks = Vec::new();
+        for _ in 0..4 {
+            viewer_tasks.push(tokio::spawn(async move {
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                let req = format!(
+                    "GET /api/devices/coalesce-dev/stream.mjpeg?fps=10&quality=65&max_width=320 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                    addr.port()
+                );
+                client.write_all(req.as_bytes()).await.unwrap();
+
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut frames_seen = 0usize;
+                while Instant::now() < deadline && frames_seen < 2 {
+                    let n = tokio::time::timeout(Duration::from_millis(800), client.read(&mut tmp))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(n > 0, "viewer stream closed prematurely");
+                    buf.extend_from_slice(&tmp[..n]);
+                    frames_seen = buf
+                        .windows(b"--iosmuxframe\r\n".len())
+                        .filter(|w| *w == b"--iosmuxframe\r\n")
+                        .count();
+                }
+                assert!(
+                    frames_seen >= 2,
+                    "viewer expected >=2 frames, got {frames_seen}"
+                );
+                frames_seen
+            }));
+        }
+
+        let mut total_delivered = 0usize;
+        for h in viewer_tasks {
+            total_delivered += h.await.unwrap();
+        }
+        let total_captures = captures.load(Ordering::SeqCst);
+        // 4 viewers each received >=2 frames (>=8 delivered frames), but shared 1 producer task.
+        assert!(
+            total_delivered >= 8,
+            "expected >=8 total delivered frames, got {total_delivered}"
+        );
+        assert!(
+            total_captures < total_delivered,
+            "expected coalesced captures ({total_captures}) < total delivered frames ({total_delivered})"
+        );
+
+        // After all viewers disconnect, broadcaster map must drain and producer must stop capturing.
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while !state.mjpeg_broadcasters.lock().await.is_empty() && Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            state.mjpeg_broadcasters.lock().await.is_empty(),
+            "MJPEG broadcaster entry should be cleaned up once all viewers disconnect"
+        );
+        let settled_captures = captures.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            captures.load(Ordering::SeqCst),
+            settled_captures,
+            "producer task must stop capturing after all viewers disconnect"
+        );
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn mjpeg_stream_closes_immediately_on_unexpected_client_payload() {
+        use std::path::Path;
+
+        use iosmux_core::{
+            AppArtifact, Appearance, AxSnapshot, DeviceKind, DriverCapabilities, FrameMeta,
+            HealthReport, HealthStatus, Result as CoreResult, RgbFrame, ScrollDir,
+        };
+
+        type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+        struct SimpleRgbDriver {
+            id: String,
+        }
+
+        impl IosDriver for SimpleRgbDriver {
+            fn id(&self) -> &str {
+                &self.id
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::IphoneSim
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities::default()
+            }
+            fn health_check<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<HealthReport>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let id = self.id.clone();
+                Box::pin(async move {
+                    let mut rep = HealthReport::unavailable(&id, DeviceKind::IphoneSim, "ready");
+                    rep.status = HealthStatus::Ready;
+                    Ok(rep)
+                })
+            }
+            fn prepare<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn install<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 AppArtifact,
+            ) -> BoxFuture<'async_trait, CoreResult<String>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let id = self.id.clone();
+                Box::pin(async move {
+                    Err(IosmuxError::Unsupported {
+                        driver: id,
+                        op: "install".into(),
+                    })
+                })
+            }
+            fn open<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn terminate<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 str,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn snapshot_ax<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<AxSnapshot>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let id = self.id.clone();
+                Box::pin(async move {
+                    Err(IosmuxError::Unsupported {
+                        driver: id,
+                        op: "snapshot_ax".into(),
+                    })
+                })
+            }
+            fn screenshot<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _: &'life1 Path,
+            ) -> BoxFuture<'async_trait, CoreResult<FrameMeta>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let id = self.id.clone();
+                Box::pin(async move {
+                    Err(IosmuxError::Unsupported {
+                        driver: id,
+                        op: "screenshot".into(),
+                    })
+                })
+            }
+            fn screenshot_rgb<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> BoxFuture<'async_trait, CoreResult<Option<RgbFrame>>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Ok(Some(RgbFrame {
+                        width: 32,
+                        height: 32,
+                        rgb: vec![90u8; 32 * 32 * 3],
+                    }))
+                })
+            }
+            fn tap<'life0, 'async_trait>(
+                &'life0 self,
+                _: f32,
+                _: f32,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn scroll<'life0, 'async_trait>(
+                &'life0 self,
+                _: ScrollDir,
+                _: f32,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn set_appearance<'life0, 'async_trait>(
+                &'life0 self,
+                _: Appearance,
+            ) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn park<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, CoreResult<()>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let cfg = IosmuxConfig::default();
+        let state = Arc::new(UiServerState {
+            phase_manager: HostPhaseManager::from_config(&cfg),
+            config: cfg,
+            drivers: vec![Arc::new(SimpleRgbDriver {
+                id: "payload-dev".into(),
+            })],
+            loopback_bind: true,
+            bearer_token: None,
+            allowed_hosts: vec![],
+            ecosystem_cache: Mutex::new(None),
+            ecosystem_refresh_lock: Mutex::new(()),
+            ecosystem_refresh_pending: AtomicBool::new(false),
+            health_cache: Mutex::new(None),
+            health_transient_failures: Mutex::new(HashMap::new()),
+            health_refresh_lock: Mutex::new(()),
+            point_dims_cache: Mutex::new(HashMap::new()),
+            point_dims_warmup_attempts: Mutex::new(HashMap::new()),
+            screen_inflight: Mutex::new(HashMap::new()),
+            ax_inflight: Mutex::new(HashMap::new()),
+            mjpeg_stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MJPEG_STREAMS)),
+            mjpeg_broadcasters: Mutex::new(HashMap::new()),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_connection(server_state, stream).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /api/devices/payload-dev/stream.mjpeg?fps=6 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            addr.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+
+        // Read until the first MJPEG frame arrives.
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !buf
+                .windows(b"--iosmuxframe\r\n".len())
+                .any(|w| w == b"--iosmuxframe\r\n")
+        {
+            let n = tokio::time::timeout(Duration::from_millis(800), client.read(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        // Send unexpected client payload on the server-push GET MJPEG stream.
+        client
+            .write_all(b"unexpected-client-payload-spam")
+            .await
+            .unwrap();
+
+        // Server must close the connection promptly rather than spinning/starving.
+        let close_deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_eof = false;
+        while Instant::now() < close_deadline {
+            match tokio::time::timeout(Duration::from_millis(500), client.read(&mut tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_eof,
+            "MJPEG server must close stream on unexpected client payload"
+        );
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.mjpeg_stream_slots.available_permits(),
+            MAX_CONCURRENT_MJPEG_STREAMS,
+            "stream permit must be released after closing on unexpected client payload"
+        );
     }
 }

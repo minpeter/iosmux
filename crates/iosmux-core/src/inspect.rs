@@ -4,13 +4,17 @@
 //! and `NS*UsageDescription` TCC permission keys) with zero external dependencies.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IosmuxError, Result};
+
+const ZIP_EOCD_TAIL_MAX: usize = 65_557;
+const MAX_CENTRAL_DIR_BYTES: usize = 64 * 1024 * 1024;
 
 /// Entry metadata parsed from a ZIP Central Directory inside an `.ipa` archive.
 #[derive(Debug, Clone)]
@@ -19,7 +23,249 @@ pub(crate) struct ZipCentralEntry {
     pub method: u16,
     pub compressed_size: u64,
     pub uncompressed_size: u64,
+    pub external_attrs: u32,
     pub local_header_offset: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ZipEocdInfo {
+    total_entries: usize,
+    cd_offset: u64,
+    cd_size: usize,
+}
+
+fn parse_zip_eocd_strict(tail: &[u8], total_file_len: u64, context: &str) -> Result<ZipEocdInfo> {
+    if tail.len() < 22 || total_file_len < 22 {
+        return Err(IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "file is not a valid ZIP/.ipa archive".into(),
+        });
+    }
+
+    let eocd_pos = (0..=tail.len() - 22)
+        .rev()
+        .find(|&i| {
+            if &tail[i..i + 4] != b"PK\x05\x06" {
+                return false;
+            }
+            let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+            i.checked_add(22)
+                .and_then(|end| end.checked_add(comment_len))
+                == Some(tail.len())
+        })
+        .ok_or_else(|| IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "ZIP End of Central Directory not found".into(),
+        })?;
+
+    let disk_num = u16::from_le_bytes([tail[eocd_pos + 4], tail[eocd_pos + 5]]);
+    let cd_start_disk = u16::from_le_bytes([tail[eocd_pos + 6], tail[eocd_pos + 7]]);
+    let entries_on_disk = u16::from_le_bytes([tail[eocd_pos + 8], tail[eocd_pos + 9]]);
+    let total_entries = u16::from_le_bytes([tail[eocd_pos + 10], tail[eocd_pos + 11]]);
+    let cd_size_u32 = u32::from_le_bytes([
+        tail[eocd_pos + 12],
+        tail[eocd_pos + 13],
+        tail[eocd_pos + 14],
+        tail[eocd_pos + 15],
+    ]);
+    let cd_offset_u32 = u32::from_le_bytes([
+        tail[eocd_pos + 16],
+        tail[eocd_pos + 17],
+        tail[eocd_pos + 18],
+        tail[eocd_pos + 19],
+    ]);
+
+    if disk_num == u16::MAX
+        || cd_start_disk == u16::MAX
+        || entries_on_disk == u16::MAX
+        || total_entries == u16::MAX
+        || cd_size_u32 == u32::MAX
+        || cd_offset_u32 == u32::MAX
+    {
+        return Err(IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "ZIP64 sentinel values are not supported by strict ZIP validator".into(),
+        });
+    }
+    if disk_num != 0 || cd_start_disk != 0 || entries_on_disk != total_entries {
+        return Err(IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "multi-disk or inconsistent ZIP EOCD entry counts".into(),
+        });
+    }
+    if total_entries == 0 || cd_size_u32 == 0 {
+        return Err(IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "empty ZIP archive rejected".into(),
+        });
+    }
+
+    let eocd_tail_dist = (tail.len() - eocd_pos) as u64;
+    let Some(eocd_file_offset) = total_file_len.checked_sub(eocd_tail_dist) else {
+        return Err(IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "corrupt ZIP EOCD offset".into(),
+        });
+    };
+    let cd_offset = u64::from(cd_offset_u32);
+    let cd_size_u64 = u64::from(cd_size_u32);
+    let Some(cd_end) = cd_offset.checked_add(cd_size_u64) else {
+        return Err(IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "corrupt ZIP central directory bounds".into(),
+        });
+    };
+    if cd_end > eocd_file_offset || cd_end > total_file_len {
+        return Err(IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "corrupt ZIP central directory bounds".into(),
+        });
+    }
+    let cd_size = usize::try_from(cd_size_u32).map_err(|_| IosmuxError::Parse {
+        context: context.to_string(),
+        detail: "ZIP central directory size overflow".into(),
+    })?;
+    if cd_size > MAX_CENTRAL_DIR_BYTES {
+        return Err(IosmuxError::Parse {
+            context: context.to_string(),
+            detail: format!(
+                "ZIP central directory size ({cd_size} bytes) exceeds safety limit ({MAX_CENTRAL_DIR_BYTES} bytes)"
+            ),
+        });
+    }
+
+    Ok(ZipEocdInfo {
+        total_entries: usize::from(total_entries),
+        cd_offset,
+        cd_size,
+    })
+}
+
+fn parse_zip_central_directory_slice_strict(
+    cd_bytes: &[u8],
+    expected_entries: usize,
+    context: &str,
+) -> Result<Vec<ZipCentralEntry>> {
+    let end = cd_bytes.len();
+    let mut out = Vec::with_capacity(expected_entries.min(4096));
+    let mut pos = 0usize;
+
+    while pos < end {
+        let Some(hdr_end) = pos.checked_add(46) else {
+            return Err(IosmuxError::Parse {
+                context: context.to_string(),
+                detail: "ZIP central directory header offset overflow".into(),
+            });
+        };
+        if hdr_end > end {
+            return Err(IosmuxError::Parse {
+                context: context.to_string(),
+                detail: "truncated ZIP central directory header".into(),
+            });
+        }
+        if &cd_bytes[pos..pos + 4] != b"PK\x01\x02" {
+            return Err(IosmuxError::Parse {
+                context: context.to_string(),
+                detail: "corrupt ZIP central directory entry signature".into(),
+            });
+        }
+
+        let method = u16::from_le_bytes([cd_bytes[pos + 10], cd_bytes[pos + 11]]);
+        let comp_sz_u32 = u32::from_le_bytes([
+            cd_bytes[pos + 20],
+            cd_bytes[pos + 21],
+            cd_bytes[pos + 22],
+            cd_bytes[pos + 23],
+        ]);
+        let uncomp_sz_u32 = u32::from_le_bytes([
+            cd_bytes[pos + 24],
+            cd_bytes[pos + 25],
+            cd_bytes[pos + 26],
+            cd_bytes[pos + 27],
+        ]);
+        let name_len = u16::from_le_bytes([cd_bytes[pos + 28], cd_bytes[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd_bytes[pos + 30], cd_bytes[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd_bytes[pos + 32], cd_bytes[pos + 33]]) as usize;
+        let external_attrs = u32::from_le_bytes([
+            cd_bytes[pos + 38],
+            cd_bytes[pos + 39],
+            cd_bytes[pos + 40],
+            cd_bytes[pos + 41],
+        ]);
+        let local_hdr_off_u32 = u32::from_le_bytes([
+            cd_bytes[pos + 42],
+            cd_bytes[pos + 43],
+            cd_bytes[pos + 44],
+            cd_bytes[pos + 45],
+        ]);
+
+        if comp_sz_u32 == u32::MAX || uncomp_sz_u32 == u32::MAX || local_hdr_off_u32 == u32::MAX {
+            return Err(IosmuxError::Parse {
+                context: context.to_string(),
+                detail: "ZIP64 central directory entry sentinel is not supported".into(),
+            });
+        }
+        let local_hdr_off = usize::try_from(local_hdr_off_u32).map_err(|_| IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "ZIP local header offset overflow".into(),
+        })?;
+
+        let Some(name_end) = hdr_end.checked_add(name_len) else {
+            return Err(IosmuxError::Parse {
+                context: context.to_string(),
+                detail: "ZIP central directory entry name length overflow".into(),
+            });
+        };
+        if name_end > end {
+            return Err(IosmuxError::Parse {
+                context: context.to_string(),
+                detail: "truncated ZIP central directory entry name".into(),
+            });
+        }
+        let Some(next_pos) = name_end
+            .checked_add(extra_len)
+            .and_then(|p| p.checked_add(comment_len))
+        else {
+            return Err(IosmuxError::Parse {
+                context: context.to_string(),
+                detail: "ZIP central directory entry trailing length overflow".into(),
+            });
+        };
+        if next_pos > end {
+            return Err(IosmuxError::Parse {
+                context: context.to_string(),
+                detail: "truncated ZIP central directory entry extra/comment".into(),
+            });
+        }
+
+        let name = String::from_utf8_lossy(&cd_bytes[hdr_end..name_end]).into_owned();
+        out.push(ZipCentralEntry {
+            name,
+            method,
+            compressed_size: u64::from(comp_sz_u32),
+            uncompressed_size: u64::from(uncomp_sz_u32),
+            external_attrs,
+            local_header_offset: local_hdr_off,
+        });
+        pos = next_pos;
+    }
+
+    if pos != end {
+        return Err(IosmuxError::Parse {
+            context: context.to_string(),
+            detail: "trailing unparsed bytes in ZIP central directory".into(),
+        });
+    }
+    if out.len() != expected_entries {
+        return Err(IosmuxError::Parse {
+            context: context.to_string(),
+            detail: format!(
+                "ZIP central directory entry count mismatch: parsed {} entries, EOCD declared {expected_entries}",
+                out.len()
+            ),
+        });
+    }
+    Ok(out)
 }
 
 /// Parse the ZIP Central Directory of an `.ipa` buffer without external ZIP crates.
@@ -34,77 +280,103 @@ pub(crate) fn parse_zip_central_directory(
         });
     }
 
-    let search_start = data.len().saturating_sub(65557);
-    let eocd_pos = (search_start..=data.len() - 22)
-        .rev()
-        .find(|&i| &data[i..i + 4] == b"PK\x05\x06")
-        .ok_or_else(|| IosmuxError::Parse {
+    let tail_start = data.len().saturating_sub(ZIP_EOCD_TAIL_MAX);
+    let eocd = parse_zip_eocd_strict(&data[tail_start..], data.len() as u64, context)?;
+    let cd_start = usize::try_from(eocd.cd_offset).map_err(|_| IosmuxError::Parse {
+        context: context.to_string(),
+        detail: "corrupt ZIP central directory offset".into(),
+    })?;
+    let Some(cd_end) = cd_start.checked_add(eocd.cd_size) else {
+        return Err(IosmuxError::Parse {
             context: context.to_string(),
-            detail: "ZIP End of Central Directory not found".into(),
-        })?;
-
-    let cd_size = u32::from_le_bytes([
-        data[eocd_pos + 12],
-        data[eocd_pos + 13],
-        data[eocd_pos + 14],
-        data[eocd_pos + 15],
-    ]) as usize;
-    let cd_offset = u32::from_le_bytes([
-        data[eocd_pos + 16],
-        data[eocd_pos + 17],
-        data[eocd_pos + 18],
-        data[eocd_pos + 19],
-    ]) as usize;
-
-    if cd_offset.saturating_add(cd_size) > data.len() {
+            detail: "corrupt ZIP central directory bounds".into(),
+        });
+    };
+    if cd_end > data.len() {
         return Err(IosmuxError::Parse {
             context: context.to_string(),
             detail: "corrupt ZIP central directory bounds".into(),
         });
     }
 
-    let mut out = Vec::new();
-    let mut pos = cd_offset;
-    let end = cd_offset + cd_size;
-    while pos + 46 <= end && &data[pos..pos + 4] == b"PK\x01\x02" {
-        let method = u16::from_le_bytes([data[pos + 10], data[pos + 11]]);
-        let comp_sz = u32::from_le_bytes([
-            data[pos + 20],
-            data[pos + 21],
-            data[pos + 22],
-            data[pos + 23],
-        ]) as u64;
-        let uncomp_sz = u32::from_le_bytes([
-            data[pos + 24],
-            data[pos + 25],
-            data[pos + 26],
-            data[pos + 27],
-        ]) as u64;
-        let name_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([data[pos + 32], data[pos + 33]]) as usize;
-        let local_hdr_off = u32::from_le_bytes([
-            data[pos + 42],
-            data[pos + 43],
-            data[pos + 44],
-            data[pos + 45],
-        ]) as usize;
+    parse_zip_central_directory_slice_strict(&data[cd_start..cd_end], eocd.total_entries, context)
+}
 
-        let name_end = pos + 46 + name_len;
-        if name_end > end {
-            break;
+fn validate_zip_entries_list(entries: &[ZipCentralEntry], context: &str) -> Result<()> {
+    for entry in entries {
+        if entry.name.contains('\0') {
+            return Err(IosmuxError::Parse {
+                context: context.to_string(),
+                detail: "unsafe ZIP entry contains NUL byte".into(),
+            });
         }
-        let name = String::from_utf8_lossy(&data[pos + 46..name_end]).into_owned();
-        out.push(ZipCentralEntry {
-            name,
-            method,
-            compressed_size: comp_sz,
-            uncompressed_size: uncomp_sz,
-            local_header_offset: local_hdr_off,
-        });
-        pos = name_end + extra_len + comment_len;
+        if entry.name.starts_with('/') || entry.name.starts_with('\\') {
+            return Err(IosmuxError::Parse {
+                context: context.to_string(),
+                detail: format!("unsafe ZIP entry with absolute path: `{}`", entry.name),
+            });
+        }
+        if entry.name.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err(IosmuxError::Parse {
+                context: context.to_string(),
+                detail: format!("unsafe ZIP entry with path traversal: `{}`", entry.name),
+            });
+        }
+        let unix_mode = entry.external_attrs >> 16;
+        if (unix_mode & 0o170000) == 0o120000 {
+            return Err(IosmuxError::Parse {
+                context: context.to_string(),
+                detail: format!("unsafe ZIP symlink entry rejected: `{}`", entry.name),
+            });
+        }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Validate all entries in a ZIP/IPA archive buffer before extraction to block Zip-Slip path
+/// traversal (`..`), absolute paths (leading `/` or `\`), NUL bytes, Unix symlinks
+/// (`S_IFLNK = 0o120000`), malformed/truncated central directories, and unsupported ZIP64 archives.
+pub fn validate_zip_entries_safe(zip_bytes: &[u8]) -> Result<()> {
+    let entries = parse_zip_central_directory(zip_bytes, "validate_zip_entries_safe")?;
+    validate_zip_entries_list(&entries, "validate_zip_entries_safe")
+}
+
+/// Validate a ZIP/IPA file on disk by seeking only to the tail (`min(file_len, 65_557)` bytes)
+/// to locate EOCD and reading ONLY the central directory range into memory (avoiding loading
+/// multi-hundred-MB `.ipa` payloads into RAM).
+pub fn validate_zip_file_safe(path: &Path) -> Result<()> {
+    let ctx = format!("validate_zip_file_safe({})", path.display());
+    let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    if file_len < 22 {
+        return Err(IosmuxError::Parse {
+            context: ctx,
+            detail: "file is not a valid ZIP/.ipa archive".into(),
+        });
+    }
+
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)?;
+    if &magic != b"PK\x03\x04" {
+        return Err(IosmuxError::Parse {
+            context: ctx,
+            detail: "file is not a valid ZIP/.ipa archive".into(),
+        });
+    }
+
+    let tail_len = file_len.min(ZIP_EOCD_TAIL_MAX as u64) as usize;
+    let tail_start = file_len - tail_len as u64;
+    f.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = vec![0u8; tail_len];
+    f.read_exact(&mut tail)?;
+
+    let eocd = parse_zip_eocd_strict(&tail, file_len, &ctx)?;
+    f.seek(SeekFrom::Start(eocd.cd_offset))?;
+    let mut cd_buf = vec![0u8; eocd.cd_size];
+    f.read_exact(&mut cd_buf)?;
+
+    let entries = parse_zip_central_directory_slice_strict(&cd_buf, eocd.total_entries, &ctx)?;
+    validate_zip_entries_list(&entries, &ctx)
 }
 
 /// Extract up to `max_bytes` of a ZIP entry (supporting both stored `method=0` and
@@ -115,16 +387,21 @@ pub(crate) fn extract_zip_entry_bytes(
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
     let lh = entry.local_header_offset;
-    if lh + 30 > data.len() || &data[lh..lh + 4] != b"PK\x03\x04" {
+    let lh_hdr_end = lh.checked_add(30)?;
+    if lh_hdr_end > data.len() || &data[lh..lh + 4] != b"PK\x03\x04" {
         return None;
     }
     let lh_name = u16::from_le_bytes([data[lh + 26], data[lh + 27]]) as usize;
     let lh_extra = u16::from_le_bytes([data[lh + 28], data[lh + 29]]) as usize;
-    let start = lh + 30 + lh_name + lh_extra;
+    let start = lh_hdr_end.checked_add(lh_name)?.checked_add(lh_extra)?;
+    if start > data.len() {
+        return None;
+    }
 
     match entry.method {
         0 => {
-            let len = (entry.uncompressed_size as usize).min(max_bytes);
+            let uncomp = usize::try_from(entry.uncompressed_size).ok()?;
+            let len = uncomp.min(max_bytes);
             let end = start.checked_add(len)?;
             if end > data.len() {
                 return None;
@@ -132,13 +409,16 @@ pub(crate) fn extract_zip_entry_bytes(
             Some(data[start..end].to_vec())
         }
         8 => {
-            let comp_len = entry.compressed_size as usize;
+            let comp_len = usize::try_from(entry.compressed_size).ok()?;
             let end = start.checked_add(comp_len)?;
             if end > data.len() {
                 return None;
             }
+            let uncomp = usize::try_from(entry.uncompressed_size)
+                .unwrap_or(max_bytes)
+                .min(max_bytes);
             let mut decoder = DeflateDecoder::new(&data[start..end]).take(max_bytes as u64);
-            let mut out = Vec::with_capacity((entry.uncompressed_size as usize).min(max_bytes));
+            let mut out = Vec::with_capacity(uncomp);
             decoder.read_to_end(&mut out).ok()?;
             Some(out)
         }
@@ -554,5 +834,213 @@ mod tests {
         assert_eq!(rep.display_name, None);
         assert_eq!(rep.short_version.as_deref(), Some("3.0.0"));
         assert_eq!(rep.url_schemes, vec!["mainapp"]);
+    }
+
+    fn build_single_entry_zip(name: &str, unix_mode: u32, payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let name_bytes = name.as_bytes();
+        let sz = payload.len() as u32;
+        buf.extend_from_slice(b"PK\x03\x04");
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&sz.to_le_bytes());
+        buf.extend_from_slice(&sz.to_le_bytes());
+        buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(name_bytes);
+        buf.extend_from_slice(payload);
+
+        let cd_offset = buf.len() as u32;
+        let mut cd = Vec::new();
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // Unix version made by
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&sz.to_le_bytes());
+        cd.extend_from_slice(&sz.to_le_bytes());
+        cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&(unix_mode << 16).to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(name_bytes);
+        let cd_size = cd.len() as u32;
+        buf.extend_from_slice(&cd);
+
+        buf.extend_from_slice(b"PK\x05\x06");
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_offset.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn validate_zip_entries_safe_blocks_traversal_absolute_nul_and_symlinks() {
+        let safe_zip = build_single_entry_zip("Payload/Demo.app/Info.plist", 0o100644, b"ok");
+        assert!(validate_zip_entries_safe(&safe_zip).is_ok());
+
+        for (bad_name, mode) in [
+            ("../../escape.txt", 0o100644),
+            ("Payload/Demo.app/../../escape.plist", 0o100644),
+            ("/etc/passwd", 0o100644),
+            ("\\windows\\system32\\evil.dll", 0o100644),
+            ("Payload/Demo.app/bad\0name", 0o100644),
+            ("Payload/Demo.app/link_to_etc", 0o120777),
+        ] {
+            let bad_zip = build_single_entry_zip(bad_name, mode, b"/etc/passwd");
+            assert!(
+                validate_zip_entries_safe(&bad_zip).is_err(),
+                "expected unsafe ZIP entry `{bad_name}` (mode {mode:o}) to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_zip_entries_safe_fails_closed_on_corrupt_truncated_mismatch_empty_and_zip64() {
+        let base_zip = build_single_entry_zip("Payload/Demo.app/Info.plist", 0o100644, b"ok");
+        let eocd_off = base_zip.len() - 22;
+        let cd_size =
+            u32::from_le_bytes(base_zip[eocd_off + 12..eocd_off + 16].try_into().unwrap());
+        let cd_off =
+            u32::from_le_bytes(base_zip[eocd_off + 16..eocd_off + 20].try_into().unwrap()) as usize;
+
+        // 1. Truncated CD entry (cd_size cut short mid-name)
+        let mut trunc_cd = base_zip.clone();
+        trunc_cd[eocd_off + 12..eocd_off + 16].copy_from_slice(&(cd_size - 5).to_le_bytes());
+        assert!(
+            matches!(
+                validate_zip_entries_safe(&trunc_cd),
+                Err(IosmuxError::Parse { .. })
+            ),
+            "truncated central directory entry must fail closed"
+        );
+
+        // 2. Corrupt CD entry signature
+        let mut bad_sig = base_zip.clone();
+        bad_sig[cd_off..cd_off + 4].copy_from_slice(b"XXXX");
+        assert!(
+            matches!(
+                validate_zip_entries_safe(&bad_sig),
+                Err(IosmuxError::Parse { .. })
+            ),
+            "corrupt CD signature must fail closed"
+        );
+
+        // 3. Trailing unparsed bytes inside CD bounds (inject 8 garbage bytes after entry)
+        let mut trailing_cd = Vec::new();
+        trailing_cd.extend_from_slice(&base_zip[..eocd_off]);
+        trailing_cd.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03]);
+        trailing_cd.extend_from_slice(&base_zip[eocd_off..]);
+        let new_eocd = trailing_cd.len() - 22;
+        trailing_cd[new_eocd + 12..new_eocd + 16].copy_from_slice(&(cd_size + 8).to_le_bytes());
+        assert!(
+            matches!(
+                validate_zip_entries_safe(&trailing_cd),
+                Err(IosmuxError::Parse { .. })
+            ),
+            "trailing unparsed bytes inside CD must fail closed"
+        );
+
+        // 4. Entry count mismatch against EOCD total_entries
+        let mut count_mismatch = base_zip.clone();
+        count_mismatch[eocd_off + 8..eocd_off + 10].copy_from_slice(&2u16.to_le_bytes());
+        count_mismatch[eocd_off + 10..eocd_off + 12].copy_from_slice(&2u16.to_le_bytes());
+        assert!(
+            matches!(
+                validate_zip_entries_safe(&count_mismatch),
+                Err(IosmuxError::Parse { .. })
+            ),
+            "EOCD total_entries mismatch must fail closed"
+        );
+
+        // 5. Empty archive (total_entries == 0)
+        let mut empty_zip = base_zip.clone();
+        empty_zip[eocd_off + 8..eocd_off + 10].copy_from_slice(&0u16.to_le_bytes());
+        empty_zip[eocd_off + 10..eocd_off + 12].copy_from_slice(&0u16.to_le_bytes());
+        empty_zip[eocd_off + 12..eocd_off + 16].copy_from_slice(&0u32.to_le_bytes());
+        assert!(
+            matches!(
+                validate_zip_entries_safe(&empty_zip),
+                Err(IosmuxError::Parse { .. })
+            ),
+            "empty archive must fail closed"
+        );
+
+        // 6. ZIP64 sentinels (0xFFFF total_entries and 0xFFFFFFFF cd_offset / entry sizes)
+        let mut zip64_eocd = base_zip.clone();
+        zip64_eocd[eocd_off + 10..eocd_off + 12].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(
+            matches!(
+                validate_zip_entries_safe(&zip64_eocd),
+                Err(IosmuxError::Parse { .. })
+            ),
+            "ZIP64 EOCD sentinel must fail closed"
+        );
+
+        let mut zip64_entry = base_zip.clone();
+        zip64_entry[cd_off + 20..cd_off + 24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(
+            matches!(
+                validate_zip_entries_safe(&zip64_entry),
+                Err(IosmuxError::Parse { .. })
+            ),
+            "ZIP64 entry sentinel must fail closed"
+        );
+    }
+
+    #[test]
+    fn validate_zip_file_safe_seeks_tail_and_validates_large_archive_without_full_read() {
+        // Payload larger than ZIP_EOCD_TAIL_MAX (65,557 bytes) to exercise tail seeking.
+        let large_payload = vec![0x5Au8; 90_000];
+        let safe_zip =
+            build_single_entry_zip("Payload/Demo.app/BigAsset.bin", 0o100644, &large_payload);
+        let bad_zip = build_single_entry_zip("../../escape.bin", 0o100644, &large_payload);
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-zip-file-safe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let safe_path = dir.join("safe.ipa");
+        let bad_path = dir.join("bad.ipa");
+        std::fs::write(&safe_path, &safe_zip).unwrap();
+        std::fs::write(&bad_path, &bad_zip).unwrap();
+
+        assert!(validate_zip_file_safe(&safe_path).is_ok());
+        assert!(matches!(
+            validate_zip_file_safe(&bad_path),
+            Err(IosmuxError::Parse { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_zip_entry_bytes_handles_overflowing_local_header_offsets_without_panic() {
+        let data = b"PK\x03\x04short";
+        let overflow_entry = ZipCentralEntry {
+            name: "a".into(),
+            method: 0,
+            compressed_size: 10,
+            uncompressed_size: 10,
+            external_attrs: 0,
+            local_header_offset: usize::MAX - 5,
+        };
+        assert!(extract_zip_entry_bytes(data, &overflow_entry, 64).is_none());
     }
 }

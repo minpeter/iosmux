@@ -85,7 +85,10 @@ pub use flow::{
     interpolate_vars, load_flow_file, load_recorded_session_jsonl, render_flow_toml,
     render_junit_xml, run_flow, sanitize_device_id_for_path,
 };
-pub use inspect::{AppCategoryBreakdown, AppFileEntry, AppInspectionReport, inspect_app_artifact};
+pub use inspect::{
+    AppCategoryBreakdown, AppFileEntry, AppInspectionReport, inspect_app_artifact,
+    validate_zip_entries_safe, validate_zip_file_safe,
+};
 pub use launch::{LaunchBenchReport, LaunchSample, measure_cold_launch};
 pub use lease::{DeviceLease, LeaseManager};
 pub use maestro::{export_maestro_yaml, import_maestro_yaml};
@@ -175,8 +178,9 @@ pub use trajectory::{
     TRAJECTORY_TRACE_ID_ENV, ToolUsageStats, TrajectoryArtifactRef, TrajectoryCollector,
     TrajectoryConfig, TrajectoryEnableSource, TrajectoryEnvironment, TrajectoryLockInfo,
     TrajectoryManifest, TrajectoryRecordInput, TrajectoryStatus, TrajectoryStep, TrajectorySummary,
-    UsageReport, aggregate_usage, default_usage_roots, is_strict_true, sanitize_json_value,
-    sha256_hex, usage_summary_json,
+    UsageReport, aggregate_usage, default_usage_roots, is_sensitive_key, is_strict_true,
+    sanitize_json_value, sanitize_json_value_with_secrets, scrub_text_secrets, sha256_hex,
+    usage_summary_json,
 };
 pub use types::{
     A11ySettings, AppArtifact, Appearance, AxNode, AxSnapshot, AxSource, BiometricAction,

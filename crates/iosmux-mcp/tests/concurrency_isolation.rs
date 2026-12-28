@@ -1316,8 +1316,8 @@ async fn streamable_http_end_to_end_isolation_security_and_lifecycle() {
     .await;
     assert_eq!(unknown_sid.status, 404);
 
-    // Initialize Session 1 (with valid localhost Origin) and Session 2
-    let init1 = send_raw_http(
+    // Cross-port localhost Origin is blocked with 403 to prevent cross-port loopback CSRF.
+    let cross_port_origin = send_raw_http(
         addr,
         "POST",
         "/mcp",
@@ -1325,6 +1325,18 @@ async fn streamable_http_end_to_end_isolation_security_and_lifecycle() {
             ("Authorization", &auth_header),
             ("Origin", "http://localhost:3000"),
         ],
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    )
+    .await;
+    assert_eq!(cross_port_origin.status, 403);
+
+    // Initialize Session 1 (with exact same-origin loopback Origin) and Session 2
+    let same_origin = format!("http://{addr}");
+    let init1 = send_raw_http(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Authorization", &auth_header), ("Origin", &same_origin)],
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
     )
     .await;

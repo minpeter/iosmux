@@ -260,7 +260,9 @@ fn jsonrpc_http_response(
             extra_headers,
             raw.as_bytes(),
         ),
-        JsonRpcResponse::Value(val) => json_http_response(status, reason, extra_headers, &val),
+        JsonRpcResponse::Value(val) | JsonRpcResponse::ValueWithToolsChanged(val) => {
+            json_http_response(status, reason, extra_headers, &val)
+        }
     }
 }
 
@@ -730,7 +732,7 @@ async fn handle_mcp_post(server: &McpServer, req: HttpRequest) -> Vec<u8> {
         .filter(|s| !s.is_empty());
 
     if method == "server/discover" {
-        let (ok, resp) = server.handle_discover_request(&payload);
+        let (ok, resp) = server.handle_discover_request(&payload, false);
         return if ok {
             json_http_response(200, "OK", &[], &resp)
         } else {

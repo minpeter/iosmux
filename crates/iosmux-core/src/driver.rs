@@ -612,16 +612,146 @@ pub trait IosDriver: Send + Sync {
 
     /// Inspect or handle an active iOS system alert / permission dialog
     /// (`action`: `"status"`, `"dismiss"`, `"accept"`, or `"tap"`).
+    ///
+    /// Default implementation inspects `snapshot_ax()` so every driver supports alert detection
+    /// and handling consistently without driver-specific boilerplate.
     async fn handle_alert(
         &self,
-        _action: &str,
-        _label: Option<&str>,
-        _confirm_risky: bool,
+        action: &str,
+        label: Option<&str>,
+        confirm_risky: bool,
     ) -> Result<Value> {
-        Err(IosmuxError::Unsupported {
-            driver: self.id().into(),
-            op: "handle_alert".into(),
+        let act = action.trim().to_ascii_lowercase();
+        if !matches!(act.as_str(), "status" | "accept" | "dismiss" | "tap") {
+            return Err(IosmuxError::Config(format!(
+                "invalid handle_alert action `{action}` (expected status, accept, dismiss, or tap)"
+            )));
+        }
+
+        let snap = self.snapshot_ax().await?;
+        let detected = detect_ax_alert(&snap);
+        let buttons_json: Vec<Value> = detected
+            .buttons
+            .iter()
+            .map(|b| {
+                serde_json::json!({
+                    "ref": b.ref_id,
+                    "label": b.label,
+                    "x": b.x,
+                    "y": b.y,
+                })
+            })
+            .collect();
+
+        if act == "status" {
+            return Ok(serde_json::json!({
+                "present": detected.present,
+                "title": detected.title,
+                "buttons": buttons_json,
+                "source": "ax_tree",
+            }));
+        }
+
+        if !detected.present || detected.buttons.is_empty() {
+            return Ok(serde_json::json!({
+                "present": detected.present,
+                "handled": false,
+                "action": act,
+                "title": detected.title,
+                "buttons": [],
+                "source": "ax_tree",
+            }));
+        }
+
+        let chosen = match act.as_str() {
+            "tap" => {
+                let wanted = label
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        IosmuxError::Config(
+                            "handle_alert action `tap` requires a non-empty `label`".into(),
+                        )
+                    })?;
+                let wanted_l = wanted.to_ascii_lowercase();
+                detected
+                    .buttons
+                    .iter()
+                    .find(|b| b.label.eq_ignore_ascii_case(wanted))
+                    .or_else(|| {
+                        detected
+                            .buttons
+                            .iter()
+                            .find(|b| b.label.to_ascii_lowercase().contains(&wanted_l))
+                    })
+                    .cloned()
+                    .ok_or_else(|| IosmuxError::CommandFailed {
+                        cmd: format!("{}:handle_alert(tap)", self.id()),
+                        stderr: format!(
+                            "alert button `{wanted}` not found (available: {})",
+                            detected
+                                .buttons
+                                .iter()
+                                .map(|b| b.label.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    })?
+            }
+            "accept" => pick_alert_button(&detected.buttons, true).ok_or_else(|| {
+                IosmuxError::CommandFailed {
+                    cmd: format!("{}:handle_alert(accept)", self.id()),
+                    stderr: "could not identify an accept button on the active alert".into(),
+                }
+            })?,
+            "dismiss" => pick_alert_button(&detected.buttons, false).ok_or_else(|| {
+                IosmuxError::CommandFailed {
+                    cmd: format!("{}:handle_alert(dismiss)", self.id()),
+                    stderr: "could not identify a dismiss button on the active alert".into(),
+                }
+            })?,
+            _ => unreachable!(),
+        };
+
+        let is_safe_dismiss =
+            act == "dismiss" || is_alert_label_in_set(&chosen.label, ALERT_DISMISS_LABELS);
+        let button_is_risky = contains_risky_alert_keyword(&chosen.label);
+        let context_is_risky = !is_safe_dismiss
+            && (detected
+                .title
+                .as_deref()
+                .is_some_and(contains_risky_alert_keyword)
+                || detected
+                    .body
+                    .as_deref()
+                    .is_some_and(contains_risky_alert_keyword));
+        if !confirm_risky && (button_is_risky || context_is_risky) {
+            return Err(IosmuxError::Config(format!(
+                "refusing to tap potentially destructive/purchase alert button \"{}\" without confirm_risky=true",
+                chosen.label
+            )));
+        }
+
+        self.tap_target(&TapTarget::Point {
+            x: chosen.x,
+            y: chosen.y,
         })
+        .await?;
+
+        Ok(serde_json::json!({
+            "present": true,
+            "handled": true,
+            "action": act,
+            "title": detected.title,
+            "tapped": {
+                "ref": chosen.ref_id,
+                "label": chosen.label,
+                "x": chosen.x,
+                "y": chosen.y,
+            },
+            "buttons": buttons_json,
+            "source": "ax_tree",
+        }))
     }
 
     /// Invoke a native iOS accessibility action directly on a target UI element
@@ -632,6 +762,339 @@ pub trait IosDriver: Send + Sync {
             op: "ax_action".into(),
         })
     }
+}
+
+#[derive(Debug, Clone)]
+struct AlertButtonCandidate {
+    ref_id: String,
+    label: String,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Debug, Clone)]
+struct DetectedAxAlert {
+    present: bool,
+    title: Option<String>,
+    body: Option<String>,
+    buttons: Vec<AlertButtonCandidate>,
+}
+
+const ALERT_ACCEPT_LABELS: &[&str] = &[
+    "allow while using app",
+    "allow while using",
+    "allow once",
+    "allow full access",
+    "allow paste",
+    "always allow",
+    "allow tracking",
+    "allow",
+    "ok",
+    "continue",
+    "confirm",
+    "trust",
+    "agree",
+    "accept",
+    "yes",
+    "open",
+    "enable",
+    "done",
+    "허용",
+    "앱을 사용하는 동안 허용",
+    "한 번 허용",
+    "붙여넣기 허용",
+    "확인",
+    "계속",
+];
+
+const ALERT_DISMISS_LABELS: &[&str] = &[
+    "don't allow paste",
+    "dont allow paste",
+    "don’t allow paste",
+    "don't allow",
+    "dont allow",
+    "don’t allow",
+    "ask app not to track",
+    "not now",
+    "maybe later",
+    "cancel",
+    "dismiss",
+    "close",
+    "decline",
+    "deny",
+    "no",
+    "later",
+    "skip",
+    "stay",
+    "keep",
+    "허용 안 함",
+    "붙여넣기 허용 안 함",
+    "취소",
+    "닫기",
+    "나중에",
+];
+
+const RISKY_ALERT_ASCII_KEYWORDS: &[&str] = &[
+    "erase",
+    "delete",
+    "reset",
+    "remove",
+    "wipe",
+    "format",
+    "uninstall",
+    "purchase",
+    "buy",
+    "pay",
+    "subscribe",
+    "checkout",
+    "sign out",
+    "log out",
+];
+
+const RISKY_ALERT_CJK_KEYWORDS: &[&str] = &[
+    "삭제",
+    "초기화",
+    "결제",
+    "구독",
+    "구매",
+    "탈퇴",
+    "제거",
+    "로그아웃",
+];
+
+fn normalize_alert_text(raw: &str) -> String {
+    raw.trim().replace('’', "'").to_ascii_lowercase()
+}
+
+/// Match `phrase` against `haystack` on word/whitespace boundaries (for ASCII) or exact/token
+/// boundaries, preventing substring collisions such as `"notifications"` matching `"no"`.
+fn contains_whole_phrase(haystack: &str, phrase: &str) -> bool {
+    let h = normalize_alert_text(haystack);
+    let p = normalize_alert_text(phrase);
+    if h == p {
+        return true;
+    }
+    if p.is_empty() {
+        return false;
+    }
+    // Non-ASCII phrases (e.g. Korean) match exact or space-delimited runs.
+    if !p.is_ascii() {
+        return h == p || h.split_whitespace().any(|w| w == p);
+    }
+    let hb = h.as_bytes();
+    let pb = p.as_bytes();
+    if pb.len() > hb.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'\'';
+    let mut i = 0;
+    while i + pb.len() <= hb.len() {
+        if &hb[i..i + pb.len()] == pb {
+            let left_ok = i == 0 || !is_word(hb[i - 1]);
+            let right_ok = i + pb.len() == hb.len() || !is_word(hb[i + pb.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_risky_alert_keyword(text: &str) -> bool {
+    let norm = normalize_alert_text(text);
+    if RISKY_ALERT_CJK_KEYWORDS.iter().any(|kw| norm.contains(kw)) {
+        return true;
+    }
+    RISKY_ALERT_ASCII_KEYWORDS
+        .iter()
+        .any(|kw| contains_whole_phrase(&norm, kw))
+}
+
+fn is_alert_label_in_set(label: &str, set: &[&str]) -> bool {
+    let norm = normalize_alert_text(label);
+    set.iter().any(|wanted| {
+        let w = normalize_alert_text(wanted);
+        norm == w || contains_whole_phrase(&norm, &w)
+    })
+}
+
+fn alert_container_priority(role: &str) -> Option<u8> {
+    match crate::types::normalize_ax_role(role).as_str() {
+        "alert" | "dialog" => Some(0),
+        "sheet" => Some(1),
+        "popover" => Some(2),
+        _ => None,
+    }
+}
+
+fn is_alert_button_node(node: &crate::types::AxNode) -> bool {
+    if !node.clickable || node.label.trim().is_empty() {
+        return false;
+    }
+    let r = crate::types::normalize_ax_role(&node.role);
+    r == "button" || r.ends_with("button")
+}
+
+fn is_permission_specific_label(label: &str) -> bool {
+    let norm = normalize_alert_text(label);
+    [
+        "allow while using",
+        "allow once",
+        "allow full access",
+        "allow paste",
+        "don't allow",
+        "dont allow",
+        "always allow",
+        "allow tracking",
+        "ask app not to track",
+        "allow",
+        "허용",
+        "허용 안 함",
+        "앱을 사용하는 동안 허용",
+        "한 번 허용",
+        "붙여넣기 허용",
+    ]
+    .iter()
+    .any(|kw| contains_whole_phrase(&norm, kw) || (!kw.is_ascii() && norm.contains(kw)))
+}
+
+fn detect_ax_alert(snap: &AxSnapshot) -> DetectedAxAlert {
+    // Prefer `alert`/`dialog` over `sheet` over `popover` so an alert presented atop a sheet wins.
+    let container = snap
+        .nodes
+        .iter()
+        .filter_map(|n| alert_container_priority(&n.role).map(|prio| (prio, n)))
+        .min_by_key(|(prio, _)| *prio)
+        .map(|(_, n)| n);
+
+    if let Some(alert_node) = container {
+        let mut buttons = Vec::new();
+        let mut static_texts = Vec::new();
+        let has_bounds = alert_node.frame.w > 1.0 && alert_node.frame.h > 1.0;
+        let pad = 8.0;
+        let node_inside = |n: &crate::types::AxNode| -> bool {
+            if !has_bounds {
+                return true;
+            }
+            let (cx, cy) = n.tap_point();
+            cx >= alert_node.frame.x - pad
+                && cx <= alert_node.frame.x + alert_node.frame.w + pad
+                && cy >= alert_node.frame.y - pad
+                && cy <= alert_node.frame.y + alert_node.frame.h + pad
+        };
+        for (i, n) in snap.nodes.iter().enumerate() {
+            if is_alert_button_node(n) {
+                if !node_inside(n) {
+                    continue;
+                }
+                let (x, y) = n.tap_point();
+                buttons.push(AlertButtonCandidate {
+                    ref_id: n.display_ref(i),
+                    label: n.label.trim().to_string(),
+                    x,
+                    y,
+                });
+            } else if !n.clickable
+                && !n.label.trim().is_empty()
+                && !std::ptr::eq(n, alert_node)
+                && node_inside(n)
+            {
+                static_texts.push(n.label.trim().to_string());
+            }
+        }
+        let title = if !alert_node.label.trim().is_empty() {
+            Some(alert_node.label.trim().to_string())
+        } else {
+            static_texts.first().cloned()
+        };
+        let body = if !static_texts.is_empty() {
+            Some(static_texts.join(" "))
+        } else {
+            None
+        };
+        return DetectedAxAlert {
+            present: true,
+            title,
+            body,
+            buttons,
+        };
+    }
+
+    // Flat AX fallback (when a backend omits the enclosing AXAlert container): require EITHER a
+    // permission-specific system label OR SpringBoard as the frontmost app with >=2 known alert
+    // buttons so ordinary app editors (e.g. Cancel + Done) are never mistaken for system alerts.
+    let mut known_alert_buttons = Vec::new();
+    for (i, n) in snap.nodes.iter().enumerate() {
+        if !is_alert_button_node(n) {
+            continue;
+        }
+        if is_alert_label_in_set(&n.label, ALERT_ACCEPT_LABELS)
+            || is_alert_label_in_set(&n.label, ALERT_DISMISS_LABELS)
+        {
+            let (x, y) = n.tap_point();
+            known_alert_buttons.push(AlertButtonCandidate {
+                ref_id: n.display_ref(i),
+                label: n.label.trim().to_string(),
+                x,
+                y,
+            });
+        }
+    }
+
+    let has_permission_label = known_alert_buttons
+        .iter()
+        .any(|b| is_permission_specific_label(&b.label));
+    let is_springboard = snap
+        .front_bundle_id
+        .as_deref()
+        .is_some_and(|b| b.eq_ignore_ascii_case("com.apple.springboard"));
+    if has_permission_label || (is_springboard && known_alert_buttons.len() >= 2) {
+        return DetectedAxAlert {
+            present: true,
+            title: None,
+            body: None,
+            buttons: known_alert_buttons,
+        };
+    }
+
+    DetectedAxAlert {
+        present: false,
+        title: None,
+        body: None,
+        buttons: Vec::new(),
+    }
+}
+
+fn pick_alert_button(
+    buttons: &[AlertButtonCandidate],
+    accept: bool,
+) -> Option<AlertButtonCandidate> {
+    let (primary, opposite) = if accept {
+        (ALERT_ACCEPT_LABELS, ALERT_DISMISS_LABELS)
+    } else {
+        (ALERT_DISMISS_LABELS, ALERT_ACCEPT_LABELS)
+    };
+    let matches_opposite = |label: &str| is_alert_label_in_set(label, opposite);
+
+    // Pass 1: exact normalized match against priority list (skipping opposite polarity labels).
+    for wanted in primary {
+        let w = normalize_alert_text(wanted);
+        if let Some(found) = buttons.iter().find(|b| normalize_alert_text(&b.label) == w) {
+            return Some(found.clone());
+        }
+    }
+    // Pass 2: whole-word/phrase match excluding opposite polarity labels so e.g.
+    // "Don't Allow Paste" is never picked for accept and "Enable Notifications" never matches "no".
+    for wanted in primary {
+        if let Some(found) = buttons
+            .iter()
+            .find(|b| !matches_opposite(&b.label) && contains_whole_phrase(&b.label, wanted))
+        {
+            return Some(found.clone());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -934,5 +1397,437 @@ mod tests {
             }
             other => panic!("expected point drag, got {other:?}"),
         }
+    }
+
+    struct AlertMockDriver {
+        snap: AxSnapshot,
+        taps: Mutex<Vec<(f32, f32)>>,
+    }
+
+    #[async_trait]
+    impl IosDriver for AlertMockDriver {
+        fn id(&self) -> &str {
+            "alert-mock"
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::IphoneSim
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+        async fn health_check(&self) -> Result<HealthReport> {
+            Ok(HealthReport::unavailable(
+                "alert-mock",
+                DeviceKind::IphoneSim,
+                "ok",
+            ))
+        }
+        async fn prepare(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn install(&self, _: &AppArtifact) -> Result<String> {
+            Ok("com.test".into())
+        }
+        async fn open(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn terminate(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn snapshot_ax(&self) -> Result<AxSnapshot> {
+            Ok(self.snap.clone())
+        }
+        async fn screenshot(&self, out_path: &Path) -> Result<FrameMeta> {
+            Ok(FrameMeta {
+                path: out_path.to_path_buf(),
+                width: 1,
+                height: 1,
+                bytes: 0,
+                captured_at: chrono::Utc::now(),
+            })
+        }
+        async fn tap(&self, x: f32, y: f32) -> Result<()> {
+            self.taps.lock().unwrap().push((x, y));
+            Ok(())
+        }
+        async fn scroll(&self, _: ScrollDir, _: f32) -> Result<()> {
+            Ok(())
+        }
+        async fn set_appearance(&self, _: Appearance) -> Result<()> {
+            Ok(())
+        }
+        async fn park(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn default_handle_alert_detects_handles_and_guards_risky_buttons() {
+        let perm_snap = AxSnapshot {
+            source: AxSource::Axe,
+            point_width: 393.0,
+            point_height: 852.0,
+            front_bundle_id: Some("com.apple.springboard".into()),
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![
+                AxNode {
+                    id: "alert".into(),
+                    role: "AXAlert".into(),
+                    label: "Allow \"Demo\" to use your location?".into(),
+                    clickable: false,
+                    frame: RectF32 {
+                        x: 60.0,
+                        y: 300.0,
+                        w: 273.0,
+                        h: 220.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "btn_allow".into(),
+                    ref_id: Some("@e1".into()),
+                    role: "AXButton".into(),
+                    label: "Allow While Using App".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 70.0,
+                        y: 380.0,
+                        w: 253.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "btn_deny".into(),
+                    ref_id: Some("@e2".into()),
+                    role: "AXButton".into(),
+                    label: "Don't Allow".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 70.0,
+                        y: 440.0,
+                        w: 253.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                },
+            ],
+        }
+        .finalize();
+
+        let drv = AlertMockDriver {
+            snap: perm_snap,
+            taps: Mutex::new(vec![]),
+        };
+
+        let status = drv.handle_alert("status", None, false).await.unwrap();
+        assert_eq!(status["present"], true);
+        assert_eq!(status["buttons"].as_array().unwrap().len(), 2);
+
+        let accepted = drv.handle_alert("accept", None, false).await.unwrap();
+        assert_eq!(accepted["handled"], true);
+        assert_eq!(accepted["tapped"]["label"], "Allow While Using App");
+
+        let dismissed = drv.handle_alert("dismiss", None, false).await.unwrap();
+        assert_eq!(dismissed["handled"], true);
+        assert_eq!(dismissed["tapped"]["label"], "Don't Allow");
+
+        assert_eq!(drv.taps.lock().unwrap().len(), 2);
+
+        // Risky destructive alert button requires confirm_risky=true.
+        let risky_snap = AxSnapshot {
+            source: AxSource::Axe,
+            point_width: 393.0,
+            point_height: 852.0,
+            front_bundle_id: None,
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![
+                AxNode {
+                    id: "alert".into(),
+                    role: "AXAlert".into(),
+                    label: "Delete Account?".into(),
+                    clickable: false,
+                    frame: RectF32 {
+                        x: 60.0,
+                        y: 300.0,
+                        w: 273.0,
+                        h: 180.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "btn_cancel".into(),
+                    role: "AXButton".into(),
+                    label: "Cancel".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 70.0,
+                        y: 420.0,
+                        w: 120.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "btn_delete".into(),
+                    role: "AXButton".into(),
+                    label: "Delete".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 200.0,
+                        y: 420.0,
+                        w: 120.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                },
+            ],
+        }
+        .finalize();
+        let risky_drv = AlertMockDriver {
+            snap: risky_snap,
+            taps: Mutex::new(vec![]),
+        };
+        assert!(
+            risky_drv
+                .handle_alert("tap", Some("Delete"), false)
+                .await
+                .is_err()
+        );
+        assert!(risky_drv.taps.lock().unwrap().is_empty());
+
+        let confirmed = risky_drv
+            .handle_alert("tap", Some("Delete"), true)
+            .await
+            .unwrap();
+        assert_eq!(confirmed["handled"], true);
+        assert_eq!(confirmed["tapped"]["label"], "Delete");
+        assert_eq!(risky_drv.taps.lock().unwrap().len(), 1);
+
+        // Regression H1: whole-word + polarity exclusion prevents opposite-button taps.
+        let paste_btns = vec![
+            AlertButtonCandidate {
+                ref_id: "@e1".into(),
+                label: "Don't Allow Paste".into(),
+                x: 100.0,
+                y: 400.0,
+            },
+            AlertButtonCandidate {
+                ref_id: "@e2".into(),
+                label: "Allow Paste".into(),
+                x: 250.0,
+                y: 400.0,
+            },
+        ];
+        assert_eq!(
+            pick_alert_button(&paste_btns, true).unwrap().label,
+            "Allow Paste"
+        );
+        assert_eq!(
+            pick_alert_button(&paste_btns, false).unwrap().label,
+            "Don't Allow Paste"
+        );
+
+        let notif_btns = vec![
+            AlertButtonCandidate {
+                ref_id: "@e1".into(),
+                label: "Enable Notifications".into(),
+                x: 100.0,
+                y: 400.0,
+            },
+            AlertButtonCandidate {
+                ref_id: "@e2".into(),
+                label: "Maybe Later".into(),
+                x: 250.0,
+                y: 400.0,
+            },
+        ];
+        assert_eq!(
+            pick_alert_button(&notif_btns, false).unwrap().label,
+            "Maybe Later"
+        );
+        assert_eq!(
+            pick_alert_button(&notif_btns, true).unwrap().label,
+            "Enable Notifications"
+        );
+
+        let signout_btns = vec![
+            AlertButtonCandidate {
+                ref_id: "@e1".into(),
+                label: "Sign Out".into(),
+                x: 100.0,
+                y: 400.0,
+            },
+            AlertButtonCandidate {
+                ref_id: "@e2".into(),
+                label: "Stay".into(),
+                x: 250.0,
+                y: 400.0,
+            },
+        ];
+        assert_eq!(
+            pick_alert_button(&signout_btns, false).unwrap().label,
+            "Stay"
+        );
+        assert!(
+            pick_alert_button(&signout_btns, true).is_none(),
+            "unknown accept button must return None instead of blindly tapping first/last"
+        );
+
+        // Regression H2: risky alert title blocks generic "Confirm" button, and Korean substring "삭제하기" is caught.
+        let title_risky_snap = AxSnapshot {
+            source: AxSource::Axe,
+            point_width: 393.0,
+            point_height: 852.0,
+            front_bundle_id: None,
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![
+                AxNode {
+                    id: "alert".into(),
+                    role: "AXAlert".into(),
+                    label: "Delete Account?".into(),
+                    clickable: false,
+                    frame: RectF32 {
+                        x: 60.0,
+                        y: 300.0,
+                        w: 273.0,
+                        h: 180.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "btn_cancel".into(),
+                    role: "AXButton".into(),
+                    label: "Cancel".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 70.0,
+                        y: 420.0,
+                        w: 120.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "btn_confirm".into(),
+                    role: "AXButton".into(),
+                    label: "Confirm".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 200.0,
+                        y: 420.0,
+                        w: 120.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                },
+            ],
+        }
+        .finalize();
+        let title_risky_drv = AlertMockDriver {
+            snap: title_risky_snap,
+            taps: Mutex::new(vec![]),
+        };
+        assert!(
+            title_risky_drv
+                .handle_alert("accept", None, false)
+                .await
+                .is_err(),
+            "Confirm on a Delete Account alert must require confirm_risky=true"
+        );
+        assert!(
+            title_risky_drv
+                .handle_alert("dismiss", None, false)
+                .await
+                .is_ok(),
+            "Cancel on a Delete Account alert must remain safe without confirm_risky"
+        );
+        assert!(contains_risky_alert_keyword("삭제하기"));
+        assert!(contains_risky_alert_keyword("계정 탈퇴"));
+
+        // Regression H3: ordinary editor screen with Cancel + Done must NOT be classified as a system alert.
+        let editor_snap = AxSnapshot {
+            source: AxSource::Axe,
+            point_width: 393.0,
+            point_height: 852.0,
+            front_bundle_id: Some("com.example.Notes".into()),
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![
+                AxNode {
+                    id: "nav_cancel".into(),
+                    role: "AXButton".into(),
+                    label: "Cancel".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 16.0,
+                        y: 60.0,
+                        w: 70.0,
+                        h: 36.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "nav_done".into(),
+                    role: "AXButton".into(),
+                    label: "Done".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 310.0,
+                        y: 60.0,
+                        w: 67.0,
+                        h: 36.0,
+                    },
+                    ..Default::default()
+                },
+            ],
+        }
+        .finalize();
+        let editor_drv = AlertMockDriver {
+            snap: editor_snap,
+            taps: Mutex::new(vec![]),
+        };
+        let editor_status = editor_drv
+            .handle_alert("status", None, false)
+            .await
+            .unwrap();
+        assert_eq!(editor_status["present"], false);
+
+        // Regression L6: empty-button AXAlert still reports present=true, handled=false.
+        let empty_alert_snap = AxSnapshot {
+            source: AxSource::Axe,
+            point_width: 393.0,
+            point_height: 852.0,
+            front_bundle_id: None,
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![AxNode {
+                id: "alert".into(),
+                role: "AXAlert".into(),
+                label: "Updating...".into(),
+                clickable: false,
+                frame: RectF32 {
+                    x: 60.0,
+                    y: 300.0,
+                    w: 273.0,
+                    h: 120.0,
+                },
+                ..Default::default()
+            }],
+        }
+        .finalize();
+        let empty_drv = AlertMockDriver {
+            snap: empty_alert_snap,
+            taps: Mutex::new(vec![]),
+        };
+        let empty_act = empty_drv
+            .handle_alert("dismiss", None, false)
+            .await
+            .unwrap();
+        assert_eq!(empty_act["present"], true);
+        assert_eq!(empty_act["handled"], false);
     }
 }

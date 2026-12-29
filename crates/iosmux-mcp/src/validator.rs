@@ -632,14 +632,85 @@ fn validate_node(
 }
 
 /// Convert a raw handler error string into a structured, actionable `ToolError`.
+fn is_timeout_error_message(lower: &str) -> bool {
+    [
+        "timed out",
+        "deadline elapsed",
+        "deadline exceeded",
+        "operation timeout",
+        "request timeout",
+        "read timeout",
+        "write timeout",
+        "connect timeout",
+        "ssh timeout",
+        "command timeout",
+        "timeout after",
+        "timeout waiting",
+        "timeout expired",
+        "timeout:",
+        "error: timeout",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+        || lower == "timeout"
+}
+
 pub fn classify_runtime_error(tool_name: &str, raw: &str) -> ToolError {
+    classify_runtime_error_with_mutation(tool_name, false, raw)
+}
+
+/// Convert a raw handler error string into a structured `ToolError`, distinguishing
+/// read-only calls from mutating device operations where a mid-flight timeout or transport
+/// drop means input may have already been applied on the device.
+pub fn classify_runtime_error_with_mutation(
+    tool_name: &str,
+    is_mutating_device: bool,
+    raw: &str,
+) -> ToolError {
     let trimmed = raw.trim();
 
-    // Preserve structured JSON failure payloads (e.g. iosmux_assert / iosmux_batch / iosmux_flow)
-    // inside `details` while wrapping in the uniform actionable error envelope.
+    // Preserve structured JSON failure payloads (e.g. iosmux_assert / iosmux_batch /
+    // iosmux_flow / iosmux_wait_for diagnostics) inside `details`.
     if trimmed.starts_with('{')
         && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
     {
+        if parsed.get("timed_out") == Some(&Value::Bool(true)) {
+            let msg = parsed
+                .get("message")
+                .and_then(Value::as_str)
+                .map(sanitize_error_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("`{tool_name}` timed out"));
+            if is_mutating_device {
+                let mut details = parsed;
+                if let Some(obj) = details.as_object_mut() {
+                    obj.insert("input_may_have_applied".into(), Value::Bool(true));
+                }
+                return ToolError {
+                    code: ErrorCode::UpstreamTimeout,
+                    message: msg,
+                    retryable: false,
+                    retry_hint: "The mutation may have already been applied on the device. Call `iosmux_observe` to verify screen state before retrying.".into(),
+                    details: Some(details),
+                };
+            }
+            let hint = parsed
+                .get("hint")
+                .and_then(Value::as_str)
+                .map(sanitize_error_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    "Inspect `details.visible_sample` or call `iosmux_observe` before retrying."
+                        .into()
+                });
+            return ToolError {
+                code: ErrorCode::UpstreamTimeout,
+                message: msg,
+                retryable: true,
+                retry_hint: hint,
+                details: Some(parsed),
+            };
+        }
         if parsed.get("passed") == Some(&Value::Bool(false)) {
             let summary = parsed
                 .get("failures")
@@ -661,12 +732,26 @@ pub fn classify_runtime_error(tool_name: &str, raw: &str) -> ToolError {
             };
         }
         if parsed.get("ok") == Some(&Value::Bool(false)) {
+            let mut details = parsed;
+            if is_mutating_device {
+                let any_step_ran = details
+                    .get("steps")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty())
+                    || details
+                        .get("completed_steps")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n > 0);
+                if any_step_ran && let Some(obj) = details.as_object_mut() {
+                    obj.insert("input_may_have_applied".into(), Value::Bool(true));
+                }
+            }
             return ToolError {
                 code: ErrorCode::ExecutionError,
                 message: format!("`{tool_name}` failed during execution"),
                 retryable: false,
                 retry_hint: "Inspect `details.steps` for the failing step and adjust arguments or screen state.".into(),
-                details: Some(parsed),
+                details: Some(details),
             };
         }
     }
@@ -674,9 +759,19 @@ pub fn classify_runtime_error(tool_name: &str, raw: &str) -> ToolError {
     let clean = sanitize_error_text(trimmed);
     let lower = clean.to_ascii_lowercase();
 
-    // Check timeout BEFORE scanning for validation/not-found keywords so waiting for
-    // user-supplied text like "Invalid password" or "Not found" still classifies as timeout.
-    if lower.contains("timed out") || lower.contains("timeout") {
+    // Check explicit timeout phrases BEFORE scanning for validation/not-found keywords so waiting
+    // for user-supplied text like "Invalid password" or "Not found" still classifies as timeout,
+    // without false-matching UI labels containing the word "Timeout" (e.g. `"Timeout settings" not found`).
+    if is_timeout_error_message(&lower) {
+        if is_mutating_device {
+            return ToolError {
+                code: ErrorCode::UpstreamTimeout,
+                message: clean,
+                retryable: false,
+                retry_hint: "The mutation timed out in flight and may have already been applied on the device. Call `iosmux_observe` to verify screen state before retrying.".into(),
+                details: Some(json!({ "input_may_have_applied": true })),
+            };
+        }
         return ToolError {
             code: ErrorCode::UpstreamTimeout,
             message: clean,
@@ -767,7 +862,21 @@ pub fn classify_runtime_error(tool_name: &str, raw: &str) -> ToolError {
         || lower.contains("failed to spawn")
         || lower.contains("not installed")
         || lower.contains("broken pipe")
+        || lower.contains("connection reset")
+        || lower.contains("unexpected eof")
     {
+        let mid_flight_drop = lower.contains("broken pipe")
+            || lower.contains("connection reset")
+            || lower.contains("unexpected eof");
+        if is_mutating_device && mid_flight_drop {
+            return ToolError {
+                code: ErrorCode::UpstreamUnavailable,
+                message: clean,
+                retryable: false,
+                retry_hint: "Transport dropped mid-mutation; input may have been applied. Run `iosmux_observe` (and `iosmux_recover` if needed) before retrying.".into(),
+                details: Some(json!({ "input_may_have_applied": true })),
+            };
+        }
         return ToolError {
             code: ErrorCode::UpstreamUnavailable,
             message: clean,

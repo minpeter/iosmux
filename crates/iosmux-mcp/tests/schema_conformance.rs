@@ -589,3 +589,348 @@ fn validator_layer4_ref_and_runtime_keywords() {
         .is_err()
     );
 }
+
+#[test]
+fn all_tool_name_references_in_descriptions_exist_in_catalog() {
+    let tools = all_tool_definitions();
+    let known: BTreeSet<String> = tools
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(ToOwned::to_owned))
+        .collect();
+
+    fn collect_strings(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_strings(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for (k, val) in map {
+                    if matches!(
+                        k.as_str(),
+                        "description"
+                            | "title"
+                            | "properties"
+                            | "items"
+                            | "anyOf"
+                            | "oneOf"
+                            | "allOf"
+                            | "inputSchema"
+                    ) {
+                        collect_strings(val, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for tool in &tools {
+        let tool_name = tool["name"].as_str().unwrap();
+        let mut texts = Vec::new();
+        collect_strings(tool, &mut texts);
+        for txt in texts {
+            let bytes = txt.as_bytes();
+            let mut i = 0;
+            while i + 7 <= bytes.len() {
+                if &bytes[i..i + 7] == b"iosmux_" {
+                    let prev_ok =
+                        i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    let mut end = i + 7;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    let token = &txt[i..end];
+                    // Ignore placeholder wildcards like `iosmux_*` (which stops right after `iosmux_`).
+                    if prev_ok && token.len() > 7 {
+                        assert!(
+                            known.contains(token),
+                            "tool `{tool_name}` references unknown tool `{token}` in description: {txt}"
+                        );
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn uncertain_mutation_errors_are_non_retryable_with_input_may_have_applied() {
+    use iosmux_mcp::validator::classify_runtime_error_with_mutation;
+
+    let tap_timeout = classify_runtime_error_with_mutation(
+        "iosmux_tap",
+        true,
+        "driver timed out waiting for HID ack after 10s",
+    );
+    assert_eq!(tap_timeout.code, ErrorCode::UpstreamTimeout);
+    assert!(
+        !tap_timeout.retryable,
+        "mid-flight timeout on mutating device tool must NOT be auto-retried"
+    );
+    assert_eq!(
+        tap_timeout
+            .details
+            .as_ref()
+            .and_then(|d| d.get("input_may_have_applied"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let tap_pipe = classify_runtime_error_with_mutation(
+        "iosmux_type",
+        true,
+        "remote ssh channel closed: broken pipe",
+    );
+    assert_eq!(tap_pipe.code, ErrorCode::UpstreamUnavailable);
+    assert!(!tap_pipe.retryable);
+    assert_eq!(
+        tap_pipe
+            .details
+            .as_ref()
+            .and_then(|d| d.get("input_may_have_applied"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // Read-only timeout stays retryable and preserves structured WaitDiagnostics details.
+    let wait_diag = json!({
+        "timed_out": true,
+        "message": "wait_for timed out after 5s",
+        "polls": 10,
+        "blind_reads": 0,
+        "visible_sample": ["Settings", "General"],
+        "hint": "Inspect visible_sample"
+    })
+    .to_string();
+    let wf_err = classify_runtime_error_with_mutation("iosmux_wait_for", false, &wait_diag);
+    assert_eq!(wf_err.code, ErrorCode::UpstreamTimeout);
+    assert!(wf_err.retryable);
+    assert_eq!(
+        wf_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("polls"))
+            .and_then(Value::as_u64),
+        Some(10)
+    );
+
+    // UI label containing "Timeout" must NOT misclassify a not-found error as UPSTREAM_TIMEOUT.
+    let label_nf = classify_runtime_error_with_mutation(
+        "iosmux_tap",
+        true,
+        "target \"Timeout settings\" not found in AX tree",
+    );
+    assert_eq!(label_nf.code, ErrorCode::NotFound);
+    assert!(
+        label_nf
+            .details
+            .as_ref()
+            .and_then(|d| d.get("input_may_have_applied"))
+            .is_none()
+    );
+
+    // Partial batch/flow failure (`ok: false` with executed steps) flags `input_may_have_applied`.
+    let partial_batch = json!({
+        "ok": false,
+        "steps": [{ "op": "tap", "ok": true }, { "op": "assert", "ok": false }]
+    })
+    .to_string();
+    let batch_err = classify_runtime_error_with_mutation("iosmux_batch", true, &partial_batch);
+    assert_eq!(batch_err.code, ErrorCode::ExecutionError);
+    assert!(!batch_err.retryable);
+    assert_eq!(
+        batch_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("input_may_have_applied"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn dynamic_tool_groups_expand_agent_profile_and_enforce_static_allowlist() {
+    // 1. Agent profile starts with 15 tools (hiding `iosmux_audit`) and can dynamically add `qa`.
+    let agent_srv = make_server(McpProfile::Agent);
+    let list_before = agent_srv
+        .handle_message(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+        .await
+        .unwrap();
+    let names_before: BTreeSet<String> = list_before["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names_before.len(), 15);
+    assert!(!names_before.contains("iosmux_audit"));
+
+    // Initialize advertises `tools.listChanged: true` on stdio, and `{}` on HTTP.
+    let init = agent_srv
+        .handle_message(json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}))
+        .await
+        .unwrap();
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
+
+    let init_http = agent_srv
+        .handle_jsonrpc_for_session(
+            "http-test-sess",
+            json!({"jsonrpc":"2.0","id":22,"method":"initialize","params":{}}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        init_http["result"]["capabilities"]["tools"]
+            .get("listChanged")
+            .is_none(),
+        "HTTP initialize must not advertise listChanged without an HTTP notification stream"
+    );
+
+    // Dynamically enable `qa` group in session
+    let add_qa = agent_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_session",
+                "arguments": {
+                    "action": "tool_groups",
+                    "tool_groups_mode": "add",
+                    "tool_groups": ["qa"]
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(add_qa["result"]["isError"], false);
+    let add_body: Value =
+        serde_json::from_str(add_qa["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(add_body["tools_list_changed"], true);
+
+    let list_after = agent_srv
+        .handle_message(json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}))
+        .await
+        .unwrap();
+    let names_after: BTreeSet<String> = list_after["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(names_after.contains("iosmux_audit"));
+    assert!(names_after.contains("iosmux_session"));
+    assert!(names_after.len() > 15);
+
+    // Calling `iosmux_audit` is no longer blocked by AUTH_SCOPE_DENIED (fails cleanly on missing device)
+    let call_audit = agent_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_audit",
+                "arguments": { "device_id": "nonexistent" }
+            }
+        }))
+        .await
+        .unwrap();
+    let audit_body: Value =
+        serde_json::from_str(call_audit["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_ne!(audit_body["error"]["code"], "AUTH_SCOPE_DENIED");
+
+    // Reset restores the baseline 15-tool Agent profile
+    let reset = agent_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_session",
+                "arguments": {
+                    "action": "tool_groups",
+                    "tool_groups_mode": "reset"
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(reset["result"]["isError"], false);
+    let list_reset = agent_srv
+        .handle_message(json!({"jsonrpc":"2.0","id":7,"method":"tools/list"}))
+        .await
+        .unwrap();
+    assert_eq!(list_reset["result"]["tools"].as_array().unwrap().len(), 15);
+
+    // 2. Static `--tool-groups session` allowlist CANNOT be escalated dynamically to `system`/`all`.
+    let restricted = make_server(McpProfile::Full).with_tool_groups(vec!["session".into()]);
+    let escalate = restricted
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_session",
+                "arguments": {
+                    "action": "tool_groups",
+                    "tool_groups_mode": "add",
+                    "tool_groups": ["system"]
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(escalate["result"]["isError"], true);
+
+    // 3. Removing `"all"` clears dynamic groups cleanly (keeping only `iosmux_session` anti-lockout).
+    let full_srv = make_server(McpProfile::Full);
+    let rm_all = full_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_session",
+                "arguments": {
+                    "action": "tool_groups",
+                    "tool_groups_mode": "remove",
+                    "tool_groups": ["all"]
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(rm_all["result"]["isError"], false);
+    let rm_body: Value =
+        serde_json::from_str(rm_all["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rm_body["tools_list_changed"], true);
+    assert_eq!(rm_body["enabled_tool_count"], 1);
+    assert_eq!(rm_body["enabled_tools"], json!(["iosmux_session"]));
+
+    // 4. Removing a concrete group from composite `agent` preset returns an explicit error instead of no-op.
+    let rm_from_agent = agent_srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_session",
+                "arguments": {
+                    "action": "tool_groups",
+                    "tool_groups_mode": "remove",
+                    "tool_groups": ["core"]
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(rm_from_agent["result"]["isError"], true);
+}

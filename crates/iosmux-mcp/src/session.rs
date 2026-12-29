@@ -20,6 +20,25 @@ use tokio::sync::{Mutex, Notify};
 /// Canonical default session ID used by un-scoped stdio MCP calls.
 pub const DEFAULT_SESSION_ID: &str = "default";
 
+/// Maximum consecutive unchanged AX/screenshot short-circuits before forcing a full refresh
+/// (guards against LLM context compaction dropping earlier screen baselines).
+pub const MAX_CONSECUTIVE_UNCHANGED_SHORT_CIRCUITS: usize = 3;
+
+/// Maximum wall-clock age of an unchanged AX/screenshot baseline before forcing a full refresh.
+pub const UNCHANGED_SHORT_CIRCUIT_TTL: Duration = Duration::from_secs(300);
+
+/// Cached inline screenshot metadata for session-scoped SHA-256 pixel deduplication.
+#[derive(Debug, Clone)]
+pub struct CachedScreenshot {
+    pub sha256: String,
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    pub params_sig: String,
+    pub unchanged_streak: usize,
+    pub captured_at: Instant,
+}
+
 /// Maximum concurrent active MCP sessions permitted in the HTTP transport.
 pub const MAX_SESSIONS: usize = 256;
 
@@ -147,6 +166,16 @@ pub struct SessionState {
     pub bundle_id: Option<String>,
     /// Per-device AX diff baseline strictly scoped to `(session_id, device_id)`.
     pub last_snapshots: HashMap<String, AxSnapshot>,
+    /// Per-device consecutive unchanged AX short-circuit counter & baseline timestamp
+    /// (caps consecutive short-circuits at `MAX_CONSECUTIVE_UNCHANGED_SHORT_CIRCUITS` and TTL).
+    pub ax_unchanged_streak: HashMap<String, (usize, Instant)>,
+    /// Per-device SHA-256 screenshot deduplication cache scoped to `(session_id, device_id)`.
+    pub last_screenshots: HashMap<String, CachedScreenshot>,
+    /// Per-device AX rev for which an inline image has already been delivered in this session
+    /// (prevents AX short-circuit from withholding the first image on a rev or empty AX tree).
+    pub last_image_revs: HashMap<String, String>,
+    /// Optional per-session dynamic MCP tool-group override (bounded by any server static allowlist).
+    pub dynamic_tool_groups: Option<Vec<String>>,
     /// Optional per-session action recording JSONL path.
     pub record_path: Option<PathBuf>,
     /// Per-session file-append lock for `record_path`.
@@ -211,6 +240,10 @@ impl SessionState {
             device_id: None,
             bundle_id: None,
             last_snapshots: HashMap::new(),
+            ax_unchanged_streak: HashMap::new(),
+            last_screenshots: HashMap::new(),
+            last_image_revs: HashMap::new(),
+            dynamic_tool_groups: None,
             record_path: None,
             record_lock: Arc::new(Mutex::new(())),
             trajectory,
@@ -745,9 +778,176 @@ impl SessionRegistry {
         if guard.closing {
             return None;
         }
+        guard.ax_unchanged_streak.remove(device_id);
+        guard.last_image_revs.remove(device_id);
         guard
             .last_snapshots
             .insert(device_id.to_string(), snap.clone())
+    }
+
+    /// Inspect the session's previous AX baseline WITHOUT mutating state yet, deciding whether an
+    /// unchanged-screen short-circuit is safe and whether a compaction-guard full refresh fired.
+    ///
+    /// Returns `(previous_snapshot, should_short_circuit, forced_full_refresh)`.
+    /// Callers MUST invoke [`commit_observe_snapshot`] or [`record_ax_short_circuit`] ONLY AFTER
+    /// producing the tool output, so failed captures (e.g. invalid `clip`) never corrupt the
+    /// session baseline.
+    pub async fn plan_observe_snapshot(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        snap: &iosmux_core::AxSnapshot,
+        bypass_short_circuit: bool,
+        include_image: bool,
+    ) -> (Option<iosmux_core::AxSnapshot>, bool, bool) {
+        let Some(sess_arc) = self.get_bound_session(session_id) else {
+            return (None, false, false);
+        };
+        let guard = sess_arc.lock().await;
+        if guard.closing {
+            return (None, false, false);
+        }
+        let prev = guard.last_snapshots.get(device_id).cloned();
+        let same_rev = prev
+            .as_ref()
+            .is_some_and(|p| !snap.rev.is_empty() && snap.rev == p.rev);
+
+        // Never AX-short-circuit when the caller asked for an image AND either the AX tree is
+        // empty (Canvas/WebView/Metal/loading pixels can change without AX changes) or no image
+        // has been delivered for this rev yet. SHA-256 pixel dedup handles repeated frames.
+        let image_needs_capture = include_image
+            && (snap.nodes.is_empty()
+                || guard
+                    .last_image_revs
+                    .get(device_id)
+                    .is_none_or(|rev| rev != &snap.rev));
+
+        if !same_rev || bypass_short_circuit || image_needs_capture {
+            return (prev, false, same_rev);
+        }
+
+        if let Some((streak, since)) = guard.ax_unchanged_streak.get(device_id)
+            && (since.elapsed() >= UNCHANGED_SHORT_CIRCUIT_TTL
+                || *streak >= MAX_CONSECUTIVE_UNCHANGED_SHORT_CIRCUITS)
+        {
+            return (prev, false, true);
+        }
+        (prev, true, false)
+    }
+
+    /// Record that an unchanged-screen short-circuit was returned to the agent.
+    pub async fn record_ax_short_circuit(&self, session_id: &str, device_id: &str) {
+        let Some(sess_arc) = self.get_bound_session(session_id) else {
+            return;
+        };
+        let mut guard = sess_arc.lock().await;
+        if guard.closing {
+            return;
+        }
+        let now = Instant::now();
+        let entry = guard
+            .ax_unchanged_streak
+            .entry(device_id.to_string())
+            .or_insert((0, now));
+        entry.0 += 1;
+    }
+
+    /// Commit a delivered AX snapshot (and optional delivered image rev) AFTER observe output
+    /// construction succeeds, resetting the compaction-safe unchanged-streak counter.
+    pub async fn commit_observe_snapshot(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        snap: &iosmux_core::AxSnapshot,
+        image_delivered: bool,
+    ) {
+        let Some(sess_arc) = self.get_bound_session(session_id) else {
+            return;
+        };
+        let mut guard = sess_arc.lock().await;
+        if guard.closing {
+            return;
+        }
+        guard
+            .last_snapshots
+            .insert(device_id.to_string(), snap.clone());
+        guard
+            .ax_unchanged_streak
+            .insert(device_id.to_string(), (0, Instant::now()));
+        if image_delivered {
+            guard
+                .last_image_revs
+                .insert(device_id.to_string(), snap.rev.clone());
+        } else if guard
+            .last_image_revs
+            .get(device_id)
+            .is_some_and(|r| r != &snap.rev)
+        {
+            guard.last_image_revs.remove(device_id);
+        }
+    }
+
+    /// Check or update the per-session, per-device SHA-256 screenshot cache.
+    ///
+    /// Returns `Some(cached_image_id)` when pixels and capture parameters match the previous frame
+    /// within the compaction-safe streak and TTL caps; otherwise stores the new frame metadata and
+    /// returns `None` so the caller emits the inline image.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_screenshot_dedup(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        sha256: &str,
+        width: u32,
+        height: u32,
+        params_sig: &str,
+        dedup_enabled: bool,
+        force_full: bool,
+    ) -> Option<String> {
+        let sess_arc = self.get_bound_session(session_id)?;
+        let mut guard = sess_arc.lock().await;
+        if guard.closing {
+            return None;
+        }
+        let now = Instant::now();
+        let short: String = sha256.chars().take(12).collect();
+        let id = format!("img-{short}");
+
+        if dedup_enabled
+            && !force_full
+            && let Some(prev) = guard.last_screenshots.get_mut(device_id)
+            && prev.sha256 == sha256
+            && prev.params_sig == params_sig
+            && prev.captured_at.elapsed() < UNCHANGED_SHORT_CIRCUIT_TTL
+            && prev.unchanged_streak < MAX_CONSECUTIVE_UNCHANGED_SHORT_CIRCUITS
+        {
+            prev.unchanged_streak += 1;
+            return Some(prev.id.clone());
+        }
+
+        guard.last_screenshots.insert(
+            device_id.to_string(),
+            CachedScreenshot {
+                sha256: sha256.to_string(),
+                id,
+                width,
+                height,
+                params_sig: params_sig.to_string(),
+                unchanged_streak: 0,
+                captured_at: now,
+            },
+        );
+        None
+    }
+
+    /// Read the session's dynamic tool-group override, if any.
+    pub async fn dynamic_tool_groups_for(&self, session_id: &str) -> Option<Vec<String>> {
+        let sess_arc = self.get_bound_session(session_id)?;
+        let guard = sess_arc.lock().await;
+        if guard.closing {
+            return None;
+        }
+        guard.dynamic_tool_groups.clone()
     }
 
     /// Atomically roll back an aborted/orphaned lease `(device_id, owner, fencing_token)` via

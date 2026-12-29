@@ -12,11 +12,12 @@ use iosmux_core::{
     A11ySettings, AppArtifact, Appearance, AxAuditReport, AxSnapshot, BiometricAction,
     BiometricKind, DeviceCondition, DeviceKind, DeviceLease, DeviceOrientation, DriverCapabilities,
     DynamicTypeSize, EdgeSwipeKind, FpsProfileReport, FrameMeta, HardwareAction, HealthReport,
-    HostPhaseManager, InstalledApp, IosDriver, IosmuxConfig, IosmuxError, KeyAction, LaunchOptions,
-    LeaseManager, LocationSpec, NetworkAction, PrivacyAction, RecordAction, RecoverResult,
-    RgbFrame, ScrollDir, SensorAction, SettleResult, StatusBarSpec, TapTarget, TaskRouter,
-    TrajectoryCollector, TrajectoryRecordInput, TrajectoryStatus, base64, downscale_rgb,
-    render_som_overlay,
+    HostPhaseManager, ImageCoordinateMap, InstalledApp, IosDriver, IosmuxConfig, IosmuxError,
+    KeyAction, LaunchOptions, LeaseManager, LocationSpec, NetworkAction, PrivacyAction,
+    RecordAction, RecoverResult, RgbFrame, ScreenClipRect, ScrollDir, SensorAction, SettleResult,
+    StatusBarSpec, TapTarget, TaskRouter, TrajectoryCollector, TrajectoryRecordInput,
+    TrajectoryStatus, base64, crop_rgb_by_points, downscale_rgb, render_som_overlay_clipped,
+    sha256_hex,
 };
 use iosmux_driver_sim::EphemeralSimPool;
 use serde_json::{Value, json};
@@ -33,7 +34,7 @@ use crate::session::{
     sanitize_session_id,
 };
 use crate::tasks::{ASYNC_TASK_TOOLS, TaskRegistry, TaskStatus};
-use crate::validator::{ToolError, classify_runtime_error, validate_tool_arguments};
+use crate::validator::{ToolError, classify_runtime_error_with_mutation, validate_tool_arguments};
 
 /// Baseline MCP protocol version preserved as default for full backward compatibility.
 pub const MCP_PROTOCOL_VERSION_2025_11_25: &str = "2025-11-25";
@@ -54,6 +55,15 @@ pub struct RequestMetaContext {
 
 tokio::task_local! {
     static REQUEST_META_CONTEXT: RequestMetaContext;
+    static MUTATION_DISPATCHED: Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// Record that the current MCP tool call has passed preflight/lease/permit checks and is
+/// actually dispatching a mutating operation against the target device.
+pub(crate) fn mark_mutation_dispatched() {
+    let _ = MUTATION_DISPATCHED.try_with(|flag| {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    });
 }
 
 /// Inspect the active request's parsed MCP `_meta` context (when inside a JSON-RPC request).
@@ -164,6 +174,7 @@ fn parse_request_meta_context(params: &Value) -> Result<RequestMetaContext, Stri
 /// Structured MCP tool return payload supporting text + inline multimodal image blocks.
 pub(crate) struct ToolOutput {
     pub(crate) content: Vec<Value>,
+    pub(crate) tools_list_changed: bool,
 }
 
 /// Fence untrusted device/app-originated text (AX trees, syslog streams, alert labels)
@@ -202,6 +213,7 @@ impl ToolOutput {
     pub(crate) fn text(s: impl Into<String>) -> Self {
         Self {
             content: vec![json!({ "type": "text", "text": s.into() })],
+            tools_list_changed: false,
         }
     }
 
@@ -219,7 +231,19 @@ impl ToolOutput {
                     "mimeType": mime,
                 }),
             ],
+            tools_list_changed: false,
         }
+    }
+
+    pub(crate) fn with_extra_text(mut self, text: impl Into<String>) -> Self {
+        self.content
+            .push(json!({ "type": "text", "text": text.into() }));
+        self
+    }
+
+    pub(crate) fn with_tools_list_changed(mut self, changed: bool) -> Self {
+        self.tools_list_changed = changed;
+        self
     }
 }
 
@@ -471,6 +495,20 @@ pub fn classify_tool_mutation(tool_name: &str, args: &Value) -> ToolMutationKind
                 .to_ascii_lowercase();
             if matches!(action.as_str(), "get" | "lease_list") {
                 ToolMutationKind::ReadOnly
+            } else if action == "tool_groups" {
+                let mode = args
+                    .get("tool_groups_mode")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase);
+                let has_groups = args
+                    .get("tool_groups")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                if matches!(mode.as_deref(), Some("get")) || (mode.is_none() && !has_groups) {
+                    ToolMutationKind::ReadOnly
+                } else {
+                    ToolMutationKind::HostLevel
+                }
             } else {
                 ToolMutationKind::HostLevel
             }
@@ -728,12 +766,34 @@ static AGENT_TOOL_CACHE: OnceLock<Arc<FilteredToolCache>> = OnceLock::new();
 fn is_tool_enabled_for(profile: McpProfile, tool_groups: Option<&[String]>, name: &str) -> bool {
     if let Some(groups) = tool_groups {
         let grp = tool_group_for(name);
-        return groups.iter().any(|g| g == "all" || g == grp);
+        return groups
+            .iter()
+            .any(|g| g == "all" || g == grp || (g == "agent" && AGENT_CORE_TOOLS.contains(&name)));
     }
     if profile == McpProfile::Agent {
         return AGENT_CORE_TOOLS.contains(&name);
     }
     true
+}
+
+pub(crate) fn is_tool_enabled_with_session(
+    profile: McpProfile,
+    static_groups: Option<&[String]>,
+    session_groups: Option<&[String]>,
+    name: &str,
+) -> bool {
+    if let Some(static_allow) = static_groups
+        && !is_tool_enabled_for(profile, Some(static_allow), name)
+    {
+        return false;
+    }
+    if let Some(dyn_groups) = session_groups {
+        if name == "iosmux_session" {
+            return true;
+        }
+        return is_tool_enabled_for(profile, Some(dyn_groups), name);
+    }
+    is_tool_enabled_for(profile, static_groups, name)
 }
 
 fn build_filtered_tool_cache(
@@ -770,6 +830,7 @@ fn build_filtered_tool_cache(
 /// to avoid per-call cloning and re-serialization of large tool catalogs).
 pub(crate) enum JsonRpcResponse {
     Value(Value),
+    ValueWithToolsChanged(Value),
     PreSerialized(String),
 }
 
@@ -777,13 +838,13 @@ impl JsonRpcResponse {
     pub(crate) fn into_json_string(self) -> Result<String, serde_json::Error> {
         match self {
             Self::PreSerialized(s) => Ok(s),
-            Self::Value(v) => serde_json::to_string(&v),
+            Self::Value(v) | Self::ValueWithToolsChanged(v) => serde_json::to_string(&v),
         }
     }
 
     pub(crate) fn into_value(self) -> Value {
         match self {
-            Self::Value(v) => v,
+            Self::Value(v) | Self::ValueWithToolsChanged(v) => v,
             Self::PreSerialized(s) => serde_json::from_str(&s).unwrap_or(Value::Null),
         }
     }
@@ -791,8 +852,14 @@ impl JsonRpcResponse {
     pub(crate) fn has_spawned_task(&self) -> bool {
         match self {
             Self::PreSerialized(_) => false,
-            Self::Value(v) => v.get("result").and_then(|r| r.get("task")).is_some(),
+            Self::Value(v) | Self::ValueWithToolsChanged(v) => {
+                v.get("result").and_then(|r| r.get("task")).is_some()
+            }
         }
+    }
+
+    pub(crate) fn tools_list_changed(&self) -> bool {
+        matches!(self, Self::ValueWithToolsChanged(_))
     }
 }
 
@@ -925,9 +992,16 @@ impl McpServer {
     }
 
     /// Canonical MCP server capabilities advertised in `initialize` and `server/discover`.
-    pub(crate) fn server_capabilities() -> Value {
+    /// `tools.listChanged` is only advertised on transports that actively emit
+    /// `notifications/tools/list_changed` (stdio), not stateless HTTP POST responses.
+    pub(crate) fn server_capabilities(supports_list_changed: bool) -> Value {
+        let tools_cap = if supports_list_changed {
+            json!({ "listChanged": true })
+        } else {
+            json!({})
+        };
         json!({
-            "tools": {},
+            "tools": tools_cap,
             "resources": {},
             "prompts": {},
             "tasks": {
@@ -943,7 +1017,7 @@ impl McpServer {
     }
 
     /// Build the `server/discover` JSON-RPC result payload without requiring a session.
-    pub(crate) fn discover_result(&self) -> Value {
+    pub(crate) fn discover_result(&self, supports_list_changed: bool) -> Value {
         let tool_count = self.filtered_tool_cache().tool_count;
         let profile = match self.profile {
             McpProfile::Agent => "agent",
@@ -958,7 +1032,7 @@ impl McpServer {
                 MCP_PROTOCOL_VERSION_2026_07_28,
                 MCP_PROTOCOL_VERSION_2025_11_25
             ],
-            "capabilities": Self::server_capabilities(),
+            "capabilities": Self::server_capabilities(supports_list_changed),
             "profile": profile,
             "toolCount": tool_count,
             "statelessSupported": true
@@ -967,7 +1041,11 @@ impl McpServer {
 
     /// Handle a zero-handshake `server/discover` JSON-RPC request without creating or entering
     /// any session. Returns `(is_valid_envelope, jsonrpc_response)`.
-    pub(crate) fn handle_discover_request(&self, msg: &Value) -> (bool, Value) {
+    pub(crate) fn handle_discover_request(
+        &self,
+        msg: &Value,
+        supports_list_changed: bool,
+    ) -> (bool, Value) {
         if !msg.is_object() {
             return (
                 false,
@@ -1018,7 +1096,7 @@ impl McpServer {
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": self.discover_result()
+                "result": self.discover_result(supports_list_changed)
             }),
         )
     }
@@ -1890,22 +1968,112 @@ impl McpServer {
         self.filtered_tool_schemas()
     }
 
-    fn is_tool_enabled(&self, name: &str) -> bool {
-        is_tool_enabled_for(self.profile, self.tool_groups.as_deref(), name)
+    pub(crate) fn static_tool_groups(&self) -> Option<&[String]> {
+        self.tool_groups.as_deref()
+    }
+
+    pub(crate) fn profile(&self) -> McpProfile {
+        self.profile
+    }
+
+    pub(crate) fn enabled_tool_names_for_groups(
+        &self,
+        session_groups: Option<&[String]>,
+    ) -> Vec<String> {
+        all_tool_definitions_slice()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .filter(|name| {
+                is_tool_enabled_with_session(
+                    self.profile,
+                    self.tool_groups.as_deref(),
+                    session_groups,
+                    name,
+                )
+            })
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    fn filtered_tool_schemas_for_session(&self, session_groups: Option<&[String]>) -> Value {
+        if session_groups.is_none() {
+            return self.filtered_tool_schemas();
+        }
+        let tools: Vec<Value> = all_tool_definitions_slice()
+            .iter()
+            .filter(|t| {
+                let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+                is_tool_enabled_with_session(
+                    self.profile,
+                    self.tool_groups.as_deref(),
+                    session_groups,
+                    name,
+                )
+            })
+            .cloned()
+            .collect();
+        Value::Array(tools)
+    }
+
+    fn format_tools_list_response_for_session(
+        &self,
+        id: &Value,
+        session_groups: Option<&[String]>,
+    ) -> String {
+        if session_groups.is_none() {
+            return self.format_tools_list_response(id);
+        }
+        let id_json = serde_json::to_string(id).unwrap_or_else(|_| "null".to_string());
+        let tools_val = self.filtered_tool_schemas_for_session(session_groups);
+        let tools_json = serde_json::to_string(&tools_val).unwrap_or_else(|_| "[]".to_string());
+        let mut out = String::with_capacity(45 + id_json.len() + tools_json.len());
+        out.push_str(r#"{"id":"#);
+        out.push_str(&id_json);
+        out.push_str(r#","jsonrpc":"2.0","result":{"tools":"#);
+        out.push_str(&tools_json);
+        out.push_str("}}");
+        out
     }
 
     /// Validate a `tools/call` invocation strictly against the active filtered tool catalog
     /// and its semantic source contract before handler dispatch.
     pub fn validate_tool_call(&self, name: &str, args: &Value) -> Result<(), ToolError> {
+        self.validate_tool_call_with_session_groups(None, name, args)
+    }
+
+    pub(crate) async fn validate_tool_call_for_session(
+        &self,
+        session_id: &str,
+        name: &str,
+        args: &Value,
+    ) -> Result<(), ToolError> {
+        let dyn_groups = self.sessions.dynamic_tool_groups_for(session_id).await;
+        self.validate_tool_call_with_session_groups(dyn_groups.as_deref(), name, args)
+    }
+
+    fn validate_tool_call_with_session_groups(
+        &self,
+        session_groups: Option<&[String]>,
+        name: &str,
+        args: &Value,
+    ) -> Result<(), ToolError> {
+        let enabled = |n: &str| {
+            is_tool_enabled_with_session(
+                self.profile,
+                self.tool_groups.as_deref(),
+                session_groups,
+                n,
+            )
+        };
         let Some(tool_def) = tool_schema_ref(name) else {
             let known: Vec<&str> = all_tool_definitions_slice()
                 .iter()
                 .filter_map(|t| t.get("name").and_then(Value::as_str))
-                .filter(|n| self.is_tool_enabled(n))
+                .filter(|n| enabled(n))
                 .collect();
             return Err(ToolError::unknown_tool(name, &known));
         };
-        if !self.is_tool_enabled(name) {
+        if !enabled(name) {
             return Err(ToolError::hidden_tool(name));
         }
         let Some(input_schema) = tool_def.get("inputSchema") else {
@@ -2067,8 +2235,15 @@ impl McpServer {
             };
 
             if is_inline_stdio_method(&req) {
-                if let Some(mut serialized) = self.handle_message_serialized(req).await {
+                if let Some((mut serialized, notify_changed)) =
+                    self.handle_message_serialized_with_notify(req).await
+                {
                     serialized.push('\n');
+                    if notify_changed {
+                        serialized.push_str(
+                            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n",
+                        );
+                    }
                     let mut out = stdout.lock().await;
                     out.write_all(serialized.as_bytes()).await?;
                     out.flush().await?;
@@ -2077,8 +2252,15 @@ impl McpServer {
                 let srv = self.clone();
                 let out_w = Arc::clone(&stdout);
                 inflight.spawn(async move {
-                    if let Some(mut serialized) = srv.handle_message_serialized(req).await {
+                    if let Some((mut serialized, notify_changed)) =
+                        srv.handle_message_serialized_with_notify(req).await
+                    {
                         serialized.push('\n');
+                        if notify_changed {
+                            serialized.push_str(
+                                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n",
+                            );
+                        }
                         let mut out = out_w.lock().await;
                         let _ = out.write_all(serialized.as_bytes()).await;
                         let _ = out.flush().await;
@@ -2101,10 +2283,21 @@ impl McpServer {
 
     /// Handle a single JSON-RPC 2.0 message over stdio and return its compact canonical
     /// JSON string directly (avoiding cloning/re-serializing cached responses like `tools/list`).
+    #[cfg(test)]
     pub(crate) async fn handle_message_serialized(&self, msg: Value) -> Option<String> {
         self.handle_message_response(msg, true)
             .await
             .and_then(|resp| resp.into_json_string().ok())
+    }
+
+    pub(crate) async fn handle_message_serialized_with_notify(
+        &self,
+        msg: Value,
+    ) -> Option<(String, bool)> {
+        let resp = self.handle_message_response(msg, true).await?;
+        let notify = resp.tools_list_changed();
+        let s = resp.into_json_string().ok()?;
+        Some((s, notify))
     }
 
     /// Handle a single JSON-RPC 2.0 message over stdio (or programmatic callers).
@@ -2123,7 +2316,7 @@ impl McpServer {
         prefer_preserialized: bool,
     ) -> Option<JsonRpcResponse> {
         if msg.get("method").and_then(Value::as_str) == Some("server/discover") {
-            let (_, resp) = self.handle_discover_request(&msg);
+            let (_, resp) = self.handle_discover_request(&msg, true);
             return Some(JsonRpcResponse::Value(resp));
         }
         let session_id = extract_stdio_session_id(&mut msg);
@@ -2330,7 +2523,7 @@ impl McpServer {
                 fallback_state.as_ref()
             }
         };
-        let (session_protocol_version, is_ephemeral_stateless) =
+        let (session_protocol_version, is_ephemeral_stateless, session_dyn_groups) =
             if let Some(state_arc) = active_state {
                 let mut st = state_arc.lock().await;
                 st.touch();
@@ -2340,9 +2533,13 @@ impl McpServer {
                 if let Some(ref lvl) = meta_ctx.log_level {
                     st.log_level = Some(lvl.clone());
                 }
-                (st.protocol_version.clone(), st.ephemeral_stateless)
+                (
+                    st.protocol_version.clone(),
+                    st.ephemeral_stateless,
+                    st.dynamic_tool_groups.clone(),
+                )
             } else {
-                (MCP_PROTOCOL_VERSION_2025_11_25.to_string(), false)
+                (MCP_PROTOCOL_VERSION_2025_11_25.to_string(), false, None)
             };
 
         match method_str {
@@ -2359,13 +2556,18 @@ impl McpServer {
             "tools/list" => {
                 if prefer_preserialized {
                     return Some(JsonRpcResponse::PreSerialized(
-                        self.format_tools_list_response(&id),
+                        self.format_tools_list_response_for_session(
+                            &id,
+                            session_dyn_groups.as_deref(),
+                        ),
                     ));
                 }
                 return Some(JsonRpcResponse::Value(json!({
                     "id": canonicalize_json(&id),
                     "jsonrpc": "2.0",
-                    "result": { "tools": self.filtered_tool_schemas() }
+                    "result": {
+                        "tools": self.filtered_tool_schemas_for_session(session_dyn_groups.as_deref())
+                    }
                 })));
             }
             _ => {}
@@ -2381,7 +2583,7 @@ impl McpServer {
         let method = method_str.to_string();
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
 
-        let resp_val = if let Some(state_arc) = session_state {
+        if let Some(state_arc) = session_state {
             session::scope_request_session(
                 session_id.to_string(),
                 state_arc,
@@ -2411,8 +2613,7 @@ impl McpServer {
                 has_self_in_flight,
             ))
             .await
-        };
-        resp_val.map(JsonRpcResponse::Value)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2427,6 +2628,42 @@ impl McpServer {
         is_ephemeral_stateless: bool,
         strict_http_session: bool,
         has_self_in_flight: bool,
+    ) -> Option<JsonRpcResponse> {
+        let mut tools_list_changed = false;
+        let out = self
+            .handle_jsonrpc_inner_value(
+                session_id,
+                method,
+                id,
+                params,
+                meta_ctx,
+                is_2026,
+                is_ephemeral_stateless,
+                strict_http_session,
+                has_self_in_flight,
+                &mut tools_list_changed,
+            )
+            .await?;
+        Some(if tools_list_changed {
+            JsonRpcResponse::ValueWithToolsChanged(out)
+        } else {
+            JsonRpcResponse::Value(out)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_jsonrpc_inner_value(
+        &self,
+        session_id: &str,
+        method: &str,
+        id: Value,
+        params: Value,
+        meta_ctx: RequestMetaContext,
+        is_2026: bool,
+        is_ephemeral_stateless: bool,
+        strict_http_session: bool,
+        has_self_in_flight: bool,
+        tools_list_changed_out: &mut bool,
     ) -> Option<Value> {
         const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
             MCP_PROTOCOL_VERSION_2026_07_28,
@@ -2440,7 +2677,7 @@ impl McpServer {
             "server/discover" => Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": self.discover_result()
+                "result": self.discover_result(!strict_http_session)
             })),
             "initialize" => {
                 let requested = params
@@ -2464,7 +2701,7 @@ impl McpServer {
                     "id": id,
                     "result": {
                         "protocolVersion": negotiated,
-                        "capabilities": Self::server_capabilities(),
+                        "capabilities": Self::server_capabilities(!strict_http_session),
                         "serverInfo": {
                             "name": "iosmux",
                             "version": env!("CARGO_PKG_VERSION")
@@ -2728,7 +2965,10 @@ impl McpServer {
                 // Async task spawn path for long-running tools when requested via `params.task`
                 // or `params._meta["io.modelcontextprotocol/task"]`.
                 if meta_ctx.task_requested && ASYNC_TASK_TOOLS.contains(&name) {
-                    if let Err(tool_err) = self.validate_tool_call(name, &args) {
+                    if let Err(tool_err) = self
+                        .validate_tool_call_for_session(session_id, name, &args)
+                        .await
+                    {
                         let err_msg = tool_err.to_mcp_json_string();
                         self.record_trajectory_step(
                             session_id,
@@ -2795,17 +3035,33 @@ impl McpServer {
                     let join_handle = tokio::spawn(async move {
                         let started = Instant::now();
                         let run_fut = async {
-                            let dispatch_res = Box::pin(srv.dispatch_tool_for_session(
-                                &sid_owned,
-                                &tool_name_owned,
-                                args_owned.clone(),
-                                strict_http_session,
-                                true,
-                            ))
-                            .await
-                            .map_err(|raw| {
-                                classify_runtime_error(&tool_name_owned, &raw).to_mcp_json_string()
-                            });
+                            let is_mutating_dev =
+                                classify_tool_mutation(&tool_name_owned, &args_owned)
+                                    == ToolMutationKind::MutatingDevice;
+                            let mutation_dispatched =
+                                Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let dispatch_res = MUTATION_DISPATCHED
+                                .scope(
+                                    Arc::clone(&mutation_dispatched),
+                                    Box::pin(srv.dispatch_tool_for_session(
+                                        &sid_owned,
+                                        &tool_name_owned,
+                                        args_owned.clone(),
+                                        strict_http_session,
+                                        true,
+                                    )),
+                                )
+                                .await
+                                .map_err(|raw| {
+                                    let dispatched = mutation_dispatched
+                                        .load(std::sync::atomic::Ordering::Acquire);
+                                    classify_runtime_error_with_mutation(
+                                        &tool_name_owned,
+                                        is_mutating_dev && dispatched,
+                                        &raw,
+                                    )
+                                    .to_mcp_json_string()
+                                });
                             let duration_ms =
                                 started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                             srv.record_trajectory_step(
@@ -2871,20 +3127,38 @@ impl McpServer {
                 }
 
                 let started = Instant::now();
-                let dispatch_res = match self.validate_tool_call(name, &args) {
+                let is_mutating_dev =
+                    classify_tool_mutation(name, &args) == ToolMutationKind::MutatingDevice;
+                let mutation_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let dispatch_res = match self
+                    .validate_tool_call_for_session(session_id, name, &args)
+                    .await
+                {
                     Ok(()) => REQUEST_META_CONTEXT
                         .scope(
                             meta_ctx,
-                            Box::pin(self.dispatch_tool_for_session(
-                                session_id,
-                                name,
-                                args.clone(),
-                                strict_http_session,
-                                has_self_in_flight,
-                            )),
+                            MUTATION_DISPATCHED.scope(
+                                Arc::clone(&mutation_dispatched),
+                                Box::pin(self.dispatch_tool_for_session(
+                                    session_id,
+                                    name,
+                                    args.clone(),
+                                    strict_http_session,
+                                    has_self_in_flight,
+                                )),
+                            ),
                         )
                         .await
-                        .map_err(|raw| classify_runtime_error(name, &raw).to_mcp_json_string()),
+                        .map_err(|raw| {
+                            let dispatched =
+                                mutation_dispatched.load(std::sync::atomic::Ordering::Acquire);
+                            classify_runtime_error_with_mutation(
+                                name,
+                                is_mutating_dev && dispatched,
+                                &raw,
+                            )
+                            .to_mcp_json_string()
+                        }),
                     Err(tool_err) => Err(tool_err.to_mcp_json_string()),
                 };
                 let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -2899,6 +3173,9 @@ impl McpServer {
                 .await;
                 match dispatch_res {
                     Ok(output) => {
+                        if output.tools_list_changed {
+                            *tools_list_changed_out = true;
+                        }
                         self.record_tool_call(session_id, name, &args).await;
                         Some(json!({
                             "jsonrpc": "2.0",
@@ -3032,6 +3309,7 @@ impl McpServer {
                     self.verify_active_device_lease(session_id, device_id)
                         .await?;
                 }
+                mark_mutation_dispatched();
             }
             if let Some(ref p) = permit {
                 tokio::select! {
@@ -3624,14 +3902,35 @@ pub(crate) async fn capture_inline_image_for_mcp(
     max_dim: u32,
     annotate: Option<(&AxSnapshot, bool)>,
 ) -> Result<(String, &'static str, u32, u32), String> {
-    if annotate.is_none() && max_dim > 0 {
+    let point_size = annotate
+        .map(|(s, _)| (s.point_width, s.point_height))
+        .unwrap_or((402.0, 874.0));
+    let (b64, mime, cmap, _) =
+        capture_inline_image_for_mcp_with_clip(drv, device_id, max_dim, annotate, None, point_size)
+            .await?;
+    Ok((b64, mime, cmap.image_width, cmap.image_height))
+}
+
+/// Capture an inline JPEG with optional screen-point `clip` crop, returning exact pixel-to-point
+/// [`ImageCoordinateMap`] metadata and a SHA-256 hex digest of the encoded image bytes for dedup.
+pub(crate) async fn capture_inline_image_for_mcp_with_clip(
+    drv: &Arc<dyn IosDriver>,
+    device_id: &str,
+    max_dim: u32,
+    annotate: Option<(&AxSnapshot, bool)>,
+    clip: Option<ScreenClipRect>,
+    point_size: (f32, f32),
+) -> Result<(String, &'static str, ImageCoordinateMap, String), String> {
+    if clip.is_none() && annotate.is_none() && max_dim > 0 {
         match drv.screenshot_jpeg(max_dim, 80).await {
             Ok(Some(jpeg)) => {
                 let (w, h) =
                     image::ImageReader::with_format(Cursor::new(&jpeg), image::ImageFormat::Jpeg)
                         .into_dimensions()
                         .unwrap_or((0, 0));
-                return Ok((base64::encode(&jpeg), "image/jpeg", w, h));
+                let digest = sha256_hex(&jpeg);
+                let cmap = ImageCoordinateMap::compute(w, h, point_size.0, point_size.1, None);
+                return Ok((base64::encode(&jpeg), "image/jpeg", cmap, digest));
             }
             Ok(None) => {}
             Err(e @ (IosmuxError::PhaseViolation { .. } | IosmuxError::Timeout { .. })) => {
@@ -3642,7 +3941,8 @@ pub(crate) async fn capture_inline_image_for_mcp(
     }
     match drv.screenshot_rgb().await {
         Ok(Some(frame)) => {
-            return encode_rgb_for_mcp_async(frame, max_dim, annotate).await;
+            return encode_rgb_for_mcp_with_clip_async(frame, max_dim, annotate, clip, point_size)
+                .await;
         }
         Ok(None) => {}
         Err(e @ (IosmuxError::PhaseViolation { .. } | IosmuxError::Timeout { .. })) => {
@@ -3652,19 +3952,23 @@ pub(crate) async fn capture_inline_image_for_mcp(
     }
     let tmp_path = temp_screenshot_path(device_id);
     let meta = drv.screenshot(&tmp_path).await.map_err(|e| e.to_string())?;
-    let res = encode_path_image_for_mcp_async(meta.path, max_dim, annotate).await;
+    let res =
+        encode_path_image_for_mcp_with_clip_async(meta.path, max_dim, annotate, clip, point_size)
+            .await;
     let _ = tokio::fs::remove_file(&tmp_path).await;
     res
 }
 
-pub(crate) async fn encode_rgb_for_mcp_async(
+pub(crate) async fn encode_rgb_for_mcp_with_clip_async(
     frame: RgbFrame,
     max_dim: u32,
     annotate: Option<(&AxSnapshot, bool)>,
-) -> Result<(String, &'static str, u32, u32), String> {
+    clip: Option<ScreenClipRect>,
+    point_size: (f32, f32),
+) -> Result<(String, &'static str, ImageCoordinateMap, String), String> {
     let owned_annotate = annotate.map(|(snap, interactive_only)| (snap.clone(), interactive_only));
     tokio::task::spawn_blocking(move || {
-        encode_rgb_for_mcp(
+        encode_rgb_for_mcp_with_clip(
             frame.width,
             frame.height,
             &frame.rgb,
@@ -3672,10 +3976,49 @@ pub(crate) async fn encode_rgb_for_mcp_async(
             owned_annotate
                 .as_ref()
                 .map(|(snap, interactive_only)| (snap, *interactive_only)),
+            clip,
+            point_size,
         )
     })
     .await
     .map_err(|e| format!("image encode task join error: {e}"))?
+}
+
+pub(crate) async fn encode_path_image_for_mcp_with_clip_async(
+    path: PathBuf,
+    max_dim: u32,
+    annotate: Option<(&AxSnapshot, bool)>,
+    clip: Option<ScreenClipRect>,
+    point_size: (f32, f32),
+) -> Result<(String, &'static str, ImageCoordinateMap, String), String> {
+    let owned_annotate = annotate.map(|(snap, interactive_only)| (snap.clone(), interactive_only));
+    tokio::task::spawn_blocking(move || {
+        encode_path_image_for_mcp_with_clip(
+            &path,
+            max_dim,
+            owned_annotate
+                .as_ref()
+                .map(|(snap, interactive_only)| (snap, *interactive_only)),
+            clip,
+            point_size,
+        )
+    })
+    .await
+    .map_err(|e| format!("image encode task join error: {e}"))?
+}
+
+#[cfg(test)]
+pub(crate) async fn encode_rgb_for_mcp_async(
+    frame: RgbFrame,
+    max_dim: u32,
+    annotate: Option<(&AxSnapshot, bool)>,
+) -> Result<(String, &'static str, u32, u32), String> {
+    let point_size = annotate
+        .map(|(s, _)| (s.point_width, s.point_height))
+        .unwrap_or((402.0, 874.0));
+    let (b64, mime, cmap, _) =
+        encode_rgb_for_mcp_with_clip_async(frame, max_dim, annotate, None, point_size).await?;
+    Ok((b64, mime, cmap.image_width, cmap.image_height))
 }
 
 pub(crate) async fn encode_path_image_for_mcp_async(
@@ -3683,60 +4026,83 @@ pub(crate) async fn encode_path_image_for_mcp_async(
     max_dim: u32,
     annotate: Option<(&AxSnapshot, bool)>,
 ) -> Result<(String, &'static str, u32, u32), String> {
-    let owned_annotate = annotate.map(|(snap, interactive_only)| (snap.clone(), interactive_only));
-    tokio::task::spawn_blocking(move || {
-        encode_path_image_for_mcp(
-            &path,
-            max_dim,
-            owned_annotate
-                .as_ref()
-                .map(|(snap, interactive_only)| (snap, *interactive_only)),
-        )
-    })
-    .await
-    .map_err(|e| format!("image encode task join error: {e}"))?
+    let point_size = annotate
+        .map(|(s, _)| (s.point_width, s.point_height))
+        .unwrap_or((402.0, 874.0));
+    let (b64, mime, cmap, _) =
+        encode_path_image_for_mcp_with_clip_async(path, max_dim, annotate, None, point_size)
+            .await?;
+    Ok((b64, mime, cmap.image_width, cmap.image_height))
 }
 
-pub(crate) fn encode_rgb_for_mcp(
+pub(crate) fn encode_rgb_for_mcp_with_clip(
     width: u32,
     height: u32,
     rgb: &[u8],
     max_dim: u32,
     annotate: Option<(&AxSnapshot, bool)>,
-) -> Result<(String, &'static str, u32, u32), String> {
-    let (dw, dh, mut scaled) = if max_dim > 0 {
-        downscale_rgb(width, height, rgb, max_dim)
+    clip: Option<ScreenClipRect>,
+    point_size: (f32, f32),
+) -> Result<(String, &'static str, ImageCoordinateMap, String), String> {
+    let (src_w, src_h, src_owned, actual_clip) = if let Some(c) = clip {
+        let (cw, ch, cropped, clamped) =
+            crop_rgb_by_points(width, height, rgb, point_size.0, point_size.1, c)
+                .map_err(|e| e.to_string())?;
+        (cw, ch, Some(cropped), Some(clamped))
     } else {
-        (width, height, rgb.to_vec())
+        (width, height, None, None)
+    };
+    let src_slice: &[u8] = src_owned.as_deref().unwrap_or(rgb);
+    let (dw, dh, mut scaled) = if max_dim > 0 {
+        downscale_rgb(src_w, src_h, src_slice, max_dim)
+    } else {
+        (src_w, src_h, src_slice.to_vec())
     };
     if let Some((snap, interactive_only)) = annotate {
-        render_som_overlay(dw, dh, &mut scaled, snap, interactive_only);
+        render_som_overlay_clipped(dw, dh, &mut scaled, snap, interactive_only, actual_clip);
     }
     let mut buf = Cursor::new(Vec::with_capacity((dw as usize * dh as usize) / 4));
     let encoder = JpegEncoder::new_with_quality(&mut buf, 80);
     encoder
         .write_image(&scaled, dw, dh, ExtendedColorType::Rgb8)
         .map_err(|e| format!("failed to encode JPEG: {e}"))?;
-    Ok((base64::encode(buf.get_ref()), "image/jpeg", dw, dh))
+    let jpeg_bytes = buf.into_inner();
+    let digest = sha256_hex(&jpeg_bytes);
+    let cmap = ImageCoordinateMap::compute(dw, dh, point_size.0, point_size.1, actual_clip);
+    Ok((base64::encode(&jpeg_bytes), "image/jpeg", cmap, digest))
 }
 
-pub(crate) fn encode_path_image_for_mcp(
+pub(crate) fn encode_path_image_for_mcp_with_clip(
     path: &Path,
     max_dim: u32,
     annotate: Option<(&AxSnapshot, bool)>,
-) -> Result<(String, &'static str, u32, u32), String> {
+    clip: Option<ScreenClipRect>,
+    point_size: (f32, f32),
+) -> Result<(String, &'static str, ImageCoordinateMap, String), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("failed to read screenshot: {e}"))?;
-    if let Ok(img) = image::load_from_memory(&bytes) {
-        let rgb_img = img.to_rgb8();
-        return encode_rgb_for_mcp(
-            rgb_img.width(),
-            rgb_img.height(),
-            rgb_img.as_raw(),
-            max_dim,
-            annotate,
-        );
+    match image::load_from_memory(&bytes) {
+        Ok(img) => {
+            let rgb_img = img.to_rgb8();
+            encode_rgb_for_mcp_with_clip(
+                rgb_img.width(),
+                rgb_img.height(),
+                rgb_img.as_raw(),
+                max_dim,
+                annotate,
+                clip,
+                point_size,
+            )
+        }
+        Err(err) if clip.is_some() || annotate.is_some() => Err(format!(
+            "cannot apply clip/annotate to undecodable screenshot `{}`: {err}",
+            path.display()
+        )),
+        Err(_) => {
+            let digest = sha256_hex(&bytes);
+            let cmap = ImageCoordinateMap::compute(0, 0, point_size.0, point_size.1, None);
+            Ok((base64::encode(&bytes), "image/png", cmap, digest))
+        }
     }
-    Ok((base64::encode(&bytes), "image/png", 0, 0))
 }
 
 pub(crate) fn string_array(v: &Value, key: &str) -> Vec<String> {

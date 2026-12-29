@@ -6,15 +6,17 @@ use std::time::{Duration, Instant};
 use iosmux_core::{
     A11ySettings, AppArtifact, Appearance, BiometricAction, BiometricKind, DeviceOrientation,
     DynamicTypeSize, HardwareAction, IosDriver, KeyAction, LaunchOptions, NetworkAction,
-    PrivacyAction, RecordAction, RouteRequest, SensorAction, StatusBarSpec, TapTarget,
+    PrivacyAction, RecordAction, RouteRequest, ScreenClipRect, SensorAction, StatusBarSpec,
+    TapTarget,
 };
 use serde_json::{Value, json};
 
 use crate::server::{
-    HeartbeatPulsingDriver, McpServer, ToolMutationKind, ToolOutput, capture_inline_image_for_mcp,
-    classify_tool_mutation, encode_path_image_for_mcp_async, fence_untrusted_text,
-    matching_enabled_device_ids, parse_location_spec, parse_scroll_dir, parse_tap_target_from_obj,
-    string_array, temp_screenshot_path,
+    HeartbeatPulsingDriver, McpProfile, McpServer, ToolMutationKind, ToolOutput,
+    capture_inline_image_for_mcp, capture_inline_image_for_mcp_with_clip, classify_tool_mutation,
+    encode_path_image_for_mcp_async, fence_untrusted_text, matching_enabled_device_ids,
+    parse_location_spec, parse_scroll_dir, parse_tap_target_from_obj, string_array,
+    temp_screenshot_path,
 };
 use crate::session::sanitize_session_id;
 
@@ -351,10 +353,179 @@ impl McpServer {
                 guard.bundle_id = None;
                 guard.record_path = None;
                 guard.last_snapshots.clear();
+                guard.ax_unchanged_streak.clear();
+                guard.last_screenshots.clear();
+                guard.last_image_revs.clear();
+            }
+            "tool_groups" => {
+                const VALID_GROUPS: &[&str] =
+                    &["agent", "core", "qa", "flow", "system", "session", "all"];
+                let req_groups: Vec<String> = string_array(&args, "tool_groups")
+                    .into_iter()
+                    .map(|g| g.trim().to_ascii_lowercase())
+                    .filter(|g| !g.is_empty())
+                    .collect();
+                for g in &req_groups {
+                    if !VALID_GROUPS.contains(&g.as_str()) {
+                        return Err(format!(
+                            "invalid tool group `{g}` (expected one of: {})",
+                            VALID_GROUPS.join(", ")
+                        ));
+                    }
+                }
+                let mode = args
+                    .get("tool_groups_mode")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| {
+                        if req_groups.is_empty() {
+                            "get".into()
+                        } else {
+                            "set".into()
+                        }
+                    });
+                let before_tools =
+                    self.enabled_tool_names_for_groups(guard.dynamic_tool_groups.as_deref());
+
+                if let Some(static_allow) = self.static_tool_groups()
+                    && matches!(mode.as_str(), "add" | "set")
+                {
+                    let allow_all = static_allow.iter().any(|g| g == "all");
+                    if !allow_all {
+                        for g in &req_groups {
+                            if g == "all" || !static_allow.iter().any(|a| a == g) {
+                                return Err(format!(
+                                    "permission denied: tool group `{g}` is outside the server's static allowlist [{}]",
+                                    static_allow.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                match mode.as_str() {
+                    "get" => {}
+                    "reset" => {
+                        guard.dynamic_tool_groups = None;
+                    }
+                    "set" => {
+                        if req_groups.is_empty() {
+                            return Err(
+                                "`tool_groups` with mode=\"set\" requires a non-empty `tool_groups` array"
+                                    .into(),
+                            );
+                        }
+                        let mut next = req_groups;
+                        next.sort();
+                        next.dedup();
+                        guard.dynamic_tool_groups = Some(next);
+                    }
+                    "add" => {
+                        if req_groups.is_empty() {
+                            return Err(
+                                "`tool_groups` with mode=\"add\" requires a non-empty `tool_groups` array"
+                                    .into(),
+                            );
+                        }
+                        let mut next = guard.dynamic_tool_groups.clone().unwrap_or_else(|| {
+                            if let Some(st) = self.static_tool_groups() {
+                                st.to_vec()
+                            } else if self.profile() == McpProfile::Agent {
+                                vec!["agent".into()]
+                            } else {
+                                vec!["all".into()]
+                            }
+                        });
+                        for g in req_groups {
+                            if !next.iter().any(|cur| cur == &g) {
+                                next.push(g);
+                            }
+                        }
+                        next.sort();
+                        next.dedup();
+                        guard.dynamic_tool_groups = Some(next);
+                    }
+                    "remove" => {
+                        if req_groups.is_empty() {
+                            return Err(
+                                "`tool_groups` with mode=\"remove\" requires a non-empty `tool_groups` array"
+                                    .into(),
+                            );
+                        }
+                        let mut next = guard.dynamic_tool_groups.clone().unwrap_or_else(|| {
+                            if let Some(st) = self.static_tool_groups() {
+                                st.to_vec()
+                            } else if self.profile() == McpProfile::Agent {
+                                vec!["agent".into()]
+                            } else {
+                                vec![
+                                    "core".into(),
+                                    "qa".into(),
+                                    "flow".into(),
+                                    "system".into(),
+                                    "session".into(),
+                                ]
+                            }
+                        });
+                        if req_groups.iter().any(|g| g == "all") {
+                            next.clear();
+                        } else {
+                            if next.iter().any(|g| g == "all") {
+                                next = vec![
+                                    "core".into(),
+                                    "qa".into(),
+                                    "flow".into(),
+                                    "system".into(),
+                                    "session".into(),
+                                ];
+                            }
+                            let has_agent_only = next.iter().any(|g| g == "agent")
+                                && req_groups
+                                    .iter()
+                                    .any(|r| r != "agent" && !next.iter().any(|cur| cur == r));
+                            if has_agent_only {
+                                return Err(
+                                    "cannot remove individual groups from the composite `agent` preset; use tool_groups_mode=\"set\" with explicit groups or tool_groups_mode=\"reset\""
+                                        .into(),
+                                );
+                            }
+                            next.retain(|g| !req_groups.iter().any(|r| r == g));
+                        }
+                        guard.dynamic_tool_groups = Some(next);
+                    }
+                    other => {
+                        return Err(format!(
+                            "invalid tool_groups_mode `{other}` (expected get|add|remove|set|reset)"
+                        ));
+                    }
+                }
+
+                let after_tools =
+                    self.enabled_tool_names_for_groups(guard.dynamic_tool_groups.as_deref());
+                let changed = before_tools != after_tools;
+                let active_groups = guard.dynamic_tool_groups.clone().unwrap_or_else(|| {
+                    if let Some(st) = self.static_tool_groups() {
+                        st.to_vec()
+                    } else if self.profile() == McpProfile::Agent {
+                        vec!["agent".into()]
+                    } else {
+                        vec!["all".into()]
+                    }
+                });
+                let payload = json!({
+                    "ok": true,
+                    "session_id": guard.session_id,
+                    "mode": mode,
+                    "active_groups": active_groups,
+                    "enabled_tool_count": after_tools.len(),
+                    "tools_list_changed": changed,
+                    "enabled_tools": after_tools,
+                });
+                return Ok(ToolOutput::json_val(&payload).with_tools_list_changed(changed));
             }
             other => {
                 return Err(format!(
-                    "unknown iosmux_session action `{other}` (use get|set|clear|release|lease_list|lease_acquire|lease_release)"
+                    "unknown iosmux_session action `{other}` (use get|set|clear|release|lease_list|lease_acquire|lease_release|tool_groups)"
                 ));
             }
         }
@@ -512,21 +683,58 @@ impl McpServer {
                 .get("force_full")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let dedup_image = args
+                .get("dedup_image")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let max_dim = args.get("max_dim").and_then(Value::as_u64).unwrap_or(720) as u32;
+            let clip = if let Some(cval) = args.get("clip").filter(|v| !v.is_null()) {
+                let x = cval
+                    .get("x")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "`clip.x` must be a number".to_string())?
+                    as f32;
+                let y = cval
+                    .get("y")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "`clip.y` must be a number".to_string())?
+                    as f32;
+                let w = cval
+                    .get("width")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "`clip.width` must be a number".to_string())?
+                    as f32;
+                let h = cval
+                    .get("height")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "`clip.height` must be a number".to_string())?
+                    as f32;
+                Some(ScreenClipRect::validated(x, y, w, h).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
 
             let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
-            let prev = self
+            let bypass_short_circuit = force_full || format == "json" || clip.is_some();
+            let (prev, ax_short_circuit, forced_full_refresh) = self
                 .sessions
-                .record_snapshot_if_active(session_id, &device_id, &snap)
+                .plan_observe_snapshot(
+                    session_id,
+                    &device_id,
+                    &snap,
+                    bypass_short_circuit,
+                    include_image,
+                )
                 .await;
 
-            let unchanged = prev
-                .as_ref()
-                .is_some_and(|p| !snap.rev.is_empty() && snap.rev == p.rev);
-
-            // Short-circuit unchanged screens before capturing/encoding an image (saves latency & vision tokens)
-            // unless the caller explicitly requests `format: "json"` or `force_full: true`.
-            if unchanged && format != "json" && !force_full {
+            // Short-circuit unchanged screens before capturing/encoding an image (saves latency &
+            // vision tokens) unless `format == "json"`, `force_full == true`, a specific `clip`
+            // region was requested, an image is needed for an empty/un-imaged rev, or the
+            // compaction-safe streak/TTL cap triggered a full refresh.
+            if ax_short_circuit {
+                self.sessions
+                    .record_ax_short_circuit(session_id, &device_id)
+                    .await;
                 return Ok(ToolOutput::text(format!(
                     "The screen did not change. (rev {} · id {})",
                     snap.rev, snap.screen_identity
@@ -538,20 +746,77 @@ impl McpServer {
                 "diff" => fence_untrusted_text(
                     "ax_diff",
                     &match prev {
-                        Some(p) => snap.diff_against(&p),
-                        None => snap.to_compact_text(interactive_only, max_nodes),
+                        Some(p) if !force_full && !forced_full_refresh => snap.diff_against(&p),
+                        _ => snap.to_compact_text(interactive_only, max_nodes),
                     },
                 ),
                 _ => fence_untrusted_text("ax", &snap.to_compact_text(interactive_only, max_nodes)),
             };
 
+            let mut trusted_notes: Vec<String> = Vec::new();
+            if snap.nodes.is_empty() {
+                trusted_notes.push(
+                    "[hint] Accessibility tree is empty (possible Canvas/WebView/Metal/loading screen). Retry with include_image=true or inspect front app state."
+                        .to_string(),
+                );
+            }
+
             if include_image {
                 let som = annotate.then_some((&snap, interactive_only));
-                let (b64, mime, _, _) =
-                    capture_inline_image_for_mcp(&drv, &device_id, max_dim, som).await?;
-                Ok(ToolOutput::text_and_image(text, b64, mime))
+                let (b64, mime, cmap, digest) = capture_inline_image_for_mcp_with_clip(
+                    &drv,
+                    &device_id,
+                    max_dim,
+                    som,
+                    clip,
+                    (snap.point_width, snap.point_height),
+                )
+                .await?;
+                let params_sig = format!(
+                    "md={max_dim};an={annotate};io={interactive_only};cl={:?}",
+                    cmap.clip
+                );
+                let out = if let Some(cached_id) = self
+                    .sessions
+                    .check_screenshot_dedup(
+                        session_id,
+                        &device_id,
+                        &digest,
+                        cmap.image_width,
+                        cmap.image_height,
+                        &params_sig,
+                        dedup_image,
+                        force_full,
+                    )
+                    .await
+                {
+                    trusted_notes.push(format!(
+                        "[unchanged_screenshot: {cached_id} ({}x{}px; pass force_full=true or dedup_image=false to re-send image)]",
+                        cmap.image_width, cmap.image_height
+                    ));
+                    let mut out = ToolOutput::text(text);
+                    if !trusted_notes.is_empty() {
+                        out = out.with_extra_text(trusted_notes.join("\n"));
+                    }
+                    out
+                } else {
+                    trusted_notes.insert(0, cmap.format_header());
+                    ToolOutput::text_and_image(text, b64, mime)
+                        .with_extra_text(trusted_notes.join("\n"))
+                };
+                self.sessions
+                    .commit_observe_snapshot(session_id, &device_id, &snap, true)
+                    .await;
+                Ok(out)
             } else {
-                Ok(ToolOutput::text(text))
+                self.sessions
+                    .commit_observe_snapshot(session_id, &device_id, &snap, false)
+                    .await;
+                let mut out = ToolOutput::text(text);
+                if !trusted_notes.is_empty() {
+                    out = out.with_extra_text(trusted_notes.join("\n"));
+                }
+                Ok(out)
             }
         })
         .await
@@ -591,30 +856,76 @@ impl McpServer {
                 .get("return_diff")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-
-            if settle {
-                let _ = drv.wait_still(5).await;
-            }
-            if return_diff {
-                let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
-                let prev = self
-                    .sessions
-                    .record_snapshot_if_active(session_id, &device_id, &snap)
-                    .await;
-                let diff = match prev {
-                    Some(p) => snap.diff_against(&p),
-                    None => snap.to_compact_text(false, Some(60)),
-                };
-                return Ok(ToolOutput::text(fence_untrusted_text("ax_diff", &diff)));
-            }
-
-            Ok(ToolOutput::json_val(&json!({
-                "ok": true,
-                "device_id": device_id,
-                "target": target,
-            })))
+            Ok(self
+                .post_action_settle_and_diff(
+                    session_id,
+                    &device_id,
+                    &drv,
+                    settle,
+                    return_diff,
+                    None,
+                    json!({
+                        "ok": true,
+                        "device_id": device_id,
+                        "target": target,
+                    }),
+                )
+                .await)
         })
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn post_action_settle_and_diff(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        drv: &Arc<dyn IosDriver>,
+        settle: bool,
+        return_diff: bool,
+        secret_to_scrub: Option<&str>,
+        mut base_payload: Value,
+    ) -> ToolOutput {
+        if settle {
+            let _ = drv.wait_still(5).await;
+        }
+        if return_diff {
+            match drv.snapshot_ax().await {
+                Ok(snap) => {
+                    let prev = self
+                        .sessions
+                        .record_snapshot_if_active(session_id, device_id, &snap)
+                        .await;
+                    let mut diff = match prev {
+                        Some(p) => snap.diff_against(&p),
+                        None => snap.to_compact_text(false, Some(60)),
+                    };
+                    if let Some(secret) = secret_to_scrub
+                        && !secret.is_empty()
+                    {
+                        diff = iosmux_core::scrub_secret(&diff, secret);
+                    }
+                    return ToolOutput::text(fence_untrusted_text("ax_diff", &diff));
+                }
+                Err(e) => {
+                    // The device mutation already succeeded; return ok=true with `diff_error`
+                    // instead of failing the tool call so agents do not double-apply input.
+                    let mut err_txt = e.to_string();
+                    if let Some(secret) = secret_to_scrub
+                        && !secret.is_empty()
+                    {
+                        err_txt = iosmux_core::scrub_secret(&err_txt, secret);
+                    }
+                    if let Some(obj) = base_payload.as_object_mut() {
+                        obj.insert(
+                            "diff_error".into(),
+                            Value::String(crate::validator::sanitize_error_text(&err_txt)),
+                        );
+                    }
+                }
+            }
+        }
+        ToolOutput::json_val(&base_payload)
     }
 
     pub(crate) async fn type_tool(
@@ -639,12 +950,27 @@ impl McpServer {
                     e.to_string()
                 }
             })?;
-            Ok(ToolOutput::json_val(&json!({
-                "ok": true,
-                "device_id": device_id,
-                "chars": text.chars().count(),
-                "secret": secret,
-            })))
+            let settle = args.get("settle").and_then(Value::as_bool).unwrap_or(false);
+            let return_diff = args
+                .get("return_diff")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(self
+                .post_action_settle_and_diff(
+                    session_id,
+                    &device_id,
+                    &drv,
+                    settle,
+                    return_diff,
+                    secret.then_some(text),
+                    json!({
+                        "ok": true,
+                        "device_id": device_id,
+                        "chars": text.chars().count(),
+                        "secret": secret,
+                    }),
+                )
+                .await)
         })
         .await
     }
@@ -662,11 +988,26 @@ impl McpServer {
                 .ok_or_else(|| "`iosmux_key` requires `key`".to_string())?;
             let key = KeyAction::parse(raw);
             drv.press_key(&key).await.map_err(|e| e.to_string())?;
-            Ok(ToolOutput::json_val(&json!({
-                "ok": true,
-                "device_id": device_id,
-                "key": key,
-            })))
+            let settle = args.get("settle").and_then(Value::as_bool).unwrap_or(false);
+            let return_diff = args
+                .get("return_diff")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(self
+                .post_action_settle_and_diff(
+                    session_id,
+                    &device_id,
+                    &drv,
+                    settle,
+                    return_diff,
+                    None,
+                    json!({
+                        "ok": true,
+                        "device_id": device_id,
+                        "key": key,
+                    }),
+                )
+                .await)
         })
         .await
     }
@@ -685,12 +1026,27 @@ impl McpServer {
             )?;
             let ratio = args.get("ratio").and_then(Value::as_f64).unwrap_or(0.55) as f32;
             drv.scroll(dir, ratio).await.map_err(|e| e.to_string())?;
-            Ok(ToolOutput::json_val(&json!({
-                "ok": true,
-                "device_id": device_id,
-                "direction": dir,
-                "ratio": ratio,
-            })))
+            let settle = args.get("settle").and_then(Value::as_bool).unwrap_or(false);
+            let return_diff = args
+                .get("return_diff")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(self
+                .post_action_settle_and_diff(
+                    session_id,
+                    &device_id,
+                    &drv,
+                    settle,
+                    return_diff,
+                    None,
+                    json!({
+                        "ok": true,
+                        "device_id": device_id,
+                        "direction": dir,
+                        "ratio": ratio,
+                    }),
+                )
+                .await)
         })
         .await
     }
@@ -823,17 +1179,25 @@ impl McpServer {
 
         let start = Instant::now();
         let deadline = start + Duration::from_secs(timeout_secs);
-        let mut last_screen_id: String;
+        let mut polls = 0usize;
+        let mut blind_reads = 0usize;
 
-        loop {
+        let last_snap = loop {
+            polls += 1;
             let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
+            let is_blind = snap.nodes.is_empty();
+            if is_blind {
+                blind_reads += 1;
+            }
+
             let text_present = text_q.as_deref().map(|q| {
                 let ql = q.to_ascii_lowercase();
                 snap.nodes.iter().find(|n| {
                     n.label.to_ascii_lowercase().contains(&ql)
-                        || n.value
-                            .as_deref()
-                            .is_some_and(|v| v.to_ascii_lowercase().contains(&ql))
+                        || (!n.is_secure
+                            && n.value
+                                .as_deref()
+                                .is_some_and(|v| v.to_ascii_lowercase().contains(&ql)))
                 })
             });
             let screen_present = screen_q.as_deref().map(|q| {
@@ -842,29 +1206,35 @@ impl McpServer {
                     .contains(&q.to_ascii_lowercase())
             });
 
-            let condition_met = match (text_present, screen_present) {
-                (Some(node_opt), Some(scr)) => {
-                    if gone {
-                        node_opt.is_none() && !scr
-                    } else {
-                        node_opt.is_some() && scr
+            // Blind-read guard: an empty AX tree must NEVER satisfy `gone=true`, preventing
+            // false-positive disappearance checks during transient blank/loading frames.
+            let condition_met = if gone && is_blind {
+                false
+            } else {
+                match (text_present, screen_present) {
+                    (Some(node_opt), Some(scr)) => {
+                        if gone {
+                            node_opt.is_none() && !scr
+                        } else {
+                            node_opt.is_some() && scr
+                        }
                     }
-                }
-                (Some(node_opt), None) => {
-                    if gone {
-                        node_opt.is_none()
-                    } else {
-                        node_opt.is_some()
+                    (Some(node_opt), None) => {
+                        if gone {
+                            node_opt.is_none()
+                        } else {
+                            node_opt.is_some()
+                        }
                     }
-                }
-                (None, Some(scr)) => {
-                    if gone {
-                        !scr
-                    } else {
-                        scr
+                    (None, Some(scr)) => {
+                        if gone {
+                            !scr
+                        } else {
+                            scr
+                        }
                     }
+                    (None, None) => false,
                 }
-                (None, None) => false,
             };
 
             if condition_met {
@@ -886,23 +1256,92 @@ impl McpServer {
                     "gone": gone,
                     "device_id": device_id,
                     "elapsed_ms": start.elapsed().as_millis() as u64,
+                    "polls": polls,
+                    "blind_reads": blind_reads,
                     "rev": snap.rev,
                     "screen_identity": snap.screen_identity,
                     "matched_node": matched_node,
                 })));
             }
 
-            last_screen_id = snap.screen_identity;
             if Instant::now() >= deadline {
-                break;
+                break snap;
             }
             tokio::time::sleep(Duration::from_millis(poll_ms)).await;
-        }
+        };
 
-        Err(format!(
-            "wait_for timed out after {}s on `{device_id}` (text={text_q:?}, screen_id={screen_q:?}, gone={gone}, last_screen={last_screen_id})",
-            timeout_secs,
-        ))
+        let mut visible_sample: Vec<String> = Vec::new();
+        for n in &last_snap.nodes {
+            if visible_sample.len() >= 12 {
+                break;
+            }
+            let raw_candidate = if !n.label.trim().is_empty() {
+                n.label.trim()
+            } else if !n.is_secure
+                && let Some(v) = n.value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+            {
+                v
+            } else {
+                continue;
+            };
+            let mut truncated: String = raw_candidate.chars().take(80).collect();
+            if raw_candidate.chars().count() > 80 {
+                truncated.push_str("...");
+            }
+            let fenced = fence_untrusted_text("ax_label", &truncated);
+            if !visible_sample.iter().any(|existing| existing == &fenced) {
+                visible_sample.push(fenced);
+            }
+        }
+        let (last_screen_id_raw, last_rev, node_count) = (
+            last_snap.screen_identity.clone(),
+            last_snap.rev.clone(),
+            last_snap.nodes.len(),
+        );
+        let last_screen_id = fence_untrusted_text(
+            "ax_screen",
+            &last_screen_id_raw.chars().take(120).collect::<String>(),
+        );
+
+        let hint = if blind_reads == polls && polls > 0 {
+            "All AX polls returned 0 nodes (blind read). Call `iosmux_observe` with include_image=true or check whether the app/simulator is still loading."
+        } else if gone {
+            "Target element/screen remained visible (or AX tree was empty) until timeout. Call `iosmux_observe` to inspect current screen state."
+        } else {
+            "Target text/screen did not appear. Inspect `details.visible_sample` or call `iosmux_observe` to verify the active screen."
+        };
+
+        // Never echo raw `text_q` into timeout messages or structured diagnostics so callers
+        // waiting on OTPs/tokens/passwords cannot leak query secrets into errors or trajectories.
+        let text_len = text_q.as_deref().map(|s| s.chars().count());
+        let screen_len = screen_q.as_deref().map(|s| s.chars().count());
+        let msg = format!(
+            "wait_for timed out after {timeout_secs}s on `{device_id}` after {polls} polls (blind_reads={blind_reads}, has_text={}, text_len={:?}, has_screen_id={}, gone={gone}, rev={last_rev})",
+            text_q.is_some(),
+            text_len,
+            screen_q.is_some(),
+        );
+        let diag = json!({
+            "timed_out": true,
+            "message": msg,
+            "device_id": device_id,
+            "elapsed_ms": start.elapsed().as_millis() as u64,
+            "polls": polls,
+            "blind_reads": blind_reads,
+            "gone": gone,
+            "query": {
+                "has_text": text_q.is_some(),
+                "text_len": text_len,
+                "has_screen_id": screen_q.is_some(),
+                "screen_id_len": screen_len,
+            },
+            "last_screen_identity": last_screen_id,
+            "last_rev": last_rev,
+            "node_count": node_count,
+            "visible_sample": visible_sample,
+            "hint": hint,
+        });
+        Err(serde_json::to_string(&diag).unwrap_or(msg))
     }
 
     pub(crate) async fn assert_tool(
@@ -2290,10 +2729,11 @@ impl McpServer {
                         .get("confirm_risky")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let res = drv
+                    let mut res = drv
                         .handle_alert(alert_action, label, confirm_risky)
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| fence_untrusted_text("alert_error", &e.to_string()))?;
+                    fence_alert_json_strings(&mut res);
                     Ok(ToolOutput::json_val(&res))
                 }
                 "ax_action" => {
@@ -2312,5 +2752,37 @@ impl McpServer {
             }
         })
         .await
+    }
+}
+
+/// Fence untrusted on-screen alert text (`title`, `buttons[*].label`, `tapped.label`)
+/// before returning alert inspection/action payloads to the LLM.
+fn fence_alert_json_strings(val: &mut Value) {
+    fn fence_field(obj: &mut serde_json::Map<String, Value>, key: &str) {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str).map(ToOwned::to_owned) {
+            let mut truncated: String = raw.chars().take(120).collect();
+            if raw.chars().count() > 120 {
+                truncated.push_str("...");
+            }
+            obj.insert(
+                key.to_string(),
+                Value::String(fence_untrusted_text("alert", &truncated)),
+            );
+        }
+    }
+
+    let Some(root) = val.as_object_mut() else {
+        return;
+    };
+    fence_field(root, "title");
+    if let Some(tapped) = root.get_mut("tapped").and_then(Value::as_object_mut) {
+        fence_field(tapped, "label");
+    }
+    if let Some(buttons) = root.get_mut("buttons").and_then(Value::as_array_mut) {
+        for btn in buttons {
+            if let Some(obj) = btn.as_object_mut() {
+                fence_field(obj, "label");
+            }
+        }
     }
 }

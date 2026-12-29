@@ -26,7 +26,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
 
-const X86SIM_CHECK_CACHE_TTL: Duration = Duration::from_secs(2);
+const X86SIM_CHECK_CACHE_TTL: Duration = Duration::from_secs(10);
 const X86SIM_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -38,8 +38,11 @@ struct X86SimCheckCacheKey {
 
 type X86SimCheckCacheEntry = Arc<AsyncMutex<Option<(Instant, Value)>>>;
 
-fn x86sim_binary_cache_key(binary: &str) -> X86SimCheckCacheKey {
-    let (file_len, mtime_nanos) = std::fs::metadata(binary)
+fn x86sim_binary_cache_key_from_metadata(
+    binary: &str,
+    meta: std::io::Result<std::fs::Metadata>,
+) -> X86SimCheckCacheKey {
+    let (file_len, mtime_nanos) = meta
         .map(|m| {
             let nanos = m
                 .modified()
@@ -57,17 +60,37 @@ fn x86sim_binary_cache_key(binary: &str) -> X86SimCheckCacheKey {
     }
 }
 
-fn x86sim_check_cache_slot(binary: &str) -> X86SimCheckCacheEntry {
+fn x86sim_binary_cache_key(binary: &str) -> X86SimCheckCacheKey {
+    x86sim_binary_cache_key_from_metadata(binary, std::fs::metadata(binary))
+}
+
+async fn x86sim_binary_cache_key_async(binary: &str) -> X86SimCheckCacheKey {
+    x86sim_binary_cache_key_from_metadata(binary, tokio::fs::metadata(binary).await)
+}
+
+fn x86sim_check_cache() -> &'static StdMutex<HashMap<X86SimCheckCacheKey, X86SimCheckCacheEntry>> {
     static CACHE: OnceLock<StdMutex<HashMap<X86SimCheckCacheKey, X86SimCheckCacheEntry>>> =
         OnceLock::new();
-    let key = x86sim_binary_cache_key(binary);
-    let map = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+async fn x86sim_check_cache_slot_async(binary: &str) -> X86SimCheckCacheEntry {
+    let key = x86sim_binary_cache_key_async(binary).await;
+    let mut guard = x86sim_check_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     Arc::clone(
         guard
             .entry(key)
             .or_insert_with(|| Arc::new(AsyncMutex::new(None))),
     )
+}
+
+fn invalidate_x86sim_check_cache(binary: &str) {
+    x86sim_check_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| k.binary != binary);
 }
 
 fn x86sim_version_cache() -> &'static StdMutex<HashMap<X86SimCheckCacheKey, Option<X86SimVersion>>>
@@ -232,6 +255,28 @@ impl X86SimDriver {
 
     fn invalidate_resolved_bin(&self) {
         *self.resolved_bin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn invalidate_check_cache(&self) {
+        let resolved = self
+            .resolved_bin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|c| c.bin.clone());
+        if let Some(ref bin) = resolved {
+            invalidate_x86sim_check_cache(bin);
+        }
+        if let Some(cfg_bin) = self
+            .cfg
+            .binary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && resolved.as_deref() != Some(cfg_bin)
+        {
+            invalidate_x86sim_check_cache(cfg_bin);
+        }
     }
 
     fn bin(&self) -> String {
@@ -675,7 +720,9 @@ impl X86SimDriver {
             args.push(p);
         }
         let timeout = self.command_timeout().max(Duration::from_secs(300));
-        self.run_cli_with_timeout(&args, timeout).await
+        let out = self.run_cli_with_timeout(&args, timeout).await?;
+        self.invalidate_check_cache();
+        Ok(out)
     }
 
     /// Checkout a phone lease from a pool (`x86sim pool take`).
@@ -759,7 +806,9 @@ impl X86SimDriver {
         if delete {
             args.push("--delete");
         }
-        self.run_cli(&args).await
+        let out = self.run_cli(&args).await?;
+        self.invalidate_check_cache();
+        Ok(out)
     }
 
     /// Query or toggle Kernel Same-page Merging for pools (`x86sim pool ksm [mode]`).
@@ -813,6 +862,7 @@ impl X86SimDriver {
         }
         let timeout = self.command_timeout().max(Duration::from_secs(180));
         let raw = self.run_cli_with_timeout(&args, timeout).await?;
+        self.invalidate_check_cache();
         Ok(parse_json_tolerant(&raw, "x86sim saved restore")
             .unwrap_or_else(|_| json!({ "ok": true, "saved": saved_name, "phone": new_phone, "raw": raw.trim() })))
     }
@@ -854,6 +904,7 @@ impl X86SimDriver {
         args.push(name);
         let timeout = self.command_timeout().max(Duration::from_secs(180));
         let raw = self.run_cli_with_timeout(&args, timeout).await?;
+        self.invalidate_check_cache();
         Ok(json!({ "ok": true, "name": name, "model": model, "path": raw.trim() }))
     }
 
@@ -864,6 +915,7 @@ impl X86SimDriver {
             args.push("--stop");
         }
         let raw = self.run_cli(&args).await?;
+        self.invalidate_check_cache();
         Ok(parse_json_tolerant(&raw, "x86sim device delete")
             .unwrap_or_else(|_| json!({ "ok": true, "deleted": name, "raw": raw.trim() })))
     }
@@ -875,6 +927,9 @@ impl X86SimDriver {
             args.push("--dry-run");
         }
         let raw = self.run_cli(&args).await?;
+        if !dry_run {
+            self.invalidate_check_cache();
+        }
         Ok(parse_json_tolerant(&raw, "x86sim device prune")
             .unwrap_or_else(|_| json!({ "ok": true, "dry_run": dry_run, "raw": raw.trim() })))
     }
@@ -904,7 +959,7 @@ impl X86SimDriver {
 
     async fn run_check_json_coalesced(&self) -> Result<Value> {
         let bin = self.bin();
-        let slot = x86sim_check_cache_slot(&bin);
+        let slot = x86sim_check_cache_slot_async(&bin).await;
         let mut guard = slot.lock().await;
         if let Some((ts, ref cached)) = *guard
             && ts.elapsed() < X86SIM_CHECK_CACHE_TTL
@@ -1271,6 +1326,7 @@ impl IosDriver for X86SimDriver {
         if needs_rotation && matches!(state.as_str(), "booted" | "running" | "on" | "paused") {
             let _ = self.run_cli(&["stop", phone]).await;
             invalidate_darlingserver_mem_cache();
+            self.invalidate_check_cache();
             state = "off".into();
         }
 
@@ -1308,6 +1364,7 @@ impl IosDriver for X86SimDriver {
                 // `booted`/`on`. Calling `x86sim resume <phone>` is idempotent (~30ms no-op
                 // if already running, ~140ms cgroup v2 thaw if paused).
                 let _ = self.run_cli(&["resume", phone]).await;
+                self.invalidate_check_cache();
                 if matches!(state.as_str(), "paused" | "frozen") {
                     for delay_ms in [150u64, 250, 400, 500, 500] {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -1349,8 +1406,11 @@ impl IosDriver for X86SimDriver {
                         .await;
                 }
                 let start_timeout = self.command_timeout().max(Duration::from_secs(90));
-                self.run_cli_with_timeout(&["start", phone, "--wait", "45"], start_timeout)
-                    .await?;
+                let start_res = self
+                    .run_cli_with_timeout(&["start", phone, "--wait", "45"], start_timeout)
+                    .await;
+                self.invalidate_check_cache();
+                start_res?;
                 let wait_home_secs = self.cfg.timeout_secs.max(120);
                 let wait_home_arg = wait_home_secs.to_string();
                 let wait_timeout = Duration::from_secs(wait_home_secs + 30);
@@ -1818,6 +1878,7 @@ impl IosDriver for X86SimDriver {
                         simfb::prune_deleted_ring_cache();
                         invalidate_darlingserver_mem_cache();
                     }
+                    self.invalidate_check_cache();
                     let phone_owned = phone.to_string();
                     let min_age = if paused_ok {
                         Duration::from_secs(120)
@@ -1836,6 +1897,7 @@ impl IosDriver for X86SimDriver {
                     let _ = self.run_cli(&["stop", phone]).await;
                     simfb::prune_deleted_ring_cache();
                     invalidate_darlingserver_mem_cache();
+                    self.invalidate_check_cache();
                     let phone_owned = phone.to_string();
                     let _ = tokio::task::spawn_blocking(move || {
                         prune_stale_jetsam_marks_for_state(&phone_owned, Duration::ZERO, false)
@@ -1852,9 +1914,11 @@ impl IosDriver for X86SimDriver {
             if let Some(ring_path) = simfb::locate_ring_file(phone) {
                 simfb::evict_ring_cache_entry(&ring_path);
             }
-            self.run_cli(&["stop", phone]).await?;
+            let stop_res = self.run_cli(&["stop", phone]).await;
             simfb::prune_deleted_ring_cache();
             invalidate_darlingserver_mem_cache();
+            self.invalidate_check_cache();
+            stop_res?;
             let phone_owned = phone.to_string();
             let _ = tokio::task::spawn_blocking(move || {
                 prune_stale_jetsam_marks_for_state(&phone_owned, Duration::ZERO, false)
@@ -3653,6 +3717,106 @@ exit 0
             .await
             .expect_err("leading dash text must be refused on positional fallback");
         assert!(dash_err.to_string().contains("flag injection"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn health_check_cache_hits_within_ttl_and_invalidates_on_lifecycle_mutations() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iosmux-x86sim-cache-inv-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("state");
+        let counter_file = dir.join("check-count");
+        std::fs::write(&state_file, "booted").unwrap();
+        let mock = dir.join("mock-x86sim-inv.sh");
+        std::fs::write(
+            &mock,
+            format!(
+                r#"#!/bin/sh
+STATE_FILE='{state}'
+COUNTER_FILE='{counter}'
+if [ "$1" = "check" ]; then
+  printf 'x\n' >> "$COUNTER_FILE"
+  st=$(cat "$STATE_FILE")
+  printf '{{"ready":true,"phones":[{{"name":"inv-phone","model":"iPhone 17 Pro","os":"iOS 27.2","state":"%s"}}],"limits":{{"can_boot":true,"usage":{{"devices":1,"mem_available_mb":32000}}}}}}\n' "$st"
+  exit 0
+fi
+if [ "$1" = "pause" ]; then
+  printf 'paused' > "$STATE_FILE"
+  exit 0
+fi
+if [ "$1" = "stop" ]; then
+  printf 'off' > "$STATE_FILE"
+  exit 0
+fi
+if [ "$1" = "resume" ]; then
+  printf 'booted' > "$STATE_FILE"
+  exit 0
+fi
+exit 0
+"#,
+                state = state_file.display(),
+                counter = counter_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock_str = mock.to_string_lossy().into_owned();
+        let mut cfg = test_device_config(&mock_str);
+        cfg.id = "x86sim-inv".into();
+        cfg.udid = Some("inv-phone".into());
+        cfg.park_mode = X86SimParkMode::Pause;
+        let drv = X86SimDriver::new(cfg);
+
+        // First check populates cache; second consecutive check hits TTL cache without re-spawning.
+        assert_eq!(
+            drv.health_check().await.unwrap().status,
+            HealthStatus::Ready
+        );
+        assert_eq!(
+            drv.health_check().await.unwrap().status,
+            HealthStatus::Ready
+        );
+        let checks = || {
+            std::fs::read_to_string(&counter_file)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        assert_eq!(
+            checks(),
+            1,
+            "consecutive health_check within TTL should hit cache"
+        );
+
+        // `park()` mutates state -> must invalidate check cache immediately.
+        drv.park().await.unwrap();
+        assert_eq!(
+            drv.health_check().await.unwrap().status,
+            HealthStatus::Parked,
+            "health_check after park() must observe fresh parked state"
+        );
+        assert_eq!(checks(), 2, "park() must invalidate cached check result");
+
+        // `force_stop()` mutates state -> must invalidate check cache immediately.
+        drv.force_stop().await.unwrap();
+        assert_eq!(
+            drv.health_check().await.unwrap().status,
+            HealthStatus::Parked
+        );
+        assert_eq!(
+            checks(),
+            3,
+            "force_stop() must invalidate cached check result"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1498,8 +1498,8 @@ impl QemuHostProvider {
     /// Inspect companion PID files adjacent to the QMP socket (`<sock>.pid`, `<stem>.pid`,
     /// `qemu.pid`) and return `Some(pid)` if a live local QEMU/vphone process is still running.
     /// Recycled non-QEMU PIDs are ignored so a stale `qemu.pid` cannot wedge `status()`/`up()`.
-    fn detect_live_qemu_pid(&self, sock: &str) -> Option<u32> {
-        if self.cfg.provider_ssh_target.is_some() {
+    fn detect_live_qemu_pid_sync(remote_provider: bool, sock: &str) -> Option<u32> {
+        if remote_provider {
             return None;
         }
         let sock_path = Path::new(sock);
@@ -1521,6 +1521,25 @@ impl QemuHostProvider {
             }
         }
         None
+    }
+
+    #[cfg(test)]
+    fn detect_live_qemu_pid(&self, sock: &str) -> Option<u32> {
+        Self::detect_live_qemu_pid_sync(self.cfg.provider_ssh_target.is_some(), sock)
+    }
+
+    /// Offload synchronous PID-file, `/proc` (or macOS `ps`), and QMP socket existence checks
+    /// onto Tokio's blocking pool so async `status()`/`up()` never stall worker threads.
+    async fn probe_local_qemu_state(&self, sock: &str) -> (Option<u32>, bool) {
+        let remote_provider = self.cfg.provider_ssh_target.is_some();
+        let sock_owned = sock.to_string();
+        tokio::task::spawn_blocking(move || {
+            let live_pid = Self::detect_live_qemu_pid_sync(remote_provider, &sock_owned);
+            let sock_exists = Path::new(&sock_owned).exists();
+            (live_pid, sock_exists)
+        })
+        .await
+        .unwrap_or((None, false))
     }
 
     /// Return `true` only when a QMP error definitively proves no listener is bound to the socket
@@ -1549,8 +1568,8 @@ impl HostProvider for QemuHostProvider {
     async fn status(&self) -> Result<HostStatusReport> {
         let started = Instant::now();
         let sock = self.qmp_socket()?;
-        let live_pid = self.detect_live_qemu_pid(sock);
-        let (state, detail) = if Path::new(sock).exists() {
+        let (live_pid, sock_exists) = self.probe_local_qemu_state(sock).await;
+        let (state, detail) = if sock_exists {
             match QmpClient::new(sock)
                 .with_timeout(self.qmp_timeout)
                 .query_state()
@@ -1603,8 +1622,8 @@ impl HostProvider for QemuHostProvider {
     async fn up(&self, wait_ssh: bool) -> Result<HostActionResult> {
         let started = Instant::now();
         let sock = self.qmp_socket()?;
-        let live_pid = self.detect_live_qemu_pid(sock);
-        let mut detail = if Path::new(sock).exists() {
+        let (live_pid, sock_exists) = self.probe_local_qemu_state(sock).await;
+        let mut detail = if sock_exists {
             match QmpClient::new(sock)
                 .with_timeout(self.qmp_timeout)
                 .query_state()

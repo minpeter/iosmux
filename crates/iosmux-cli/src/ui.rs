@@ -1668,14 +1668,14 @@ async fn capture_jpeg_frame(
                     .unwrap_or_default()
                     .as_nanos()
             ));
-            drv.screenshot(&tmp_png).await.map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_png);
+            if let Err(e) = drv.screenshot(&tmp_png).await {
+                let _ = tokio::fs::remove_file(&tmp_png).await;
                 let fatal = matches!(
                     e,
                     IosmuxError::PhaseViolation { .. } | IosmuxError::Unsupported { .. }
                 );
-                (fatal, e)
-            })?;
+                return Err((fatal, e));
+            }
             let p = tmp_png.clone();
             tokio::task::spawn_blocking(move || {
                 let raw = std::fs::read(&p).map_err(|e| e.to_string());

@@ -353,8 +353,16 @@ pub(crate) enum UiOp<'a> {
         dir: &'static str,
         distance: String,
     },
+    Drag {
+        x1: String,
+        y1: String,
+        x2: String,
+        y2: String,
+        duration_ms: u64,
+    },
     TypeText(&'a str),
     PressKey(&'a KeyAction),
+    HardwareButton(&'a str),
     SetAppearance(&'static str),
 }
 
@@ -505,12 +513,34 @@ pub(crate) fn build_backend_command(
                 args.push((*dir).to_string());
                 args.push(distance.clone());
             }
+            UiOp::Drag {
+                x1,
+                y1,
+                x2,
+                y2,
+                duration_ms,
+            } => {
+                args.push("swipe".into());
+                args.push(x1.clone());
+                args.push(y1.clone());
+                args.push(x2.clone());
+                args.push(y2.clone());
+                args.push((*duration_ms).clamp(50, 10_000).to_string());
+            }
             UiOp::TypeText(text) => {
                 args.push("type".into());
                 args.push((*text).to_string());
             }
             UiOp::PressKey(key) => {
                 args.extend(agent_device_key_args(key));
+            }
+            UiOp::HardwareButton(btn) => {
+                if btn.eq_ignore_ascii_case("home") {
+                    args.push("home".into());
+                } else {
+                    args.push("button".into());
+                    args.push((*btn).to_string());
+                }
             }
             UiOp::SetAppearance(mode) => {
                 args.push("settings".into());
@@ -610,6 +640,31 @@ pub(crate) fn build_backend_command(
                     args.push("--duration".into());
                     args.push("0.25".into());
                 }
+                UiOp::Drag {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    duration_ms,
+                } => {
+                    let secs = ((*duration_ms).clamp(50, 10_000) as f64) / 1000.0;
+                    args.push("swipe".into());
+                    push_udid(&mut args);
+                    args.push("--x1".into());
+                    args.push(x1.clone());
+                    args.push("--y1".into());
+                    args.push(y1.clone());
+                    args.push("--x2".into());
+                    args.push(x2.clone());
+                    args.push("--y2".into());
+                    args.push(y2.clone());
+                    args.push("--width".into());
+                    args.push(w_str);
+                    args.push("--height".into());
+                    args.push(h_str);
+                    args.push("--duration".into());
+                    args.push(format!("{secs:.2}"));
+                }
                 UiOp::TypeText(text) => {
                     args.push("type".into());
                     push_udid(&mut args);
@@ -630,6 +685,12 @@ pub(crate) fn build_backend_command(
                         args.push(code);
                     }
                 },
+                UiOp::HardwareButton(btn) => {
+                    args.push("press".into());
+                    push_udid(&mut args);
+                    args.push("--button".into());
+                    args.push((*btn).to_string());
+                }
                 UiOp::SetAppearance(mode) => {
                     args.push("interface".into());
                     push_udid(&mut args);
@@ -704,6 +765,26 @@ pub(crate) fn build_backend_command(
                     args.push("--duration".into());
                     args.push("0.25".into());
                 }
+                UiOp::Drag {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    duration_ms,
+                } => {
+                    let secs = ((*duration_ms).clamp(50, 10_000) as f64) / 1000.0;
+                    args.push("swipe".into());
+                    args.push("--start-x".into());
+                    args.push(x1.clone());
+                    args.push("--start-y".into());
+                    args.push(y1.clone());
+                    args.push("--end-x".into());
+                    args.push(x2.clone());
+                    args.push("--end-y".into());
+                    args.push(y2.clone());
+                    args.push("--duration".into());
+                    args.push(format!("{secs:.2}"));
+                }
                 UiOp::TypeText(text) => {
                     args.push("type".into());
                     args.push((*text).to_string());
@@ -775,6 +856,10 @@ pub(crate) fn build_backend_command(
                         }
                     },
                 },
+                UiOp::HardwareButton(btn) => {
+                    args.push("button".into());
+                    args.push((*btn).to_string());
+                }
                 UiOp::SetAppearance(mode) => {
                     args.push("appearance".into());
                     args.push((*mode).to_string());
@@ -850,6 +935,26 @@ pub(crate) fn build_backend_command(
                     args.push("--duration".into());
                     args.push("0.25".into());
                 }
+                UiOp::Drag {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    duration_ms,
+                } => {
+                    let secs = ((*duration_ms).clamp(50, 10_000) as f64) / 1000.0;
+                    args.push("swipe".into());
+                    args.push("--start-x".into());
+                    args.push(x1.clone());
+                    args.push("--start-y".into());
+                    args.push(y1.clone());
+                    args.push("--end-x".into());
+                    args.push(x2.clone());
+                    args.push("--end-y".into());
+                    args.push(y2.clone());
+                    args.push("--duration".into());
+                    args.push(format!("{secs:.2}"));
+                }
                 UiOp::TypeText(text) => {
                     args.push("type".into());
                     args.push((*text).to_string());
@@ -880,6 +985,10 @@ pub(crate) fn build_backend_command(
                         args.push(canonical_key_name(other).to_string());
                     }
                 },
+                UiOp::HardwareButton(btn) => {
+                    args.push("button".into());
+                    args.push((*btn).to_string());
+                }
                 UiOp::SetAppearance(mode) => {
                     args.push("settings".into());
                     args.push("set".into());
@@ -987,6 +1096,18 @@ pub(crate) fn build_axe_serve_line(op: &UiOp<'_>, dw: f32, dh: f32) -> Option<St
                 "swipe --start-x {sx:.1} --start-y {sy:.1} --end-x {ex:.1} --end-y {ey:.1} --duration 0.25"
             ))
         }
+        UiOp::Drag {
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_ms,
+        } => {
+            let secs = ((*duration_ms).clamp(50, 10_000) as f64) / 1000.0;
+            Some(format!(
+                "swipe --start-x {x1} --start-y {y1} --end-x {x2} --end-y {y2} --duration {secs:.2}"
+            ))
+        }
         UiOp::TypeText(text) => {
             if text.contains('\n') || text.contains('\r') {
                 None
@@ -1002,6 +1123,13 @@ pub(crate) fn build_axe_serve_line(op: &UiOp<'_>, dw: f32, dh: f32) -> Option<St
             KeyAction::Tab => Some("key 43".to_string()),
             _ => None,
         },
+        UiOp::HardwareButton(btn) => {
+            if btn.contains('\n') || btn.contains('\r') {
+                None
+            } else {
+                Some(format!("button {}", axe_serve_quote(btn)))
+            }
+        }
         UiOp::Open(_) | UiOp::Screenshot(_) | UiOp::SetAppearance(_) => None,
     }
 }
@@ -1870,5 +1998,50 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn drag_and_hardware_button_dispatch_across_all_sim_backends_and_axe_serve_line() {
+        let udid = Some("00008110-1234567890ABCDEF");
+        let vp = (393.0, 852.0);
+        let drag = UiOp::Drag {
+            x1: "50.0".into(),
+            y1: "700.0".into(),
+            x2: "340.0".into(),
+            y2: "200.0".into(),
+            duration_ms: 450,
+        };
+        let hw = UiOp::HardwareButton("lock");
+
+        for backend in [
+            SimBackend::AgentDevice,
+            SimBackend::Baguette,
+            SimBackend::SimUse,
+            SimBackend::Axe,
+        ] {
+            let (_, drag_args) =
+                build_backend_command(backend, None, udid, HostTransport::Local, vp, &drag);
+            assert!(
+                !drag_args.is_empty(),
+                "backend {backend:?} produced empty drag args"
+            );
+            assert!(
+                drag_args.iter().any(|a| a == "swipe"),
+                "backend {backend:?} drag should invoke swipe: {drag_args:?}"
+            );
+
+            let (_, hw_args) =
+                build_backend_command(backend, None, udid, HostTransport::Local, vp, &hw);
+            assert!(
+                hw_args.iter().any(|a| a == "lock"),
+                "backend {backend:?} hardware action should include button: {hw_args:?}"
+            );
+        }
+
+        // Persistent `axe serve` NDJSON line builder handles Drag & HardwareButton cleanly.
+        let drag_line = build_axe_serve_line(&drag, vp.0, vp.1).expect("axe serve drag line");
+        assert!(drag_line.contains("swipe") && drag_line.contains("340.0"));
+        let hw_line = build_axe_serve_line(&hw, vp.0, vp.1).expect("axe serve hardware line");
+        assert!(hw_line.contains("button") && hw_line.contains("lock"));
     }
 }

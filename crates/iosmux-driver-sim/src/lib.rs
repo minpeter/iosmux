@@ -11,13 +11,13 @@ pub(crate) use iosmux_core::shell_escape;
 use iosmux_core::{
     A11ySettings, AppArtifact, Appearance, AxSnapshot, AxSource, BiometricAction, BiometricKind,
     DaemonLogDiagnosis, DeviceConfig, DeviceKind, DriverCapabilities, DynamicTypeSize, FrameMeta,
-    HealthReport, HealthStatus, HostConfig, HostPhaseManager, HostTransport, InstalledApp,
-    IosDriver, IosmuxError, KeyAction, LaunchOptions, LocationSpec,
+    HardwareAction, HealthReport, HealthStatus, HostConfig, HostPhaseManager, HostTransport,
+    InstalledApp, IosDriver, IosmuxError, KeyAction, LaunchOptions, LocationSpec,
     MACOS_DYLD_CACHE_FILES_PROBE_SHELL, MACOS_MEMORY_PROBE_SHELL, POSIX_DISK_PROBE_SHELL,
-    PrivacyAction, RecoverResult, Result, RgbFrame, ScrollDir, SettleResult, SimBackend,
-    SimslimMode, StatusBarSpec, TapTarget, diagnose_disabled_daemon_logs, evaluate_disk_gate,
-    evaluate_memory_gate, is_ssh_mux_error_stderr, parse_df_disk_probe, parse_macos_memory_probe,
-    reset_ssh_control_master, scrub_secret_in_error, validate_ssh_host,
+    PrivacyAction, RecordAction, RecoverResult, Result, RgbFrame, ScrollDir, SettleResult,
+    SimBackend, SimslimMode, StatusBarSpec, TapTarget, diagnose_disabled_daemon_logs,
+    evaluate_disk_gate, evaluate_memory_gate, is_ssh_mux_error_stderr, parse_df_disk_probe,
+    parse_macos_memory_probe, reset_ssh_control_master, scrub_secret_in_error, validate_ssh_host,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -40,8 +40,10 @@ pub(crate) use commands::unique_nanos;
 pub use commands::{
     DEFAULT_BUILD_SHELL_TIMEOUT_SECS, DEFAULT_HOST_SHELL_TIMEOUT_SECS,
     DEFAULT_PREPARE_SHELL_TIMEOUT_SECS, DEFAULT_SIMSLIM_BOOT_TIMEOUT_SECS,
-    DEFAULT_XCTEST_SHELL_TIMEOUT_SECS, parse_sim_json_tolerant, run_host_shell_with,
-    run_host_shell_with_timeout_secs, shutdown_all_simulators, validate_simslim_profile,
+    DEFAULT_XCTEST_SHELL_TIMEOUT_SECS, build_clear_app_data_cmd, build_set_locale_cmd,
+    build_sim_hardware_notify_cmd, parse_sim_container_remote_path, parse_sim_json_tolerant,
+    run_host_shell_with, run_host_shell_with_timeout_secs, shutdown_all_simulators,
+    validate_simslim_profile,
 };
 pub use ephemeral::{
     EphemeralCheckoutSpec, EphemeralGcReport, EphemeralSimPool, EphemeralSimRecord,
@@ -63,8 +65,11 @@ use commands::{
     SCREENSHOT_SHELL_TIMEOUT_SECS, append_daemon_diagnosis_to_error, build_a11y_settings_cmd,
     build_biometric_cmd, build_crashes_cmd, build_defaults_delete_cmd, build_defaults_read_cmd,
     build_defaults_write_cmd, build_launch_cmd, build_location_cmd, build_logs_script,
-    build_prepare_boot_and_slim_script, build_privacy_cmd, build_ssh_args, build_status_bar_cmd,
-    ensure_ssh_control_dir, parse_launchctl_app_state, parse_listapps_json, parse_sim_health_probe,
+    build_prepare_boot_and_slim_script, build_privacy_cmd, build_sim_file_pull_local_cmd,
+    build_sim_file_pull_ssh_cmd, build_sim_file_push_local_cmd, build_sim_file_push_ssh_script,
+    build_sim_record_video_start_cmd, build_sim_record_video_status_cmd,
+    build_sim_record_video_stop_cmd, build_ssh_args, build_status_bar_cmd, ensure_ssh_control_dir,
+    parse_launchctl_app_state, parse_listapps_json, parse_sim_health_probe,
     run_command_with_stdin_timeout, run_command_with_timeout, run_host_shell_bytes_with_timeout,
     run_host_shell_with_ssh_timeout, run_host_shell_with_timeout,
 };
@@ -515,6 +520,14 @@ enum UiOpOutput {
     Json(Value),
 }
 
+#[derive(Debug, Clone)]
+struct ActiveSimRecording {
+    pid_file: String,
+    remote_out_path: String,
+    local_out_path: PathBuf,
+    is_remote_temp: bool,
+}
+
 pub struct SimDriver {
     cfg: DeviceConfig,
     host: HostConfig,
@@ -525,6 +538,7 @@ pub struct SimDriver {
     app_label_cache: Arc<Mutex<AppLabelCache>>,
     app_label_refresh_lock: Arc<Mutex<()>>,
     last_opened_bundle: Arc<StdMutex<Option<String>>>,
+    active_recording: Arc<Mutex<Option<ActiveSimRecording>>>,
 }
 
 impl SimDriver {
@@ -539,7 +553,17 @@ impl SimDriver {
             app_label_cache: Arc::new(Mutex::new(AppLabelCache::default())),
             app_label_refresh_lock: Arc::new(Mutex::new(())),
             last_opened_bundle: Arc::new(StdMutex::new(None)),
+            active_recording: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Terminate an app and clear its simulator data container contents while preserving
+    /// `.com.apple.mobile_container_manager.metadata.plist`.
+    pub async fn clear_app_data(&self, bundle_id: &str) -> Result<()> {
+        let udid = self.udid()?;
+        let script = build_clear_app_data_cmd(udid, bundle_id)?;
+        self.run_host_shell(&script).await?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2330,6 +2354,341 @@ impl IosDriver for SimDriver {
                 )
                 .await?;
                 Ok(())
+            }
+        }
+    }
+
+    async fn drag(
+        &self,
+        from: &TapTarget,
+        to: &TapTarget,
+        hold_ms: u64,
+        duration_ms: u64,
+    ) -> Result<()> {
+        if hold_ms > 100 {
+            return Err(IosmuxError::Unsupported {
+                driver: self.cfg.id.clone(),
+                op: format!(
+                    "drag with hold_ms={hold_ms} (>100ms touch-and-hold lift is not supported by plain-swipe simulator HID backends; pass hold_ms<=100 for a direct drag/swipe)"
+                ),
+            });
+        }
+        let needs_ax =
+            !matches!(from, TapTarget::Point { .. }) || !matches!(to, TapTarget::Point { .. });
+        let snap = if needs_ax {
+            Some(self.snapshot_ax().await?)
+        } else {
+            None
+        };
+        let resolve_pt = |target: &TapTarget| -> Result<(f32, f32)> {
+            match target {
+                TapTarget::Point { x, y } => Ok((*x, *y)),
+                other => {
+                    let s = snap.as_ref().ok_or_else(|| IosmuxError::CommandFailed {
+                        cmd: format!("{}:drag", self.cfg.id),
+                        stderr: "missing AX snapshot for drag target resolution".into(),
+                    })?;
+                    let node =
+                        s.resolve_target(other)
+                            .ok_or_else(|| IosmuxError::CommandFailed {
+                                cmd: format!("{}:drag", self.cfg.id),
+                                stderr: format!(
+                                    "drag target {other:?} not found in current AX tree"
+                                ),
+                            })?;
+                    if node.occluded {
+                        return Err(IosmuxError::CommandFailed {
+                            cmd: format!("{}:drag", self.cfg.id),
+                            stderr: format!(
+                                "drag target \"{}\" is occluded by {}",
+                                node.label,
+                                node.under.as_deref().unwrap_or("an overlapping overlay")
+                            ),
+                        });
+                    }
+                    Ok(node.tap_point())
+                }
+            }
+        };
+        let (x1, y1) = resolve_pt(from)?;
+        let (x2, y2) = resolve_pt(to)?;
+        self.run_ui_op(
+            UiOp::Drag {
+                x1: format!("{x1:.1}"),
+                y1: format!("{y1:.1}"),
+                x2: format!("{x2:.1}"),
+                y2: format!("{y2:.1}"),
+                duration_ms: duration_ms.clamp(50, 10_000),
+            },
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn hardware_action(&self, action: HardwareAction) -> Result<()> {
+        if let Ok(udid) = self.udid()
+            && let Some(script) = build_sim_hardware_notify_cmd(udid, action)
+        {
+            self.run_host_shell(&script).await?;
+            return Ok(());
+        }
+        match action {
+            HardwareAction::Lock => {
+                self.run_ui_op(UiOp::HardwareButton("lock"), None).await?;
+                Ok(())
+            }
+            HardwareAction::Side => {
+                self.run_ui_op(UiOp::HardwareButton("side-button"), None)
+                    .await?;
+                Ok(())
+            }
+            HardwareAction::Siri => {
+                self.run_ui_op(UiOp::HardwareButton("siri"), None).await?;
+                Ok(())
+            }
+            HardwareAction::Wallet => {
+                self.run_ui_op(UiOp::HardwareButton("apple-pay"), None)
+                    .await?;
+                Ok(())
+            }
+            HardwareAction::VolumeUp => {
+                self.run_ui_op(UiOp::HardwareButton("volume-up"), None)
+                    .await?;
+                Ok(())
+            }
+            HardwareAction::VolumeDown => {
+                self.run_ui_op(UiOp::HardwareButton("volume-down"), None)
+                    .await?;
+                Ok(())
+            }
+            HardwareAction::AppSwitcher => {
+                // Slow drag from bottom home-indicator edge to lower-mid screen (distinct from
+                // the fast 220ms Home flick) to open the iOS App Switcher on Face ID simulators.
+                let (w, h) = self.default_point_size();
+                self.run_ui_op(
+                    UiOp::Drag {
+                        x1: format!("{:.1}", w * 0.5),
+                        y1: format!("{:.1}", (h - 4.0).max(1.0)),
+                        x2: format!("{:.1}", w * 0.5),
+                        y2: format!("{:.1}", h * 0.62),
+                        duration_ms: 900,
+                    },
+                    None,
+                )
+                .await?;
+                Ok(())
+            }
+            HardwareAction::ActionButton | HardwareAction::Mute => Err(IosmuxError::Unsupported {
+                driver: self.cfg.id.clone(),
+                op: format!(
+                    "hardware_action({action:?}): simulator HID backends do not expose physical ActionButton/Mute switch"
+                ),
+            }),
+            other => Err(IosmuxError::Unsupported {
+                driver: self.cfg.id.clone(),
+                op: format!("hardware_action({other:?})"),
+            }),
+        }
+    }
+
+    async fn set_locale(
+        &self,
+        language: Option<&str>,
+        locale: Option<&str>,
+        timezone: Option<&str>,
+    ) -> Result<()> {
+        let udid = self.udid()?;
+        let script = build_set_locale_cmd(udid, language, locale, timezone)?;
+        self.run_host_shell(&script).await?;
+        Ok(())
+    }
+
+    async fn file_push(&self, local: &Path, remote: &str) -> Result<()> {
+        if !local.is_file() {
+            return Err(IosmuxError::Config(format!(
+                "local file not found: {}",
+                local.display()
+            )));
+        }
+        let udid = self.udid()?;
+        let (bundle_id, rel_path) = parse_sim_container_remote_path(remote)?;
+        match self.host.transport {
+            HostTransport::Local => {
+                let script = build_sim_file_push_local_cmd(udid, local, &bundle_id, &rel_path);
+                self.run_host_shell(&script).await?;
+                Ok(())
+            }
+            HostTransport::Ssh => {
+                let target = self
+                    .host
+                    .ssh_target
+                    .as_deref()
+                    .ok_or_else(|| IosmuxError::Config("ssh host missing ssh_target".into()))?;
+                iosmux_core::validate_ssh_host(target)?;
+                let bytes = tokio::fs::read(local).await?;
+                let b64 = iosmux_core::base64::encode(&bytes);
+                let script = build_sim_file_push_ssh_script(udid, &b64, &bundle_id, &rel_path);
+                let control_dir = ensure_ssh_control_dir();
+                let ssh_args = build_ssh_args(&control_dir, target, "sh -s");
+                let display = format!(
+                    "sim file_push {} -> {bundle_id}:{rel_path}",
+                    local.display()
+                );
+                run_command_with_stdin_timeout(
+                    "ssh",
+                    &ssh_args,
+                    script.as_bytes(),
+                    &display,
+                    self.cmd_timeout(),
+                )
+                .await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn file_pull(&self, remote: &str, local: &Path) -> Result<()> {
+        let udid = self.udid()?;
+        let (bundle_id, rel_path) = parse_sim_container_remote_path(remote)?;
+        if let Some(parent) = local.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        match self.host.transport {
+            HostTransport::Local => {
+                let script = build_sim_file_pull_local_cmd(udid, &bundle_id, &rel_path, local);
+                self.run_host_shell(&script).await?;
+                Ok(())
+            }
+            HostTransport::Ssh => {
+                let script = build_sim_file_pull_ssh_cmd(udid, &bundle_id, &rel_path);
+                let display = format!(
+                    "sim file_pull {bundle_id}:{rel_path} -> {}",
+                    local.display()
+                );
+                let bytes = run_host_shell_bytes_with_timeout(
+                    &self.host,
+                    &script,
+                    self.cmd_timeout(),
+                    Some(&display),
+                )
+                .await?;
+                tokio::fs::write(local, &bytes).await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn record_video(&self, action: &RecordAction) -> Result<Value> {
+        let udid = self.udid()?;
+        let safe_id = iosmux_core::sanitize_device_id_for_path(&self.cfg.id);
+        match action {
+            RecordAction::Start { out_path, max_secs } => {
+                if self.active_recording.lock().await.is_some() {
+                    return Err(IosmuxError::Config(format!(
+                        "simulator `{}` already has an active video recording; stop it before starting another",
+                        self.cfg.id
+                    )));
+                }
+                let is_remote = self.host.transport == HostTransport::Ssh;
+                let remote_out = if is_remote {
+                    format!(
+                        "/tmp/iosmux-rec-{safe_id}-{}-{}.mp4",
+                        std::process::id(),
+                        unique_nanos()
+                    )
+                } else {
+                    out_path.to_string_lossy().into_owned()
+                };
+                let script =
+                    build_sim_record_video_start_cmd(udid, &safe_id, &remote_out, *max_secs);
+                let pid_out = self.run_host_shell(&script).await?;
+                let rec = ActiveSimRecording {
+                    pid_file: safe_id,
+                    remote_out_path: remote_out.clone(),
+                    local_out_path: out_path.clone(),
+                    is_remote_temp: is_remote,
+                };
+                *self.active_recording.lock().await = Some(rec);
+                Ok(json!({
+                    "recording": true,
+                    "pid": pid_out.trim(),
+                    "out_path": out_path.display().to_string(),
+                    "max_secs": max_secs,
+                }))
+            }
+            RecordAction::Stop => {
+                let active = self.active_recording.lock().await.clone();
+                let Some(rec) = active else {
+                    return Ok(json!({
+                        "recording": false,
+                        "stopped": false,
+                        "detail": "no active simulator recording",
+                    }));
+                };
+                let stop_cmd = build_sim_record_video_stop_cmd(&rec.pid_file, &rec.remote_out_path);
+                let size_str = self.run_host_shell(&stop_cmd).await?;
+                let mut bytes = size_str.trim().parse::<u64>().unwrap_or(0);
+                if rec.is_remote_temp {
+                    if let Some(parent) = rec.local_out_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                    let fetch_cmd = format!(
+                        "cat -- {} && rm -f -- {}",
+                        shell_escape(&rec.remote_out_path),
+                        shell_escape(&rec.remote_out_path),
+                    );
+                    let mp4 = run_host_shell_bytes_with_timeout(
+                        &self.host,
+                        &fetch_cmd,
+                        self.cmd_timeout(),
+                        Some("sim record_video fetch"),
+                    )
+                    .await?;
+                    bytes = mp4.len() as u64;
+                    tokio::fs::write(&rec.local_out_path, &mp4).await?;
+                }
+                *self.active_recording.lock().await = None;
+                Ok(json!({
+                    "recording": false,
+                    "stopped": true,
+                    "out_path": rec.local_out_path.display().to_string(),
+                    "bytes": bytes,
+                }))
+            }
+            RecordAction::Status => {
+                let active = self.active_recording.lock().await.clone();
+                let Some(rec) = active else {
+                    return Ok(json!({ "recording": false }));
+                };
+                let cmd = build_sim_record_video_status_cmd(&rec.pid_file, &rec.remote_out_path);
+                let out = self.run_host_shell(&cmd).await?;
+                let running = out.contains("running=1");
+                let bytes = out
+                    .split_whitespace()
+                    .find_map(|tok| tok.strip_prefix("bytes="))
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                Ok(json!({
+                    "recording": running,
+                    "out_path": rec.local_out_path.display().to_string(),
+                    "bytes": bytes,
+                }))
+            }
+            RecordAction::Clip { out_path, seconds } => {
+                let secs = (*seconds).clamp(1, 300);
+                let _ = self
+                    .record_video(&RecordAction::Start {
+                        out_path: out_path.clone(),
+                        max_secs: Some(secs.saturating_add(5)),
+                    })
+                    .await?;
+                tokio::time::sleep(Duration::from_secs(u64::from(secs))).await;
+                self.record_video(&RecordAction::Stop).await
             }
         }
     }

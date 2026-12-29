@@ -6,9 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iosmux_core::{
     A11ySettings, BiometricAction, BiometricKind, DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
-    DaemonLogDiagnosis, DeviceConfig, DyldCacheStatus, HealthStatus, HostConfig, HostTransport,
-    InstalledApp, IosmuxError, LaunchOptions, LocationSpec, PrivacyAction, Result, SimslimMode,
-    StatusBarSpec, analyze_dyld_shared_cache_probe, build_ssh_multiplex_args,
+    DaemonLogDiagnosis, DeviceConfig, DyldCacheStatus, HardwareAction, HealthStatus, HostConfig,
+    HostTransport, InstalledApp, IosmuxError, LaunchOptions, LocationSpec, PrivacyAction, Result,
+    SimslimMode, StatusBarSpec, analyze_dyld_shared_cache_probe, build_ssh_multiplex_args,
     ensure_ssh_control_dir as core_ensure_ssh_control_dir, evaluate_disk_gate,
     evaluate_memory_gate, is_ssh_mux_error_stderr, parse_df_disk_probe, parse_macos_memory_probe,
     reset_ssh_control_master, shell_escape, validate_ssh_host,
@@ -1034,6 +1034,263 @@ pub(crate) fn append_daemon_diagnosis_to_error(
     }
 }
 
+fn validate_locale_token<'a>(field: &str, raw: &'a str) -> Result<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains("..") {
+        return Err(IosmuxError::Config(format!(
+            "invalid {field} `{raw}`: must be a non-empty locale/language identifier"
+        )));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@' | '=' | ';' | '.'))
+    {
+        return Err(IosmuxError::Config(format!(
+            "invalid {field} `{raw}`: contains disallowed characters"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn validate_bundle_id_strict(field: &str, raw: &str) -> Result<String> {
+    let bid = raw.trim();
+    let valid_chars = !bid.is_empty()
+        && !bid.starts_with('-')
+        && !bid.contains("..")
+        && bid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !valid_chars {
+        return Err(IosmuxError::Config(format!(
+            "invalid {field} bundle_id `{raw}`"
+        )));
+    }
+    Ok(bid.to_string())
+}
+
+/// Build an `xcrun simctl spawn <udid> defaults write -g ...` command to update simulator
+/// language and/or locale. Timezone changes are rejected explicitly because CoreSimulator shares
+/// the host macOS timezone rather than maintaining a per-simulator timezone.
+pub fn build_set_locale_cmd(
+    udid: &str,
+    language: Option<&str>,
+    locale: Option<&str>,
+    timezone: Option<&str>,
+) -> Result<String> {
+    if timezone.is_some_and(|tz| !tz.trim().is_empty()) {
+        return Err(IosmuxError::Unsupported {
+            driver: "sim".into(),
+            op: "set_locale(timezone) — CoreSimulator shares the host macOS timezone".into(),
+        });
+    }
+    let u = shell_escape(udid);
+    let mut parts = Vec::new();
+    if let Some(raw_lang) = language {
+        let lang = validate_locale_token("language", raw_lang)?;
+        parts.push(format!(
+            "xcrun simctl spawn {u} defaults write -g AppleLanguages -array {}",
+            shell_escape(lang)
+        ));
+    }
+    if let Some(raw_loc) = locale {
+        let loc = validate_locale_token("locale", raw_loc)?;
+        parts.push(format!(
+            "xcrun simctl spawn {u} defaults write -g AppleLocale -string {}",
+            shell_escape(loc)
+        ));
+    }
+    if parts.is_empty() {
+        return Err(IosmuxError::Config(
+            "set_locale requires at least one of `language` or `locale`".into(),
+        ));
+    }
+    Ok(parts.join(" && "))
+}
+
+/// Build a command that terminates an app and clears its simulator data container contents while
+/// preserving `.com.apple.mobile_container_manager.metadata.plist` so the app remains launchable.
+pub fn build_clear_app_data_cmd(udid: &str, bundle_id: &str) -> Result<String> {
+    let bid = validate_bundle_id_strict("clear_app_data", bundle_id)?;
+    let u = shell_escape(udid);
+    let b = shell_escape(&bid);
+    Ok(format!(
+        "xcrun simctl terminate {u} {b} 2>/dev/null || true; \
+         c=$(xcrun simctl get_app_container {u} {b} data) && test -n \"$c\" && test -d \"$c\" && \
+         find \"$c\" -mindepth 1 -maxdepth 1 ! -name '.com.apple.mobile_container_manager.metadata.plist' -exec rm -rf -- {{}} +"
+    ))
+}
+
+/// Parse and strictly validate a simulator app-container remote path of the form
+/// `<bundle_id>:<relative/path>` (rejecting absolute paths, `..`, backslashes, NUL, newlines).
+pub fn parse_sim_container_remote_path(remote: &str) -> Result<(String, String)> {
+    let (raw_bid, raw_rel) = remote.split_once(':').ok_or_else(|| {
+        IosmuxError::Config(format!(
+            "invalid simulator remote path `{remote}`: expected `<bundle_id>:<relative_path>` (e.g. `com.example.App:Documents/config.json`)"
+        ))
+    })?;
+    let bid = validate_bundle_id_strict("remote_path", raw_bid)?;
+    let rel = raw_rel.trim();
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || rel.contains('\n')
+        || rel.contains('\r')
+    {
+        return Err(IosmuxError::Config(format!(
+            "invalid simulator container relative path `{rel}`: must be a relative path without control characters"
+        )));
+    }
+    for segment in rel.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(IosmuxError::Config(format!(
+                "invalid simulator container relative path `{rel}`: traversal or empty path segments are not allowed"
+            )));
+        }
+    }
+    Ok((bid, rel.to_string()))
+}
+
+pub(crate) fn build_sim_file_push_local_cmd(
+    udid: &str,
+    local: &Path,
+    bundle_id: &str,
+    rel_path: &str,
+) -> String {
+    let u = shell_escape(udid);
+    let b = shell_escape(bundle_id);
+    let r = shell_escape(rel_path);
+    let l = shell_escape(&local.to_string_lossy());
+    format!(
+        "c=$(xcrun simctl get_app_container {u} {b} data) && test -n \"$c\" && \
+         dst=\"$c/\"{r} && mkdir -p \"$(dirname \"$dst\")\" && cp -f -- {l} \"$dst\""
+    )
+}
+
+pub(crate) fn build_sim_file_push_ssh_script(
+    udid: &str,
+    b64: &str,
+    bundle_id: &str,
+    rel_path: &str,
+) -> String {
+    let u = shell_escape(udid);
+    let b = shell_escape(bundle_id);
+    let r = shell_escape(rel_path);
+    let mut script = format!(
+        "set -e\nc=$(xcrun simctl get_app_container {u} {b} data)\ntest -n \"$c\"\ndst=\"$c/\"{r}\nmkdir -p \"$(dirname \"$dst\")\"\nbase64 -d <<'__IOSMUX_PUSH_EOF__' > \"$dst\"\n"
+    );
+    for chunk in b64.as_bytes().chunks(76) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            script.push_str(line);
+            script.push('\n');
+        }
+    }
+    script.push_str("__IOSMUX_PUSH_EOF__\n");
+    script
+}
+
+pub(crate) fn build_sim_file_pull_local_cmd(
+    udid: &str,
+    bundle_id: &str,
+    rel_path: &str,
+    local: &Path,
+) -> String {
+    let u = shell_escape(udid);
+    let b = shell_escape(bundle_id);
+    let r = shell_escape(rel_path);
+    let l = shell_escape(&local.to_string_lossy());
+    format!(
+        "c=$(xcrun simctl get_app_container {u} {b} data) && test -n \"$c\" && \
+         src=\"$c/\"{r} && test -f \"$src\" && cp -f -- \"$src\" {l}"
+    )
+}
+
+pub(crate) fn build_sim_file_pull_ssh_cmd(udid: &str, bundle_id: &str, rel_path: &str) -> String {
+    let u = shell_escape(udid);
+    let b = shell_escape(bundle_id);
+    let r = shell_escape(rel_path);
+    format!(
+        "c=$(xcrun simctl get_app_container {u} {b} data) && test -n \"$c\" && \
+         src=\"$c/\"{r} && test -f \"$src\" && cat -- \"$src\""
+    )
+}
+
+/// Build a CoreSimulator Darwin notification command for hardware events handled via `notifyutil`.
+pub fn build_sim_hardware_notify_cmd(udid: &str, action: HardwareAction) -> Option<String> {
+    let note = match action {
+        HardwareAction::Shake => "com.apple.UIKit.SimulatorShake",
+        HardwareAction::MemoryWarning => "UISimulatedMemoryWarningNotification",
+        _ => return None,
+    };
+    Some(format!(
+        "xcrun simctl spawn {} notifyutil -p {note}",
+        shell_escape(udid)
+    ))
+}
+
+const SIM_REC_DIR_PREAMBLE: &str = r#"rec_dir="${TMPDIR:-/tmp}/iosmux-rec-$(id -u)"; mkdir -p -m 0700 "$rec_dir" && [ -d "$rec_dir" ] && [ ! -L "$rec_dir" ] && [ -O "$rec_dir" ] || { echo "unsafe recording runtime directory" >&2; exit 1; }"#;
+
+pub(crate) fn build_sim_record_video_start_cmd(
+    udid: &str,
+    rec_key: &str,
+    out_path: &str,
+    max_secs: Option<u32>,
+) -> String {
+    let u = shell_escape(udid);
+    let key = shell_escape(rec_key);
+    let out = shell_escape(out_path);
+    let max_guard = match max_secs.map(|s| s.clamp(1, 3600)) {
+        Some(secs) => format!(
+            " (sleep {secs}; if ps -p \"$rec_pid\" -o command= 2>/dev/null | grep -q 'recordVideo'; then kill -INT \"$rec_pid\" 2>/dev/null || true; fi) >/dev/null 2>&1 </dev/null & echo \"$!\" > \"$wf\";"
+        ),
+        None => String::new(),
+    };
+    format!(
+        "{SIM_REC_DIR_PREAMBLE}; \
+         pf=\"$rec_dir/\"{key}\".pid\"; wf=\"$rec_dir/\"{key}\".wd.pid\"; \
+         mkdir -p \"$(dirname {out})\"; \
+         if [ -f \"$wf\" ]; then old_w=$(cat \"$wf\" 2>/dev/null || true); [ -n \"$old_w\" ] && kill -TERM \"$old_w\" 2>/dev/null || true; rm -f \"$wf\"; fi; \
+         if [ -f \"$pf\" ]; then old=$(cat \"$pf\" 2>/dev/null || true); if [ -n \"$old\" ] && ps -p \"$old\" -o command= 2>/dev/null | grep -q 'recordVideo'; then kill -INT \"$old\" 2>/dev/null || true; fi; rm -f \"$pf\"; fi; \
+         nohup xcrun simctl io {u} recordVideo --codec=h264 --force {out} >/dev/null 2>&1 </dev/null & \
+         rec_pid=$!; sleep 0.25; \
+         if ! kill -0 \"$rec_pid\" 2>/dev/null; then echo \"simctl recordVideo exited immediately\" >&2; exit 1; fi; \
+         echo \"$rec_pid\" > \"$pf\";{max_guard} echo \"$rec_pid\""
+    )
+}
+
+pub(crate) fn build_sim_record_video_stop_cmd(rec_key: &str, out_path: &str) -> String {
+    let key = shell_escape(rec_key);
+    let out = shell_escape(out_path);
+    format!(
+        "{SIM_REC_DIR_PREAMBLE}; \
+         pf=\"$rec_dir/\"{key}\".pid\"; wf=\"$rec_dir/\"{key}\".wd.pid\"; \
+         if [ -f \"$wf\" ]; then wd_pid=$(cat \"$wf\" 2>/dev/null || true); [ -n \"$wd_pid\" ] && kill -TERM \"$wd_pid\" 2>/dev/null || true; rm -f \"$wf\"; fi; \
+         if [ -f \"$pf\" ]; then \
+           rec_pid=$(cat \"$pf\" 2>/dev/null || true); \
+           if [ -n \"$rec_pid\" ] && ps -p \"$rec_pid\" -o command= 2>/dev/null | grep -q 'recordVideo'; then \
+             kill -INT \"$rec_pid\" 2>/dev/null || true; \
+             i=0; while kill -0 \"$rec_pid\" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done; \
+             if ps -p \"$rec_pid\" -o command= 2>/dev/null | grep -q 'recordVideo'; then kill -TERM \"$rec_pid\" 2>/dev/null || true; fi; \
+           fi; \
+           rm -f \"$pf\"; \
+         fi; \
+         if [ -f {out} ]; then wc -c < {out} | tr -d ' '; else echo 0; fi"
+    )
+}
+
+pub(crate) fn build_sim_record_video_status_cmd(rec_key: &str, out_path: &str) -> String {
+    let key = shell_escape(rec_key);
+    let out = shell_escape(out_path);
+    format!(
+        "{SIM_REC_DIR_PREAMBLE}; \
+         pf=\"$rec_dir/\"{key}\".pid\"; \
+         running=0; pid=''; \
+         if [ -f \"$pf\" ]; then pid=$(cat \"$pf\" 2>/dev/null || true); if [ -n \"$pid\" ] && ps -p \"$pid\" -o command= 2>/dev/null | grep -q 'recordVideo'; then running=1; fi; fi; \
+         bytes=0; if [ -f {out} ]; then bytes=$(wc -c < {out} | tr -d ' '); fi; \
+         printf 'running=%s pid=%s bytes=%s\\n' \"$running\" \"$pid\" \"$bytes\""
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1749,5 +2006,74 @@ DYLD_CACHE_FILES=present
     fn crashes_cmd_prevents_grep_flag_and_regex_injection() {
         let cmd = build_crashes_cmd(Some("-e.*"), 10);
         assert!(cmd.contains("| grep -i -F -- '-e.*'"), "got: {cmd}");
+    }
+
+    #[test]
+    fn locale_clear_data_file_transfer_and_hardware_builders_validate_inputs() {
+        let loc = build_set_locale_cmd("UDID-1", Some("ko-KR"), Some("ko_KR"), None).unwrap();
+        assert!(loc.contains("defaults write -g AppleLanguages -array ko-KR"));
+        assert!(loc.contains("defaults write -g AppleLocale -string ko_KR"));
+        assert!(build_set_locale_cmd("UDID-1", None, None, None).is_err());
+        assert!(matches!(
+            build_set_locale_cmd("UDID-1", Some("en"), None, Some("Asia/Seoul")),
+            Err(IosmuxError::Unsupported { .. })
+        ));
+        assert!(build_set_locale_cmd("UDID-1", Some("en;rm -rf /"), None, None).is_err());
+
+        let clear = build_clear_app_data_cmd("UDID-1", "com.example.App").unwrap();
+        assert!(clear.contains("xcrun simctl terminate UDID-1 com.example.App"));
+        assert!(clear.contains(".com.apple.mobile_container_manager.metadata.plist"));
+        assert!(build_clear_app_data_cmd("UDID-1", "com.a/../b").is_err());
+        assert!(
+            build_clear_app_data_cmd("UDID-1", "--all").is_err(),
+            "leading dash bundle_id must be rejected"
+        );
+
+        let (bid, rel) =
+            parse_sim_container_remote_path("com.example.App:Documents/a.json").unwrap();
+        assert_eq!(bid, "com.example.App");
+        assert_eq!(rel, "Documents/a.json");
+        for bad in [
+            "no-colon",
+            ":Documents/a.json",
+            "-flag:Documents/a.json",
+            "com.app:",
+            "com.app:/abs/path",
+            "com.app:../escape",
+            "com.app:a/../b",
+            "com.app:a\\b",
+        ] {
+            assert!(
+                parse_sim_container_remote_path(bad).is_err(),
+                "expected remote path `{bad}` to be rejected"
+            );
+        }
+
+        let push = build_sim_file_push_local_cmd(
+            "UDID-1",
+            Path::new("/tmp/in.json"),
+            "com.example.App",
+            "Documents/a$(id).json",
+        );
+        assert!(push.contains("dst=\"$c/\"'Documents/a$(id).json'"));
+
+        let shake = build_sim_hardware_notify_cmd("UDID-1", HardwareAction::Shake).unwrap();
+        assert!(shake.contains("com.apple.UIKit.SimulatorShake"));
+        let mem = build_sim_hardware_notify_cmd("UDID-1", HardwareAction::MemoryWarning).unwrap();
+        assert!(mem.contains("UISimulatedMemoryWarningNotification"));
+        assert!(build_sim_hardware_notify_cmd("UDID-1", HardwareAction::Lock).is_none());
+
+        let rec_start = build_sim_record_video_start_cmd("UDID-1", "sim-1", "/tmp/r.mp4", Some(30));
+        assert!(
+            rec_start
+                .contains("xcrun simctl io UDID-1 recordVideo --codec=h264 --force /tmp/r.mp4")
+        );
+        assert!(rec_start.contains("mkdir -p -m 0700"));
+        assert!(rec_start.contains("grep -q 'recordVideo'"));
+        assert!(rec_start.contains("sleep 30"));
+        let rec_stop = build_sim_record_video_stop_cmd("sim-1", "/tmp/r.mp4");
+        assert!(rec_stop.contains("kill -INT"));
+        assert!(rec_stop.contains("wd.pid"));
+        assert!(rec_stop.contains("grep -q 'recordVideo'"));
     }
 }

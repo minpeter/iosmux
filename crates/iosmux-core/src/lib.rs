@@ -171,7 +171,10 @@ pub use simbox::{
     simbox_snap, simbox_snap_world, simbox_start, simbox_status, simbox_stop, simbox_verify,
     simbox_verify_with_options,
 };
-pub use som::{downscale_rgb, render_som_overlay};
+pub use som::{
+    ImageCoordinateMap, ScreenClipRect, crop_rgb_by_points, downscale_rgb, render_som_overlay,
+    render_som_overlay_clipped,
+};
 pub use telemetry::{TelemetrySnapshot, capture_telemetry_snapshot, extract_http_error_count};
 pub use trajectory::{
     DeviceUsageStats, TRAJECTORY_CAPTURE_ENV, TRAJECTORY_DIR_ENV, TRAJECTORY_SCHEMA_VERSION,
@@ -201,7 +204,9 @@ pub use x86sim_version::{
     should_disable_shared_jitcache_autosave,
 };
 pub use xctest::{
-    TestRunSummary, XctestShardReport, XctestShardSpec, build_xcresulttool_summary_command,
-    build_xctest_command, parse_test_run_summary, parse_xcresulttool_summary_json,
-    parse_xctest_counts, plan_xctest_shards, wrap_xctest_with_cleanup_trap,
+    TestRunSummary, XccovCoverageReport, XccovFileCoverage, XccovTargetCoverage, XctestShardReport,
+    XctestShardSpec, build_xccov_report_command, build_xcresulttool_summary_command,
+    build_xctest_command, parse_test_run_summary, parse_xccov_report_json,
+    parse_xcresulttool_summary_json, parse_xctest_counts, plan_xctest_shards,
+    wrap_xctest_with_cleanup_trap,
 };

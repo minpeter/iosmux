@@ -284,6 +284,168 @@ pub fn parse_xctest_counts(output: &str) -> (usize, usize) {
     (xc_run + swift_testing_run, xc_fail + swift_testing_fail)
 }
 
+/// Per-file code coverage summary parsed from `xcrun xccov view --report --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct XccovFileCoverage {
+    pub name: String,
+    pub path: String,
+    pub covered_lines: u64,
+    pub executable_lines: u64,
+    pub line_coverage: f64,
+}
+
+/// Per-target code coverage summary parsed from `xcrun xccov view --report --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct XccovTargetCoverage {
+    pub name: String,
+    pub covered_lines: u64,
+    pub executable_lines: u64,
+    pub line_coverage: f64,
+    pub file_count: usize,
+}
+
+/// Structured code coverage report extracted from an `.xcresult` bundle via `xcrun xccov`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct XccovCoverageReport {
+    pub covered_lines: u64,
+    pub executable_lines: u64,
+    pub line_coverage: f64,
+    pub targets: Vec<XccovTargetCoverage>,
+    pub lowest_coverage_files: Vec<XccovFileCoverage>,
+}
+
+/// Build an `xcrun xccov view --report --json` command for an `.xcresult` bundle.
+pub fn build_xccov_report_command(result_bundle_path: &str, only_targets: bool) -> String {
+    if only_targets {
+        format!(
+            "xcrun xccov view --report --only-targets --json {}",
+            sh_q(result_bundle_path)
+        )
+    } else {
+        format!(
+            "xcrun xccov view --report --json {}",
+            sh_q(result_bundle_path)
+        )
+    }
+}
+
+/// Parse JSON output from `xcrun xccov view --report --json` (both the standard object report
+/// and the `--only-targets` top-level array form) into a structured coverage summary.
+///
+/// Files with fewer than `min_lines` executable lines are excluded from `lowest_coverage_files`,
+/// which is sorted ascending by `line_coverage` (then descending by `executable_lines`) so agents
+/// immediately see the highest-leverage uncovered files first.
+pub fn parse_xccov_report_json(raw: &str, min_lines: usize) -> Option<XccovCoverageReport> {
+    let v: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let ratio = |cov: u64, exec: u64| -> f64 {
+        if exec == 0 {
+            0.0
+        } else {
+            (cov as f64) / (exec as f64)
+        }
+    };
+
+    let (top_covered, top_exec, top_pct_opt, target_arr) = if let Some(obj) = v.as_object() {
+        let cov = obj.get("coveredLines").and_then(|x| x.as_u64())?;
+        let exec = obj.get("executableLines").and_then(|x| x.as_u64())?;
+        let pct = obj.get("lineCoverage").and_then(|x| x.as_f64());
+        let arr = obj
+            .get("targets")
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default();
+        (Some(cov), Some(exec), pct, arr)
+    } else {
+        let arr = v.as_array()?;
+        (None, None, None, arr.clone())
+    };
+
+    let mut targets = Vec::new();
+    let mut lowest_files = Vec::new();
+    let mut sum_cov = 0u64;
+    let mut sum_exec = 0u64;
+
+    for t in &target_arr {
+        let name = t
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let t_cov = t.get("coveredLines").and_then(|x| x.as_u64()).unwrap_or(0);
+        let t_exec = t
+            .get("executableLines")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        sum_cov = sum_cov.saturating_add(t_cov);
+        sum_exec = sum_exec.saturating_add(t_exec);
+        let t_pct = t
+            .get("lineCoverage")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(ratio(t_cov, t_exec));
+        let files_arr = t.get("files").and_then(|f| f.as_array());
+        let file_count = files_arr.map_or(0, Vec::len);
+        if let Some(files) = files_arr {
+            for f in files {
+                let f_exec = f
+                    .get("executableLines")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                if (f_exec as usize) < min_lines {
+                    continue;
+                }
+                let f_cov = f.get("coveredLines").and_then(|x| x.as_u64()).unwrap_or(0);
+                let f_pct = f
+                    .get("lineCoverage")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(ratio(f_cov, f_exec));
+                let fname = f
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let fpath = f
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&fname)
+                    .to_string();
+                lowest_files.push(XccovFileCoverage {
+                    name: fname,
+                    path: fpath,
+                    covered_lines: f_cov,
+                    executable_lines: f_exec,
+                    line_coverage: f_pct,
+                });
+            }
+        }
+        targets.push(XccovTargetCoverage {
+            name,
+            covered_lines: t_cov,
+            executable_lines: t_exec,
+            line_coverage: t_pct,
+            file_count,
+        });
+    }
+
+    let covered_lines = top_covered.unwrap_or(sum_cov);
+    let executable_lines = top_exec.unwrap_or(sum_exec);
+    let line_coverage = top_pct_opt.unwrap_or(ratio(covered_lines, executable_lines));
+
+    lowest_files.sort_by(|a, b| {
+        a.line_coverage
+            .total_cmp(&b.line_coverage)
+            .then_with(|| b.executable_lines.cmp(&a.executable_lines))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    Some(XccovCoverageReport {
+        covered_lines,
+        executable_lines,
+        line_coverage,
+        targets,
+        lowest_coverage_files: lowest_files,
+    })
+}
+
 fn sh_q(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -495,5 +657,58 @@ Test Suite 'All tests' failed at 2026-12-24 10:00:06.002.
             descendant_dead,
             "trap handler must terminate descendant process {descendant_pid}"
         );
+    }
+
+    #[test]
+    fn xccov_command_and_json_parser_rank_lowest_coverage_files() {
+        let cmd = build_xccov_report_command("/tmp/run with space.xcresult", false);
+        assert_eq!(
+            cmd,
+            "xcrun xccov view --report --json '/tmp/run with space.xcresult'"
+        );
+        let targets_only = build_xccov_report_command("/tmp/r.xcresult", true);
+        assert!(targets_only.contains("--only-targets"));
+
+        let sample = r#"{
+            "coveredLines": 150,
+            "executableLines": 200,
+            "lineCoverage": 0.75,
+            "targets": [
+                {
+                    "name": "DemoApp.app",
+                    "coveredLines": 150,
+                    "executableLines": 200,
+                    "lineCoverage": 0.75,
+                    "files": [
+                        {"name": "Tiny.swift", "path": "/src/Tiny.swift", "coveredLines": 0, "executableLines": 2, "lineCoverage": 0.0},
+                        {"name": "High.swift", "path": "/src/High.swift", "coveredLines": 95, "executableLines": 100, "lineCoverage": 0.95},
+                        {"name": "Low.swift", "path": "/src/Low.swift", "coveredLines": 25, "executableLines": 100, "lineCoverage": 0.25}
+                    ]
+                }
+            ]
+        }"#;
+        let report = parse_xccov_report_json(sample, 10).unwrap();
+        assert_eq!(report.covered_lines, 150);
+        assert_eq!(report.executable_lines, 200);
+        assert!((report.line_coverage - 0.75).abs() < 1e-6);
+        assert_eq!(report.targets.len(), 1);
+        assert_eq!(report.targets[0].file_count, 3);
+        // Tiny.swift filtered out by min_lines=10; Low.swift sorted before High.swift.
+        assert_eq!(report.lowest_coverage_files.len(), 2);
+        assert_eq!(report.lowest_coverage_files[0].name, "Low.swift");
+        assert_eq!(report.lowest_coverage_files[1].name, "High.swift");
+
+        assert!(parse_xccov_report_json("not json", 0).is_none());
+
+        // `--only-targets` emits a top-level JSON array of targets.
+        let targets_only = r#"[
+            {"name": "DemoApp.app", "coveredLines": 60, "executableLines": 100, "lineCoverage": 0.6},
+            {"name": "CoreKit.framework", "coveredLines": 40, "executableLines": 100, "lineCoverage": 0.4}
+        ]"#;
+        let arr_report = parse_xccov_report_json(targets_only, 0).expect("parse array xccov");
+        assert_eq!(arr_report.covered_lines, 100);
+        assert_eq!(arr_report.executable_lines, 200);
+        assert!((arr_report.line_coverage - 0.5).abs() < 1e-6);
+        assert_eq!(arr_report.targets.len(), 2);
     }
 }

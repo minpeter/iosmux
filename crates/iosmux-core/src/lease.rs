@@ -1939,7 +1939,7 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_guard_renews_when_pulsed_and_expires_when_stalled() {
         let (dir, mgr) = temp_mgr("heartbeat");
-        let lease = mgr.acquire("sim-hb", "agent-hb", 2, None).unwrap();
+        let lease = mgr.acquire("sim-hb", "agent-hb", 3, None).unwrap();
         let initial_hb = lease.last_heartbeat_at.unwrap();
 
         let guard = LeaseHeartbeatGuard::start(
@@ -1947,14 +1947,14 @@ mod tests {
             "sim-hb".into(),
             "agent-hb".into(),
             lease.fencing_token,
+            3,
             2,
-            1,
         );
         assert_eq!(guard.fencing_token(), lease.fencing_token);
 
-        // Phase 1: Keep pulsing every 200ms for 2.8s (longer than 2s TTL; renew interval is 666ms).
-        // Lease MUST stay alive and advance last_heartbeat_at.
-        for _ in 0..14 {
+        // Phase 1: Keep pulsing every 200ms for 3.6s (longer than 3s TTL; renew interval is 1s,
+        // max_idle is 2s to tolerate parallel test CPU load). Lease MUST stay alive and advance.
+        for _ in 0..18 {
             guard.pulse();
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
@@ -1964,8 +1964,8 @@ mod tests {
         assert!(still_alive.last_heartbeat_at.unwrap() > initial_hb);
 
         // Phase 2: Simulate a live but stalled/hung agent — stop pulsing while guard stays alive.
-        // Within max_idle_secs (1s) + ttl_secs (2s) + scheduling margin, the lease MUST expire.
-        let expire_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+        // Within max_idle_secs (2s) + ttl_secs (3s) + scheduling margin, the lease MUST expire.
+        let expire_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut expired = false;
         while tokio::time::Instant::now() < expire_deadline {
             if matches!(

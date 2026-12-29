@@ -4,7 +4,223 @@
 //! onto an RGB24 buffer so multimodal agents can ground visual controls accurately
 //! across all iOS drivers (`x86sim`, `sim`, `usb`, `vphone`) without extra dependencies.
 
+use serde::{Deserialize, Serialize};
+
 use crate::types::AxSnapshot;
+use crate::{IosmuxError, Result};
+
+/// A screen-point crop rectangle used to restrict inline screenshot capture and Set-of-Mark overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScreenClipRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl ScreenClipRect {
+    /// Validate that all coordinates are finite, origin is non-negative, and dimensions are positive.
+    pub fn validated(x: f32, y: f32, width: f32, height: f32) -> Result<Self> {
+        if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+            return Err(IosmuxError::Config(
+                "clip coordinates must be finite numbers".into(),
+            ));
+        }
+        if x < 0.0 || y < 0.0 {
+            return Err(IosmuxError::Config(
+                "clip x and y must be non-negative screen points".into(),
+            ));
+        }
+        if width <= 0.0 || height <= 0.0 {
+            return Err(IosmuxError::Config(
+                "clip width and height must be positive screen points".into(),
+            ));
+        }
+        Ok(Self {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+}
+
+/// Exact affine mapping between an encoded image's pixel coordinates and iOS screen points.
+///
+/// Embedded as a compact one-line header alongside inline screenshots so multimodal agents can
+/// convert pixel positions (`img_x`, `img_y`) directly into accurate `tap` screen points even
+/// when the image was downscaled or cropped via `clip`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ImageCoordinateMap {
+    pub image_width: u32,
+    pub image_height: u32,
+    pub point_width: f32,
+    pub point_height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<ScreenClipRect>,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+}
+
+impl ImageCoordinateMap {
+    /// Compute exact pixel-to-point scaling and offset parameters.
+    pub fn compute(
+        image_width: u32,
+        image_height: u32,
+        point_width: f32,
+        point_height: f32,
+        clip: Option<ScreenClipRect>,
+    ) -> Self {
+        let pw = if point_width.is_finite() && point_width > 1.0 {
+            point_width
+        } else {
+            402.0
+        };
+        let ph = if point_height.is_finite() && point_height > 1.0 {
+            point_height
+        } else {
+            874.0
+        };
+        let (offset_x, offset_y, region_w, region_h) = match clip {
+            Some(c) => (
+                c.x,
+                c.y,
+                c.width.max(f32::EPSILON),
+                c.height.max(f32::EPSILON),
+            ),
+            None => (0.0, 0.0, pw, ph),
+        };
+        let iw = image_width.max(1) as f32;
+        let ih = image_height.max(1) as f32;
+        Self {
+            image_width,
+            image_height,
+            point_width: pw,
+            point_height: ph,
+            clip,
+            scale_x: region_w / iw,
+            scale_y: region_h / ih,
+            offset_x,
+            offset_y,
+        }
+    }
+
+    /// Convert an image pixel coordinate `(img_x, img_y)` into iOS screen points `(tap_x, tap_y)`.
+    pub fn image_to_point(&self, img_x: f32, img_y: f32) -> (f32, f32) {
+        (
+            self.offset_x + img_x * self.scale_x,
+            self.offset_y + img_y * self.scale_y,
+        )
+    }
+
+    /// Format a compact, deterministic one-line coordinate mapping header for MCP tool output.
+    pub fn format_header(&self) -> String {
+        let pw = self.point_width.round() as i32;
+        let ph = self.point_height.round() as i32;
+        if let Some(c) = self.clip {
+            format!(
+                "Image: {}x{}px | Screen: {}x{}pt | Clip: ({:.1},{:.1},{:.1}x{:.1})pt | Map: tap_x = {:.1} + img_x * {:.4}, tap_y = {:.1} + img_y * {:.4}",
+                self.image_width,
+                self.image_height,
+                pw,
+                ph,
+                c.x,
+                c.y,
+                c.width,
+                c.height,
+                self.offset_x,
+                self.scale_x,
+                self.offset_y,
+                self.scale_y,
+            )
+        } else {
+            format!(
+                "Image: {}x{}px | Screen: {}x{}pt | Map: tap_x = img_x * {:.4}, tap_y = img_y * {:.4}",
+                self.image_width, self.image_height, pw, ph, self.scale_x, self.scale_y,
+            )
+        }
+    }
+}
+
+/// Crop an RGB24 frame using a screen-point rectangle and return `(crop_w, crop_h, rgb, actual_clip)`.
+///
+/// The returned `actual_clip` reflects the exact pixel-aligned, screen-clamped rectangle in
+/// screen points so subsequent pixel-to-point coordinate mapping stays mathematically exact.
+pub fn crop_rgb_by_points(
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    point_width: f32,
+    point_height: f32,
+    clip: ScreenClipRect,
+) -> Result<(u32, u32, Vec<u8>, ScreenClipRect)> {
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| IosmuxError::Config("image dimensions overflow RGB24 buffer size".into()))?;
+    if w == 0 || h == 0 || rgb.len() < expected {
+        return Err(IosmuxError::Config(
+            "invalid RGB24 buffer for clip crop".into(),
+        ));
+    }
+    let validated = ScreenClipRect::validated(clip.x, clip.y, clip.width, clip.height)?;
+    let pw = if point_width.is_finite() && point_width > 1.0 {
+        point_width
+    } else {
+        402.0
+    };
+    let ph = if point_height.is_finite() && point_height > 1.0 {
+        point_height
+    } else {
+        874.0
+    };
+
+    let sx = (w as f32) / pw;
+    let sy = (h as f32) / ph;
+
+    let px0 = (validated.x * sx).floor().clamp(0.0, w as f32) as usize;
+    let py0 = (validated.y * sy).floor().clamp(0.0, h as f32) as usize;
+    let px1 = ((validated.x + validated.width) * sx)
+        .ceil()
+        .clamp(0.0, w as f32) as usize;
+    let py1 = ((validated.y + validated.height) * sy)
+        .ceil()
+        .clamp(0.0, h as f32) as usize;
+
+    if px1 <= px0 || py1 <= py0 {
+        return Err(IosmuxError::Config(format!(
+            "clip rectangle ({:.1},{:.1},{:.1}x{:.1})pt falls outside screen bounds ({:.0}x{:.0}pt)",
+            validated.x, validated.y, validated.width, validated.height, pw, ph
+        )));
+    }
+
+    let cw = px1 - px0;
+    let ch = py1 - py0;
+    let mut out = vec![0u8; cw * ch * 3];
+    let src_row_bytes = w * 3;
+    let dst_row_bytes = cw * 3;
+    let src_x_off = px0 * 3;
+
+    for row in 0..ch {
+        let src_start = (py0 + row) * src_row_bytes + src_x_off;
+        let dst_start = row * dst_row_bytes;
+        out[dst_start..dst_start + dst_row_bytes]
+            .copy_from_slice(&rgb[src_start..src_start + dst_row_bytes]);
+    }
+
+    let actual_clip = ScreenClipRect {
+        x: (px0 as f32) / sx,
+        y: (py0 as f32) / sy,
+        width: (cw as f32) / sx,
+        height: (ch as f32) / sy,
+    };
+
+    Ok((cw as u32, ch as u32, out, actual_clip))
+}
 
 /// High-contrast cycling RGB palette for bounding boxes and label badges.
 const PALETTE: &[(u8, u8, u8)] = &[
@@ -122,6 +338,18 @@ pub fn render_som_overlay(
     snap: &AxSnapshot,
     interactive_only: bool,
 ) {
+    render_som_overlay_clipped(width, height, rgb, snap, interactive_only, None);
+}
+
+/// Draw Set-of-Mark (`@eN`) bounding boxes and badges onto a full or screen-point-clipped RGB24 buffer.
+pub fn render_som_overlay_clipped(
+    width: u32,
+    height: u32,
+    rgb: &mut [u8],
+    snap: &AxSnapshot,
+    interactive_only: bool,
+    clip: Option<ScreenClipRect>,
+) {
     let w = width as usize;
     let h = height as usize;
     if w < 16 || h < 16 || rgb.len() < w * h * 3 {
@@ -138,8 +366,12 @@ pub fn render_som_overlay(
     } else {
         874.0
     };
-    let sx = (w as f32) / pw;
-    let sy = (h as f32) / ph;
+    let (origin_x, origin_y, view_w, view_h) = match clip {
+        Some(c) if c.width > 0.0 && c.height > 0.0 => (c.x, c.y, c.width, c.height),
+        _ => (0.0, 0.0, pw, ph),
+    };
+    let sx = (w as f32) / view_w;
+    let sy = (h as f32) / view_h;
 
     let mut color_idx = 0usize;
     let mut placed_badges: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -147,20 +379,27 @@ pub fn render_som_overlay(
         if interactive_only && !node.clickable {
             continue;
         }
-        // Skip noisy top status-bar chrome (`y < 54, h <= 44`).
-        if node.frame.y > 0.0 && node.frame.y < 54.0 && node.frame.h <= 44.0 {
+        // Skip noisy top status-bar chrome (`y < 54, h <= 44`) on unclipped full-screen renders.
+        if clip.is_none() && node.frame.y > 0.0 && node.frame.y < 54.0 && node.frame.h <= 44.0 {
             continue;
         }
 
         let (x0, y0, x1, y1) = if node.frame.w > 1.0 && node.frame.h > 1.0 {
-            let lx = (node.frame.x * sx).round().clamp(0.0, (w - 1) as f32) as usize;
-            let ly = (node.frame.y * sy).round().clamp(0.0, (h - 1) as f32) as usize;
-            let rx = ((node.frame.x + node.frame.w) * sx)
-                .round()
-                .clamp(0.0, (w - 1) as f32) as usize;
-            let ry = ((node.frame.y + node.frame.h) * sy)
-                .round()
-                .clamp(0.0, (h - 1) as f32) as usize;
+            let nx0 = node.frame.x;
+            let ny0 = node.frame.y;
+            let nx1 = node.frame.x + node.frame.w;
+            let ny1 = node.frame.y + node.frame.h;
+            if nx1 <= origin_x
+                || ny1 <= origin_y
+                || nx0 >= origin_x + view_w
+                || ny0 >= origin_y + view_h
+            {
+                continue;
+            }
+            let lx = ((nx0 - origin_x) * sx).round().clamp(0.0, (w - 1) as f32) as usize;
+            let ly = ((ny0 - origin_y) * sy).round().clamp(0.0, (h - 1) as f32) as usize;
+            let rx = ((nx1 - origin_x) * sx).round().clamp(0.0, (w - 1) as f32) as usize;
+            let ry = ((ny1 - origin_y) * sy).round().clamp(0.0, (h - 1) as f32) as usize;
             (lx, ly, rx, ry)
         } else {
             // Point-only nodes (e.g. compact text without explicit box): draw a small reticle.
@@ -168,8 +407,15 @@ pub fn render_som_overlay(
             if cx_pt <= 0.0 && cy_pt <= 0.0 {
                 continue;
             }
-            let cx = (cx_pt * sx).round().clamp(0.0, (w - 1) as f32) as usize;
-            let cy = (cy_pt * sy).round().clamp(0.0, (h - 1) as f32) as usize;
+            if cx_pt < origin_x
+                || cy_pt < origin_y
+                || cx_pt > origin_x + view_w
+                || cy_pt > origin_y + view_h
+            {
+                continue;
+            }
+            let cx = ((cx_pt - origin_x) * sx).round().clamp(0.0, (w - 1) as f32) as usize;
+            let cy = ((cy_pt - origin_y) * sy).round().clamp(0.0, (h - 1) as f32) as usize;
             (
                 cx.saturating_sub(14),
                 cy.saturating_sub(10),
@@ -473,5 +719,111 @@ mod tests {
             modified > 200,
             "expected SoM overlay pixels, got {modified}"
         );
+    }
+
+    #[test]
+    fn crop_rgb_and_coordinate_map_round_trip_accurately() {
+        // 2x Retina 804x1748 RGB image for 402x874pt screen.
+        let mut src = vec![0u8; 804 * 1748 * 3];
+        // Paint pixel (200, 600) — which corresponds to screen point (100, 300).
+        let idx = (600 * 804 + 200) * 3;
+        src[idx] = 250;
+        src[idx + 1] = 100;
+        src[idx + 2] = 50;
+
+        let clip = ScreenClipRect::validated(50.0, 250.0, 200.0, 200.0).unwrap();
+        let (cw, ch, cropped, actual) =
+            crop_rgb_by_points(804, 1748, &src, 402.0, 874.0, clip).unwrap();
+        assert_eq!((cw, ch), (400, 400));
+        // Point (100, 300) is offset (50, 50)pt -> pixel (100, 100) in cropped image.
+        let cidx = (100 * cw as usize + 100) * 3;
+        assert_eq!(&cropped[cidx..cidx + 3], &[250, 100, 50]);
+
+        let cmap = ImageCoordinateMap::compute(cw, ch, 402.0, 874.0, Some(actual));
+        let (tx, ty) = cmap.image_to_point(100.0, 100.0);
+        assert!((tx - 100.0).abs() < 0.01);
+        assert!((ty - 300.0).abs() < 0.01);
+        let hdr = cmap.format_header();
+        assert!(hdr.contains("Image: 400x400px"));
+        assert!(hdr.contains("Screen: 402x874pt"));
+        assert!(hdr.contains("Clip: (50.0,250.0,200.0x200.0)pt"));
+        assert!(hdr.contains("tap_x = 50.0 + img_x * 0.5000"));
+
+        // Out-of-bounds clip fails cleanly.
+        let oob = ScreenClipRect::validated(900.0, 900.0, 50.0, 50.0).unwrap();
+        assert!(crop_rgb_by_points(804, 1748, &src, 402.0, 874.0, oob).is_err());
+
+        // Invalid dimensions rejected.
+        assert!(ScreenClipRect::validated(-1.0, 0.0, 10.0, 10.0).is_err());
+        assert!(ScreenClipRect::validated(0.0, 0.0, 0.0, 10.0).is_err());
+        assert!(ScreenClipRect::validated(f32::NAN, 0.0, 10.0, 10.0).is_err());
+
+        // Full-screen coordinate map header omits Clip segment.
+        let full = ImageCoordinateMap::compute(331, 720, 402.0, 874.0, None);
+        let full_hdr = full.format_header();
+        assert!(
+            full_hdr.starts_with("Image: 331x720px | Screen: 402x874pt | Map: tap_x = img_x *")
+        );
+        assert!(!full_hdr.contains("Clip:"));
+    }
+
+    #[test]
+    fn clipped_som_overlay_excludes_outside_nodes_and_draws_inside_nodes() {
+        let mut buf = vec![240u8; 200 * 200 * 3];
+        let snap = AxSnapshot {
+            source: AxSource::X86Sim,
+            point_width: 402.0,
+            point_height: 874.0,
+            front_bundle_id: Some("com.apple.Preferences".into()),
+            rev: String::new(),
+            screen_identity: String::new(),
+            nodes: vec![
+                AxNode {
+                    id: "outside".into(),
+                    ref_id: Some("@e1".into()),
+                    role: "button".into(),
+                    label: "Outside".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 10.0,
+                        y: 60.0,
+                        w: 80.0,
+                        h: 40.0,
+                    },
+                    ..Default::default()
+                },
+                AxNode {
+                    id: "inside".into(),
+                    ref_id: Some("@e2".into()),
+                    role: "button".into(),
+                    label: "Inside".into(),
+                    clickable: true,
+                    frame: RectF32 {
+                        x: 50.0,
+                        y: 320.0,
+                        w: 100.0,
+                        h: 44.0,
+                    },
+                    ..Default::default()
+                },
+            ],
+        }
+        .finalize();
+
+        let clip = ScreenClipRect::validated(20.0, 300.0, 200.0, 200.0).unwrap();
+        render_som_overlay_clipped(200, 200, &mut buf, &snap, true, Some(clip));
+        let modified = buf
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|&&p| p != [240, 240, 240])
+            .count();
+        assert!(modified > 100);
+
+        // Clipping an empty region draws nothing.
+        let mut empty_buf = vec![240u8; 200 * 200 * 3];
+        let empty_clip = ScreenClipRect::validated(200.0, 600.0, 150.0, 150.0).unwrap();
+        render_som_overlay_clipped(200, 200, &mut empty_buf, &snap, true, Some(empty_clip));
+        assert!(empty_buf.iter().all(|&b| b == 240));
     }
 }

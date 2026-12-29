@@ -371,10 +371,15 @@ async fn mcp_initialize_observe_short_circuit_and_inline_image() {
         .await
         .unwrap();
     let obs1_blocks = obs1["result"]["content"].as_array().unwrap();
-    assert_eq!(obs1_blocks.len(), 2);
+    assert_eq!(obs1_blocks.len(), 3);
     assert!(obs1_blocks[0]["text"].as_str().unwrap().contains("General"));
     assert_eq!(obs1_blocks[1]["type"], "image");
     assert_eq!(obs1_blocks[1]["mimeType"], "image/jpeg");
+    let coord_hdr = obs1_blocks[2]["text"].as_str().unwrap();
+    assert!(
+        coord_hdr.contains("Image:") && coord_hdr.contains("Map: tap_x ="),
+        "expected coordinate map header in obs1_blocks[2], got: {coord_hdr}"
+    );
 
     // Second observe on unchanged screen short-circuits cleanly even when include_image=true!
     let obs2 = srv
@@ -2889,4 +2894,581 @@ async fn set_value_and_fill_form_redact_secure_fields_in_responses_trajectories_
     }
 
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[tokio::test]
+async fn mcp_observe_clip_dedup_compaction_wait_diagnostics_action_diffs_and_stdio_notify() {
+    use iosmux_core::{KeyAction, RgbFrame, ScrollDir};
+
+    struct ScriptedObsDriver {
+        id: String,
+        nodes: Arc<std::sync::Mutex<Vec<AxNode>>>,
+        rgb_pixel: Arc<std::sync::Mutex<[u8; 3]>>,
+        typed_texts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl IosDriver for ScriptedObsDriver {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::IphoneSim
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities {
+                native_ax_tree: true,
+                ..Default::default()
+            }
+        }
+        async fn health_check(&self) -> CoreResult<HealthReport> {
+            Ok(HealthReport {
+                device_id: self.id.clone(),
+                kind: DeviceKind::IphoneSim,
+                status: HealthStatus::Ready,
+                summary: "scripted ready".into(),
+                details: vec![],
+                checked_at: Utc::now(),
+            })
+        }
+        async fn prepare(&self) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn install(&self, _: &AppArtifact) -> CoreResult<String> {
+            Ok("com.example.app".into())
+        }
+        async fn open(&self, _: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn terminate(&self, _: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn snapshot_ax(&self) -> CoreResult<AxSnapshot> {
+            let snap = AxSnapshot {
+                source: AxSource::Axe,
+                point_width: 400.0,
+                point_height: 800.0,
+                front_bundle_id: Some("com.example.app".into()),
+                nodes: self.nodes.lock().unwrap().clone(),
+                rev: String::new(),
+                screen_identity: String::new(),
+            };
+            Ok(snap.finalize())
+        }
+        async fn screenshot_rgb(&self) -> CoreResult<Option<RgbFrame>> {
+            let px = *self.rgb_pixel.lock().unwrap();
+            let w = 400u32;
+            let h = 800u32;
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for _ in 0..(w * h) {
+                rgb.extend_from_slice(&px);
+            }
+            Ok(Some(RgbFrame {
+                width: w,
+                height: h,
+                rgb,
+            }))
+        }
+        async fn screenshot(&self, _: &Path) -> CoreResult<FrameMeta> {
+            Err(iosmux_core::IosmuxError::Unsupported {
+                driver: "scripted".into(),
+                op: "screenshot".into(),
+            })
+        }
+        async fn tap(&self, _: f32, _: f32) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn tap_target(&self, _: &TapTarget) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn type_text(&self, text: &str, _enter: bool) -> CoreResult<()> {
+            self.typed_texts.lock().unwrap().push(text.to_string());
+            // Reflect typed text into an AX label so we can verify secret scrubbing on return_diff!
+            let mut nodes = self.nodes.lock().unwrap();
+            nodes.push(AxNode {
+                id: "typed-echo".into(),
+                role: "textField".into(),
+                label: format!("Echo:{text}"),
+                clickable: true,
+                frame: RectF32 {
+                    x: 10.0,
+                    y: 300.0,
+                    w: 200.0,
+                    h: 40.0,
+                },
+                ..Default::default()
+            });
+            Ok(())
+        }
+        async fn press_key(&self, _: &KeyAction) -> CoreResult<()> {
+            let mut nodes = self.nodes.lock().unwrap();
+            nodes.push(AxNode {
+                id: "after-key".into(),
+                role: "staticText".into(),
+                label: "KeyPressed".into(),
+                frame: RectF32 {
+                    x: 10.0,
+                    y: 350.0,
+                    w: 120.0,
+                    h: 24.0,
+                },
+                ..Default::default()
+            });
+            Ok(())
+        }
+        async fn scroll(&self, _: ScrollDir, _: f32) -> CoreResult<()> {
+            let mut nodes = self.nodes.lock().unwrap();
+            nodes.push(AxNode {
+                id: "after-scroll".into(),
+                role: "staticText".into(),
+                label: "ScrolledItem".into(),
+                frame: RectF32 {
+                    x: 10.0,
+                    y: 400.0,
+                    w: 140.0,
+                    h: 24.0,
+                },
+                ..Default::default()
+            });
+            Ok(())
+        }
+        async fn set_appearance(&self, _: Appearance) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn park(&self) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    let nodes = Arc::new(std::sync::Mutex::new(vec![
+        AxNode {
+            id: "btn-login".into(),
+            role: "button".into(),
+            label: "Sign In".into(),
+            clickable: true,
+            frame: RectF32 {
+                x: 20.0,
+                y: 100.0,
+                w: 160.0,
+                h: 44.0,
+            },
+            ..Default::default()
+        },
+        AxNode {
+            id: "sec-pin".into(),
+            role: "secureTextField".into(),
+            label: String::new(),
+            value: Some("MySecretPin999".into()),
+            is_secure: true,
+            clickable: true,
+            frame: RectF32 {
+                x: 20.0,
+                y: 160.0,
+                w: 160.0,
+                h: 44.0,
+            },
+            ..Default::default()
+        },
+    ]));
+    let rgb_pixel = Arc::new(std::sync::Mutex::new([40u8, 80, 120]));
+    let typed_texts = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let drv = Arc::new(ScriptedObsDriver {
+        id: "scripted-sim".into(),
+        nodes: Arc::clone(&nodes),
+        rgb_pixel: Arc::clone(&rgb_pixel),
+        typed_texts: Arc::clone(&typed_texts),
+    });
+    let router = Arc::new(TaskRouter::new(vec![drv]));
+    let srv = McpServer::new(IosmuxConfig::default(), router).with_profile(McpProfile::Agent);
+
+    // 1. Observe with `clip` crop returns cropped coordinate-map header & preserves pure <untrusted> block[0].
+    let clip_obs = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_observe",
+                "arguments": {
+                    "device_id": "scripted-sim",
+                    "include_image": true,
+                    "clip": { "x": 10.0, "y": 80.0, "width": 200.0, "height": 200.0 }
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    let clip_blocks = clip_obs["result"]["content"].as_array().unwrap();
+    assert_eq!(clip_blocks.len(), 3);
+    assert!(
+        clip_blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("<untrusted source=\"ax\">")
+    );
+    assert_eq!(clip_blocks[1]["type"], "image");
+    let clip_hdr = clip_blocks[2]["text"].as_str().unwrap();
+    assert!(
+        clip_hdr.contains("Clip: (10.0,80.0,200.0x200.0)pt"),
+        "expected clip geometry in coordinate header, got: {clip_hdr}"
+    );
+
+    // 2. Identical clip screenshot triggers SHA-256 pixel dedup (no base64 image block re-sent!).
+    let dedup_obs = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_observe",
+                "arguments": {
+                    "device_id": "scripted-sim",
+                    "include_image": true,
+                    "clip": { "x": 10.0, "y": 80.0, "width": 200.0, "height": 200.0 }
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    let dedup_blocks = dedup_obs["result"]["content"].as_array().unwrap();
+    assert_eq!(dedup_blocks.len(), 2, "deduped image must omit image block");
+    assert!(
+        dedup_blocks[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[unchanged_screenshot:")
+    );
+
+    // 3. `dedup_image: false` bypasses SHA-256 dedup and re-emits the image block.
+    let forced_img = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_observe",
+                "arguments": {
+                    "device_id": "scripted-sim",
+                    "include_image": true,
+                    "dedup_image": false,
+                    "clip": { "x": 10.0, "y": 80.0, "width": 200.0, "height": 200.0 }
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(forced_img["result"]["content"].as_array().unwrap().len(), 3);
+
+    // 4. Compaction-safe AX short-circuit guard: after 3 consecutive short-circuits, the 4th MUST re-emit full AX!
+    for i in 1..=3 {
+        let sc = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 10 + i,
+                "method": "tools/call",
+                "params": {
+                    "name": "iosmux_observe",
+                    "arguments": { "device_id": "scripted-sim", "include_image": false }
+                }
+            }))
+            .await
+            .unwrap();
+        assert!(
+            sc["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("The screen did not change."),
+            "call {i} should short-circuit"
+        );
+    }
+    let refresh = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_observe",
+                "arguments": { "device_id": "scripted-sim", "include_image": false }
+            }
+        }))
+        .await
+        .unwrap();
+    assert!(
+        refresh["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Sign In"),
+        "4th consecutive unchanged observe must force full AX refresh for compaction safety"
+    );
+
+    // 5. `wait_for` timeout returns structured WaitDiagnostics with fenced labels, `is_secure`
+    // redaction, and NO raw query echo.
+    let wf_to = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_wait_for",
+                "arguments": {
+                    "device_id": "scripted-sim",
+                    "text": "SecretOtpQuery987654",
+                    "timeout_secs": 1,
+                    "poll_ms": 100
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(wf_to["result"]["isError"], true);
+    let wf_raw = wf_to["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !wf_raw.contains("SecretOtpQuery987654"),
+        "wait_for timeout must never echo raw query text: {wf_raw}"
+    );
+    let wf_body: Value = serde_json::from_str(wf_raw).unwrap();
+    assert_eq!(wf_body["error"]["code"], "UPSTREAM_TIMEOUT");
+    assert_eq!(wf_body["error"]["retryable"], true);
+    let wf_det = &wf_body["error"]["details"];
+    assert!(wf_det["polls"].as_u64().unwrap() >= 1);
+    assert_eq!(wf_det["blind_reads"].as_u64(), Some(0));
+    assert_eq!(wf_det["query"]["text_len"].as_u64(), Some(20));
+    let sample_str = wf_det["visible_sample"].to_string();
+    assert!(sample_str.contains("Sign In"));
+    assert!(
+        sample_str.contains("<untrusted source=\\\"ax_label\\\">"),
+        "visible_sample labels must be fenced as untrusted: {sample_str}"
+    );
+    assert!(
+        !sample_str.contains("MySecretPin999"),
+        "secure field value must never leak into WaitDiagnostics visible_sample"
+    );
+
+    // 6. Blind-read guard: empty AX tree must NOT satisfy `gone=true`, observe emits empty-AX hint,
+    // AND retrying observe with `include_image=true` on the same empty AX rev MUST return an image
+    // instead of short-circuiting ("The screen did not change.")!
+    let saved_nodes = std::mem::take(&mut *nodes.lock().unwrap());
+    let blind_obs = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_observe",
+                "arguments": { "device_id": "scripted-sim", "include_image": false, "force_full": true }
+            }
+        }))
+        .await
+        .unwrap();
+    let blind_blocks = blind_obs["result"]["content"].as_array().unwrap();
+    assert_eq!(blind_blocks.len(), 2);
+    assert!(
+        blind_blocks[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Accessibility tree is empty")
+    );
+
+    // Follow the empty-AX hint directly without force_full: MUST emit image block, not short-circuit!
+    let blind_obs_img = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 211,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_observe",
+                "arguments": { "device_id": "scripted-sim", "include_image": true }
+            }
+        }))
+        .await
+        .unwrap();
+    let blind_img_blocks = blind_obs_img["result"]["content"].as_array().unwrap();
+    assert_eq!(
+        blind_img_blocks.len(),
+        3,
+        "retrying empty-AX observe with include_image=true must deliver an image block"
+    );
+    assert_eq!(blind_img_blocks[1]["type"], "image");
+
+    // Regression M1 + M2: failed clip observe must NOT poison baseline, and format=diff force_full
+    // must emit the full compact AX tree instead of "did not change".
+    let diff_refresh = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 212,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_observe",
+                "arguments": {
+                    "device_id": "scripted-sim",
+                    "include_image": false,
+                    "format": "diff",
+                    "force_full": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert!(
+        !diff_refresh["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("did not change"),
+        "format=diff with force_full=true must emit full compact AX rather than unchanged diff"
+    );
+
+    let blind_gone = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_wait_for",
+                "arguments": {
+                    "device_id": "scripted-sim",
+                    "text": "Sign In",
+                    "gone": true,
+                    "timeout_secs": 1,
+                    "poll_ms": 100
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        blind_gone["result"]["isError"], true,
+        "empty AX tree must NOT falsely satisfy gone=true"
+    );
+    let bg_body: Value =
+        serde_json::from_str(blind_gone["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(bg_body["error"]["details"]["blind_reads"].as_u64().unwrap() >= 1);
+    *nodes.lock().unwrap() = saved_nodes;
+
+    // 7. `iosmux_type`, `iosmux_key`, `iosmux_scroll` with `settle` + `return_diff`, plus secret scrubbing.
+    let type_secret = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_type",
+                "arguments": {
+                    "device_id": "scripted-sim",
+                    "text": "UltraSecretPass42!",
+                    "secret": true,
+                    "settle": true,
+                    "return_diff": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(type_secret["result"]["isError"], false);
+    let type_txt = type_secret["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !type_txt.contains("UltraSecretPass42!"),
+        "secret text must be scrubbed from type return_diff: {type_txt}"
+    );
+    assert!(type_txt.contains("[REDACTED]"));
+
+    let key_diff = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_key",
+                "arguments": {
+                    "device_id": "scripted-sim",
+                    "key": "enter",
+                    "settle": true,
+                    "return_diff": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(key_diff["result"]["isError"], false);
+    assert!(
+        key_diff["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("KeyPressed")
+    );
+
+    let scroll_diff = srv
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {
+                "name": "iosmux_scroll",
+                "arguments": {
+                    "device_id": "scripted-sim",
+                    "direction": "down",
+                    "settle": true,
+                    "return_diff": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(scroll_diff["result"]["isError"], false);
+    assert!(
+        scroll_diff["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ScrolledItem")
+    );
+
+    // 8. `run_stdio_io` emits `notifications/tools/list_changed` deterministically when `tool_groups` mutates.
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
+    let srv_clone = srv.clone().with_idle_lease_timeout(None);
+    let srv_task = tokio::spawn(async move {
+        srv_clone
+            .run_stdio_io(BufReader::new(server_rx), server_tx)
+            .await
+            .expect("run_stdio_io should succeed");
+    });
+    let mut client_lines = BufReader::new(client_rx).lines();
+    client_tx
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"iosmux_session","arguments":{"action":"tool_groups","tool_groups_mode":"add","tool_groups":["qa"]}}}
+"#,
+        )
+        .await
+        .unwrap();
+    client_tx.flush().await.unwrap();
+
+    let l0: Value =
+        serde_json::from_str(&client_lines.next_line().await.unwrap().unwrap()).unwrap();
+    let l1: Value =
+        serde_json::from_str(&client_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(l0["id"], 100);
+    assert_eq!(l1["method"], "notifications/tools/list_changed");
+
+    client_tx
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"iosmux_session","arguments":{"action":"tool_groups","tool_groups_mode":"get"}}}
+"#,
+        )
+        .await
+        .unwrap();
+    client_tx.flush().await.unwrap();
+    client_tx.shutdown().await.unwrap();
+    drop(client_tx);
+
+    let l2: Value =
+        serde_json::from_str(&client_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(l2["id"], 101);
+    assert!(
+        client_lines.next_line().await.unwrap().is_none(),
+        "read-only tool_groups get must not emit list_changed notification"
+    );
+    srv_task.await.unwrap();
 }

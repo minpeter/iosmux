@@ -897,18 +897,31 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_observe",
-            "description": "Capture the device AX tree (`@eN` refs, rev, occlusion) and an optional annotated JPEG screenshot.",
+            "description": "Capture the device AX tree (`@eN` refs, rev, occlusion) and an optional cropped, deduplicated, or annotated JPEG screenshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device_id": { "type": "string", "minLength": 1 },
                     "format": { "type": "string", "enum": ["compact", "diff", "json"], "default": "compact" },
                     "diff": { "type": "boolean", "default": false },
-                    "force_full": { "type": "boolean", "default": false, "description": "Bypass unchanged-screen short-circuit." },
+                    "force_full": { "type": "boolean", "default": false, "description": "Bypass unchanged-screen and image dedup short-circuits." },
                     "interactive_only": { "type": "boolean", "default": false },
                     "max_nodes": { "type": "integer", "minimum": 1, "maximum": 2000 },
                     "include_image": { "type": "boolean", "default": false },
                     "annotate": { "type": "boolean", "default": false },
+                    "dedup_image": { "type": "boolean", "default": true, "description": "Omit unchanged JPEG payloads within session streak/TTL caps." },
+                    "clip": {
+                        "type": "object",
+                        "description": "Optional screen-point crop region for screenshot capture.",
+                        "properties": {
+                            "x": { "type": "number", "minimum": 0 },
+                            "y": { "type": "number", "minimum": 0 },
+                            "width": { "type": "number", "exclusiveMinimum": 0 },
+                            "height": { "type": "number", "exclusiveMinimum": 0 }
+                        },
+                        "required": ["x", "y", "width", "height"],
+                        "additionalProperties": false
+                    },
                     "max_dim": { "type": "integer", "minimum": 64, "maximum": 2160, "default": 720 }
                 },
                 "additionalProperties": false
@@ -933,13 +946,15 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_type",
-            "description": "Type text into the focused iOS input field, redacting from logs when `secret=true`.",
+            "description": "Type text into the focused iOS input field (redacted when `secret=true`), with optional settle and AX diff.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device_id": { "type": "string", "minLength": 1 },
                     "text": { "type": "string" },
-                    "secret": { "type": "boolean", "default": false, "description": "Redact text from logs and recordings." }
+                    "secret": { "type": "boolean", "default": false, "description": "Redact text from logs and recordings." },
+                    "settle": { "type": "boolean", "default": false },
+                    "return_diff": { "type": "boolean", "default": false, "description": "Return compact AX diff after typing." }
                 },
                 "required": ["text"],
                 "additionalProperties": false
@@ -947,12 +962,14 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_key",
-            "description": "Send a single navigation or keyboard key (`home`, `back`, `enter`, `escape`, `delete`, `tab`) to the device.",
+            "description": "Send a single navigation or keyboard key (`home`, `back`, `enter`, `escape`, `delete`, `tab`), with optional settle and AX diff.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device_id": { "type": "string", "minLength": 1 },
-                    "key": { "type": "string", "minLength": 1 }
+                    "key": { "type": "string", "minLength": 1 },
+                    "settle": { "type": "boolean", "default": false },
+                    "return_diff": { "type": "boolean", "default": false, "description": "Return compact AX diff after key press." }
                 },
                 "required": ["key"],
                 "additionalProperties": false
@@ -960,13 +977,15 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_scroll",
-            "description": "Scroll the viewport `up`, `down`, `left`, or `right` by viewport fraction `ratio` (default 0.55).",
+            "description": "Scroll the viewport `up`, `down`, `left`, or `right` by viewport fraction `ratio` (default 0.55), with optional settle and AX diff.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device_id": { "type": "string", "minLength": 1 },
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                    "ratio": { "type": "number", "minimum": 0.05, "maximum": 1.0, "default": 0.55 }
+                    "ratio": { "type": "number", "minimum": 0.05, "maximum": 1.0, "default": 0.55 },
+                    "settle": { "type": "boolean", "default": false },
+                    "return_diff": { "type": "boolean", "default": false, "description": "Return compact AX diff after scrolling." }
                 },
                 "required": ["direction"],
                 "additionalProperties": false
@@ -1561,13 +1580,13 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "iosmux_session",
-            "description": "Read, set, or clear session defaults (`device_id`, `bundle_id`) and manage session-scoped TTL leases.",
+            "description": "Manage session defaults (`device_id`, `bundle_id`), session-scoped TTL leases, and dynamic `tool_groups` disclosure.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["get", "set", "clear", "release", "lease_list", "lease_acquire", "lease_release"],
+                        "enum": ["get", "set", "clear", "release", "lease_list", "lease_acquire", "lease_release", "tool_groups"],
                         "default": "get"
                     },
                     "session_id": { "type": "string", "minLength": 1 },
@@ -1581,7 +1600,20 @@ pub fn tool_schemas() -> Value {
                     "ttl_secs": { "type": "integer", "minimum": 10, "maximum": 86400, "default": 600 },
                     "wait_secs": { "type": "integer", "minimum": 0, "maximum": 3600, "default": 0 },
                     "note": { "type": "string" },
-                    "force": { "type": "boolean", "default": false }
+                    "force": { "type": "boolean", "default": false },
+                    "tool_groups": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["agent", "core", "qa", "flow", "system", "session", "all"]
+                        },
+                        "description": "Tool groups for action=tool_groups."
+                    },
+                    "tool_groups_mode": {
+                        "type": "string",
+                        "enum": ["get", "add", "remove", "set", "reset"],
+                        "description": "Defaults to `get` when `tool_groups` is omitted, or `set` when supplied."
+                    }
                 },
                 "additionalProperties": false
             }

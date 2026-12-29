@@ -2,6 +2,28 @@
 
 All notable changes to `iosmux` are documented in this file.
 
+## [0.18.0] — 2026-12-29
+
+### Highlights — Observe Vision Efficiency & Coordinate Precision, Wait Diagnostics & Uncertain-Mutation Classification, Dynamic Per-Session Tool Groups, `SimDriver` Parity, `xccov` Coverage Parser (#20), and Async I/O & Probe Offloading
+
+- **Observe Vision Efficiency & Coordinate Precision (`iosmux-core`, `iosmux-mcp`, #20)**:
+  - Added screen-point `clip` cropping (`ScreenClipRect`, `crop_rgb_by_points`, `render_som_overlay_clipped`) before downscale/encoding on `iosmux_observe`.
+  - Emits orientation-reconciled `ImageCoordinateMap` metadata in a separate trusted note block so `content[0]` preserves `<untrusted source="ax">` prompt-injection fencing.
+  - Added SHA-256 screenshot deduplication with a bounded compaction ceiling (max 3 consecutive deduplicated frames or 5 minutes) plus empty-AX lock-screen hints, without poisoning baselines on failed clip/image calls.
+- **Wait Diagnostics, Blind-Read Guard & Uncertain-Mutation Classification (`iosmux-mcp`, #20)**:
+  - Hardened `iosmux_wait_for` so 0-node empty AX trees (`blind_reads`) never falsely satisfy `gone: true`, returning fenced/truncated `visible_sample`, `last_screen_identity`, and query length metadata (without echoing raw query strings) on timeout.
+  - Added a task-local mutation dispatch phase marker so post-dispatch timeouts/drops on mutating tools return `retryable: false` + `input_may_have_applied: true` while pre-mutation failures and non-timeout label errors remain accurately classified.
+- **Dynamic Per-Session Tool-Group Discovery (`iosmux-mcp`, #20)**:
+  - Extended `iosmux_session` with `tool_groups` and `tool_groups_mode` (`get` | `add` | `remove` | `reset`) within static allowlist bounds, emitting `notifications/tools/list_changed` and advertising `capabilities.tools.listChanged: true` on stdio only.
+- **`SimDriver` Parity & Universal AX Alert Handling (`iosmux-core`, `iosmux-driver-sim`, #20)**:
+  - Added default AX-backed `handle_alert` on `IosDriver` with container-priority scoping, whole-word/phrase polarity matching, destructive-button guard checking button labels and alert title/body (including CJK tokens) unless `confirm_risky: true`, and prompt-injection fencing on returned alert text.
+  - Implemented `SimDriver` `drag`, `hardware_action`, `set_locale`, `file_push`/`file_pull`, safe `record_video` (private `0700` dir, PID verification, watchdog cancellation), and metadata-preserving `clear_app_data`.
+- **`xccov` Coverage Parser, Action Diff Parity & Schema Guard (`iosmux-core`, `iosmux-mcp`, #20)**:
+  - Added `parse_xccov_report_json` and `xcresult_coverage_summary` supporting both object-root and `--only-targets` array-root `xcrun xccov view --report --json` payloads.
+  - Added shared `settle`/`return_diff` support across `iosmux_tap`, `iosmux_type`, `iosmux_key`, and `iosmux_scroll`, plus CI cross-reference checks across all MCP tool descriptions.
+- **Async Worker & Probe Offloading (`iosmux-mcp`, `iosmux-driver-fleet`, `iosmux-driver-x86sim`, `iosmux-host`, `iosmux-cli`)**:
+  - Offloaded blocking file I/O and host probes from Tokio worker threads and extended the `x86sim` check cache with explicit invalidation.
+
 ## [0.17.2] — 2026-12-28
 
 ### Highlights — Fail-Closed SHM/FIFO/QA Hardening (#15), Control-Plane DoS & Zero-Trust Boundaries (#16), and Cross-Driver AX/SSH/QEMU/CF DO Guardrails (#18)

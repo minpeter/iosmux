@@ -2014,9 +2014,11 @@ impl McpServer {
                     .pulse_device_heartbeat(session_id, &device_id)
                     .await?;
                 if let Some(out_toml) = args.get("out_toml").and_then(Value::as_str) {
-                    std::fs::write(out_toml, &report.minimal_toml).map_err(|e| {
-                        format!("failed to write minimized flow TOML `{out_toml}`: {e}")
-                    })?;
+                    tokio::fs::write(out_toml, &report.minimal_toml)
+                        .await
+                        .map_err(|e| {
+                            format!("failed to write minimized flow TOML `{out_toml}`: {e}")
+                        })?;
                 }
                 let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
                 return Ok(ToolOutput::json_val(&val));
@@ -2032,7 +2034,8 @@ impl McpServer {
                 .await?;
             if let Some(junit_path) = args.get("junit_path").and_then(Value::as_str) {
                 let xml = iosmux_core::render_junit_xml(std::slice::from_ref(&report));
-                std::fs::write(junit_path, xml)
+                tokio::fs::write(junit_path, xml)
+                    .await
                     .map_err(|e| format!("failed to write JUnit XML `{junit_path}`: {e}"))?;
             }
             let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;

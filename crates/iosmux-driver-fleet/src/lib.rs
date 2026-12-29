@@ -319,151 +319,56 @@ impl FleetDriver {
             .join(format!("{}.lock", sanitize_state_filename(&self.cfg.id)))
     }
 
-    /// Ensure the lease state directory exists, is NOT a symlink, is owned by the current UID,
-    /// and has `0o700` permissions on Unix. Returns `None` if an unsafe directory is detected.
-    fn ensure_safe_state_dir(&self) -> Option<PathBuf> {
-        let dir = self.state_dir_path();
-        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return None;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                if meta.uid() != current_uid() {
-                    return None;
-                }
-                if (meta.mode() & 0o077) != 0 {
-                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-                }
-            }
-            return Some(dir);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-            if let Some(parent) = dir.parent()
-                && std::fs::create_dir_all(parent).is_err()
-            {
-                return None;
-            }
-            let mut builder = std::fs::DirBuilder::new();
-            builder.mode(0o700);
-            match builder.create(&dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => return None,
-            }
-            let Ok(meta) = std::fs::symlink_metadata(&dir) else {
-                return None;
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != current_uid() {
-                return None;
-            }
-            Some(dir)
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::create_dir_all(&dir).ok()?;
-            Some(dir)
-        }
-    }
-
     /// Acquire cross-process exclusive advisory lock (`flock`) on a sibling `.lock` file
     /// without blocking the Tokio runtime worker threads.
     async fn acquire_lease_file_lock(&self) -> Option<LeaseFileLock> {
-        let _ = self.ensure_safe_state_dir()?;
+        let dir = self.state_dir_path();
         let lock_path = self.lock_file_path();
-        tokio::task::spawn_blocking(move || LeaseFileLock::lock(&lock_path))
-            .await
-            .ok()
-            .flatten()
+        tokio::task::spawn_blocking(move || {
+            ensure_safe_state_dir_sync(&dir)?;
+            LeaseFileLock::lock(&lock_path)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
-    fn load_persisted_lease(&self, base_url: &str, fleet_id: &str) -> Option<ActiveFleetLease> {
-        let _ = self.ensure_safe_state_dir()?;
+    async fn load_persisted_lease(
+        &self,
+        base_url: &str,
+        fleet_id: &str,
+    ) -> Option<ActiveFleetLease> {
+        let dir = self.state_dir_path();
         let path = self.state_file_path();
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.uid() != current_uid() {
-                return None;
-            }
-        }
-        let raw = std::fs::read_to_string(&path).ok()?;
-        let lease: ActiveFleetLease = serde_json::from_str(&raw).ok()?;
-        if lease.fleet_url != base_url || lease.fleet_id != fleet_id {
-            return None;
-        }
-        if !is_safe_id(&lease.lease_id) || !is_safe_id(&lease.slot_id) {
-            return None;
-        }
-        if lease.expires_at_ms <= now_epoch_ms().saturating_add(5_000) {
-            // Strictly read-only: never unlink without holding `LeaseFileLock`, so an unlocked
-            // reader (`active_lease()` / `health_check()`) can never delete a concurrent process's
-            // newly acquired lease file.
-            return None;
-        }
-        Some(lease)
+        let base_url = base_url.to_owned();
+        let fleet_id = fleet_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            load_persisted_lease_sync(&dir, &path, &base_url, &fleet_id)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
-    fn persist_lease(&self, lease: &ActiveFleetLease) {
-        let Some(_) = self.ensure_safe_state_dir() else {
-            return;
-        };
+    async fn persist_lease(&self, lease: &ActiveFleetLease) {
+        let dir = self.state_dir_path();
         let path = self.state_file_path();
-        let Ok(payload) = serde_json::to_vec_pretty(lease) else {
-            return;
-        };
-        let tmp_name = format!(
-            ".{}.tmp.{}.{}",
-            sanitize_state_filename(&self.cfg.id),
-            std::process::id(),
-            IDEMPOTENCY_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        if let Ok(mut file) = opts.open(&tmp_path) {
-            use std::io::Write;
-            if file.write_all(&payload).is_ok() && file.sync_all().is_ok() {
-                let _ = std::fs::rename(&tmp_path, &path);
-            } else {
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-        }
+        let device_id = self.cfg.id.clone();
+        let lease = lease.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            persist_lease_sync(&dir, &path, &device_id, &lease);
+        })
+        .await;
     }
 
-    fn clear_persisted_lease_if_matches(&self, expected_lease_id: Option<&str>) {
-        let Some(_) = self.ensure_safe_state_dir() else {
-            return;
-        };
+    async fn clear_persisted_lease_if_matches(&self, expected_lease_id: Option<&str>) {
+        let dir = self.state_dir_path();
         let path = self.state_file_path();
-        if let Some(expected) = expected_lease_id {
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                return;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return;
-            }
-            if let Ok(raw) = std::fs::read_to_string(&path)
-                && let Ok(disk_lease) = serde_json::from_str::<ActiveFleetLease>(&raw)
-                && disk_lease.lease_id != expected
-            {
-                // Another process already refreshed the on-disk lease with a newer leaseId; do NOT clobber it.
-                return;
-            }
-        }
-        let _ = std::fs::remove_file(&path);
+        let expected = expected_lease_id.map(ToOwned::to_owned);
+        let _ = tokio::task::spawn_blocking(move || {
+            clear_persisted_lease_if_matches_sync(&dir, &path, expected.as_deref());
+        })
+        .await;
     }
 
     async fn clear_cached_lease(&self, expected_lease_id: Option<&str>) {
@@ -478,7 +383,8 @@ impl FleetDriver {
             *guard = None;
             *self.screen_geometry.lock().await = None;
         }
-        self.clear_persisted_lease_if_matches(expected_lease_id);
+        self.clear_persisted_lease_if_matches(expected_lease_id)
+            .await;
     }
 
     fn auth_headers(&self, token: &str) -> Result<HeaderMap> {
@@ -622,7 +528,7 @@ impl FleetDriver {
         {
             return Some(current.clone());
         }
-        if let Some(loaded) = self.load_persisted_lease(&base_url, &fleet_id) {
+        if let Some(loaded) = self.load_persisted_lease(&base_url, &fleet_id).await {
             *guard = Some(loaded.clone());
             return Some(loaded);
         }
@@ -687,7 +593,7 @@ impl FleetDriver {
             .clamp(MIN_FLEET_TTL_SECS, MAX_FLEET_TTL_SECS);
         let _file_lock = self.acquire_lease_file_lock().await;
         let mut guard = self.lease.lock().await;
-        if let Some(loaded) = self.load_persisted_lease(&base_url, &fleet_id) {
+        if let Some(loaded) = self.load_persisted_lease(&base_url, &fleet_id).await {
             *guard = Some(loaded);
         }
         let Some(current) = guard.clone() else {
@@ -720,7 +626,7 @@ impl FleetDriver {
             let mut updated = current;
             updated.expires_at_ms = new_expires;
             *guard = Some(updated.clone());
-            self.persist_lease(&updated);
+            self.persist_lease(&updated).await;
             return Ok(updated);
         }
         if matches!(
@@ -729,7 +635,7 @@ impl FleetDriver {
         ) {
             let stale_id = current.lease_id.clone();
             *guard = None;
-            self.clear_persisted_lease_if_matches(Some(&stale_id));
+            self.clear_persisted_lease_if_matches(Some(&stale_id)).await;
         }
         Err(format_http_error(
             "fleet:renew",
@@ -751,7 +657,7 @@ impl FleetDriver {
 
         let _file_lock = self.acquire_lease_file_lock().await;
         let mut guard = self.lease.lock().await;
-        if let Some(loaded) = self.load_persisted_lease(&base_url, &fleet_id) {
+        if let Some(loaded) = self.load_persisted_lease(&base_url, &fleet_id).await {
             *guard = Some(loaded);
         }
 
@@ -787,7 +693,7 @@ impl FleetDriver {
                             .and_then(Value::as_u64)
                             .unwrap_or_else(|| now_epoch_ms().saturating_add(ttl_ms));
                         *guard = Some(updated.clone());
-                        self.persist_lease(&updated);
+                        self.persist_lease(&updated).await;
                         return Ok(updated);
                     }
                     if matches!(
@@ -796,7 +702,7 @@ impl FleetDriver {
                     ) {
                         let stale_id = current.lease_id.clone();
                         *guard = None;
-                        self.clear_persisted_lease_if_matches(Some(&stale_id));
+                        self.clear_persisted_lease_if_matches(Some(&stale_id)).await;
                     } else {
                         return Err(format_http_error(
                             "fleet:renew",
@@ -932,7 +838,7 @@ impl FleetDriver {
         *guard = Some(active.clone());
         *self.screen_geometry.lock().await = None;
         self.update_screen_geometry_from_json(&payload).await;
-        self.persist_lease(&active);
+        self.persist_lease(&active).await;
         Ok(active)
     }
 
@@ -1013,7 +919,7 @@ impl FleetDriver {
         let token = self.resolve_token()?;
         let _file_lock = self.acquire_lease_file_lock().await;
         let mut guard = self.lease.lock().await;
-        if let Some(loaded) = self.load_persisted_lease(&base_url, &fleet_id) {
+        if let Some(loaded) = self.load_persisted_lease(&base_url, &fleet_id).await {
             *guard = Some(loaded);
         }
         let Some(current) = guard.clone() else {
@@ -1042,14 +948,16 @@ impl FleetDriver {
                     let released_id = current.lease_id.clone();
                     *guard = None;
                     *self.screen_geometry.lock().await = None;
-                    self.clear_persisted_lease_if_matches(Some(&released_id));
+                    self.clear_persisted_lease_if_matches(Some(&released_id))
+                        .await;
                     return Ok(());
                 }
                 if clear_on_error {
                     let released_id = current.lease_id.clone();
                     *guard = None;
                     *self.screen_geometry.lock().await = None;
-                    self.clear_persisted_lease_if_matches(Some(&released_id));
+                    self.clear_persisted_lease_if_matches(Some(&released_id))
+                        .await;
                 }
                 Err(format_http_error(
                     "fleet:release",
@@ -1064,7 +972,8 @@ impl FleetDriver {
                     let released_id = current.lease_id.clone();
                     *guard = None;
                     *self.screen_geometry.lock().await = None;
-                    self.clear_persisted_lease_if_matches(Some(&released_id));
+                    self.clear_persisted_lease_if_matches(Some(&released_id))
+                        .await;
                 }
                 Err(err)
             }
@@ -1906,6 +1815,143 @@ fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32)> {
         });
     }
     Ok((width, height))
+}
+
+/// Ensure the lease state directory exists, is NOT a symlink, is owned by the current UID,
+/// and has `0o700` permissions on Unix. Returns `None` if an unsafe directory is detected.
+fn ensure_safe_state_dir_sync(dir: &Path) -> Option<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if meta.uid() != current_uid() {
+                return None;
+            }
+            if (meta.mode() & 0o077) != 0 {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        return Some(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        if let Some(parent) = dir.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return None;
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            return None;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != current_uid() {
+            return None;
+        }
+        Some(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).ok()?;
+        Some(())
+    }
+}
+
+fn load_persisted_lease_sync(
+    dir: &Path,
+    path: &Path,
+    base_url: &str,
+    fleet_id: &str,
+) -> Option<ActiveFleetLease> {
+    ensure_safe_state_dir_sync(dir)?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != current_uid() {
+            return None;
+        }
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let lease: ActiveFleetLease = serde_json::from_str(&raw).ok()?;
+    if lease.fleet_url != base_url || lease.fleet_id != fleet_id {
+        return None;
+    }
+    if !is_safe_id(&lease.lease_id) || !is_safe_id(&lease.slot_id) {
+        return None;
+    }
+    if lease.expires_at_ms <= now_epoch_ms().saturating_add(5_000) {
+        // Strictly read-only: never unlink without holding `LeaseFileLock`, so an unlocked
+        // reader (`active_lease()` / `health_check()`) can never delete a concurrent process's
+        // newly acquired lease file.
+        return None;
+    }
+    Some(lease)
+}
+
+fn persist_lease_sync(dir: &Path, path: &Path, device_id: &str, lease: &ActiveFleetLease) {
+    if ensure_safe_state_dir_sync(dir).is_none() {
+        return;
+    }
+    let Ok(payload) = serde_json::to_vec_pretty(lease) else {
+        return;
+    };
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        sanitize_state_filename(device_id),
+        std::process::id(),
+        IDEMPOTENCY_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(&tmp_path) {
+        use std::io::Write;
+        if file.write_all(&payload).is_ok() && file.sync_all().is_ok() {
+            let _ = std::fs::rename(&tmp_path, path);
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+fn clear_persisted_lease_if_matches_sync(dir: &Path, path: &Path, expected_lease_id: Option<&str>) {
+    if ensure_safe_state_dir_sync(dir).is_none() {
+        return;
+    }
+    if let Some(expected) = expected_lease_id {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(disk_lease) = serde_json::from_str::<ActiveFleetLease>(&raw)
+            && disk_lease.lease_id != expected
+        {
+            // Another process already refreshed the on-disk lease with a newer leaseId; do NOT clobber it.
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 struct LeaseFileLock {

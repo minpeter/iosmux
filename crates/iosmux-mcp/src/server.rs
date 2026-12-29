@@ -1976,7 +1976,8 @@ impl McpServer {
                 .or(session_device_id),
             args: sanitized,
         };
-        if let Ok(line) = serde_json::to_string(&rec) {
+        if let Ok(mut line) = serde_json::to_string(&rec) {
+            line.push('\n');
             let _write_guard = lock_arc.lock().await;
             // Re-check `finalized` while holding the session lock across the append so forced
             // teardown cannot race past an earlier check and leave post-finalization JSONL writes.
@@ -1987,15 +1988,16 @@ impl McpServer {
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
             {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = tokio::fs::create_dir_all(parent).await;
             }
-            if let Ok(mut f) = std::fs::OpenOptions::new()
+            if let Ok(mut f) = tokio::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&path)
+                .await
+                && f.write_all(line.as_bytes()).await.is_ok()
             {
-                use std::io::Write;
-                let _ = writeln!(f, "{line}");
+                let _ = f.flush().await;
             }
         }
     }

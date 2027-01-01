@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,16 +7,16 @@ use iosmux_core::{
     A11ySettings, AppArtifact, Appearance, BiometricAction, BiometricKind, DeviceOrientation,
     DynamicTypeSize, HardwareAction, IosDriver, KeyAction, LaunchOptions, NetworkAction,
     PrivacyAction, RecordAction, RouteRequest, ScreenClipRect, SensorAction, StatusBarSpec,
-    TapTarget,
+    TapTarget, base64,
 };
 use serde_json::{Value, json};
 
 use crate::server::{
     HeartbeatPulsingDriver, McpProfile, McpServer, ToolMutationKind, ToolOutput,
     capture_inline_image_for_mcp, capture_inline_image_for_mcp_with_clip, classify_tool_mutation,
-    encode_path_image_for_mcp_async, fence_untrusted_text, matching_enabled_device_ids,
-    parse_location_spec, parse_scroll_dir, parse_tap_target_from_obj, string_array,
-    temp_screenshot_path,
+    detect_image_mime, encode_path_image_for_mcp_async, fence_untrusted_text,
+    matching_enabled_device_ids, parse_location_spec, parse_scroll_dir, parse_tap_target_from_obj,
+    string_array, temp_screenshot_path,
 };
 use crate::session::sanitize_session_id;
 
@@ -356,6 +356,7 @@ impl McpServer {
                 guard.ax_unchanged_streak.clear();
                 guard.last_screenshots.clear();
                 guard.last_image_revs.clear();
+                guard.last_observation_ids.clear();
             }
             "tool_groups" => {
                 const VALID_GROUPS: &[&str] =
@@ -715,6 +716,10 @@ impl McpServer {
             };
 
             let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
+            let (prev_obs_id, _, prev_img_sha) = self
+                .sessions
+                .current_observation_state(session_id, &device_id)
+                .await;
             let bypass_short_circuit = force_full || format == "json" || clip.is_some();
             let (prev, ax_short_circuit, forced_full_refresh) = self
                 .sessions
@@ -735,11 +740,38 @@ impl McpServer {
                 self.sessions
                     .record_ax_short_circuit(session_id, &device_id)
                     .await;
-                return Ok(ToolOutput::text(format!(
+                let rev_before = prev
+                    .as_ref()
+                    .map(|p| p.rev.clone())
+                    .filter(|r| !r.is_empty());
+                let rev_after = (!snap.rev.is_empty()).then(|| snap.rev.clone());
+                let mut out = ToolOutput::text(format!(
                     "The screen did not change. (rev {} · id {})",
                     snap.rev, snap.screen_identity
-                )));
+                ))
+                .with_trajectory_ax(snap.clone())
+                .with_trajectory_pairing(
+                    rev_before,
+                    rev_after,
+                    Some(false),
+                    prev_obs_id.clone(),
+                    prev_obs_id,
+                );
+                if include_image && let Some(sha) = prev_img_sha {
+                    out = out.with_trajectory_dedup_sha256(sha);
+                }
+                return Ok(out);
             }
+
+            let rev_before = prev
+                .as_ref()
+                .map(|p| p.rev.clone())
+                .filter(|r| !r.is_empty());
+            let rev_after = (!snap.rev.is_empty()).then(|| snap.rev.clone());
+            let screen_changed = prev.as_ref().map(|p| {
+                p.screen_identity != snap.screen_identity
+                    || (!p.rev.is_empty() && !snap.rev.is_empty() && p.rev != snap.rev)
+            });
 
             let text = match format {
                 "json" => serde_json::to_string(&snap).map_err(|e| e.to_string())?,
@@ -798,25 +830,46 @@ impl McpServer {
                     if !trusted_notes.is_empty() {
                         out = out.with_extra_text(trusted_notes.join("\n"));
                     }
+                    if self.sessions.is_trajectory_enabled(session_id).await {
+                        if let Ok(bytes) = base64::decode(&b64) {
+                            out = out.with_trajectory_image(bytes, mime);
+                        } else {
+                            out = out.with_trajectory_dedup_sha256(digest);
+                        }
+                    }
                     out
                 } else {
                     trusted_notes.insert(0, cmap.format_header());
                     ToolOutput::text_and_image(text, b64, mime)
                         .with_extra_text(trusted_notes.join("\n"))
                 };
-                self.sessions
+                let obs_id = self
+                    .sessions
                     .commit_observe_snapshot(session_id, &device_id, &snap, true)
                     .await;
-                Ok(out)
+                Ok(out.with_trajectory_ax(snap).with_trajectory_pairing(
+                    rev_before,
+                    rev_after,
+                    screen_changed,
+                    prev_obs_id,
+                    obs_id,
+                ))
             } else {
-                self.sessions
+                let obs_id = self
+                    .sessions
                     .commit_observe_snapshot(session_id, &device_id, &snap, false)
                     .await;
                 let mut out = ToolOutput::text(text);
                 if !trusted_notes.is_empty() {
                     out = out.with_extra_text(trusted_notes.join("\n"));
                 }
-                Ok(out)
+                Ok(out.with_trajectory_ax(snap).with_trajectory_pairing(
+                    rev_before,
+                    rev_after,
+                    screen_changed,
+                    prev_obs_id,
+                    obs_id,
+                ))
             }
         })
         .await
@@ -892,10 +945,23 @@ impl McpServer {
         if return_diff {
             match drv.snapshot_ax().await {
                 Ok(snap) => {
-                    let prev = self
+                    let (prev_obs_id, _, _) = self
                         .sessions
-                        .record_snapshot_if_active(session_id, device_id, &snap)
+                        .current_observation_state(session_id, device_id)
                         .await;
+                    let (prev, obs_id) = self
+                        .sessions
+                        .record_snapshot_with_observation_if_active(session_id, device_id, &snap)
+                        .await;
+                    let rev_before = prev
+                        .as_ref()
+                        .map(|p| p.rev.clone())
+                        .filter(|r| !r.is_empty());
+                    let rev_after = (!snap.rev.is_empty()).then(|| snap.rev.clone());
+                    let screen_changed = prev.as_ref().map(|p| {
+                        p.screen_identity != snap.screen_identity
+                            || (!p.rev.is_empty() && !snap.rev.is_empty() && p.rev != snap.rev)
+                    });
                     let mut diff = match prev {
                         Some(p) => snap.diff_against(&p),
                         None => snap.to_compact_text(false, Some(60)),
@@ -905,7 +971,15 @@ impl McpServer {
                     {
                         diff = iosmux_core::scrub_secret(&diff, secret);
                     }
-                    return ToolOutput::text(fence_untrusted_text("ax_diff", &diff));
+                    return ToolOutput::text(fence_untrusted_text("ax_diff", &diff))
+                        .with_trajectory_ax(snap)
+                        .with_trajectory_pairing(
+                            rev_before,
+                            rev_after,
+                            screen_changed,
+                            prev_obs_id,
+                            obs_id,
+                        );
                 }
                 Err(e) => {
                     // The device mutation already succeeded; return ok=true with `diff_error`
@@ -1247,10 +1321,23 @@ impl McpServer {
                         "tap_point": n.tap_point(),
                     })
                 });
-                let _ = self
+                let (prev_obs_id, _, _) = self
                     .sessions
-                    .record_snapshot_if_active(session_id, &device_id, &snap)
+                    .current_observation_state(session_id, &device_id)
                     .await;
+                let (prev, obs_id) = self
+                    .sessions
+                    .record_snapshot_with_observation_if_active(session_id, &device_id, &snap)
+                    .await;
+                let rev_before = prev
+                    .as_ref()
+                    .map(|p| p.rev.clone())
+                    .filter(|r| !r.is_empty());
+                let rev_after = (!snap.rev.is_empty()).then(|| snap.rev.clone());
+                let screen_changed = prev.as_ref().map(|p| {
+                    p.screen_identity != snap.screen_identity
+                        || (!p.rev.is_empty() && !snap.rev.is_empty() && p.rev != snap.rev)
+                });
                 return Ok(ToolOutput::json_val(&json!({
                     "matched": true,
                     "gone": gone,
@@ -1261,7 +1348,15 @@ impl McpServer {
                     "rev": snap.rev,
                     "screen_identity": snap.screen_identity,
                     "matched_node": matched_node,
-                })));
+                }))
+                .with_trajectory_ax(snap)
+                .with_trajectory_pairing(
+                    rev_before,
+                    rev_after,
+                    screen_changed,
+                    prev_obs_id,
+                    obs_id,
+                ));
             }
 
             if Instant::now() >= deadline {
@@ -1378,10 +1473,23 @@ impl McpServer {
         let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(true);
 
         let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
-        let _ = self
+        let (prev_obs_id, _, _) = self
             .sessions
-            .record_snapshot_if_active(session_id, &device_id, &snap)
+            .current_observation_state(session_id, &device_id)
             .await;
+        let (prev, obs_id) = self
+            .sessions
+            .record_snapshot_with_observation_if_active(session_id, &device_id, &snap)
+            .await;
+        let rev_before = prev
+            .as_ref()
+            .map(|p| p.rev.clone())
+            .filter(|r| !r.is_empty());
+        let rev_after = (!snap.rev.is_empty()).then(|| snap.rev.clone());
+        let screen_changed = prev.as_ref().map(|p| {
+            p.screen_identity != snap.screen_identity
+                || (!p.rev.is_empty() && !snap.rev.is_empty() && p.rev != snap.rev)
+        });
 
         let mut failures: Vec<String> = Vec::new();
         for needle in &contains {
@@ -1448,7 +1556,9 @@ impl McpServer {
         if !passed && strict {
             return Err(serde_json::to_string(&report).unwrap_or_else(|_| report.to_string()));
         }
-        Ok(ToolOutput::json_val(&report))
+        Ok(ToolOutput::json_val(&report)
+            .with_trajectory_ax(snap)
+            .with_trajectory_pairing(rev_before, rev_after, screen_changed, prev_obs_id, obs_id))
     }
 
     pub(crate) async fn batch_tool(
@@ -1822,10 +1932,23 @@ impl McpServer {
                     .pulse_device_heartbeat(session_id, &device_id)
                     .await?;
                 let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
-                let _ = self
+                let (prev_obs_id, _, _) = self
                     .sessions
-                    .record_snapshot_if_active(session_id, &device_id, &snap)
+                    .current_observation_state(session_id, &device_id)
                     .await;
+                let (prev, obs_id) = self
+                    .sessions
+                    .record_snapshot_with_observation_if_active(session_id, &device_id, &snap)
+                    .await;
+                let rev_before = prev
+                    .as_ref()
+                    .map(|p| p.rev.clone())
+                    .filter(|r| !r.is_empty());
+                let rev_after = (!snap.rev.is_empty()).then(|| snap.rev.clone());
+                let screen_changed = prev.as_ref().map(|p| {
+                    p.screen_identity != snap.screen_identity
+                        || (!p.rev.is_empty() && !snap.rev.is_empty() && p.rev != snap.rev)
+                });
                 if final_observe {
                     summary["final_observe"] = json!(fence_untrusted_text(
                         "ax",
@@ -1835,13 +1958,21 @@ impl McpServer {
                     summary["screen_identity"] = json!(snap.screen_identity);
                 }
                 let summary_text = serde_json::to_string(&summary).unwrap_or_default();
-                if include_image {
+                let out = if include_image {
                     let som = annotate.then_some((&snap, false));
                     let (b64, mime, _, _) =
                         capture_inline_image_for_mcp(&drv, &device_id, max_dim, som).await?;
-                    return Ok(ToolOutput::text_and_image(summary_text, b64, mime));
-                }
-                return Ok(ToolOutput::text(summary_text));
+                    ToolOutput::text_and_image(summary_text, b64, mime)
+                } else {
+                    ToolOutput::text(summary_text)
+                };
+                return Ok(out.with_trajectory_ax(snap).with_trajectory_pairing(
+                    rev_before,
+                    rev_after,
+                    screen_changed,
+                    prev_obs_id,
+                    obs_id,
+                ));
             }
 
             let summary_text = serde_json::to_string(&summary).unwrap_or_default();
@@ -2479,7 +2610,72 @@ impl McpServer {
             }
             let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
             if report.passed {
-                Ok(ToolOutput::json_val(&val))
+                let mut out = ToolOutput::json_val(&val);
+                if self.sessions.is_trajectory_enabled(session_id).await {
+                    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+                    let mut candidate_paths: Vec<PathBuf> = Vec::new();
+                    for step_res in &report.steps {
+                        for opt in [
+                            &step_res.before_screenshot,
+                            &step_res.after_screenshot,
+                            &step_res.failure_screenshot,
+                        ] {
+                            if let Some(p) = opt
+                                && seen_paths.insert(p.clone())
+                            {
+                                candidate_paths.push(p.clone());
+                            }
+                        }
+                    }
+                    let mut merged_vars = spec.vars.clone();
+                    merged_vars.extend(vars.clone());
+                    for step_spec in &spec.steps {
+                        if step_spec.op == "screenshot" {
+                            let p = if let Some(ref raw) = step_spec.out_path {
+                                PathBuf::from(iosmux_core::interpolate_vars(raw, &merged_vars))
+                            } else if let Some(ref dir) = art_dir {
+                                dir.join("flow-shot.png")
+                            } else {
+                                continue;
+                            };
+                            if seen_paths.insert(p.clone()) {
+                                candidate_paths.push(p);
+                            }
+                        }
+                    }
+                    for path in candidate_paths {
+                        if let Ok(bytes) = tokio::fs::read(&path).await
+                            && !bytes.is_empty()
+                        {
+                            let mime = detect_image_mime(&bytes, &path);
+                            out = out.with_trajectory_image(bytes, mime);
+                        }
+                    }
+                    if let Some(last_screen_id) = report
+                        .steps
+                        .iter()
+                        .rev()
+                        .find_map(|s| s.screen_identity.as_deref())
+                    {
+                        let prev_screen_id =
+                            self.sessions.get_bound_session(session_id).map(|sess| {
+                                let dev = device_id.clone();
+                                async move {
+                                    sess.lock()
+                                        .await
+                                        .last_snapshots
+                                        .get(&dev)
+                                        .map(|s| s.screen_identity.clone())
+                                }
+                            });
+                        if let Some(fut) = prev_screen_id
+                            && let Some(prev_sid) = fut.await
+                        {
+                            out.trajectory.screen_changed = Some(prev_sid != last_screen_id);
+                        }
+                    }
+                }
+                Ok(out)
             } else {
                 Err(serde_json::to_string(&val).unwrap_or_else(|_| val.to_string()))
             }
@@ -2598,26 +2794,46 @@ impl McpServer {
                         .and_then(Value::as_str)
                         .unwrap_or("compact");
                     let snap = drv.snapshot_ax().await.map_err(|e| e.to_string())?;
-                    let prev = self
+                    let (prev_obs_id, _, _) = self
                         .sessions
-                        .record_snapshot_if_active(session_id, &device_id, &snap)
+                        .current_observation_state(session_id, &device_id)
                         .await;
-                    match format {
-                        "json" => Ok(ToolOutput::json_val(
-                            &serde_json::to_value(snap).map_err(|e| e.to_string())?,
-                        )),
-                        "diff" => Ok(ToolOutput::text(fence_untrusted_text(
+                    let (prev, obs_id) = self
+                        .sessions
+                        .record_snapshot_with_observation_if_active(session_id, &device_id, &snap)
+                        .await;
+                    let rev_before = prev
+                        .as_ref()
+                        .map(|p| p.rev.clone())
+                        .filter(|r| !r.is_empty());
+                    let rev_after = (!snap.rev.is_empty()).then(|| snap.rev.clone());
+                    let screen_changed = prev.as_ref().map(|p| {
+                        p.screen_identity != snap.screen_identity
+                            || (!p.rev.is_empty() && !snap.rev.is_empty() && p.rev != snap.rev)
+                    });
+                    let out = match format {
+                        "json" => ToolOutput::json_val(
+                            &serde_json::to_value(&snap).map_err(|e| e.to_string())?,
+                        ),
+                        "diff" => ToolOutput::text(fence_untrusted_text(
                             "ax_diff",
                             &match prev {
                                 Some(p) => snap.diff_against(&p),
                                 None => snap.to_compact_text(false, Some(80)),
                             },
-                        ))),
-                        _ => Ok(ToolOutput::text(fence_untrusted_text(
+                        )),
+                        _ => ToolOutput::text(fence_untrusted_text(
                             "ax",
                             &snap.to_compact_text(false, Some(80)),
-                        ))),
-                    }
+                        )),
+                    };
+                    Ok(out.with_trajectory_ax(snap).with_trajectory_pairing(
+                        rev_before,
+                        rev_after,
+                        screen_changed,
+                        prev_obs_id,
+                        obs_id,
+                    ))
                 }
                 "screenshot" => {
                     let explicit = args.get("out_path").and_then(Value::as_str);
@@ -2673,7 +2889,16 @@ impl McpServer {
                         }
                         Ok(ToolOutput::text_and_image(meta_json, b64, mime))
                     } else {
-                        Ok(ToolOutput::text(meta_json))
+                        let mut out = ToolOutput::text(meta_json);
+                        if meta.path.exists()
+                            && self.sessions.is_trajectory_enabled(session_id).await
+                            && let Ok(bytes) = tokio::fs::read(&meta.path).await
+                            && !bytes.is_empty()
+                        {
+                            let mime = detect_image_mime(&bytes, &meta.path);
+                            out = out.with_trajectory_image(bytes, mime);
+                        }
+                        Ok(out)
                     }
                 }
                 "appearance" => {

@@ -2865,24 +2865,56 @@ async fn set_value_and_fill_form_redact_secure_fields_in_responses_trajectories_
     let events_raw = std::fs::read_to_string(&events_path).unwrap();
     let rec_raw = std::fs::read_to_string(&rec_file).unwrap();
 
-    for (label, content) in [("events.jsonl", &events_raw), ("recording.jsonl", &rec_raw)] {
-        for leaked in [
-            "TopSecretRefValue99!",
-            "ExplicitFlagSecret77!",
-            "FormSecureRefPass88!",
-            "PinnedRevSecret44!",
-            "SelectorIdSecret55!",
-            "FormPinnedSecret66!",
-            "FormIdSelectorSecret77!",
-            "FormExplicitFlagSecret99!",
-            "918",
-            "654321",
-        ] {
+    let secrets = [
+        "TopSecretRefValue99!",
+        "ExplicitFlagSecret77!",
+        "FormSecureRefPass88!",
+        "PinnedRevSecret44!",
+        "SelectorIdSecret55!",
+        "FormPinnedSecret66!",
+        "FormIdSelectorSecret77!",
+        "FormExplicitFlagSecret99!",
+        "918",
+        "654321",
+    ];
+
+    // Check every structured payload field (excluding opaque timestamps & artifact SHA-256 hex
+    // digests, which can coincidentally contain a 3-digit CVV substring like `"918"`).
+    for line in events_raw.lines().filter(|l| !l.trim().is_empty()) {
+        let mut step: Value = serde_json::from_str(line).unwrap();
+        if let Some(obj) = step.as_object_mut() {
+            obj.remove("ts_ms");
+            obj.remove("ts_utc");
+            if let Some(arts) = obj.get_mut("artifacts").and_then(Value::as_array_mut) {
+                for art in arts {
+                    if let Some(aobj) = art.as_object_mut() {
+                        aobj.remove("sha256");
+                    }
+                }
+            }
+        }
+        let scrubbed_step = serde_json::to_string(&step).unwrap();
+        for leaked in secrets {
             assert!(
-                !content.contains(leaked),
-                "{label} leaked secret `{leaked}`:\n{content}"
+                !scrubbed_step.contains(leaked),
+                "events.jsonl leaked secret `{leaked}`:\n{scrubbed_step}"
             );
         }
+    }
+    for line in rec_raw.lines().filter(|l| !l.trim().is_empty()) {
+        let mut entry: Value = serde_json::from_str(line).unwrap();
+        if let Some(obj) = entry.as_object_mut() {
+            obj.remove("timestamp");
+        }
+        let scrubbed_entry = serde_json::to_string(&entry).unwrap();
+        for leaked in secrets {
+            assert!(
+                !scrubbed_entry.contains(leaked),
+                "recording.jsonl leaked secret `{leaked}`:\n{scrubbed_entry}"
+            );
+        }
+    }
+    for (label, content) in [("events.jsonl", &events_raw), ("recording.jsonl", &rec_raw)] {
         assert!(
             content.contains("alice@example.com"),
             "{label} should preserve non-secret fields"

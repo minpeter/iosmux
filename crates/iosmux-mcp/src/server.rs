@@ -171,10 +171,83 @@ fn parse_request_meta_context(params: &Value) -> Result<RequestMetaContext, Stri
     Ok(ctx)
 }
 
+/// Internal-only trajectory sidecar attached to [`ToolOutput`] (never serialized into MCP
+/// responses) carrying full AX snapshots, disk-ingested/deduplicated screenshots, and SFT/VLM
+/// observation/revision pairing metadata for [`TrajectoryCollector`].
+#[derive(Debug, Default)]
+pub(crate) struct ToolTrajectoryData {
+    pub(crate) ax_snapshot: Option<AxSnapshot>,
+    pub(crate) captured_images: Vec<(Vec<u8>, String)>,
+    pub(crate) deduplicated_screenshot_sha256: Option<String>,
+    pub(crate) rev_before: Option<String>,
+    pub(crate) rev_after: Option<String>,
+    pub(crate) screen_changed: Option<bool>,
+    pub(crate) pre_observation_id: Option<String>,
+    pub(crate) observation_id: Option<String>,
+}
+
 /// Structured MCP tool return payload supporting text + inline multimodal image blocks.
 pub(crate) struct ToolOutput {
     pub(crate) content: Vec<Value>,
     pub(crate) tools_list_changed: bool,
+    pub(crate) trajectory: ToolTrajectoryData,
+}
+
+/// Detect image MIME type from magic bytes with filename extension fallback.
+pub(crate) fn detect_image_mime(bytes: &[u8], path: &Path) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    }
+}
+
+/// Wait for an OS termination signal (`SIGINT`, and `SIGTERM`/`SIGHUP` on Unix) so stdio and
+/// HTTP MCP servers finalize active trajectory manifests cleanly before process exit.
+pub(crate) async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sighup = signal(SignalKind::hangup()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => {
+                        let _ = s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match sighup.as_mut() {
+                    Some(s) => {
+                        let _ = s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// Fence untrusted device/app-originated text (AX trees, syslog streams, alert labels)
@@ -214,6 +287,7 @@ impl ToolOutput {
         Self {
             content: vec![json!({ "type": "text", "text": s.into() })],
             tools_list_changed: false,
+            trajectory: ToolTrajectoryData::default(),
         }
     }
 
@@ -232,6 +306,7 @@ impl ToolOutput {
                 }),
             ],
             tools_list_changed: false,
+            trajectory: ToolTrajectoryData::default(),
         }
     }
 
@@ -243,6 +318,37 @@ impl ToolOutput {
 
     pub(crate) fn with_tools_list_changed(mut self, changed: bool) -> Self {
         self.tools_list_changed = changed;
+        self
+    }
+
+    pub(crate) fn with_trajectory_ax(mut self, snap: AxSnapshot) -> Self {
+        self.trajectory.ax_snapshot = Some(snap);
+        self
+    }
+
+    pub(crate) fn with_trajectory_image(mut self, bytes: Vec<u8>, mime: impl Into<String>) -> Self {
+        self.trajectory.captured_images.push((bytes, mime.into()));
+        self
+    }
+
+    pub(crate) fn with_trajectory_dedup_sha256(mut self, sha256: String) -> Self {
+        self.trajectory.deduplicated_screenshot_sha256 = Some(sha256);
+        self
+    }
+
+    pub(crate) fn with_trajectory_pairing(
+        mut self,
+        rev_before: Option<String>,
+        rev_after: Option<String>,
+        screen_changed: Option<bool>,
+        pre_observation_id: Option<String>,
+        observation_id: Option<String>,
+    ) -> Self {
+        self.trajectory.rev_before = rev_before;
+        self.trajectory.rev_after = rev_after;
+        self.trajectory.screen_changed = screen_changed;
+        self.trajectory.pre_observation_id = pre_observation_id;
+        self.trajectory.observation_id = observation_id;
         self
     }
 }
@@ -1761,6 +1867,28 @@ impl McpServer {
         }
     }
 
+    async fn capture_pre_observation_pairing(
+        &self,
+        session_id: &str,
+        name: &str,
+        args: &Value,
+    ) -> (Option<String>, Option<String>) {
+        if !iosmux_core::is_substantive_trajectory_step(name, args)
+            || !self.sessions.is_trajectory_enabled(session_id).await
+        {
+            return (None, None);
+        }
+        let Some(dev_id) = self.resolve_target_device_id(session_id, args).await else {
+            return (None, None);
+        };
+        let (obs_id, rev, _) = self
+            .sessions
+            .current_observation_state(session_id, &dev_id)
+            .await;
+        (obs_id, rev)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn record_trajectory_step(
         &self,
         session_id: &str,
@@ -1768,6 +1896,7 @@ impl McpServer {
         args: &Value,
         mcp_meta: Option<Value>,
         duration_ms: u64,
+        pre_obs: (Option<String>, Option<String>),
         result: &Result<ToolOutput, String>,
     ) {
         let Some(session_arc) = self.sessions.get_bound_session(session_id) else {
@@ -1819,6 +1948,7 @@ impl McpServer {
                         .map(|d| format!("{:?}", d.kind()).to_ascii_lowercase())
                 })
         });
+        let (pre_obs_id, pre_rev) = pre_obs;
 
         match result {
             Ok(output) => {
@@ -1874,6 +2004,31 @@ impl McpServer {
                         "preview": preview,
                     })
                 });
+                let sidecar = &output.trajectory;
+                let rev_before = sidecar.rev_before.clone().or(pre_rev);
+                let rev_after = sidecar.rev_after.clone().or_else(|| {
+                    sidecar
+                        .ax_snapshot
+                        .as_ref()
+                        .map(|s| s.rev.clone())
+                        .filter(|r| !r.is_empty())
+                });
+                let screen_changed = sidecar.screen_changed.or_else(|| {
+                    match (rev_before.as_deref(), rev_after.as_deref()) {
+                        (Some(b), Some(a)) => Some(b != a),
+                        _ => None,
+                    }
+                });
+                let pre_observation_id = sidecar.pre_observation_id.clone().or(pre_obs_id);
+                let observation_id = sidecar.observation_id.clone();
+                let foreground_app = sidecar
+                    .ax_snapshot
+                    .as_ref()
+                    .and_then(|s| s.front_bundle_id.clone());
+                let ax_snapshot_json = sidecar
+                    .ax_snapshot
+                    .as_ref()
+                    .and_then(|s| serde_json::to_value(s).ok());
 
                 traj.record_step(TrajectoryRecordInput {
                     source: "mcp".into(),
@@ -1889,10 +2044,24 @@ impl McpServer {
                     short_circuited,
                     response: response_summary,
                     inline_image,
+                    extra_images: sidecar.captured_images.clone(),
+                    deduplicated_screenshot_sha256: sidecar.deduplicated_screenshot_sha256.clone(),
+                    ax_snapshot_json,
+                    observation_id,
+                    pre_observation_id,
+                    rev_before,
+                    rev_after,
+                    screen_changed,
+                    foreground_app,
                     runtime_secrets,
                 });
             }
             Err(err_msg) => {
+                let effective_err = if err_msg.trim().is_empty() {
+                    format!("`{name}` failed with an empty error response")
+                } else {
+                    err_msg.clone()
+                };
                 traj.record_step(TrajectoryRecordInput {
                     source: "mcp".into(),
                     method: name.to_string(),
@@ -1902,11 +2071,20 @@ impl McpServer {
                     mcp_meta,
                     request: args.clone(),
                     ok: false,
-                    error_message: Some(err_msg.clone()),
-                    response_bytes: Some(err_msg.len() as u64),
+                    error_message: Some(effective_err.clone()),
+                    response_bytes: Some(effective_err.len() as u64),
                     short_circuited: false,
                     response: None,
                     inline_image: None,
+                    extra_images: Vec::new(),
+                    deduplicated_screenshot_sha256: None,
+                    ax_snapshot_json: None,
+                    observation_id: None,
+                    pre_observation_id: pre_obs_id,
+                    rev_before: pre_rev,
+                    rev_after: None,
+                    screen_changed: None,
+                    foreground_app: None,
                     runtime_secrets,
                 });
             }
@@ -2176,17 +2354,35 @@ impl McpServer {
     /// on one device never head-of-line block fast calls or other devices.
     pub async fn run_stdio(&self) -> std::io::Result<()> {
         let reader = BufReader::new(tokio::io::stdin());
-        self.run_stdio_io(reader, tokio::io::stdout()).await
+        self.run_stdio_io_with_shutdown(reader, tokio::io::stdout(), wait_for_shutdown_signal())
+            .await
     }
 
-    pub(crate) async fn run_stdio_io<R, W>(&self, mut reader: R, writer: W) -> std::io::Result<()>
+    pub async fn run_stdio_io<R, W>(&self, reader: R, writer: W) -> std::io::Result<()>
     where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Send + Unpin + 'static,
     {
+        self.run_stdio_io_with_shutdown(reader, writer, std::future::pending::<()>())
+            .await
+    }
+
+    pub(crate) async fn run_stdio_io_with_shutdown<R, W, S>(
+        &self,
+        mut reader: R,
+        writer: W,
+        shutdown: S,
+    ) -> std::io::Result<()>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Send + Unpin + 'static,
+        S: Future<Output = ()>,
+    {
         let stdout = Arc::new(Mutex::new(writer));
         let mut line = String::new();
         let mut inflight = JoinSet::new();
+        let mut loop_res: std::io::Result<()> = Ok(());
+        let mut signaled = false;
 
         let idle_lease_reaper = self.idle_lease_timeout.map(|idle_timeout| {
             let reaper_srv = self.clone();
@@ -2205,9 +2401,24 @@ impl McpServer {
             })
         });
 
+        tokio::pin!(shutdown);
+
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).await?;
+            let n = tokio::select! {
+                biased;
+                _ = &mut shutdown => {
+                    signaled = true;
+                    break;
+                }
+                read_res = reader.read_line(&mut line) => match read_res {
+                    Ok(n) => n,
+                    Err(e) => {
+                        loop_res = Err(e);
+                        break;
+                    }
+                }
+            };
             if n == 0 {
                 break;
             }
@@ -2228,8 +2439,14 @@ impl McpServer {
                     });
                     serialized.push('\n');
                     let mut out = stdout.lock().await;
-                    out.write_all(serialized.as_bytes()).await?;
-                    out.flush().await?;
+                    if let Err(err) = out.write_all(serialized.as_bytes()).await {
+                        loop_res = Err(err);
+                        break;
+                    }
+                    if let Err(err) = out.flush().await {
+                        loop_res = Err(err);
+                        break;
+                    }
                     continue;
                 }
             };
@@ -2245,8 +2462,14 @@ impl McpServer {
                         );
                     }
                     let mut out = stdout.lock().await;
-                    out.write_all(serialized.as_bytes()).await?;
-                    out.flush().await?;
+                    if let Err(err) = out.write_all(serialized.as_bytes()).await {
+                        loop_res = Err(err);
+                        break;
+                    }
+                    if let Err(err) = out.flush().await {
+                        loop_res = Err(err);
+                        break;
+                    }
                 }
             } else {
                 let srv = self.clone();
@@ -2275,10 +2498,18 @@ impl McpServer {
         if let Some(reaper) = idle_lease_reaper {
             reaper.abort();
         }
-        while inflight.join_next().await.is_some() {}
+        if signaled {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while inflight.join_next().await.is_some() {}
+            })
+            .await;
+            inflight.abort_all();
+        } else {
+            while inflight.join_next().await.is_some() {}
+        }
         self.release_all_sessions().await;
         self.sessions.default_trajectory().finish("shutdown");
-        Ok(())
+        loop_res
     }
 
     /// Handle a single JSON-RPC 2.0 message over stdio and return its compact canonical
@@ -2976,6 +3207,7 @@ impl McpServer {
                             &args,
                             mcp_meta,
                             0,
+                            (None, None),
                             &Err(err_msg.clone()),
                         )
                         .await;
@@ -3035,6 +3267,13 @@ impl McpServer {
                     let join_handle = tokio::spawn(async move {
                         let started = Instant::now();
                         let run_fut = async {
+                            let pre_obs = srv
+                                .capture_pre_observation_pairing(
+                                    &sid_owned,
+                                    &tool_name_owned,
+                                    &args_owned,
+                                )
+                                .await;
                             let is_mutating_dev =
                                 classify_tool_mutation(&tool_name_owned, &args_owned)
                                     == ToolMutationKind::MutatingDevice;
@@ -3070,6 +3309,7 @@ impl McpServer {
                                 &args_owned,
                                 meta_owned,
                                 duration_ms,
+                                pre_obs,
                                 &dispatch_res,
                             )
                             .await;
@@ -3127,6 +3367,9 @@ impl McpServer {
                 }
 
                 let started = Instant::now();
+                let pre_obs = self
+                    .capture_pre_observation_pairing(session_id, name, &args)
+                    .await;
                 let is_mutating_dev =
                     classify_tool_mutation(name, &args) == ToolMutationKind::MutatingDevice;
                 let mutation_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3168,6 +3411,7 @@ impl McpServer {
                     &args,
                     mcp_meta,
                     duration_ms,
+                    pre_obs,
                     &dispatch_res,
                 )
                 .await;

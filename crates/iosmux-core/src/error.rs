@@ -66,12 +66,13 @@ impl IosmuxError {
         let detail = match (stderr_t.is_empty(), stdout_t.is_empty()) {
             (false, true) => stderr_t.to_string(),
             (true, false) => {
-                // Prefer structured JSON `.message` or `.error` if present.
+                // Prefer structured JSON `.message` or `.error` if present and non-empty.
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout_t)
-                    && let Some(msg) = v
-                        .get("message")
-                        .or_else(|| v.get("error"))
-                        .and_then(|m| m.as_str())
+                    && let Some(msg) = ["message", "error"]
+                        .into_iter()
+                        .filter_map(|k| v.get(k).and_then(|m| m.as_str()))
+                        .map(str::trim)
+                        .find(|s| !s.is_empty())
                 {
                     msg.to_string()
                 } else {
@@ -92,3 +93,30 @@ impl IosmuxError {
 }
 
 pub type Result<T> = std::result::Result<T, IosmuxError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_failed_with_output_never_returns_empty_detail() {
+        let err = IosmuxError::command_failed_with_output("simctl", 1, r#"{"error":"   "}"#, "");
+        let msg = err.to_string();
+        assert!(msg.contains("simctl"));
+        assert!(
+            msg.contains(r#"{"error":"   "}"#),
+            "unexpected empty detail: {msg}"
+        );
+
+        let err2 = IosmuxError::command_failed_with_output("simctl", 2, "   ", "   ");
+        assert!(err2.to_string().contains("no output"));
+
+        let err3 = IosmuxError::command_failed_with_output(
+            "simctl",
+            1,
+            r#"{"message":"","error":"boot failed"}"#,
+            "",
+        );
+        assert!(err3.to_string().contains("boot failed"));
+    }
+}

@@ -236,6 +236,7 @@ impl McpServer {
             .map(ToOwned::to_owned);
         let max_dim = args.get("max_dim").and_then(Value::as_u64).unwrap_or(720) as u32;
 
+        let diff_out_for_traj = diff_out.clone();
         let (report_json, inline_b64) = tokio::task::spawn_blocking(move || {
             let render_overlay = include_image || diff_out.is_some();
             let (report, overlay_opt) =
@@ -273,7 +274,15 @@ impl McpServer {
             return Ok(ToolOutput::text_and_image(report_json, b64, "image/jpeg"));
         }
 
-        Ok(ToolOutput::text(report_json))
+        let mut out = ToolOutput::text(report_json);
+        if let Some(path_str) = diff_out_for_traj
+            && self.sessions.is_trajectory_enabled(session_id).await
+            && let Ok(bytes) = tokio::fs::read(&path_str).await
+        {
+            let mime = crate::server::detect_image_mime(&bytes, Path::new(&path_str));
+            out = out.with_trajectory_image(bytes, mime);
+        }
+        Ok(out)
     }
 
     pub(crate) async fn crawl_tool(

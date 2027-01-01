@@ -88,6 +88,41 @@ impl HttpMcpHandle {
         res
     }
 
+    /// Run until the accept loop terminates or an OS shutdown signal arrives, releasing all
+    /// sessions and finalizing active trajectory manifests cleanly before returning.
+    async fn wait_or_signal(mut self) -> io::Result<()> {
+        let Some(mut accept) = self.accept_task.take() else {
+            if let Some(reaper) = self.reaper_task.take() {
+                reaper.abort();
+            }
+            let _ = self.shutdown_tx.take();
+            return Ok(());
+        };
+        let res = tokio::select! {
+            biased;
+            _ = crate::server::wait_for_shutdown_signal() => {
+                if let Some(tx) = self.shutdown_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(reaper) = self.reaper_task.take() {
+                    reaper.abort();
+                }
+                accept
+                    .await
+                    .map_err(|e| io::Error::other(format!("http mcp server task join error: {e}")))?
+            }
+            join_res = &mut accept => {
+                if let Some(reaper) = self.reaper_task.take() {
+                    reaper.abort();
+                }
+                let _ = self.shutdown_tx.take();
+                join_res
+                    .map_err(|e| io::Error::other(format!("http mcp server task join error: {e}")))?
+            }
+        };
+        res
+    }
+
     /// Gracefully stop the HTTP listener and background idle session reaper.
     pub async fn shutdown(mut self) -> io::Result<()> {
         if let Some(tx) = self.shutdown_tx.take() {
@@ -1126,6 +1161,7 @@ impl McpServer {
             }
             while inflight.join_next().await.is_some() {}
             accept_srv.release_all_sessions().await;
+            accept_srv.sessions.default_trajectory().finish("shutdown");
             Ok(())
         });
 
@@ -1140,10 +1176,10 @@ impl McpServer {
         ))
     }
 
-    /// Run the Streamable HTTP MCP transport until shutdown or fatal listener error.
+    /// Run the Streamable HTTP MCP transport until shutdown signal or fatal listener error.
     pub async fn run_http(&self, opts: HttpMcpOptions) -> io::Result<()> {
         let (_addr, handle) = self.bind_http(opts).await?;
-        handle.wait().await
+        handle.wait_or_signal().await
     }
 }
 

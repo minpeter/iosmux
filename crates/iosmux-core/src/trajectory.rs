@@ -12,7 +12,7 @@
 //! - **Cross-tool schema parity**: Emits `schema_version = "agent-trajectory/v1"` (`manifest.json`,
 //!   `events.jsonl`, `artifacts/`) matching `agent-iphone` and `agent-android`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
@@ -34,6 +34,7 @@ pub const TRAJECTORY_TRACE_ID_ENV: &str = "IOSMUX_TRAJECTORY_TRACE_ID";
 const MAX_INLINE_BASE64_LEN: usize = 2048;
 const MAX_SESSION_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SESSION_ARTIFACT_COUNT: u64 = 2000;
+const MAX_BUFFERED_DISCOVERY_STEPS: usize = 64;
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
@@ -169,6 +170,8 @@ pub struct TrajectorySummary {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub deduplicated_screenshot_count: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub deduplicated_ax_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub estimated_tokens_saved: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub budget_exceeded: bool,
@@ -181,6 +184,8 @@ pub struct TrajectoryArtifactRef {
     pub mime_type: String,
     pub sha256: String,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deduplicated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +224,18 @@ pub struct TrajectoryStep {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_observation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev_before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_app: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -229,7 +246,7 @@ pub struct TrajectoryStep {
     pub artifacts: Vec<TrajectoryArtifactRef>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TrajectoryRecordInput {
     pub source: String,
     pub method: String,
@@ -244,7 +261,64 @@ pub struct TrajectoryRecordInput {
     pub short_circuited: bool,
     pub response: Option<Value>,
     pub inline_image: Option<(Vec<u8>, String)>,
+    pub extra_images: Vec<(Vec<u8>, String)>,
+    pub deduplicated_screenshot_sha256: Option<String>,
+    pub ax_snapshot_json: Option<Value>,
+    pub observation_id: Option<String>,
+    pub pre_observation_id: Option<String>,
+    pub rev_before: Option<String>,
+    pub rev_after: Option<String>,
+    pub screen_changed: Option<bool>,
+    pub foreground_app: Option<String>,
     pub runtime_secrets: Vec<String>,
+}
+
+/// Return `true` if a tool invocation represents a substantive device/session interaction that
+/// justifies materializing a trajectory directory on disk.
+///
+/// Pure read-only discovery queries (such as `iosmux_devices`, `iosmux_doctor`, `iosmux_route`,
+/// `iosmux_session(action="get"|"lease_list"|"release")`, and `iosmux_lease(action="list")`)
+/// return `false` so discovery-only sessions do not create empty trajectory directories on disk.
+pub fn is_substantive_trajectory_step(method: &str, request: &Value) -> bool {
+    let action = request
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match method {
+        "iosmux_devices" | "iosmux_doctor" | "iosmux_host_status" | "iosmux_ecosystem"
+        | "iosmux_route" => false,
+        "iosmux_lease" => !matches!(action.as_deref(), None | Some("list")),
+        "iosmux_session" => matches!(action.as_deref(), Some("lease_acquire" | "lease_release")),
+        "iosmux_pool" => match action.as_deref() {
+            None | Some("status" | "ephemeral_list") => false,
+            Some("ksm") => {
+                let mode = request
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                !matches!(mode.as_deref(), None | Some("status"))
+            }
+            _ => true,
+        },
+        "iosmux_host_lifecycle" => !matches!(action.as_deref(), Some("lock_status")),
+        "iosmux_proxy" | "iosmux_xtool" => !matches!(action.as_deref(), None | Some("status")),
+        "iosmux_runtime" => !matches!(action.as_deref(), None | Some("list")),
+        "iosmux_saved" => !matches!(action.as_deref(), None | Some("list" | "device_list")),
+        "iosmux_simbox" => !matches!(action.as_deref(), None | Some("status" | "doctor")),
+        "iosmux_farm" => !matches!(
+            action.as_deref(),
+            Some(
+                "usbip_list"
+                    | "usbip_ports"
+                    | "pmd3_list"
+                    | "uhubctl_list"
+                    | "devicectl_list"
+                    | "wda_status"
+                    | "go_ios_list"
+            )
+        ),
+        _ => true,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,10 +344,248 @@ struct CollectorInner {
     next_seq: u64,
     next_artifact_seq: u64,
     total_artifact_bytes: u64,
-    last_screenshot_sha256: Option<String>,
+    screenshot_artifacts_by_sha256: HashMap<String, TrajectoryArtifactRef>,
+    ax_artifacts_by_sha256: HashMap<String, TrajectoryArtifactRef>,
+    buffered_steps: VecDeque<(TrajectoryRecordInput, DateTime<Utc>)>,
     known_secrets: Vec<String>,
     initialized_on_disk: bool,
     finished: bool,
+}
+
+impl CollectorInner {
+    fn write_manifest(&self) {
+        let manifest_path = self.session_dir.join("manifest.json");
+        if let Ok(manifest_json) = serde_json::to_string_pretty(&self.manifest) {
+            let _ = write_private_file(&manifest_path, manifest_json.as_bytes());
+        }
+    }
+
+    fn record_image_artifact(
+        &mut self,
+        seq: u64,
+        img_bytes: Vec<u8>,
+        mime: String,
+        artifacts: &mut Vec<TrajectoryArtifactRef>,
+    ) {
+        let digest = sha256_hex(&img_bytes);
+        if let Some(existing) = self.screenshot_artifacts_by_sha256.get(&digest).cloned() {
+            self.manifest.summary.deduplicated_screenshot_count += 1;
+            let mut dup_ref = existing;
+            dup_ref.deduplicated = true;
+            artifacts.push(dup_ref);
+            return;
+        }
+        let sz = img_bytes.len() as u64;
+        if self.manifest.summary.artifact_count >= MAX_SESSION_ARTIFACT_COUNT
+            || self.total_artifact_bytes.saturating_add(sz) > MAX_SESSION_ARTIFACT_BYTES
+        {
+            self.manifest.summary.budget_exceeded = true;
+            return;
+        }
+        let ext = if mime.contains("png") {
+            "png"
+        } else if mime.contains("webp") {
+            "webp"
+        } else {
+            "jpg"
+        };
+        let a_seq = self.next_artifact_seq;
+        self.next_artifact_seq += 1;
+        let rel = format!("artifacts/step-{seq:05}-img-{a_seq:04}.{ext}");
+        let abs = self.session_dir.join(&rel);
+        if write_private_file(&abs, &img_bytes).is_ok() {
+            self.total_artifact_bytes = self.total_artifact_bytes.saturating_add(sz);
+            self.manifest.summary.artifact_count += 1;
+            self.manifest.summary.screenshot_count += 1;
+            let art_ref = TrajectoryArtifactRef {
+                kind: "screenshot".into(),
+                path: rel,
+                mime_type: mime,
+                sha256: digest.clone(),
+                bytes: sz,
+                deduplicated: false,
+            };
+            self.screenshot_artifacts_by_sha256
+                .insert(digest, art_ref.clone());
+            artifacts.push(art_ref);
+        }
+    }
+
+    fn write_step_locked(&mut self, input: TrajectoryRecordInput, now: DateTime<Utc>) {
+        if self.manifest.device_id.is_none()
+            && let Some(ref did) = input.device_id
+        {
+            self.manifest.device_id = Some(did.clone());
+        }
+
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let ts_ms = now.timestamp_millis().max(0) as u64;
+
+        let mut active_secrets = self.known_secrets.clone();
+        for s in &input.runtime_secrets {
+            if !s.is_empty() && !active_secrets.contains(s) {
+                active_secrets.push(s.clone());
+                if self.known_secrets.len() < 128 && !self.known_secrets.contains(s) {
+                    self.known_secrets.push(s.clone());
+                }
+            }
+        }
+        collect_sensitive_strings(&input.request, false, &mut active_secrets);
+        for s in &active_secrets {
+            if !s.is_empty() && self.known_secrets.len() < 128 && !self.known_secrets.contains(s) {
+                self.known_secrets.push(s.clone());
+            }
+        }
+
+        let mut artifacts = Vec::new();
+        let mut had_image_bytes = false;
+        if let Some((img_bytes, mime)) = input.inline_image {
+            had_image_bytes = true;
+            self.record_image_artifact(seq, img_bytes, mime, &mut artifacts);
+        }
+        for (img_bytes, mime) in input.extra_images {
+            had_image_bytes = true;
+            self.record_image_artifact(seq, img_bytes, mime, &mut artifacts);
+        }
+        if !had_image_bytes
+            && let Some(ref dup_sha) = input.deduplicated_screenshot_sha256
+            && let Some(existing) = self.screenshot_artifacts_by_sha256.get(dup_sha).cloned()
+        {
+            self.manifest.summary.deduplicated_screenshot_count += 1;
+            let mut dup_ref = existing;
+            dup_ref.deduplicated = true;
+            artifacts.push(dup_ref);
+        }
+
+        // Only count/store AX snapshots on successful calls (never on failed observe/ax calls).
+        if input.ok {
+            if let Some(ax_val) = input.ax_snapshot_json {
+                let sanitized_ax =
+                    sanitize_json_value_with_secrets(&ax_val, false, &active_secrets);
+                if let Ok(ax_bytes) = serde_json::to_vec(&sanitized_ax) {
+                    let digest = sha256_hex(&ax_bytes);
+                    self.manifest.summary.ax_snapshot_count += 1;
+                    if let Some(existing) = self.ax_artifacts_by_sha256.get(&digest).cloned() {
+                        self.manifest.summary.deduplicated_ax_count += 1;
+                        let mut dup_ref = existing;
+                        dup_ref.deduplicated = true;
+                        artifacts.push(dup_ref);
+                    } else {
+                        let sz = ax_bytes.len() as u64;
+                        if self.manifest.summary.artifact_count >= MAX_SESSION_ARTIFACT_COUNT
+                            || self.total_artifact_bytes.saturating_add(sz)
+                                > MAX_SESSION_ARTIFACT_BYTES
+                        {
+                            self.manifest.summary.budget_exceeded = true;
+                        } else {
+                            let rel = format!("artifacts/step-{seq:05}-ax.json");
+                            let abs = self.session_dir.join(&rel);
+                            if write_private_file(&abs, &ax_bytes).is_ok() {
+                                self.total_artifact_bytes =
+                                    self.total_artifact_bytes.saturating_add(sz);
+                                self.manifest.summary.artifact_count += 1;
+                                let art_ref = TrajectoryArtifactRef {
+                                    kind: "ax_tree".into(),
+                                    path: rel,
+                                    mime_type: "application/json".into(),
+                                    sha256: digest.clone(),
+                                    bytes: sz,
+                                    deduplicated: false,
+                                };
+                                self.ax_artifacts_by_sha256.insert(digest, art_ref.clone());
+                                artifacts.push(art_ref);
+                            }
+                        }
+                    }
+                }
+            } else if input.method.contains("observe")
+                || input.method == "ax"
+                || (input.method == "iosmux_exec"
+                    && input.request.get("action").and_then(Value::as_str) == Some("ax"))
+            {
+                self.manifest.summary.ax_snapshot_count += 1;
+            }
+        }
+
+        if input.short_circuited {
+            self.manifest.summary.unchanged_short_circuit_count += 1;
+            // Unchanged screen short-circuit avoids ~650 AX + ~1200 image tokens on average.
+            self.manifest.summary.estimated_tokens_saved += 1_850;
+        }
+
+        self.manifest.summary.step_count += 1;
+        if !input.ok {
+            self.manifest.summary.error_count += 1;
+        }
+        self.manifest.summary.total_duration_ms = self
+            .manifest
+            .summary
+            .total_duration_ms
+            .saturating_add(input.duration_ms);
+
+        let step = TrajectoryStep {
+            seq,
+            ts_ms,
+            ts_utc: now.to_rfc3339(),
+            duration_ms: input.duration_ms,
+            source: input.source,
+            method: input.method,
+            device_id: input.device_id,
+            driver: input.driver,
+            mcp_meta: input
+                .mcp_meta
+                .map(|v| sanitize_json_value_with_secrets(&v, false, &active_secrets)),
+            request: sanitize_json_value_with_secrets(&input.request, false, &active_secrets),
+            ok: input.ok,
+            error_message: input
+                .error_message
+                .map(|m| scrub_text_secrets(&m, &active_secrets)),
+            observation_id: input.observation_id,
+            pre_observation_id: input.pre_observation_id,
+            rev_before: input.rev_before,
+            rev_after: input.rev_after,
+            screen_changed: input.screen_changed,
+            foreground_app: input
+                .foreground_app
+                .map(|f| scrub_text_secrets(&f, &active_secrets)),
+            response_bytes: input.response_bytes,
+            short_circuited: input.short_circuited,
+            response: input
+                .response
+                .map(|v| sanitize_json_value_with_secrets(&v, false, &active_secrets)),
+            artifacts,
+        };
+
+        let events_path = self.session_dir.join("events.jsonl");
+        if let Ok(line) = serde_json::to_string(&step) {
+            let _ = append_private_line(&events_path, &line);
+        }
+    }
+
+    fn finish_inner(&mut self, end_reason: &str) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.buffered_steps.clear();
+        if !self.initialized_on_disk {
+            return;
+        }
+        let now = Utc::now();
+        self.manifest.status = "completed".to_string();
+        self.manifest.lock.ended_at_ms = Some(now.timestamp_millis().max(0) as u64);
+        self.manifest.lock.ended_at_utc = Some(now.to_rfc3339());
+        let scrubbed_reason = scrub_text_secrets(end_reason, &self.known_secrets);
+        self.manifest.lock.end_reason = Some(scrubbed_reason);
+        self.write_manifest();
+    }
+}
+
+impl Drop for CollectorInner {
+    fn drop(&mut self) {
+        self.finish_inner("drop");
+    }
 }
 
 /// Thread-safe, cheaply cloneable opt-in trajectory collector.
@@ -359,7 +671,9 @@ impl TrajectoryCollector {
                 next_seq: 1,
                 next_artifact_seq: 1,
                 total_artifact_bytes: 0,
-                last_screenshot_sha256: None,
+                screenshot_artifacts_by_sha256: HashMap::new(),
+                ax_artifacts_by_sha256: HashMap::new(),
+                buffered_steps: VecDeque::new(),
                 known_secrets: Vec::new(),
                 initialized_on_disk: false,
                 finished: false,
@@ -406,6 +720,10 @@ impl TrajectoryCollector {
 
     /// Record a completed MCP/CLI tool step. Fail-open on disk I/O errors so recording
     /// can never break a device command.
+    ///
+    /// Pure discovery-only steps (`iosmux_devices`, `iosmux_session(lease_list)`, etc.) are
+    /// buffered in memory until a substantive device/session interaction occurs, avoiding empty
+    /// session directories on disk when a session only queries discovery endpoints.
     pub fn record_step(&self, input: TrajectoryRecordInput) {
         let Some(ref inner) = self.inner else {
             return;
@@ -414,7 +732,15 @@ impl TrajectoryCollector {
         if guard.finished {
             return;
         }
+        let now = Utc::now();
         if !guard.initialized_on_disk {
+            if !is_substantive_trajectory_step(&input.method, &input.request) {
+                if guard.buffered_steps.len() >= MAX_BUFFERED_DISCOVERY_STEPS {
+                    guard.buffered_steps.pop_front();
+                }
+                guard.buffered_steps.push_back((input, now));
+                return;
+            }
             if ensure_private_dir(&guard.config.root_dir).is_err()
                 || ensure_private_dir(&guard.session_dir).is_err()
                 || ensure_private_dir(&guard.session_dir.join("artifacts")).is_err()
@@ -422,123 +748,13 @@ impl TrajectoryCollector {
                 return;
             }
             guard.initialized_on_disk = true;
-        }
-
-        if guard.manifest.device_id.is_none()
-            && let Some(ref did) = input.device_id
-        {
-            guard.manifest.device_id = Some(did.clone());
-        }
-
-        let seq = guard.next_seq;
-        guard.next_seq += 1;
-
-        let now = Utc::now();
-        let ts_ms = now.timestamp_millis().max(0) as u64;
-
-        let mut artifacts = Vec::new();
-        if let Some((img_bytes, mime)) = input.inline_image {
-            let digest = sha256_hex(&img_bytes);
-            if guard.last_screenshot_sha256.as_deref() == Some(digest.as_str()) {
-                guard.manifest.summary.deduplicated_screenshot_count += 1;
-            } else {
-                let sz = img_bytes.len() as u64;
-                if guard.manifest.summary.artifact_count >= MAX_SESSION_ARTIFACT_COUNT
-                    || guard.total_artifact_bytes.saturating_add(sz) > MAX_SESSION_ARTIFACT_BYTES
-                {
-                    guard.manifest.summary.budget_exceeded = true;
-                } else {
-                    let ext = if mime.contains("png") { "png" } else { "jpg" };
-                    let a_seq = guard.next_artifact_seq;
-                    guard.next_artifact_seq += 1;
-                    let rel = format!("artifacts/step-{seq:05}-img-{a_seq:04}.{ext}");
-                    let abs = guard.session_dir.join(&rel);
-                    if write_private_file(&abs, &img_bytes).is_ok() {
-                        guard.total_artifact_bytes = guard.total_artifact_bytes.saturating_add(sz);
-                        guard.manifest.summary.artifact_count += 1;
-                        guard.manifest.summary.screenshot_count += 1;
-                        guard.last_screenshot_sha256 = Some(digest.clone());
-                        artifacts.push(TrajectoryArtifactRef {
-                            kind: "screenshot".into(),
-                            path: rel,
-                            mime_type: mime,
-                            sha256: digest,
-                            bytes: sz,
-                        });
-                    }
-                }
+            while let Some((buf_input, buf_now)) = guard.buffered_steps.pop_front() {
+                guard.write_step_locked(buf_input, buf_now);
             }
         }
 
-        if input.method.contains("observe") || input.method == "ax" {
-            guard.manifest.summary.ax_snapshot_count += 1;
-        }
-        if input.short_circuited {
-            guard.manifest.summary.unchanged_short_circuit_count += 1;
-            // Unchanged screen short-circuit avoids ~650 AX + ~1200 image tokens on average.
-            guard.manifest.summary.estimated_tokens_saved += 1_850;
-        }
-
-        guard.manifest.summary.step_count += 1;
-        if !input.ok {
-            guard.manifest.summary.error_count += 1;
-        }
-        guard.manifest.summary.total_duration_ms = guard
-            .manifest
-            .summary
-            .total_duration_ms
-            .saturating_add(input.duration_ms);
-
-        let mut active_secrets = guard.known_secrets.clone();
-        for s in &input.runtime_secrets {
-            if !s.is_empty() && !active_secrets.contains(s) {
-                active_secrets.push(s.clone());
-                if guard.known_secrets.len() < 128 && !guard.known_secrets.contains(s) {
-                    guard.known_secrets.push(s.clone());
-                }
-            }
-        }
-        collect_sensitive_strings(&input.request, false, &mut active_secrets);
-        for s in &active_secrets {
-            if !s.is_empty() && guard.known_secrets.len() < 128 && !guard.known_secrets.contains(s)
-            {
-                guard.known_secrets.push(s.clone());
-            }
-        }
-
-        let step = TrajectoryStep {
-            seq,
-            ts_ms,
-            ts_utc: now.to_rfc3339(),
-            duration_ms: input.duration_ms,
-            source: input.source,
-            method: input.method,
-            device_id: input.device_id,
-            driver: input.driver,
-            mcp_meta: input
-                .mcp_meta
-                .map(|v| sanitize_json_value_with_secrets(&v, false, &active_secrets)),
-            request: sanitize_json_value_with_secrets(&input.request, false, &active_secrets),
-            ok: input.ok,
-            error_message: input
-                .error_message
-                .map(|m| scrub_text_secrets(&m, &active_secrets)),
-            response_bytes: input.response_bytes,
-            short_circuited: input.short_circuited,
-            response: input
-                .response
-                .map(|v| sanitize_json_value_with_secrets(&v, false, &active_secrets)),
-            artifacts,
-        };
-
-        let events_path = guard.session_dir.join("events.jsonl");
-        if let Ok(line) = serde_json::to_string(&step) {
-            let _ = append_private_line(&events_path, &line);
-        }
-        let manifest_path = guard.session_dir.join("manifest.json");
-        if let Ok(manifest_json) = serde_json::to_string_pretty(&guard.manifest) {
-            let _ = write_private_file(&manifest_path, manifest_json.as_bytes());
-        }
+        guard.write_step_locked(input, now);
+        guard.write_manifest();
     }
 
     /// Mark the active trajectory session cleanly finalized (`completed` / `shutdown`).
@@ -547,23 +763,7 @@ impl TrajectoryCollector {
             return;
         };
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.finished {
-            return;
-        }
-        guard.finished = true;
-        if !guard.initialized_on_disk {
-            return;
-        }
-        let now = Utc::now();
-        guard.manifest.status = "completed".to_string();
-        guard.manifest.lock.ended_at_ms = Some(now.timestamp_millis().max(0) as u64);
-        guard.manifest.lock.ended_at_utc = Some(now.to_rfc3339());
-        let scrubbed_reason = scrub_text_secrets(end_reason, &guard.known_secrets);
-        guard.manifest.lock.end_reason = Some(scrubbed_reason);
-        let manifest_path = guard.session_dir.join("manifest.json");
-        if let Ok(manifest_json) = serde_json::to_string_pretty(&guard.manifest) {
-            let _ = write_private_file(&manifest_path, manifest_json.as_bytes());
-        }
+        guard.finish_inner(end_reason);
     }
 }
 
@@ -1353,6 +1553,7 @@ mod tests {
             response: Some(json!({"rev": "abc123"})),
             inline_image: Some((img.clone(), "image/jpeg".into())),
             runtime_secrets: vec![],
+            ..Default::default()
         });
 
         // 2. Second observe with identical image (deduplicated) + short-circuit
@@ -1371,6 +1572,7 @@ mod tests {
             response: None,
             inline_image: Some((img, "image/jpeg".into())),
             runtime_secrets: vec![],
+            ..Default::default()
         });
 
         // 3. Secret type call -> text must be redacted
@@ -1394,6 +1596,7 @@ mod tests {
             response: None,
             inline_image: None,
             runtime_secrets: vec![],
+            ..Default::default()
         });
 
         collector.finish("shutdown");
@@ -1415,6 +1618,7 @@ mod tests {
             response: None,
             inline_image: None,
             runtime_secrets: vec![],
+            ..Default::default()
         });
 
         let st = collector.status();
@@ -1445,6 +1649,7 @@ mod tests {
             response: None,
             inline_image: None,
             runtime_secrets: vec![],
+            ..Default::default()
         });
         assert!(!uninit_root.exists());
         assert_eq!(uninit_collector.status().step_count, 0);
@@ -1605,6 +1810,7 @@ mod tests {
             response: Some(json!({"preview": "echo AtRefSecret!42"})),
             inline_image: None,
             runtime_secrets: vec!["AtRefSecret!42".into()],
+            ..Default::default()
         });
         collector.finish("aborted after AtRefSecret!42 with Bearer EndTok!99");
 
@@ -1650,5 +1856,327 @@ mod tests {
         ];
         let scrubbed = scrub_text_secrets("alpha entered password12345 and pass", &secrets);
         assert_eq!(scrubbed, "alpha entered [REDACTED] and [REDACTED]");
+    }
+
+    #[test]
+    fn drop_finalizes_active_manifest_idempotently_and_clones_do_not_prematurely_close() {
+        let root = std::env::temp_dir().join(format!(
+            "iosmux-traj-drop-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = TrajectoryConfig::resolve_with_env(Some(&root), |_| None);
+        let sess_dir: PathBuf;
+        {
+            let collector = TrajectoryCollector::new(cfg, "mcp", "drop-agent");
+            sess_dir = PathBuf::from(collector.status().session_dir.unwrap());
+
+            // Dropping a temporary clone must NOT finalize the live collector.
+            {
+                let temp_clone = collector.clone();
+                temp_clone.record_step(TrajectoryRecordInput {
+                    source: "mcp".into(),
+                    method: "iosmux_tap".into(),
+                    device_id: Some("sim-1".into()),
+                    request: json!({"text": "Continue"}),
+                    ok: true,
+                    ..Default::default()
+                });
+            }
+
+            assert!(!collector.is_finished());
+            let active_manifest: TrajectoryManifest =
+                serde_json::from_str(&fs::read_to_string(sess_dir.join("manifest.json")).unwrap())
+                    .unwrap();
+            assert_eq!(active_manifest.status, "active");
+            assert!(active_manifest.lock.ended_at_utc.is_none());
+
+            // Second step after clone drop must still record cleanly.
+            collector.record_step(TrajectoryRecordInput {
+                source: "mcp".into(),
+                method: "iosmux_tap".into(),
+                device_id: Some("sim-1".into()),
+                request: json!({"text": "Done"}),
+                ok: true,
+                ..Default::default()
+            });
+            // Drop `collector` without explicit `finish(...)`.
+        }
+
+        let dropped_manifest: TrajectoryManifest =
+            serde_json::from_str(&fs::read_to_string(sess_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(dropped_manifest.status, "completed");
+        assert!(dropped_manifest.lock.ended_at_ms.is_some());
+        assert!(dropped_manifest.lock.ended_at_utc.is_some());
+        assert_eq!(dropped_manifest.lock.end_reason.as_deref(), Some("drop"));
+        assert_eq!(dropped_manifest.summary.step_count, 2);
+
+        // Explicit finish followed by Drop must preserve original end_reason (idempotent).
+        let explicit_root = root.join("explicit");
+        let explicit_dir: PathBuf;
+        {
+            let explicit_cfg = TrajectoryConfig::resolve_with_env(Some(&explicit_root), |_| None);
+            let collector = TrajectoryCollector::new(explicit_cfg, "mcp", "explicit-agent");
+            explicit_dir = PathBuf::from(collector.status().session_dir.unwrap());
+            collector.record_step(TrajectoryRecordInput {
+                source: "mcp".into(),
+                method: "iosmux_tap".into(),
+                request: json!({"text": "Ok"}),
+                ok: true,
+                ..Default::default()
+            });
+            collector.finish("shutdown");
+        }
+        let explicit_manifest: TrajectoryManifest =
+            serde_json::from_str(&fs::read_to_string(explicit_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(explicit_manifest.status, "completed");
+        assert_eq!(
+            explicit_manifest.lock.end_reason.as_deref(),
+            Some("shutdown")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deduplicated_screenshots_ax_json_artifacts_and_failed_observe_count_accuracy() {
+        let root = std::env::temp_dir().join(format!(
+            "iosmux-traj-artifacts-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = TrajectoryConfig::resolve_with_env(Some(&root), |_| None);
+        let collector = TrajectoryCollector::new(cfg, "mcp", "test-agent");
+        let sess_dir = PathBuf::from(collector.status().session_dir.unwrap());
+
+        let img_a = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let img_b = vec![0xff, 0xd8, 0xff, 0xe0, 9, 8, 7, 6];
+        let ax_a = json!({"rev": "rev-aaa", "front_bundle_id": "com.example.App", "nodes": [{"ref_id": "@e1", "label": "Login"}]});
+
+        // 1. Failed observe MUST NOT increment ax_snapshot_count or write AX artifact (#052).
+        collector.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_observe".into(),
+            device_id: Some("sim-1".into()),
+            request: json!({"device_id": "sim-1"}),
+            ok: false,
+            error_message: Some("simulator offline".into()),
+            ax_snapshot_json: Some(ax_a.clone()),
+            ..Default::default()
+        });
+
+        // 2. Successful observe writes both screenshot AND full AX JSON artifact.
+        collector.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_observe".into(),
+            device_id: Some("sim-1".into()),
+            request: json!({"device_id": "sim-1", "include_image": true}),
+            ok: true,
+            inline_image: Some((img_a.clone(), "image/png".into())),
+            ax_snapshot_json: Some(ax_a.clone()),
+            observation_id: Some("obs_1_rev-aaa".into()),
+            rev_after: Some("rev-aaa".into()),
+            foreground_app: Some("com.example.App".into()),
+            ..Default::default()
+        });
+
+        // 3. Different screenshot in between (step 3).
+        collector.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_exec".into(),
+            device_id: Some("sim-1".into()),
+            request: json!({"action": "screenshot", "out_path": "/tmp/shot.png", "include_image": false}),
+            ok: true,
+            extra_images: vec![(img_b.clone(), "image/jpeg".into())],
+            ..Default::default()
+        });
+
+        // 4. Returning to img_a + ax_a deduplicates against step 2 AND records artifact refs with `deduplicated: true`!
+        collector.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_observe".into(),
+            device_id: Some("sim-1".into()),
+            request: json!({"device_id": "sim-1", "include_image": true}),
+            ok: true,
+            extra_images: vec![(img_a.clone(), "image/png".into())],
+            ax_snapshot_json: Some(ax_a.clone()),
+            pre_observation_id: Some("obs_1_rev-aaa".into()),
+            observation_id: Some("obs_2_rev-aaa".into()),
+            rev_before: Some("rev-aaa".into()),
+            rev_after: Some("rev-aaa".into()),
+            screen_changed: Some(false),
+            ..Default::default()
+        });
+
+        collector.finish("shutdown");
+
+        let manifest: TrajectoryManifest =
+            serde_json::from_str(&fs::read_to_string(sess_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest.summary.step_count, 4);
+        assert_eq!(manifest.summary.error_count, 1);
+        assert_eq!(
+            manifest.summary.ax_snapshot_count, 2,
+            "failed observe must not increment ax_snapshot_count"
+        );
+        assert_eq!(manifest.summary.screenshot_count, 2);
+        assert_eq!(manifest.summary.deduplicated_screenshot_count, 1);
+        assert_eq!(manifest.summary.deduplicated_ax_count, 1);
+        assert_eq!(manifest.summary.artifact_count, 3); // img_a + ax_a + img_b
+
+        let lines: Vec<TrajectoryStep> = fs::read_to_string(sess_dir.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].artifacts.is_empty());
+
+        // Step 2 has screenshot + ax_tree (both non-deduplicated), and files exist on disk.
+        let step2_img = lines[1]
+            .artifacts
+            .iter()
+            .find(|a| a.kind == "screenshot")
+            .unwrap();
+        let step2_ax = lines[1]
+            .artifacts
+            .iter()
+            .find(|a| a.kind == "ax_tree")
+            .unwrap();
+        assert!(!step2_img.deduplicated);
+        assert!(!step2_ax.deduplicated);
+        assert!(sess_dir.join(&step2_img.path).is_file());
+        assert!(sess_dir.join(&step2_ax.path).is_file());
+        let saved_ax: Value =
+            serde_json::from_str(&fs::read_to_string(sess_dir.join(&step2_ax.path)).unwrap())
+                .unwrap();
+        assert_eq!(saved_ax["rev"], "rev-aaa");
+
+        // Step 4 reuses exact path & sha256 from step 2 with `deduplicated: true`.
+        let step4_img = lines[3]
+            .artifacts
+            .iter()
+            .find(|a| a.kind == "screenshot")
+            .unwrap();
+        let step4_ax = lines[3]
+            .artifacts
+            .iter()
+            .find(|a| a.kind == "ax_tree")
+            .unwrap();
+        assert!(step4_img.deduplicated);
+        assert_eq!(step4_img.path, step2_img.path);
+        assert_eq!(step4_img.sha256, step2_img.sha256);
+        assert!(step4_ax.deduplicated);
+        assert_eq!(step4_ax.path, step2_ax.path);
+        assert_eq!(step4_ax.sha256, step2_ax.sha256);
+        assert_eq!(lines[3].screen_changed, Some(false));
+        assert_eq!(
+            lines[3].pre_observation_id.as_deref(),
+            Some("obs_1_rev-aaa")
+        );
+        assert_eq!(lines[3].observation_id.as_deref(), Some("obs_2_rev-aaa"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovery_only_session_leaves_no_directory_while_substantive_flushes_buffered_steps() {
+        let root = std::env::temp_dir().join(format!(
+            "iosmux-traj-discovery-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+
+        // 1. Discovery-only session creates ZERO directory on disk, even after finish + Drop.
+        let disc_root = root.join("discovery-only");
+        {
+            let cfg = TrajectoryConfig::resolve_with_env(Some(&disc_root), |_| None);
+            let collector = TrajectoryCollector::new(cfg, "mcp", "disc-agent");
+            collector.record_step(TrajectoryRecordInput {
+                source: "mcp".into(),
+                method: "iosmux_devices".into(),
+                request: json!({"action": "devices"}),
+                ok: true,
+                ..Default::default()
+            });
+            collector.record_step(TrajectoryRecordInput {
+                source: "mcp".into(),
+                method: "iosmux_session".into(),
+                request: json!({"action": "lease_list"}),
+                ok: true,
+                ..Default::default()
+            });
+            collector.record_step(TrajectoryRecordInput {
+                source: "mcp".into(),
+                method: "iosmux_doctor".into(),
+                request: json!({}),
+                ok: true,
+                ..Default::default()
+            });
+            collector.finish("shutdown");
+        }
+        assert!(
+            !disc_root.exists(),
+            "discovery-only session must not create any trajectory directory on disk"
+        );
+
+        // 2. Discovery calls followed by a substantive call materialize and flush in order.
+        let sub_root = root.join("substantive");
+        let cfg = TrajectoryConfig::resolve_with_env(Some(&sub_root), |_| None);
+        let collector = TrajectoryCollector::new(cfg, "mcp", "sub-agent");
+        let sess_dir = PathBuf::from(collector.status().session_dir.unwrap());
+
+        collector.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_devices".into(),
+            request: json!({"action": "devices"}),
+            ok: true,
+            ..Default::default()
+        });
+        collector.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_session".into(),
+            request: json!({"action": "lease_list"}),
+            ok: true,
+            ..Default::default()
+        });
+        assert!(
+            !sess_dir.exists(),
+            "directory must stay unmaterialized before substantive interaction"
+        );
+
+        collector.record_step(TrajectoryRecordInput {
+            source: "mcp".into(),
+            method: "iosmux_observe".into(),
+            device_id: Some("sim-1".into()),
+            request: json!({"device_id": "sim-1"}),
+            ok: true,
+            ..Default::default()
+        });
+        assert!(sess_dir.exists());
+        collector.finish("shutdown");
+
+        let steps: Vec<TrajectoryStep> = fs::read_to_string(sess_dir.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].seq, 1);
+        assert_eq!(steps[0].method, "iosmux_devices");
+        assert_eq!(steps[1].seq, 2);
+        assert_eq!(steps[1].method, "iosmux_session");
+        assert_eq!(steps[2].seq, 3);
+        assert_eq!(steps[2].method, "iosmux_observe");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

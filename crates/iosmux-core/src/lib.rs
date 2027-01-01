@@ -182,8 +182,8 @@ pub use trajectory::{
     TrajectoryConfig, TrajectoryEnableSource, TrajectoryEnvironment, TrajectoryLockInfo,
     TrajectoryManifest, TrajectoryRecordInput, TrajectoryStatus, TrajectoryStep, TrajectorySummary,
     UsageReport, aggregate_usage, default_usage_roots, is_sensitive_key, is_strict_true,
-    sanitize_json_value, sanitize_json_value_with_secrets, scrub_text_secrets, sha256_hex,
-    usage_summary_json,
+    is_substantive_trajectory_step, sanitize_json_value, sanitize_json_value_with_secrets,
+    scrub_text_secrets, sha256_hex, usage_summary_json,
 };
 pub use types::{
     A11ySettings, AppArtifact, Appearance, AxNode, AxSnapshot, AxSource, BiometricAction,

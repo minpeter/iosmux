@@ -1598,6 +1598,7 @@ impl McpServer {
             .map(|s| fence_untrusted_text("ax", &s.to_compact_text(false, Some(60))));
 
         // Update ONLY this session's isolated `last_snapshots`, `device_id`, and `bundle_id`.
+        let mut dev_obs_id: Option<String> = None;
         if let Some(sess_arc) = self.sessions.get_bound_session(session_id)
             && Arc::ptr_eq(&sess_arc, &expected_session)
         {
@@ -1605,6 +1606,7 @@ impl McpServer {
             if !sguard.closing {
                 if let Some(ref s) = snap {
                     sguard.last_snapshots.insert(device_id.clone(), s.clone());
+                    dev_obs_id = Some(sguard.issue_observation_id(&device_id, &s.rev));
                 }
                 sguard.device_id = Some(device_id.clone());
                 sguard.bundle_id = Some(bundle_id.clone());
@@ -1691,10 +1693,18 @@ impl McpServer {
         let text = serde_json::to_string(&report_val).unwrap_or_else(|_| "{}".into());
 
         drop(device_guard);
-        if let Some((b64, mime, _, _)) = inline_image {
-            return Ok(ToolOutput::text_and_image(text, b64, mime));
+        let mut out = if let Some((b64, mime, _, _)) = inline_image {
+            ToolOutput::text_and_image(text, b64, mime)
+        } else {
+            ToolOutput::text(text)
+        };
+        if let Some(s) = snap {
+            let rev_after = (!s.rev.is_empty()).then(|| s.rev.clone());
+            out = out
+                .with_trajectory_ax(s)
+                .with_trajectory_pairing(None, rev_after, None, None, dev_obs_id);
         }
-        Ok(ToolOutput::text(text))
+        Ok(out)
     }
 
     pub(crate) async fn xtool_tool(&self, args: Value) -> Result<ToolOutput, String> {

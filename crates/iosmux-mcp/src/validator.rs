@@ -756,7 +756,14 @@ pub fn classify_runtime_error_with_mutation(
         }
     }
 
-    let clean = sanitize_error_text(trimmed);
+    let clean = {
+        let sanitized = sanitize_error_text(trimmed);
+        if sanitized.trim().is_empty() {
+            format!("`{tool_name}` failed with an empty error response")
+        } else {
+            sanitized
+        }
+    };
     let lower = clean.to_ascii_lowercase();
 
     // Check explicit timeout phrases BEFORE scanning for validation/not-found keywords so waiting
@@ -1156,4 +1163,17 @@ fn validate_rfc3339_time(s: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_runtime_error_never_returns_empty_message() {
+        let err = classify_runtime_error_with_mutation("iosmux_exec", true, "   \n\x00  ");
+        assert!(!err.message.trim().is_empty());
+        assert!(err.message.contains("iosmux_exec"));
+        assert!(err.message.contains("empty error response"));
+    }
 }

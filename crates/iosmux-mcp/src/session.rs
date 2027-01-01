@@ -174,6 +174,10 @@ pub struct SessionState {
     /// Per-device AX rev for which an inline image has already been delivered in this session
     /// (prevents AX short-circuit from withholding the first image on a rev or empty AX tree).
     pub last_image_revs: HashMap<String, String>,
+    /// Monotonic per-session observation counter for `obs_<n>_<rev>` IDs.
+    pub next_observation_seq: u64,
+    /// Most recent observation ID per `device_id` (`device_id -> observation_id`).
+    pub last_observation_ids: HashMap<String, String>,
     /// Optional per-session dynamic MCP tool-group override (bounded by any server static allowlist).
     pub dynamic_tool_groups: Option<Vec<String>>,
     /// Optional per-session action recording JSONL path.
@@ -243,6 +247,8 @@ impl SessionState {
             ax_unchanged_streak: HashMap::new(),
             last_screenshots: HashMap::new(),
             last_image_revs: HashMap::new(),
+            next_observation_seq: 1,
+            last_observation_ids: HashMap::new(),
             dynamic_tool_groups: None,
             record_path: None,
             record_lock: Arc::new(Mutex::new(())),
@@ -281,6 +287,20 @@ impl SessionState {
 
     pub fn touch(&mut self) {
         self.last_active_at = Instant::now();
+    }
+
+    pub fn issue_observation_id(&mut self, device_id: &str, rev: &str) -> String {
+        let seq = self.next_observation_seq;
+        self.next_observation_seq += 1;
+        let short_rev: String = rev.chars().take(12).collect();
+        let obs_id = if short_rev.is_empty() {
+            format!("obs_{seq}")
+        } else {
+            format!("obs_{seq}_{short_rev}")
+        };
+        self.last_observation_ids
+            .insert(device_id.to_string(), obs_id.clone());
+        obs_id
     }
 
     pub fn fencing_token(&self, device_id: &str) -> Option<u64> {
@@ -765,6 +785,42 @@ impl SessionRegistry {
         Ok(state_arc)
     }
 
+    /// Return `true` if `session_id` has an active, non-finalized opt-in trajectory collector.
+    pub async fn is_trajectory_enabled(&self, session_id: &str) -> bool {
+        let Some(sess_arc) = self.get_bound_session(session_id) else {
+            return false;
+        };
+        let guard = sess_arc.lock().await;
+        !guard.finalized && guard.trajectory.is_enabled()
+    }
+
+    /// Snapshot the current `(last_observation_id, last_rev, last_screenshot_sha256)` for
+    /// `(session_id, device_id)` without mutating session state.
+    pub async fn current_observation_state(
+        &self,
+        session_id: &str,
+        device_id: &str,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let Some(sess_arc) = self.get_bound_session(session_id) else {
+            return (None, None, None);
+        };
+        let guard = sess_arc.lock().await;
+        if guard.closing {
+            return (None, None, None);
+        }
+        let obs_id = guard.last_observation_ids.get(device_id).cloned();
+        let rev = guard
+            .last_snapshots
+            .get(device_id)
+            .map(|s| s.rev.clone())
+            .filter(|r| !r.is_empty());
+        let img_sha = guard
+            .last_screenshots
+            .get(device_id)
+            .map(|c| c.sha256.clone());
+        (obs_id, rev, img_sha)
+    }
+
     /// Record an accessibility snapshot baseline for `device_id` ONLY if `session_id` still
     /// matches the current request's bound session generation and is not closing.
     pub async fn record_snapshot_if_active(
@@ -773,16 +829,33 @@ impl SessionRegistry {
         device_id: &str,
         snap: &iosmux_core::AxSnapshot,
     ) -> Option<iosmux_core::AxSnapshot> {
-        let sess_arc = self.get_bound_session(session_id)?;
+        self.record_snapshot_with_observation_if_active(session_id, device_id, snap)
+            .await
+            .0
+    }
+
+    /// Like [`record_snapshot_if_active`], also issuing a monotonic `observation_id` for the
+    /// committed snapshot so downstream trajectory steps link cleanly.
+    pub async fn record_snapshot_with_observation_if_active(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        snap: &iosmux_core::AxSnapshot,
+    ) -> (Option<iosmux_core::AxSnapshot>, Option<String>) {
+        let Some(sess_arc) = self.get_bound_session(session_id) else {
+            return (None, None);
+        };
         let mut guard = sess_arc.lock().await;
         if guard.closing {
-            return None;
+            return (None, None);
         }
         guard.ax_unchanged_streak.remove(device_id);
         guard.last_image_revs.remove(device_id);
-        guard
+        let obs_id = guard.issue_observation_id(device_id, &snap.rev);
+        let prev = guard
             .last_snapshots
-            .insert(device_id.to_string(), snap.clone())
+            .insert(device_id.to_string(), snap.clone());
+        (prev, Some(obs_id))
     }
 
     /// Inspect the session's previous AX baseline WITHOUT mutating state yet, deciding whether an
@@ -853,20 +926,19 @@ impl SessionRegistry {
     }
 
     /// Commit a delivered AX snapshot (and optional delivered image rev) AFTER observe output
-    /// construction succeeds, resetting the compaction-safe unchanged-streak counter.
+    /// construction succeeds, resetting the compaction-safe unchanged-streak counter and issuing
+    /// a monotonic `observation_id` for trajectory pairing.
     pub async fn commit_observe_snapshot(
         &self,
         session_id: &str,
         device_id: &str,
         snap: &iosmux_core::AxSnapshot,
         image_delivered: bool,
-    ) {
-        let Some(sess_arc) = self.get_bound_session(session_id) else {
-            return;
-        };
+    ) -> Option<String> {
+        let sess_arc = self.get_bound_session(session_id)?;
         let mut guard = sess_arc.lock().await;
         if guard.closing {
-            return;
+            return None;
         }
         guard
             .last_snapshots
@@ -885,6 +957,7 @@ impl SessionRegistry {
         {
             guard.last_image_revs.remove(device_id);
         }
+        Some(guard.issue_observation_id(device_id, &snap.rev))
     }
 
     /// Check or update the per-session, per-device SHA-256 screenshot cache.

@@ -13,7 +13,8 @@ use iosmux_core::{
     AppArtifact, Appearance, AxNode, AxSnapshot, AxSource, DeviceConfig, DeviceKind,
     DeviceOrientation, DriverCapabilities, EdgeSwipeKind, FrameMeta, HardwareAction, HealthReport,
     HealthStatus, InstalledApp, IosDriver, IosmuxError, KeyAction, LocationSpec, PrivacyAction,
-    RecoverResult, RectF32, Result, RgbFrame, ScrollDir, SettleResult, TapTarget, scrub_secret,
+    RecoverResult, RectF32, ResolvedTapTarget, Result, RgbFrame, ScrollDir, SettleResult,
+    TapTarget, scrub_secret,
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -1062,6 +1063,15 @@ fn flatten_ui_tree(val: &Value, out: &mut Vec<AxNode>) {
                 .unwrap_or(0.0) as f32,
         };
         if !label.is_empty() || frame.w > 0.0 {
+            let hittable = obj.get("hittable").and_then(Value::as_bool);
+            let clickable = if hittable == Some(false) {
+                false
+            } else {
+                obj.get("enabled")
+                    .or_else(|| obj.get("clickable"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+            };
             out.push(AxNode {
                 id: obj
                     .get("path")
@@ -1077,11 +1087,8 @@ fn flatten_ui_tree(val: &Value, out: &mut Vec<AxNode>) {
                 role,
                 label,
                 value: obj.get("value").and_then(json_value_to_string),
-                clickable: obj
-                    .get("enabled")
-                    .or_else(|| obj.get("clickable"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
+                clickable,
+                hittable,
                 frame,
                 hidden_content_below: obj
                     .get("hidden_content_below")
@@ -1726,8 +1733,15 @@ impl IosDriver for VphoneDriver {
     }
 
     async fn tap_target(&self, target: &TapTarget) -> Result<()> {
+        self.tap_target_resolved(target).await.map(|_| ())
+    }
+
+    async fn tap_target_resolved(&self, target: &TapTarget) -> Result<Option<ResolvedTapTarget>> {
         match target {
-            TapTarget::Point { x, y } => self.tap(*x, *y).await,
+            TapTarget::Point { x, y } => {
+                self.tap(*x, *y).await?;
+                Ok(Some(ResolvedTapTarget::from_point(*x, *y)))
+            }
             TapTarget::Ref { ref_id } => {
                 if self.transport() == VphoneTransport::MacosVphoneCli
                     && self
@@ -1739,7 +1753,7 @@ impl IosDriver for VphoneDriver {
                         .await
                         .is_ok()
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let snap = self.snapshot_ax().await?;
                 let node =
@@ -1749,7 +1763,9 @@ impl IosDriver for VphoneDriver {
                             stderr: format!("target {target:?} not found in vphone AX tree"),
                         })?;
                 let (x, y) = node.tap_point();
-                self.tap(x, y).await
+                let receipt = ResolvedTapTarget::from_ax_node(node, target, None);
+                self.tap(x, y).await?;
+                Ok(Some(receipt))
             }
             TapTarget::Text { query } => {
                 if self.transport() == VphoneTransport::MacosVphoneCli
@@ -1766,7 +1782,7 @@ impl IosDriver for VphoneDriver {
                         .await
                         .is_ok()
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let snap = self.snapshot_ax().await?;
                 let node =
@@ -1776,7 +1792,9 @@ impl IosDriver for VphoneDriver {
                             stderr: format!("target {target:?} not found in vphone AX tree"),
                         })?;
                 let (x, y) = node.tap_point();
-                self.tap(x, y).await
+                let receipt = ResolvedTapTarget::from_ax_node(node, target, None);
+                self.tap(x, y).await?;
+                Ok(Some(receipt))
             }
         }
     }

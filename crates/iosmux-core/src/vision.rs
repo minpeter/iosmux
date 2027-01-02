@@ -389,6 +389,7 @@ mod tests {
                 label: "Continue".into(),
                 value: None,
                 clickable: true,
+                hittable: None,
                 frame: RectF32 {
                     x: 20.0,
                     y: 115.0,

@@ -632,6 +632,7 @@ mod tests {
                     label: "Back".into(),
                     value: None,
                     clickable: true,
+                    hittable: None,
                     frame: RectF32 {
                         x: 10.0,
                         y: 60.0,
@@ -651,6 +652,7 @@ mod tests {
                     label: "Reset All Settings".into(),
                     value: None,
                     clickable: true,
+                    hittable: None,
                     frame: RectF32 {
                         x: 16.0,
                         y: 120.0,
@@ -670,6 +672,7 @@ mod tests {
                     label: "General".into(),
                     value: None,
                     clickable: true,
+                    hittable: None,
                     frame: RectF32 {
                         x: 16.0,
                         y: 180.0,

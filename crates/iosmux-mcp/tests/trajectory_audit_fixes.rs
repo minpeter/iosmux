@@ -10,8 +10,9 @@ use chrono::Utc;
 use iosmux_core::{
     AppArtifact, Appearance, AxNode, AxSnapshot, AxSource, DeviceCondition, DeviceConfig,
     DeviceKind, DriverCapabilities, FrameMeta, HealthReport, HealthStatus, IosDriver, IosmuxConfig,
-    IosmuxError, KeyAction, LeaseManager, NetworkAction, RectF32, Result as CoreResult, ScrollDir,
-    SensorAction, TapTarget, TaskRouter, TrajectoryCollector, TrajectoryConfig,
+    IosmuxError, KeyAction, LeaseManager, NetworkAction, RectF32, ResolvedTapTarget,
+    Result as CoreResult, ScrollDir, SensorAction, TapTarget, TaskRouter, TrajectoryCollector,
+    TrajectoryConfig,
 };
 use iosmux_mcp::McpServer;
 use serde_json::{Value, json};
@@ -37,6 +38,7 @@ struct AuditMockDevice {
     screen_label: Arc<std::sync::Mutex<String>>,
     pixel_rgb: Arc<std::sync::Mutex<[u8; 3]>>,
     fail_ax: Arc<AtomicBool>,
+    live_tap_receipt: Arc<std::sync::Mutex<Option<ResolvedTapTarget>>>,
 }
 
 impl AuditMockDevice {
@@ -46,7 +48,12 @@ impl AuditMockDevice {
             screen_label: Arc::new(std::sync::Mutex::new(label.to_string())),
             pixel_rgb: Arc::new(std::sync::Mutex::new([12, 34, 56])),
             fail_ax: Arc::new(AtomicBool::new(false)),
+            live_tap_receipt: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    fn set_live_tap_receipt(&self, receipt: Option<ResolvedTapTarget>) {
+        *self.live_tap_receipt.lock().unwrap() = receipt;
     }
 
     fn set_label(&self, label: &str) {
@@ -177,6 +184,19 @@ impl IosDriver for AuditMockDevice {
 
     async fn tap_target(&self, _: &TapTarget) -> CoreResult<()> {
         Ok(())
+    }
+
+    async fn tap_target_resolved(
+        &self,
+        target: &TapTarget,
+    ) -> CoreResult<Option<ResolvedTapTarget>> {
+        if let Some(receipt) = self.live_tap_receipt.lock().unwrap().clone() {
+            return Ok(Some(receipt));
+        }
+        match target {
+            TapTarget::Point { x, y } => Ok(Some(ResolvedTapTarget::from_point(*x, *y))),
+            TapTarget::Ref { .. } | TapTarget::Text { .. } => Ok(None),
+        }
     }
 
     async fn long_press(&self, _: &TapTarget, _: u64) -> CoreResult<()> {
@@ -717,4 +737,249 @@ async fn discovery_only_mcp_session_leaves_no_directory_while_substantive_flushe
 
     let _ = std::fs::remove_dir_all(&dir_empty);
     let _ = std::fs::remove_dir_all(&dir_sub);
+}
+
+#[tokio::test]
+async fn som_observe_and_exec_screenshot_preserve_clean_pixel_companion_artifact() {
+    let dir = unique_temp_dir("som-clean-companion");
+    let dev = Arc::new(AuditMockDevice::new("sim-som", "Checkout"));
+    // Use a solid distinctive pixel color so we can verify the clean companion has zero SoM marks.
+    dev.set_pixel([12, 34, 56]);
+    let (server, session_dir) = build_server(&dir, Arc::clone(&dev));
+
+    // 1. Annotated observe(include_image=true, annotate=true) must archive BOTH `screenshot`
+    //    (SoM annotated) AND `screenshot_clean` (unannotated lossless PNG).
+    let r_obs = call_tool(
+        &server,
+        1,
+        "iosmux_observe",
+        json!({
+            "device_id": "sim-som",
+            "include_image": true,
+            "annotate": true
+        }),
+    )
+    .await;
+    assert_ne!(r_obs["result"]["isError"], json!(true));
+
+    // 2. Deduped annotated observe (format="json" bypasses AX short-circuit, hits screenshot dedup)
+    //    must STILL record `screenshot_clean` alongside `screenshot`.
+    let r_obs_dedup = call_tool(
+        &server,
+        2,
+        "iosmux_observe",
+        json!({
+            "device_id": "sim-som",
+            "include_image": true,
+            "annotate": true,
+            "format": "json"
+        }),
+    )
+    .await;
+    assert_ne!(r_obs_dedup["result"]["isError"], json!(true));
+
+    // 3. Annotated `iosmux_exec(action="screenshot", include_image=true, annotate=true)` must also
+    //    archive `screenshot_clean` alongside `screenshot`.
+    let r_exec = call_tool(
+        &server,
+        3,
+        "iosmux_exec",
+        json!({
+            "device_id": "sim-som",
+            "action": "screenshot",
+            "include_image": true,
+            "annotate": true
+        }),
+    )
+    .await;
+    assert_ne!(r_exec["result"]["isError"], json!(true));
+
+    server.release_all_sessions().await;
+    let events = read_events(&session_dir);
+    assert_eq!(events.len(), 3);
+
+    // Verify Step 0 (observe with SoM) archived both `screenshot` and `screenshot_clean`.
+    let arts0 = events[0]["artifacts"].as_array().unwrap();
+    let annotated0 = arts0
+        .iter()
+        .find(|a| a["kind"] == "screenshot")
+        .expect("annotated screenshot must be archived");
+    let clean0 = arts0
+        .iter()
+        .find(|a| a["kind"] == "screenshot_clean")
+        .expect("unannotated screenshot_clean companion must be archived");
+    assert_ne!(annotated0["sha256"], clean0["sha256"]);
+    assert_ne!(annotated0["path"], clean0["path"]);
+    assert_eq!(clean0["mime_type"], "image/png");
+
+    let clean_bytes = std::fs::read(session_dir.join(clean0["path"].as_str().unwrap())).unwrap();
+    let clean_img = image::load_from_memory(&clean_bytes)
+        .expect("screenshot_clean must decode cleanly")
+        .to_rgb8();
+    assert!(
+        clean_img.pixels().all(|p| p.0 == [12, 34, 56]),
+        "clean companion pixels must remain strictly unannotated"
+    );
+
+    let annotated_bytes =
+        std::fs::read(session_dir.join(annotated0["path"].as_str().unwrap())).unwrap();
+    let annotated_img = image::load_from_memory(&annotated_bytes)
+        .expect("annotated screenshot must decode cleanly")
+        .to_rgb8();
+    assert_eq!(annotated_img.dimensions(), clean_img.dimensions());
+    assert!(
+        annotated_img.pixels().any(|p| p.0[0].abs_diff(12) > 20
+            || p.0[1].abs_diff(34) > 20
+            || p.0[2].abs_diff(56) > 20),
+        "annotated screenshot should contain SoM overlay marks"
+    );
+
+    // Step 1 (deduped observe with SoM) also preserves `screenshot_clean`.
+    let arts1 = events[1]["artifacts"].as_array().unwrap();
+    let clean1 = arts1
+        .iter()
+        .find(|a| a["kind"] == "screenshot_clean")
+        .expect("deduped SoM observe must preserve screenshot_clean");
+    assert_eq!(clean1["sha256"], clean0["sha256"]);
+    assert_eq!(clean1["deduplicated"], json!(true));
+
+    // Step 2 (exec screenshot with SoM) also preserves `screenshot_clean`.
+    let arts2 = events[2]["artifacts"].as_array().unwrap();
+    assert!(
+        arts2.iter().any(|a| a["kind"] == "screenshot"),
+        "exec screenshot must archive annotated screenshot"
+    );
+    assert!(
+        arts2.iter().any(|a| a["kind"] == "screenshot_clean"),
+        "exec screenshot with annotate=true must archive screenshot_clean"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn tap_target_persists_resolved_coordinates_and_bounds_before_post_action_settle() {
+    let dir = unique_temp_dir("tap-resolved-receipt");
+    let dev = Arc::new(AuditMockDevice::new("sim-tap", "Continue"));
+    let (server, session_dir) = build_server(&dir, Arc::clone(&dev));
+
+    // 1. Observe first so session caches `@e1` ("Continue", frame x=20, y=200, w=360, h=44 -> center 200, 222).
+    let r_obs = call_tool(
+        &server,
+        1,
+        "iosmux_observe",
+        json!({ "device_id": "sim-tap" }),
+    )
+    .await;
+    assert_ne!(r_obs["result"]["isError"], json!(true));
+
+    // 2. Tap by `ref_id: "@e1"` with `settle: true` AND `return_diff: true` while screen transitions.
+    //    Even though `return_diff: true` replaces the MCP response text with `ax_diff`, the
+    //    trajectory event MUST preserve the pre-settle resolved coordinates & bounds!
+    dev.set_label("ConfirmationScreen");
+    let r_tap_ref = call_tool(
+        &server,
+        2,
+        "iosmux_tap",
+        json!({
+            "device_id": "sim-tap",
+            "ref_id": "@e1",
+            "settle": true,
+            "return_diff": true
+        }),
+    )
+    .await;
+    assert_ne!(r_tap_ref["result"]["isError"], json!(true));
+
+    // 3. Tap by selector `text: "ConfirmationScreen"` without `return_diff`.
+    let r_tap_text = call_tool(
+        &server,
+        3,
+        "iosmux_tap",
+        json!({
+            "device_id": "sim-tap",
+            "text": "ConfirmationScreen",
+            "settle": true,
+            "return_diff": false
+        }),
+    )
+    .await;
+    assert_ne!(r_tap_text["result"]["isError"], json!(true));
+    let tap_text_payload: Value =
+        serde_json::from_str(r_tap_text["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(tap_text_payload["resolved_target"]["x"], json!(200.0));
+    assert_eq!(tap_text_payload["resolved_target"]["y"], json!(222.0));
+    assert_eq!(
+        tap_text_payload["resolved_target"]["selector"],
+        json!("ConfirmationScreen")
+    );
+
+    // 4. Driver-supplied live resolved receipt takes precedence over cached snapshot and works
+    //    even across post-action settle + return_diff!
+    dev.set_live_tap_receipt(Some(ResolvedTapTarget {
+        x: Some(188.5),
+        y: Some(312.25),
+        bounds: Some(RectF32 {
+            x: 100.0,
+            y: 290.0,
+            w: 177.0,
+            h: 44.5,
+        }),
+        ref_id: Some("@e1".into()),
+        selector: None,
+        node_id: Some("live_driver_btn".into()),
+        role: Some("button".into()),
+        label: Some("LiveResolved".into()),
+        source: "ax_activation_point".into(),
+    }));
+    let r_tap_live = call_tool(
+        &server,
+        4,
+        "iosmux_tap",
+        json!({
+            "device_id": "sim-tap",
+            "ref_id": "@e1",
+            "settle": true,
+            "return_diff": true
+        }),
+    )
+    .await;
+    assert_ne!(r_tap_live["result"]["isError"], json!(true));
+
+    server.release_all_sessions().await;
+    let events = read_events(&session_dir);
+    assert_eq!(events.len(), 4);
+
+    // Verify Step 1 (ref_id tap with settle + return_diff) recorded exact resolved_target receipt.
+    let rt1 = &events[1]["resolved_target"];
+    assert_eq!(rt1["x"], json!(200.0));
+    assert_eq!(rt1["y"], json!(222.0));
+    assert_eq!(rt1["ref_id"], json!("@e1"));
+    assert_eq!(rt1["label"], json!("Continue"));
+    assert_eq!(rt1["role"], json!("button"));
+    assert_eq!(rt1["bounds"]["x"], json!(20.0));
+    assert_eq!(rt1["bounds"]["y"], json!(200.0));
+    assert_eq!(rt1["bounds"]["w"], json!(360.0));
+    assert_eq!(rt1["bounds"]["h"], json!(44.0));
+    assert_eq!(rt1["source"], json!("session_ax_cache"));
+
+    // Verify Step 2 (text selector tap) recorded exact resolved_target receipt.
+    let rt2 = &events[2]["resolved_target"];
+    assert_eq!(rt2["x"], json!(200.0));
+    assert_eq!(rt2["y"], json!(222.0));
+    assert_eq!(rt2["selector"], json!("ConfirmationScreen"));
+    assert_eq!(rt2["label"], json!("ConfirmationScreen"));
+    assert_eq!(rt2["bounds"]["w"], json!(360.0));
+    assert_eq!(rt2["source"], json!("session_ax_cache"));
+
+    // Verify Step 3 (driver live resolved receipt) preserved live coordinates & source over cache.
+    let rt3 = &events[3]["resolved_target"];
+    assert_eq!(rt3["x"], json!(188.5));
+    assert_eq!(rt3["y"], json!(312.25));
+    assert_eq!(rt3["node_id"], json!("live_driver_btn"));
+    assert_eq!(rt3["source"], json!("ax_activation_point"));
+    assert_eq!(rt3["bounds"]["x"], json!(100.0));
+    assert_eq!(rt3["bounds"]["h"], json!(44.5));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

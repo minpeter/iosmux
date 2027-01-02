@@ -190,9 +190,9 @@ pub use types::{
     BiometricKind, DeviceCondition, DeviceKind, DeviceOrientation, DriverCapabilities,
     DynamicTypeSize, EdgeSwipeKind, FpsProfileReport, FrameMeta, HardwareAction, HealthReport,
     HealthStatus, InstalledApp, KeyAction, LaunchOptions, LocationSpec, NetworkAction, PoolLease,
-    PrivacyAction, RecordAction, RecoverResult, RectF32, RgbFrame, RouteCandidate, RouteDecision,
-    RouteRequest, SavedStateInfo, ScrollDir, SensorAction, SettleResult, StatusBarSpec, TapTarget,
-    is_secure_role_or_label, redact_secret_value,
+    PrivacyAction, RecordAction, RecoverResult, RectF32, ResolvedTapTarget, RgbFrame,
+    RouteCandidate, RouteDecision, RouteRequest, SavedStateInfo, ScrollDir, SensorAction,
+    SettleResult, StatusBarSpec, TapTarget, is_secure_role_or_label, redact_secret_value,
 };
 pub use vision::{
     ContrastFinding, ScreenHealthHeuristic, analyze_screen_health, dhash64, estimate_ax_contrast,

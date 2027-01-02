@@ -19,8 +19,9 @@ use chrono::Utc;
 use iosmux_core::config::validate_fleet_coordinator_url;
 use iosmux_core::{
     AppArtifact, Appearance, AxSnapshot, DeviceConfig, DeviceKind, DriverCapabilities, FrameMeta,
-    HealthReport, HealthStatus, IosDriver, IosmuxError, KeyAction, RecoverResult, Result,
-    ScrollDir, Selector, SettleResult, TapTarget, X86SimFidelity, pack_app_to_ipa, scrub_secret,
+    HealthReport, HealthStatus, IosDriver, IosmuxError, KeyAction, RecoverResult,
+    ResolvedTapTarget, Result, ScrollDir, Selector, SettleResult, TapTarget, X86SimFidelity,
+    pack_app_to_ipa, scrub_secret,
 };
 use iosmux_driver_x86sim::{extract_bundle_id, parse_wait_still_output, parse_x86sim_snapshot};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -1399,8 +1400,15 @@ impl IosDriver for FleetDriver {
     }
 
     async fn tap_target(&self, target: &TapTarget) -> Result<()> {
+        self.tap_target_resolved(target).await.map(|_| ())
+    }
+
+    async fn tap_target_resolved(&self, target: &TapTarget) -> Result<Option<ResolvedTapTarget>> {
         match target {
-            TapTarget::Point { x, y } => self.tap(*x, *y).await,
+            TapTarget::Point { x, y } => {
+                self.tap(*x, *y).await?;
+                Ok(Some(ResolvedTapTarget::from_point(*x, *y)))
+            }
             TapTarget::Ref { ref_id } => {
                 let trimmed = ref_id.trim();
                 let normalized = if trimmed.len() > 1
@@ -1416,7 +1424,7 @@ impl IosDriver for FleetDriver {
                     || normalized.len() > 512
                     || normalized.contains(['\r', '\n', '\0'])
                 {
-                    return self.tap_via_ax_resolution(target).await;
+                    return self.tap_via_ax_resolution(target).await.map(Some);
                 }
                 let body = json!({ "target": normalized });
                 self.proxy_json(
@@ -1428,7 +1436,7 @@ impl IosDriver for FleetDriver {
                     "fleet:tap_target",
                 )
                 .await?;
-                Ok(())
+                Ok(None)
             }
             TapTarget::Text { query } => {
                 let trimmed = query.trim();
@@ -1440,7 +1448,7 @@ impl IosDriver for FleetDriver {
                     || trimmed.contains(['\r', '\n', '\0'])
                     || !matches!(Selector::parse(trimmed), Selector::Text(_))
                 {
-                    return self.tap_via_ax_resolution(target).await;
+                    return self.tap_via_ax_resolution(target).await.map(Some);
                 }
                 let body = json!({ "target": trimmed });
                 self.proxy_json(
@@ -1452,7 +1460,7 @@ impl IosDriver for FleetDriver {
                     "fleet:tap_target",
                 )
                 .await?;
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -1637,7 +1645,7 @@ impl IosDriver for FleetDriver {
 }
 
 impl FleetDriver {
-    async fn tap_via_ax_resolution(&self, target: &TapTarget) -> Result<()> {
+    async fn tap_via_ax_resolution(&self, target: &TapTarget) -> Result<ResolvedTapTarget> {
         let snap = self.snapshot_ax().await?;
         let node = match target {
             TapTarget::Text { query } => snap.find_first_selector(query),
@@ -1658,7 +1666,9 @@ impl FleetDriver {
             });
         }
         let (x, y) = node.tap_point();
-        self.tap(x, y).await
+        let receipt = ResolvedTapTarget::from_ax_node(node, target, None);
+        self.tap(x, y).await?;
+        Ok(receipt)
     }
 }
 

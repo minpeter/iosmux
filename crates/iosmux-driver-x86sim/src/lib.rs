@@ -16,10 +16,10 @@ use iosmux_core::{
     BiometricKind, DeviceConfig, DeviceKind, DeviceOrientation, DriverCapabilities,
     DynamicTypeSize, FpsProfileReport, FrameMeta, HardwareAction, HealthReport, HealthStatus,
     InstalledApp, IosDriver, IosmuxError, KeyAction, LaunchOptions, LocationSpec, NetworkAction,
-    PoolLease, PrivacyAction, RecordAction, RecoverResult, Result, RgbFrame, SavedStateInfo,
-    ScrollDir, SensorAction, SettleResult, StatusBarSpec, TapTarget, X86SimFidelity,
-    X86SimParkMode, X86SimVersion, audit_ax_snapshot, detect_x86sim_version_with_env,
-    should_disable_shared_jitcache_autosave,
+    PoolLease, PrivacyAction, RecordAction, RecoverResult, ResolvedTapTarget, Result, RgbFrame,
+    SavedStateInfo, ScrollDir, SensorAction, SettleResult, StatusBarSpec, TapTarget,
+    X86SimFidelity, X86SimParkMode, X86SimVersion, audit_ax_snapshot,
+    detect_x86sim_version_with_env, should_disable_shared_jitcache_autosave,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -1608,8 +1608,15 @@ impl IosDriver for X86SimDriver {
     }
 
     async fn tap_target(&self, target: &TapTarget) -> Result<()> {
+        self.tap_target_resolved(target).await.map(|_| ())
+    }
+
+    async fn tap_target_resolved(&self, target: &TapTarget) -> Result<Option<ResolvedTapTarget>> {
         match target {
-            TapTarget::Point { x, y } => self.tap(*x, *y).await,
+            TapTarget::Point { x, y } => {
+                self.tap(*x, *y).await?;
+                Ok(Some(ResolvedTapTarget::from_point(*x, *y)))
+            }
             TapTarget::Ref { ref_id } => {
                 let normalized = if !ref_id.starts_with('@')
                     && ref_id.starts_with('e')
@@ -1624,14 +1631,14 @@ impl IosDriver for X86SimDriver {
                     .run_phone_cli(&["tap", &normalized, "--after", "none"])
                     .await
                 {
-                    Ok(_) => Ok(()),
+                    Ok(_) => Ok(None),
                     Err(IosmuxError::CommandFailed { stderr, .. })
                         if stderr.contains("unknown")
                             || stderr.contains("unrecognized")
                             || stderr.contains("usage:") =>
                     {
                         self.run_phone_cli(&["tap", &normalized]).await?;
-                        Ok(())
+                        Ok(None)
                     }
                     Err(e) => Err(e),
                 }
@@ -1662,17 +1669,19 @@ impl IosDriver for X86SimDriver {
                         });
                     }
                     let (x, y) = node.tap_point();
-                    return self.tap(x, y).await;
+                    let receipt = ResolvedTapTarget::from_ax_node(node, target, None);
+                    self.tap(x, y).await?;
+                    return Ok(Some(receipt));
                 }
                 match self.run_phone_cli(&["tap", query, "--after", "none"]).await {
-                    Ok(_) => Ok(()),
+                    Ok(_) => Ok(None),
                     Err(IosmuxError::CommandFailed { stderr, .. })
                         if stderr.contains("unknown")
                             || stderr.contains("unrecognized")
                             || stderr.contains("usage:") =>
                     {
                         self.run_phone_cli(&["tap", query]).await?;
-                        Ok(())
+                        Ok(None)
                     }
                     Err(e) => Err(e),
                 }

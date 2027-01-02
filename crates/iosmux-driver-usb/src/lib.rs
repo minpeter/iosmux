@@ -11,8 +11,8 @@ use iosmux_core::{
     AppArtifact, Appearance, AxSnapshot, AxSource, DeviceConfig, DeviceKind, DeviceOrientation,
     DriverCapabilities, EdgeSwipeKind, FrameMeta, HardwareAction, HealthReport, HealthStatus,
     InstalledApp, IosDriver, IosmuxError, KeyAction, LocationSpec, NetworkAction, RecordAction,
-    RecoverResult, Result, RgbFrame, ScrollDir, SettleResult, TapTarget, scrub_secret,
-    scrub_secret_in_error,
+    RecoverResult, ResolvedTapTarget, Result, RgbFrame, ScrollDir, SettleResult, TapTarget,
+    scrub_secret, scrub_secret_in_error,
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -664,7 +664,11 @@ impl UsbDriver {
         }))
     }
 
-    async fn tap_via_ax_snapshot(&self, snap: AxSnapshot, target: &TapTarget) -> Result<()> {
+    async fn tap_via_ax_snapshot(
+        &self,
+        snap: AxSnapshot,
+        target: &TapTarget,
+    ) -> Result<ResolvedTapTarget> {
         let node = snap
             .resolve_target(target)
             .ok_or_else(|| IosmuxError::CommandFailed {
@@ -682,7 +686,9 @@ impl UsbDriver {
             });
         }
         let (x, y) = node.tap_point();
-        self.tap(x, y).await
+        let receipt = ResolvedTapTarget::from_ax_node(node, target, None);
+        self.tap(x, y).await?;
+        Ok(receipt)
     }
 }
 
@@ -1403,23 +1409,30 @@ impl IosDriver for UsbDriver {
     }
 
     async fn tap_target(&self, target: &TapTarget) -> Result<()> {
+        self.tap_target_resolved(target).await.map(|_| ())
+    }
+
+    async fn tap_target_resolved(&self, target: &TapTarget) -> Result<Option<ResolvedTapTarget>> {
         match target {
-            TapTarget::Point { x, y } => self.tap(*x, *y).await,
+            TapTarget::Point { x, y } => {
+                self.tap(*x, *y).await?;
+                Ok(Some(ResolvedTapTarget::from_point(*x, *y)))
+            }
             TapTarget::Ref { .. } | TapTarget::Text { .. } => {
                 // Fast-path: call daemon `read` directly without a redundant preceding `ping`
                 // RTT. `snapshot_ax_via_daemon()` returns `None` only when the daemon socket is
                 // absent/unreachable (or a custom binary is configured), preserving CLI
                 // `tap --ref/--text` precedence when no daemon is running.
                 if let Some(snap_res) = self.snapshot_ax_via_daemon().await {
-                    return self.tap_via_ax_snapshot(snap_res?, target).await;
+                    return self.tap_via_ax_snapshot(snap_res?, target).await.map(Some);
                 }
                 let subcmd = build_tap_target_subcmd(target);
                 let args = self.build_cli_args_owned(true, None, &subcmd);
                 if self.run_cli_raw(&args).await.is_ok() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let snap = self.snapshot_ax().await?;
-                self.tap_via_ax_snapshot(snap, target).await
+                self.tap_via_ax_snapshot(snap, target).await.map(Some)
             }
         }
     }

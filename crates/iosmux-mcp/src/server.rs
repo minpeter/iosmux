@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use iosmux_core::lease::{DEFAULT_AUTO_LEASE_TTL_SECS, LeaseHeartbeatGuard};
 use iosmux_core::{
@@ -14,10 +15,10 @@ use iosmux_core::{
     DynamicTypeSize, EdgeSwipeKind, FpsProfileReport, FrameMeta, HardwareAction, HealthReport,
     HostPhaseManager, ImageCoordinateMap, InstalledApp, IosDriver, IosmuxConfig, IosmuxError,
     KeyAction, LaunchOptions, LeaseManager, LocationSpec, NetworkAction, PrivacyAction,
-    RecordAction, RecoverResult, RgbFrame, ScreenClipRect, ScrollDir, SensorAction, SettleResult,
-    StatusBarSpec, TapTarget, TaskRouter, TrajectoryCollector, TrajectoryRecordInput,
-    TrajectoryStatus, base64, crop_rgb_by_points, downscale_rgb, render_som_overlay_clipped,
-    sha256_hex,
+    RecordAction, RecoverResult, ResolvedTapTarget, RgbFrame, ScreenClipRect, ScrollDir,
+    SensorAction, SettleResult, StatusBarSpec, TapTarget, TaskRouter, TrajectoryCollector,
+    TrajectoryRecordInput, TrajectoryStatus, base64, crop_rgb_by_points, downscale_rgb,
+    render_som_overlay_clipped, sha256_hex,
 };
 use iosmux_driver_sim::EphemeralSimPool;
 use serde_json::{Value, json};
@@ -178,12 +179,14 @@ fn parse_request_meta_context(params: &Value) -> Result<RequestMetaContext, Stri
 pub(crate) struct ToolTrajectoryData {
     pub(crate) ax_snapshot: Option<AxSnapshot>,
     pub(crate) captured_images: Vec<(Vec<u8>, String)>,
+    pub(crate) clean_images: Vec<(Vec<u8>, String)>,
     pub(crate) deduplicated_screenshot_sha256: Option<String>,
     pub(crate) rev_before: Option<String>,
     pub(crate) rev_after: Option<String>,
     pub(crate) screen_changed: Option<bool>,
     pub(crate) pre_observation_id: Option<String>,
     pub(crate) observation_id: Option<String>,
+    pub(crate) resolved_target: Option<ResolvedTapTarget>,
 }
 
 /// Structured MCP tool return payload supporting text + inline multimodal image blocks.
@@ -328,6 +331,20 @@ impl ToolOutput {
 
     pub(crate) fn with_trajectory_image(mut self, bytes: Vec<u8>, mime: impl Into<String>) -> Self {
         self.trajectory.captured_images.push((bytes, mime.into()));
+        self
+    }
+
+    pub(crate) fn with_trajectory_clean_image(
+        mut self,
+        bytes: Vec<u8>,
+        mime: impl Into<String>,
+    ) -> Self {
+        self.trajectory.clean_images.push((bytes, mime.into()));
+        self
+    }
+
+    pub(crate) fn with_trajectory_resolved_target(mut self, resolved: ResolvedTapTarget) -> Self {
+        self.trajectory.resolved_target = Some(resolved);
         self
     }
 
@@ -1827,6 +1844,28 @@ impl McpServer {
         })
     }
 
+    pub(crate) async fn resolve_cached_tap_target(
+        &self,
+        session_id: &str,
+        device_id: &str,
+        target: &TapTarget,
+    ) -> Option<ResolvedTapTarget> {
+        match target {
+            TapTarget::Point { x, y } => Some(ResolvedTapTarget::from_point(*x, *y)),
+            TapTarget::Ref { .. } | TapTarget::Text { .. } => {
+                let session_arc = self.sessions.get_bound_session(session_id)?;
+                let guard = session_arc.lock().await;
+                let snap = guard.last_snapshots.get(device_id)?;
+                let node = snap.resolve_target(target)?;
+                Some(ResolvedTapTarget::from_ax_node(
+                    node,
+                    target,
+                    Some("session_ax_cache"),
+                ))
+            }
+        }
+    }
+
     pub(crate) async fn is_tap_target_secure(
         &self,
         session_id: &str,
@@ -2045,6 +2084,7 @@ impl McpServer {
                     response: response_summary,
                     inline_image,
                     extra_images: sidecar.captured_images.clone(),
+                    clean_images: sidecar.clean_images.clone(),
                     deduplicated_screenshot_sha256: sidecar.deduplicated_screenshot_sha256.clone(),
                     ax_snapshot_json,
                     observation_id,
@@ -2053,6 +2093,7 @@ impl McpServer {
                     rev_after,
                     screen_changed,
                     foreground_app,
+                    resolved_target: sidecar.resolved_target.clone(),
                     runtime_secrets,
                 });
             }
@@ -2077,6 +2118,7 @@ impl McpServer {
                     response: None,
                     inline_image: None,
                     extra_images: Vec::new(),
+                    clean_images: Vec::new(),
                     deduplicated_screenshot_sha256: None,
                     ax_snapshot_json: None,
                     observation_id: None,
@@ -2085,6 +2127,7 @@ impl McpServer {
                     rev_after: None,
                     screen_changed: None,
                     foreground_app: None,
+                    resolved_target: None,
                     runtime_secrets,
                 });
             }
@@ -4137,6 +4180,16 @@ pub(crate) fn temp_screenshot_path(device_id: &str) -> PathBuf {
     ))
 }
 
+/// Encoded inline MCP image together with an optional lossless unannotated clean-pixel
+/// companion (`Some((png_bytes, "image/png"))`) whenever Set-of-Mark annotations were rendered.
+pub(crate) struct CapturedMcpImage {
+    pub(crate) b64: String,
+    pub(crate) mime: &'static str,
+    pub(crate) cmap: ImageCoordinateMap,
+    pub(crate) digest: String,
+    pub(crate) clean_image: Option<(Vec<u8>, &'static str)>,
+}
+
 /// Capture an inline JPEG directly from hardware JPEG passthrough (zero pixel decode/re-encode)
 /// or zero-copy RGB SHM when available (zero disk I/O, zero PNG encode/decode), falling back to
 /// temp PNG only for drivers without in-memory capture.
@@ -4149,22 +4202,28 @@ pub(crate) async fn capture_inline_image_for_mcp(
     let point_size = annotate
         .map(|(s, _)| (s.point_width, s.point_height))
         .unwrap_or((402.0, 874.0));
-    let (b64, mime, cmap, _) =
-        capture_inline_image_for_mcp_with_clip(drv, device_id, max_dim, annotate, None, point_size)
-            .await?;
-    Ok((b64, mime, cmap.image_width, cmap.image_height))
+    let cap = capture_inline_image_for_mcp_with_clip_full(
+        drv, device_id, max_dim, annotate, None, point_size,
+    )
+    .await?;
+    Ok((
+        cap.b64,
+        cap.mime,
+        cap.cmap.image_width,
+        cap.cmap.image_height,
+    ))
 }
 
 /// Capture an inline JPEG with optional screen-point `clip` crop, returning exact pixel-to-point
-/// [`ImageCoordinateMap`] metadata and a SHA-256 hex digest of the encoded image bytes for dedup.
-pub(crate) async fn capture_inline_image_for_mcp_with_clip(
+/// [`ImageCoordinateMap`] metadata, SHA-256 hex digest, and clean-pixel companion when annotated.
+pub(crate) async fn capture_inline_image_for_mcp_with_clip_full(
     drv: &Arc<dyn IosDriver>,
     device_id: &str,
     max_dim: u32,
     annotate: Option<(&AxSnapshot, bool)>,
     clip: Option<ScreenClipRect>,
     point_size: (f32, f32),
-) -> Result<(String, &'static str, ImageCoordinateMap, String), String> {
+) -> Result<CapturedMcpImage, String> {
     if clip.is_none() && annotate.is_none() && max_dim > 0 {
         match drv.screenshot_jpeg(max_dim, 80).await {
             Ok(Some(jpeg)) => {
@@ -4174,7 +4233,13 @@ pub(crate) async fn capture_inline_image_for_mcp_with_clip(
                         .unwrap_or((0, 0));
                 let digest = sha256_hex(&jpeg);
                 let cmap = ImageCoordinateMap::compute(w, h, point_size.0, point_size.1, None);
-                return Ok((base64::encode(&jpeg), "image/jpeg", cmap, digest));
+                return Ok(CapturedMcpImage {
+                    b64: base64::encode(&jpeg),
+                    mime: "image/jpeg",
+                    cmap,
+                    digest,
+                    clean_image: None,
+                });
             }
             Ok(None) => {}
             Err(e @ (IosmuxError::PhaseViolation { .. } | IosmuxError::Timeout { .. })) => {
@@ -4185,8 +4250,10 @@ pub(crate) async fn capture_inline_image_for_mcp_with_clip(
     }
     match drv.screenshot_rgb().await {
         Ok(Some(frame)) => {
-            return encode_rgb_for_mcp_with_clip_async(frame, max_dim, annotate, clip, point_size)
-                .await;
+            return encode_rgb_for_mcp_with_clip_full_async(
+                frame, max_dim, annotate, clip, point_size,
+            )
+            .await;
         }
         Ok(None) => {}
         Err(e @ (IosmuxError::PhaseViolation { .. } | IosmuxError::Timeout { .. })) => {
@@ -4196,23 +4263,24 @@ pub(crate) async fn capture_inline_image_for_mcp_with_clip(
     }
     let tmp_path = temp_screenshot_path(device_id);
     let meta = drv.screenshot(&tmp_path).await.map_err(|e| e.to_string())?;
-    let res =
-        encode_path_image_for_mcp_with_clip_async(meta.path, max_dim, annotate, clip, point_size)
-            .await;
+    let res = encode_path_image_for_mcp_with_clip_full_async(
+        meta.path, max_dim, annotate, clip, point_size,
+    )
+    .await;
     let _ = tokio::fs::remove_file(&tmp_path).await;
     res
 }
 
-pub(crate) async fn encode_rgb_for_mcp_with_clip_async(
+pub(crate) async fn encode_rgb_for_mcp_with_clip_full_async(
     frame: RgbFrame,
     max_dim: u32,
     annotate: Option<(&AxSnapshot, bool)>,
     clip: Option<ScreenClipRect>,
     point_size: (f32, f32),
-) -> Result<(String, &'static str, ImageCoordinateMap, String), String> {
+) -> Result<CapturedMcpImage, String> {
     let owned_annotate = annotate.map(|(snap, interactive_only)| (snap.clone(), interactive_only));
     tokio::task::spawn_blocking(move || {
-        encode_rgb_for_mcp_with_clip(
+        encode_rgb_for_mcp_with_clip_full(
             frame.width,
             frame.height,
             &frame.rgb,
@@ -4228,16 +4296,16 @@ pub(crate) async fn encode_rgb_for_mcp_with_clip_async(
     .map_err(|e| format!("image encode task join error: {e}"))?
 }
 
-pub(crate) async fn encode_path_image_for_mcp_with_clip_async(
+pub(crate) async fn encode_path_image_for_mcp_with_clip_full_async(
     path: PathBuf,
     max_dim: u32,
     annotate: Option<(&AxSnapshot, bool)>,
     clip: Option<ScreenClipRect>,
     point_size: (f32, f32),
-) -> Result<(String, &'static str, ImageCoordinateMap, String), String> {
+) -> Result<CapturedMcpImage, String> {
     let owned_annotate = annotate.map(|(snap, interactive_only)| (snap.clone(), interactive_only));
     tokio::task::spawn_blocking(move || {
-        encode_path_image_for_mcp_with_clip(
+        encode_path_image_for_mcp_with_clip_full(
             &path,
             max_dim,
             owned_annotate
@@ -4260,26 +4328,43 @@ pub(crate) async fn encode_rgb_for_mcp_async(
     let point_size = annotate
         .map(|(s, _)| (s.point_width, s.point_height))
         .unwrap_or((402.0, 874.0));
-    let (b64, mime, cmap, _) =
-        encode_rgb_for_mcp_with_clip_async(frame, max_dim, annotate, None, point_size).await?;
-    Ok((b64, mime, cmap.image_width, cmap.image_height))
+    let cap =
+        encode_rgb_for_mcp_with_clip_full_async(frame, max_dim, annotate, None, point_size).await?;
+    Ok((
+        cap.b64,
+        cap.mime,
+        cap.cmap.image_width,
+        cap.cmap.image_height,
+    ))
 }
 
+#[cfg(test)]
 pub(crate) async fn encode_path_image_for_mcp_async(
     path: PathBuf,
     max_dim: u32,
     annotate: Option<(&AxSnapshot, bool)>,
 ) -> Result<(String, &'static str, u32, u32), String> {
+    let cap = encode_path_image_for_mcp_full_async(path, max_dim, annotate).await?;
+    Ok((
+        cap.b64,
+        cap.mime,
+        cap.cmap.image_width,
+        cap.cmap.image_height,
+    ))
+}
+
+pub(crate) async fn encode_path_image_for_mcp_full_async(
+    path: PathBuf,
+    max_dim: u32,
+    annotate: Option<(&AxSnapshot, bool)>,
+) -> Result<CapturedMcpImage, String> {
     let point_size = annotate
         .map(|(s, _)| (s.point_width, s.point_height))
         .unwrap_or((402.0, 874.0));
-    let (b64, mime, cmap, _) =
-        encode_path_image_for_mcp_with_clip_async(path, max_dim, annotate, None, point_size)
-            .await?;
-    Ok((b64, mime, cmap.image_width, cmap.image_height))
+    encode_path_image_for_mcp_with_clip_full_async(path, max_dim, annotate, None, point_size).await
 }
 
-pub(crate) fn encode_rgb_for_mcp_with_clip(
+pub(crate) fn encode_rgb_for_mcp_with_clip_full(
     width: u32,
     height: u32,
     rgb: &[u8],
@@ -4287,7 +4372,7 @@ pub(crate) fn encode_rgb_for_mcp_with_clip(
     annotate: Option<(&AxSnapshot, bool)>,
     clip: Option<ScreenClipRect>,
     point_size: (f32, f32),
-) -> Result<(String, &'static str, ImageCoordinateMap, String), String> {
+) -> Result<CapturedMcpImage, String> {
     let (src_w, src_h, src_owned, actual_clip) = if let Some(c) = clip {
         let (cw, ch, cropped, clamped) =
             crop_rgb_by_points(width, height, rgb, point_size.0, point_size.1, c)
@@ -4302,6 +4387,18 @@ pub(crate) fn encode_rgb_for_mcp_with_clip(
     } else {
         (src_w, src_h, src_slice.to_vec())
     };
+    // Whenever Set-of-Mark annotations will be drawn onto `scaled`, archive a lossless
+    // unannotated clean-pixel companion BEFORE mutating the pixel buffer.
+    let clean_image = if annotate.is_some() {
+        let mut clean_buf = Cursor::new(Vec::with_capacity((dw as usize * dh as usize) / 2));
+        let png_encoder = PngEncoder::new(&mut clean_buf);
+        png_encoder
+            .write_image(&scaled, dw, dh, ExtendedColorType::Rgb8)
+            .map_err(|e| format!("failed to encode clean companion PNG: {e}"))?;
+        Some((clean_buf.into_inner(), "image/png"))
+    } else {
+        None
+    };
     if let Some((snap, interactive_only)) = annotate {
         render_som_overlay_clipped(dw, dh, &mut scaled, snap, interactive_only, actual_clip);
     }
@@ -4313,21 +4410,27 @@ pub(crate) fn encode_rgb_for_mcp_with_clip(
     let jpeg_bytes = buf.into_inner();
     let digest = sha256_hex(&jpeg_bytes);
     let cmap = ImageCoordinateMap::compute(dw, dh, point_size.0, point_size.1, actual_clip);
-    Ok((base64::encode(&jpeg_bytes), "image/jpeg", cmap, digest))
+    Ok(CapturedMcpImage {
+        b64: base64::encode(&jpeg_bytes),
+        mime: "image/jpeg",
+        cmap,
+        digest,
+        clean_image,
+    })
 }
 
-pub(crate) fn encode_path_image_for_mcp_with_clip(
+pub(crate) fn encode_path_image_for_mcp_with_clip_full(
     path: &Path,
     max_dim: u32,
     annotate: Option<(&AxSnapshot, bool)>,
     clip: Option<ScreenClipRect>,
     point_size: (f32, f32),
-) -> Result<(String, &'static str, ImageCoordinateMap, String), String> {
+) -> Result<CapturedMcpImage, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("failed to read screenshot: {e}"))?;
     match image::load_from_memory(&bytes) {
         Ok(img) => {
             let rgb_img = img.to_rgb8();
-            encode_rgb_for_mcp_with_clip(
+            encode_rgb_for_mcp_with_clip_full(
                 rgb_img.width(),
                 rgb_img.height(),
                 rgb_img.as_raw(),
@@ -4344,7 +4447,13 @@ pub(crate) fn encode_path_image_for_mcp_with_clip(
         Err(_) => {
             let digest = sha256_hex(&bytes);
             let cmap = ImageCoordinateMap::compute(0, 0, point_size.0, point_size.1, None);
-            Ok((base64::encode(&bytes), "image/png", cmap, digest))
+            Ok(CapturedMcpImage {
+                b64: base64::encode(&bytes),
+                mime: "image/png",
+                cmap,
+                digest,
+                clean_image: None,
+            })
         }
     }
 }

@@ -5008,6 +5008,7 @@ mod tests {
                             label: format!("Action Button {seq}-{i} with descriptive text"),
                             value: None,
                             clickable: true,
+                            hittable: None,
                             frame: RectF32 {
                                 x: 10.0,
                                 y: (i as f32) * 32.0,

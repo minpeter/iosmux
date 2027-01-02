@@ -26,7 +26,8 @@ use crate::types::{
     DeviceCondition, DeviceKind, DeviceOrientation, DriverCapabilities, DynamicTypeSize,
     EdgeSwipeKind, FpsProfileReport, FrameMeta, HardwareAction, HealthReport, InstalledApp,
     KeyAction, LaunchOptions, LocationSpec, NetworkAction, PrivacyAction, RecordAction,
-    RecoverResult, RgbFrame, ScrollDir, SensorAction, SettleResult, StatusBarSpec, TapTarget,
+    RecoverResult, ResolvedTapTarget, RgbFrame, ScrollDir, SensorAction, SettleResult,
+    StatusBarSpec, TapTarget,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,6 +391,11 @@ impl IosDriver for ResilientDriver {
 
     async fn tap_target(&self, target: &TapTarget) -> Result<()> {
         self.exec_write("tap_target", || self.inner.tap_target(target))
+            .await
+    }
+
+    async fn tap_target_resolved(&self, target: &TapTarget) -> Result<Option<ResolvedTapTarget>> {
+        self.exec_write("tap_target", || self.inner.tap_target_resolved(target))
             .await
     }
 

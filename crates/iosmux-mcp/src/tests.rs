@@ -2570,6 +2570,7 @@ async fn set_value_and_fill_form_redact_secure_fields_in_responses_trajectories_
                         label: "Email".into(),
                         value: None,
                         clickable: true,
+                        hittable: None,
                         frame: iosmux_core::RectF32 {
                             x: 10.0,
                             y: 100.0,
@@ -2589,6 +2590,7 @@ async fn set_value_and_fill_form_redact_secure_fields_in_responses_trajectories_
                         label: "Passphrase".into(),
                         value: None,
                         clickable: true,
+                        hittable: None,
                         frame: iosmux_core::RectF32 {
                             x: 10.0,
                             y: 160.0,

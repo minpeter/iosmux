@@ -10,7 +10,8 @@ use crate::types::{
     DeviceCondition, DeviceKind, DeviceOrientation, DriverCapabilities, DynamicTypeSize,
     EdgeSwipeKind, FpsProfileReport, FrameMeta, HardwareAction, HealthReport, InstalledApp,
     KeyAction, LaunchOptions, LocationSpec, NetworkAction, PrivacyAction, RecordAction,
-    RecoverResult, RgbFrame, ScrollDir, SensorAction, SettleResult, StatusBarSpec, TapTarget,
+    RecoverResult, ResolvedTapTarget, RgbFrame, ScrollDir, SensorAction, SettleResult,
+    StatusBarSpec, TapTarget,
 };
 
 /// Unified asynchronous interface implemented by every iOS execution backend
@@ -97,6 +98,20 @@ pub trait IosDriver: Send + Sync {
                 let (x, y) = node.tap_point();
                 self.tap(x, y).await
             }
+        }
+    }
+
+    /// Semantic tap returning a concrete [`ResolvedTapTarget`] receipt with the resolved
+    /// screen coordinates, matched AX node bounds, and source provenance.
+    ///
+    /// Drivers that resolve targets internally should override this method (and delegate
+    /// `tap_target` to it). The default implementation calls `tap_target` for compatibility
+    /// with drivers/mocks that only override `tap_target`.
+    async fn tap_target_resolved(&self, target: &TapTarget) -> Result<Option<ResolvedTapTarget>> {
+        self.tap_target(target).await?;
+        match target {
+            TapTarget::Point { x, y } => Ok(Some(ResolvedTapTarget::from_point(*x, *y))),
+            TapTarget::Ref { .. } | TapTarget::Text { .. } => Ok(None),
         }
     }
 

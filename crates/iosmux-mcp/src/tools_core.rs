@@ -13,10 +13,10 @@ use serde_json::{Value, json};
 
 use crate::server::{
     HeartbeatPulsingDriver, McpProfile, McpServer, ToolMutationKind, ToolOutput,
-    capture_inline_image_for_mcp, capture_inline_image_for_mcp_with_clip, classify_tool_mutation,
-    detect_image_mime, encode_path_image_for_mcp_async, fence_untrusted_text,
-    matching_enabled_device_ids, parse_location_spec, parse_scroll_dir, parse_tap_target_from_obj,
-    string_array, temp_screenshot_path,
+    capture_inline_image_for_mcp_with_clip_full, classify_tool_mutation, detect_image_mime,
+    encode_path_image_for_mcp_full_async, fence_untrusted_text, matching_enabled_device_ids,
+    parse_location_spec, parse_scroll_dir, parse_tap_target_from_obj, string_array,
+    temp_screenshot_path,
 };
 use crate::session::sanitize_session_id;
 
@@ -795,7 +795,7 @@ impl McpServer {
 
             if include_image {
                 let som = annotate.then_some((&snap, interactive_only));
-                let (b64, mime, cmap, digest) = capture_inline_image_for_mcp_with_clip(
+                let captured = capture_inline_image_for_mcp_with_clip_full(
                     &drv,
                     &device_id,
                     max_dim,
@@ -806,16 +806,16 @@ impl McpServer {
                 .await?;
                 let params_sig = format!(
                     "md={max_dim};an={annotate};io={interactive_only};cl={:?}",
-                    cmap.clip
+                    captured.cmap.clip
                 );
-                let out = if let Some(cached_id) = self
+                let mut out = if let Some(cached_id) = self
                     .sessions
                     .check_screenshot_dedup(
                         session_id,
                         &device_id,
-                        &digest,
-                        cmap.image_width,
-                        cmap.image_height,
+                        &captured.digest,
+                        captured.cmap.image_width,
+                        captured.cmap.image_height,
                         &params_sig,
                         dedup_image,
                         force_full,
@@ -824,25 +824,28 @@ impl McpServer {
                 {
                     trusted_notes.push(format!(
                         "[unchanged_screenshot: {cached_id} ({}x{}px; pass force_full=true or dedup_image=false to re-send image)]",
-                        cmap.image_width, cmap.image_height
+                        captured.cmap.image_width, captured.cmap.image_height
                     ));
                     let mut out = ToolOutput::text(text);
                     if !trusted_notes.is_empty() {
                         out = out.with_extra_text(trusted_notes.join("\n"));
                     }
                     if self.sessions.is_trajectory_enabled(session_id).await {
-                        if let Ok(bytes) = base64::decode(&b64) {
-                            out = out.with_trajectory_image(bytes, mime);
+                        if let Ok(bytes) = base64::decode(&captured.b64) {
+                            out = out.with_trajectory_image(bytes, captured.mime);
                         } else {
-                            out = out.with_trajectory_dedup_sha256(digest);
+                            out = out.with_trajectory_dedup_sha256(captured.digest);
                         }
                     }
                     out
                 } else {
-                    trusted_notes.insert(0, cmap.format_header());
-                    ToolOutput::text_and_image(text, b64, mime)
+                    trusted_notes.insert(0, captured.cmap.format_header());
+                    ToolOutput::text_and_image(text, captured.b64, captured.mime)
                         .with_extra_text(trusted_notes.join("\n"))
                 };
+                if let Some((clean_bytes, clean_mime)) = captured.clean_image {
+                    out = out.with_trajectory_clean_image(clean_bytes, clean_mime);
+                }
                 let obs_id = self
                     .sessions
                     .commit_observe_snapshot(session_id, &device_id, &snap, true)
@@ -902,14 +905,32 @@ impl McpServer {
                 TapTarget::Point { x, y }
             };
 
-            drv.tap_target(&target).await.map_err(|e| e.to_string())?;
+            let cached_fallback = self
+                .resolve_cached_tap_target(session_id, &device_id, &target)
+                .await;
+            let driver_receipt = drv
+                .tap_target_resolved(&target)
+                .await
+                .map_err(|e| e.to_string())?;
+            let resolved_target = driver_receipt.or(cached_fallback);
 
             let settle = args.get("settle").and_then(Value::as_bool).unwrap_or(false);
             let return_diff = args
                 .get("return_diff")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            Ok(self
+            let mut base_payload = json!({
+                "ok": true,
+                "device_id": device_id,
+                "target": target,
+            });
+            if let Some(ref receipt) = resolved_target
+                && let Ok(val) = serde_json::to_value(receipt)
+                && let Some(obj) = base_payload.as_object_mut()
+            {
+                obj.insert("resolved_target".into(), val);
+            }
+            let mut out = self
                 .post_action_settle_and_diff(
                     session_id,
                     &device_id,
@@ -917,13 +938,13 @@ impl McpServer {
                     settle,
                     return_diff,
                     None,
-                    json!({
-                        "ok": true,
-                        "device_id": device_id,
-                        "target": target,
-                    }),
+                    base_payload,
                 )
-                .await)
+                .await;
+            if let Some(receipt) = resolved_target {
+                out = out.with_trajectory_resolved_target(receipt);
+            }
+            Ok(out)
         })
         .await
     }
@@ -1649,9 +1670,22 @@ impl McpServer {
                                 "step #{idx} `tap` requires `ref_id`, `text`, or `x`+`y`"
                             ));
                         };
-                        drv.tap_target(&target)
+                        let cached_fallback = self
+                            .resolve_cached_tap_target(session_id, &device_id, &target)
+                            .await;
+                        drv.tap_target_resolved(&target)
                             .await
-                            .map(|()| json!({ "target": target }))
+                            .map(|driver_receipt| {
+                                let resolved = driver_receipt.or(cached_fallback);
+                                let mut detail = json!({ "target": target });
+                                if let Some(receipt) = resolved
+                                    && let Ok(val) = serde_json::to_value(receipt)
+                                    && let Some(obj) = detail.as_object_mut()
+                                {
+                                    obj.insert("resolved_target".into(), val);
+                                }
+                                detail
+                            })
                             .map_err(|e| e.to_string())
                     }
                     "type" => {
@@ -1960,9 +1994,21 @@ impl McpServer {
                 let summary_text = serde_json::to_string(&summary).unwrap_or_default();
                 let out = if include_image {
                     let som = annotate.then_some((&snap, false));
-                    let (b64, mime, _, _) =
-                        capture_inline_image_for_mcp(&drv, &device_id, max_dim, som).await?;
-                    ToolOutput::text_and_image(summary_text, b64, mime)
+                    let captured = capture_inline_image_for_mcp_with_clip_full(
+                        &drv,
+                        &device_id,
+                        max_dim,
+                        som,
+                        None,
+                        (snap.point_width, snap.point_height),
+                    )
+                    .await?;
+                    let mut out =
+                        ToolOutput::text_and_image(summary_text, captured.b64, captured.mime);
+                    if let Some((clean_bytes, clean_mime)) = captured.clean_image {
+                        out = out.with_trajectory_clean_image(clean_bytes, clean_mime);
+                    }
+                    out
                 } else {
                     ToolOutput::text(summary_text)
                 };
@@ -2855,17 +2901,28 @@ impl McpServer {
                             None
                         };
                         let som = snap_opt.as_ref().map(|s| (s, false));
-                        let (b64, mime, w, h) =
-                            capture_inline_image_for_mcp(&drv, &device_id, max_dim, som).await?;
+                        let point_size = snap_opt
+                            .as_ref()
+                            .map(|s| (s.point_width, s.point_height))
+                            .unwrap_or((402.0, 874.0));
+                        let captured = capture_inline_image_for_mcp_with_clip_full(
+                            &drv, &device_id, max_dim, som, None, point_size,
+                        )
+                        .await?;
                         let meta_json = serde_json::to_string(&json!({
                             "device_id": device_id,
-                            "width": w,
-                            "height": h,
+                            "width": captured.cmap.image_width,
+                            "height": captured.cmap.image_height,
                             "annotated": annotate && snap_opt.is_some(),
                             "zero_copy_mem": true,
                         }))
                         .unwrap_or_default();
-                        return Ok(ToolOutput::text_and_image(meta_json, b64, mime));
+                        let mut out =
+                            ToolOutput::text_and_image(meta_json, captured.b64, captured.mime);
+                        if let Some((clean_bytes, clean_mime)) = captured.clean_image {
+                            out = out.with_trajectory_clean_image(clean_bytes, clean_mime);
+                        }
+                        return Ok(out);
                     }
 
                     let out_path = explicit
@@ -2881,13 +2938,18 @@ impl McpServer {
                             None
                         };
                         let som = snap_opt.as_ref().map(|s| (s, false));
-                        let (b64, mime, _, _) =
-                            encode_path_image_for_mcp_async(meta.path.clone(), max_dim, som)
+                        let captured =
+                            encode_path_image_for_mcp_full_async(meta.path.clone(), max_dim, som)
                                 .await?;
                         if explicit.is_none() {
                             let _ = tokio::fs::remove_file(&out_path).await;
                         }
-                        Ok(ToolOutput::text_and_image(meta_json, b64, mime))
+                        let mut out =
+                            ToolOutput::text_and_image(meta_json, captured.b64, captured.mime);
+                        if let Some((clean_bytes, clean_mime)) = captured.clean_image {
+                            out = out.with_trajectory_clean_image(clean_bytes, clean_mime);
+                        }
+                        Ok(out)
                     } else {
                         let mut out = ToolOutput::text(meta_json);
                         if meta.path.exists()

@@ -414,9 +414,13 @@ fn collect_sim_ax_nodes(
                         .is_some_and(|v| v.eq_ignore_ascii_case("disabled"))
                 })
             });
-        let clickable = if let Some(explicit) = item
+        let hittable = item.get("hittable").and_then(Value::as_bool);
+        let clickable = if hittable == Some(false) {
+            // Explicit `hittable == false` (occluded/offscreen/non-hittable) must never be
+            // overridden by `clickable == true` or `actionable == true`.
+            false
+        } else if let Some(explicit) = item
             .get("clickable")
-            .or_else(|| item.get("hittable"))
             .or_else(|| item.get("actionable"))
             .and_then(Value::as_bool)
         {
@@ -424,6 +428,8 @@ fn collect_sim_ax_nodes(
         } else if disabled_in_states || item.get("enabled").and_then(Value::as_bool) == Some(false)
         {
             false
+        } else if let Some(hit) = hittable {
+            hit
         } else {
             iosmux_core::types::is_interactive_ax_role(&role)
                 || has_interactive_trait_or_action(item)
@@ -472,6 +478,7 @@ fn collect_sim_ax_nodes(
                 label,
                 value,
                 clickable,
+                hittable,
                 frame,
                 hidden_content_below,
                 occluded,
@@ -978,5 +985,107 @@ mod tests {
             !by_label("Share").occluded,
             "Share AXButton child inside AXToolbar must remain unoccluded"
         );
+    }
+
+    #[test]
+    fn parse_sim_ax_hittable_false_overrides_clickable_true_and_preserves_raw_hittable() {
+        let raw = r#"{
+            "bundleId": "com.example.App",
+            "viewport": { "width": 393, "height": 852 },
+            "nodes": [
+                {
+                    "id": "occluded_btn",
+                    "role": "AXButton",
+                    "label": "Occluded Submit",
+                    "clickable": true,
+                    "hittable": false,
+                    "enabled": true,
+                    "rect": { "x": 16, "y": 200, "width": 360, "height": 44 }
+                },
+                {
+                    "id": "offscreen_actionable",
+                    "role": "AXButton",
+                    "label": "Offscreen CTA",
+                    "actionable": true,
+                    "hittable": false,
+                    "rect": { "x": 16, "y": 1200, "width": 360, "height": 44 }
+                },
+                {
+                    "id": "non_clickable_hittable",
+                    "role": "AXStaticText",
+                    "label": "Visible Title",
+                    "clickable": false,
+                    "hittable": true,
+                    "rect": { "x": 16, "y": 80, "width": 200, "height": 30 }
+                },
+                {
+                    "id": "hittable_clickable_btn",
+                    "role": "AXButton",
+                    "label": "Active Confirm",
+                    "clickable": true,
+                    "hittable": true,
+                    "rect": { "x": 16, "y": 300, "width": 360, "height": 44 }
+                },
+                {
+                    "id": "disabled_hittable_btn",
+                    "role": "AXButton",
+                    "label": "Disabled Button",
+                    "hittable": true,
+                    "enabled": false,
+                    "rect": { "x": 16, "y": 360, "width": 360, "height": 44 }
+                },
+                {
+                    "id": "no_hittable_btn",
+                    "role": "AXButton",
+                    "label": "Standard Button",
+                    "enabled": true,
+                    "rect": { "x": 16, "y": 420, "width": 360, "height": 44 }
+                }
+            ]
+        }"#;
+
+        let snap = parse_sim_ax(raw, AxSource::AgentDevice, 393.0, 852.0).unwrap();
+        let by_id = |id: &str| {
+            snap.nodes
+                .iter()
+                .find(|n| n.id == id)
+                .expect("expected node")
+        };
+
+        let occluded = by_id("occluded_btn");
+        assert!(
+            !occluded.clickable,
+            "explicit hittable=false must override clickable=true"
+        );
+        assert_eq!(occluded.hittable, Some(false));
+
+        let offscreen = by_id("offscreen_actionable");
+        assert!(
+            !offscreen.clickable,
+            "explicit hittable=false must override actionable=true"
+        );
+        assert_eq!(offscreen.hittable, Some(false));
+
+        let static_hit = by_id("non_clickable_hittable");
+        assert!(
+            !static_hit.clickable,
+            "explicit clickable=false must remain false when hittable=true"
+        );
+        assert_eq!(static_hit.hittable, Some(true));
+
+        let active = by_id("hittable_clickable_btn");
+        assert!(active.clickable);
+        assert_eq!(active.hittable, Some(true));
+
+        let disabled = by_id("disabled_hittable_btn");
+        assert!(
+            !disabled.clickable,
+            "disabled button must not be clickable even when hittable=true"
+        );
+        assert_eq!(disabled.hittable, Some(true));
+
+        let std_btn = by_id("no_hittable_btn");
+        assert!(std_btn.clickable);
+        assert_eq!(std_btn.hittable, None);
     }
 }

@@ -250,7 +250,7 @@ pub struct PoolLease {
     pub frozen: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct RectF32 {
     pub x: f32,
     pub y: f32,
@@ -261,6 +261,92 @@ pub struct RectF32 {
 impl RectF32 {
     pub fn center(&self) -> (f32, f32) {
         (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+}
+
+/// Concrete resolution receipt for a `tap_target` invocation, preserving the actual tapped
+/// screen coordinates, matched AX node bounds, and selector/ref/source provenance in trajectory
+/// logs even when post-action settle or `return_diff` follows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedTapTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<RectF32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// How the tap target was resolved (e.g. `"point"`, `"ax_activation_point"`,
+    /// `"ax_frame_center"`, `"ax_press_ref"`, `"session_ax_cache"`).
+    pub source: String,
+}
+
+impl ResolvedTapTarget {
+    pub fn from_point(x: f32, y: f32) -> Self {
+        Self {
+            x: Some(x),
+            y: Some(y),
+            bounds: None,
+            ref_id: None,
+            selector: None,
+            node_id: None,
+            role: None,
+            label: None,
+            source: "point".to_string(),
+        }
+    }
+
+    pub fn from_ax_node(node: &AxNode, target: &TapTarget, source_override: Option<&str>) -> Self {
+        let has_coords =
+            node.activation_point.is_some() || node.frame.w > 0.0 || node.frame.h > 0.0;
+        let (x, y) = if has_coords {
+            let (tx, ty) = node.tap_point();
+            (Some(tx), Some(ty))
+        } else {
+            (None, None)
+        };
+        let bounds = if node.frame.w > 0.0 || node.frame.h > 0.0 {
+            Some(node.frame)
+        } else {
+            None
+        };
+        let ref_id = node.ref_id.clone().or_else(|| match target {
+            TapTarget::Ref { ref_id } => Some(ref_id.clone()),
+            _ => None,
+        });
+        let selector = match target {
+            TapTarget::Text { query } => Some(query.clone()),
+            _ => None,
+        };
+        let source = if let Some(s) = source_override {
+            s.to_string()
+        } else if node.activation_point.is_some() {
+            "ax_activation_point".to_string()
+        } else if bounds.is_some() {
+            "ax_frame_center".to_string()
+        } else {
+            "ax_node".to_string()
+        };
+        Self {
+            x,
+            y,
+            bounds,
+            ref_id,
+            selector,
+            node_id: (!node.id.is_empty()).then(|| node.id.clone()),
+            role: (!node.role.is_empty()).then(|| node.role.clone()),
+            label: (!node.label.is_empty()).then(|| node.label.clone()),
+            source,
+        }
     }
 }
 
@@ -543,6 +629,8 @@ pub struct AxNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     pub clickable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hittable: Option<bool>,
     pub frame: RectF32,
     #[serde(default)]
     pub hidden_content_below: bool,

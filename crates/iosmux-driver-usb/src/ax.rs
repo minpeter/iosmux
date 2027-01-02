@@ -211,14 +211,15 @@ pub fn parse_agent_iphone_ax(
             }
         }
 
-        let clickable = if let Some(explicit) = item
-            .get("clickable")
-            .or_else(|| item.get("hittable"))
-            .and_then(Value::as_bool)
-        {
+        let hittable = item.get("hittable").and_then(Value::as_bool);
+        let clickable = if hittable == Some(false) {
+            false
+        } else if let Some(explicit) = item.get("clickable").and_then(Value::as_bool) {
             explicit
         } else if item.get("enabled").and_then(Value::as_bool) == Some(false) {
             false
+        } else if let Some(hit) = hittable {
+            hit
         } else {
             iosmux_core::types::is_interactive_ax_role(&role) || has_interactive_trait(item)
         };
@@ -259,6 +260,7 @@ pub fn parse_agent_iphone_ax(
             label,
             value,
             clickable,
+            hittable,
             frame,
             hidden_content_below,
             occluded,
@@ -580,5 +582,34 @@ mod tests {
         );
         assert!(!scrubbed.contains("my-super-secret"));
         assert!(scrubbed.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn parse_usb_ax_hittable_false_overrides_clickable_true() {
+        let raw = r#"{
+            "elements": [
+                {
+                    "id": "hidden_cta",
+                    "role": "AXButton",
+                    "label": "Hidden CTA",
+                    "clickable": true,
+                    "hittable": false,
+                    "frame": { "x": 10, "y": 200, "w": 120, "h": 44 }
+                },
+                {
+                    "id": "visible_cta",
+                    "role": "AXButton",
+                    "label": "Visible CTA",
+                    "clickable": true,
+                    "hittable": true,
+                    "frame": { "x": 10, "y": 260, "w": 120, "h": 44 }
+                }
+            ]
+        }"#;
+        let snap = parse_agent_iphone_ax(raw, AxSource::Wda, 393.0, 852.0).unwrap();
+        assert!(!snap.nodes[0].clickable);
+        assert_eq!(snap.nodes[0].hittable, Some(false));
+        assert!(snap.nodes[1].clickable);
+        assert_eq!(snap.nodes[1].hittable, Some(true));
     }
 }

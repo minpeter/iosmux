@@ -14,8 +14,8 @@ use iosmux_core::{
     HardwareAction, HealthReport, HealthStatus, HostConfig, HostPhaseManager, HostTransport,
     InstalledApp, IosDriver, IosmuxError, KeyAction, LaunchOptions, LocationSpec,
     MACOS_DYLD_CACHE_FILES_PROBE_SHELL, MACOS_MEMORY_PROBE_SHELL, POSIX_DISK_PROBE_SHELL,
-    PrivacyAction, RecordAction, RecoverResult, Result, RgbFrame, ScrollDir, SettleResult,
-    SimBackend, SimslimMode, StatusBarSpec, TapTarget, diagnose_disabled_daemon_logs,
+    PrivacyAction, RecordAction, RecoverResult, ResolvedTapTarget, Result, RgbFrame, ScrollDir,
+    SettleResult, SimBackend, SimslimMode, StatusBarSpec, TapTarget, diagnose_disabled_daemon_logs,
     evaluate_disk_gate, evaluate_memory_gate, is_ssh_mux_error_stderr, parse_df_disk_probe,
     parse_macos_memory_probe, reset_ssh_control_master, scrub_secret_in_error, validate_ssh_host,
 };
@@ -2003,8 +2003,15 @@ impl IosDriver for SimDriver {
     }
 
     async fn tap_target(&self, target: &TapTarget) -> Result<()> {
+        self.tap_target_resolved(target).await.map(|_| ())
+    }
+
+    async fn tap_target_resolved(&self, target: &TapTarget) -> Result<Option<ResolvedTapTarget>> {
         match target {
-            TapTarget::Point { x, y } => self.tap(*x, *y).await,
+            TapTarget::Point { x, y } => {
+                self.tap(*x, *y).await?;
+                Ok(Some(ResolvedTapTarget::from_point(*x, *y)))
+            }
             TapTarget::Ref { ref_id } => {
                 let snap = self.snapshot_ax().await?;
                 let node =
@@ -2025,14 +2032,18 @@ impl IosDriver for SimDriver {
                 }
                 if node.activation_point.is_some() || node.frame.w > 0.0 || node.frame.h > 0.0 {
                     let (x, y) = node.tap_point();
-                    self.tap(x, y).await
+                    let receipt = ResolvedTapTarget::from_ax_node(node, target, None);
+                    self.tap(x, y).await?;
+                    Ok(Some(receipt))
                 } else if matches!(
                     self.resolve_backend().await,
                     SimBackend::Axe | SimBackend::SimUse | SimBackend::Baguette
                 ) {
                     if !node.label.is_empty() && !is_synthesized_ref(&node.label) {
+                        let receipt =
+                            ResolvedTapTarget::from_ax_node(node, target, Some("ax_press_label"));
                         self.run_ui_op(UiOp::PressRef(&node.label), None).await?;
-                        Ok(())
+                        Ok(Some(receipt))
                     } else {
                         Err(IosmuxError::CommandFailed {
                             cmd: format!("{}:tap_target", self.cfg.id),
@@ -2042,8 +2053,10 @@ impl IosDriver for SimDriver {
                         })
                     }
                 } else {
+                    let receipt =
+                        ResolvedTapTarget::from_ax_node(node, target, Some("ax_press_ref"));
                     self.run_ui_op(UiOp::PressRef(ref_id), None).await?;
-                    Ok(())
+                    Ok(Some(receipt))
                 }
             }
             TapTarget::Text { .. } => {
@@ -2065,7 +2078,9 @@ impl IosDriver for SimDriver {
                     });
                 }
                 let (x, y) = node.tap_point();
-                self.tap(x, y).await
+                let receipt = ResolvedTapTarget::from_ax_node(node, target, None);
+                self.tap(x, y).await?;
+                Ok(Some(receipt))
             }
         }
     }

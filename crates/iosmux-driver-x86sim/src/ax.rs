@@ -201,11 +201,15 @@ fn parse_x86sim_snapshot_json(trimmed: &str) -> Result<AxSnapshot> {
             .get("hidden_content_below")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let clickable = el
-            .get("actionable")
-            .or_else(|| el.get("clickable"))
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| role_is_clickable(&role));
+        let hittable = el.get("hittable").and_then(Value::as_bool);
+        let clickable = if hittable == Some(false) {
+            false
+        } else {
+            el.get("actionable")
+                .or_else(|| el.get("clickable"))
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| role_is_clickable(&role))
+        };
 
         nodes.push(AxNode {
             id,
@@ -214,6 +218,7 @@ fn parse_x86sim_snapshot_json(trimmed: &str) -> Result<AxSnapshot> {
             label,
             value,
             clickable,
+            hittable,
             frame,
             hidden_content_below,
             occluded: occluded || under.is_some(),
@@ -496,6 +501,7 @@ fn parse_compact_element_line(line: &str) -> Option<AxNode> {
         label,
         value,
         clickable,
+        hittable: None,
         frame,
         hidden_content_below,
         occluded: occluded || under.is_some(),

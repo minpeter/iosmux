@@ -126,6 +126,7 @@ jobs:
           name: release-${{ matrix.artifact_id }}
           path: dist/*.tar.gz
           if-no-files-found: error
+          retention-days: 3
 
   publish:
     needs: build
